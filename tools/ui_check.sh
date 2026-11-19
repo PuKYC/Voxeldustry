@@ -2,7 +2,9 @@
 # UI 静态检查 / headless 冒烟（无需编辑器）。
 #
 # 用法:
-#   tools/ui_check.sh
+#   tools/ui_check.sh               # 静态 UI 检查（秒级）
+#   tools/ui_check.sh --gameplay    # 追加场景游玩探针（需已构建扩展）
+#   tools/ui_check.sh --world       # 追加建档 / 读档探针（需已构建扩展，约 10 分钟）
 #   GODOT_BIN=/path/to/godot tools/ui_check.sh
 #
 # 做的事情：
@@ -38,8 +40,17 @@ run_test ui_smoke_test.gd
 run_test ui_layout_test.gd
 run_test input_bindings_test.gd
 run_test ui_settings_test.gd
+run_test world_launcher_check.gd
 
 # 可选：真实场景集成探针（需要 godot-project/bin/debug 下已构建 GDExtension，会启动 Bevy 后端）。
 if [ "${1:-}" = "--gameplay" ]; then
     run_test ui_gameplay_probe.gd
+fi
+
+# 可选：按存档建档 / 读档探针（同上需要已构建扩展；每次后端启动 40-60s，约 10 分钟）。
+if [ "${1:-}" = "--world" ]; then
+    # 隔离用户数据目录：探针在临时存档根下建档，跑完即弃，不碰真实 user://。
+    USER_DATA_TMP="$(mktemp -d)"
+    trap 'rm -rf "$USER_DATA_TMP"' EXIT
+    XDG_DATA_HOME="$USER_DATA_TMP" run_test world_slot_integration.gd
 fi

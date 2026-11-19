@@ -1,8 +1,6 @@
 class_name ParamPanel
 extends Control
-## 通用参数面板：消费 BevyAppManager.get_param_schema() 的返回，按 schema 代码
-## 构建控件，收集覆盖值并通过 manager.set_param_overrides() 提交。
-##
+## 新建世界参数草稿：控件只发确认/取消信号，不修改后端。
 ## 不依赖任何 .tscn：_ready / 首次 load_schema 时自建 UI 树。样式尽量少，
 ## 只为「能读、能改、能看出世界参数」服务；没有新增字体资源。
 ##
@@ -12,8 +10,6 @@ extends Control
 ## - collect_values() -> Dictionary：全 key -> 落盘整数（Bool 0/1，Enum 下标，
 ##   Fixed 是 round(显示值 * scale)）。
 ## - reset_defaults() -> void：所有控件回到 schema 默认值。
-## - apply_to(manager: Node) -> bool：调 manager.set_param_overrides(collect_values())；
-##   manager 为空 / 没有该方法 / 后端返回 ok=false 时返回 false，不崩溃。
 ## - close_requested：用户按「关闭」时发出；面板本身不决定隐藏，由调用方收尾。
 ## - schema_entries() / rows() / set_value(key, value) / apply_button() / close_button()：
 ##   测试只读访问。
@@ -30,14 +26,12 @@ signal close_requested
 
 const WORLD_COLOR := Color(0.95, 0.78, 0.35)
 const ERROR_COLOR := Color(0.95, 0.45, 0.4)
-const OK_COLOR := Color(0.55, 0.85, 0.55)
 const PANEL_MIN_SIZE := Vector2(520, 420)
 const ROW_SPACING := 8
 
 var _root: VBoxContainer = null
 var _sections: VBoxContainer = null
 var _error_label: Label = null
-var _status_label: Label = null
 var _apply_button: Button = null
 var _close_button: Button = null
 
@@ -57,7 +51,6 @@ func _ready() -> void:
 func load_schema(result: Dictionary) -> void:
 	_ensure_ui()
 	_clear_schema()
-	_status_label.text = ""
 
 	if not bool(result.get("ok", false)):
 		var messages: Array[String] = []
@@ -101,29 +94,6 @@ func reset_defaults() -> void:
 	for key in _order:
 		var entry: Dictionary = _rows[key]["entry"]
 		set_value(key, int(entry.get("default", 0)))
-
-
-## 提交到后端。成功返回 true；manager 不可用 / 没有方法 / 校验失败返回 false。
-func apply_to(manager: Node) -> bool:
-	_ensure_ui()
-	if manager == null or not manager.has_method("set_param_overrides"):
-		push_error("[ParamPanel] manager 为空或缺少 set_param_overrides()")
-		_set_status("无法应用：后端管理器不可用", true)
-		return false
-
-	var result: Variant = manager.call("set_param_overrides", collect_values())
-	if typeof(result) != TYPE_DICTIONARY:
-		push_error("[ParamPanel] set_param_overrides() 没有返回 Dictionary")
-		_set_status("无法应用：后端返回格式错误", true)
-		return false
-
-	var answer: Dictionary = result
-	if not bool(answer.get("ok", false)):
-		_set_status(_format_errors(answer.get("errors", [])), true)
-		return false
-
-	_set_status("已记录 %d 项参数，下次启动生效" % int(answer.get("count", 0)), false)
-	return true
 
 
 ## 测试用：schema 条目的副本。
@@ -217,12 +187,6 @@ func _ensure_ui() -> void:
 	_sections.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_sections.add_theme_constant_override("separation", 12)
 	scroll.add_child(_sections)
-
-	_status_label = Label.new()
-	_status_label.name = "StatusLabel"
-	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_status_label.visible = false
-	_root.add_child(_status_label)
 
 	var buttons := HBoxContainer.new()
 	buttons.name = "Buttons"
@@ -478,24 +442,3 @@ func _node_safe(text: String) -> String:
 func _set_error(message: String) -> void:
 	_error_label.text = message
 	_error_label.visible = not message.is_empty()
-
-
-func _set_status(message: String, is_error: bool) -> void:
-	_status_label.text = message
-	_status_label.visible = not message.is_empty()
-	_status_label.add_theme_color_override("font_color", ERROR_COLOR if is_error else OK_COLOR)
-
-
-func _format_errors(errors: Variant) -> String:
-	var parts: Array[String] = []
-	for raw_error in errors:
-		if typeof(raw_error) != TYPE_DICTIONARY:
-			continue
-		var error: Dictionary = raw_error
-		parts.append("%s: %s" % [
-			String(error.get("code", "param.invalid_spec")),
-			String(error.get("message", "")),
-		])
-	if parts.is_empty():
-		return "应用失败"
-	return "应用失败：" + "；".join(parts)

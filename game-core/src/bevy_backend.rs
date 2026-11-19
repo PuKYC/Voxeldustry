@@ -34,6 +34,49 @@ pub use game_engine::residency::{
     MemorySoftLimitHandle as MemoryLimitHandle, MemorySoftLimitOverride,
 };
 
+/// 玩家入口必须区分创建与打开，不能将加载失败降级为生成新世界。
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorldSlotMode {
+    /// 兼容原有开发 / 测试入口，不保证严格读档行为。
+    #[default]
+    Auto,
+    /// 用选中的 packages、plugins、世界参数创建一个此前不存在的目录。
+    Create,
+    /// 只按存档装配；packages 是候选包，调用方的 plugins 和参数覆盖无效。
+    Open,
+}
+
+/// 可玩的流式世界至少需要这些插件；校验以展开依赖后的 profile 为准。
+pub const REQUIRED_WORLD_PLUGINS: &[&str] = &[
+    "input",
+    "presentation",
+    "stable_id",
+    "spatial",
+    "aoi",
+    "world",
+    "game_voxel",
+    "terrain",
+    "streaming",
+    "voxel_mesh_refresh",
+    "sync_register",
+];
+
+fn slot_error(code: &str, message: impl Into<String>) -> ModuleBuildFailure {
+    ModuleBuildFailure {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// 只读获取存档元数据；文件损坏或缺失时返回结构化错误，不尝试建档。
+pub fn read_slot_meta(
+    root: &std::path::Path,
+) -> Result<game_engine::save::WorldMeta, ModuleBuildFailure> {
+    game_engine::save::read_world_meta(&game_engine::save::SavePaths::read_only(root))
+        .map_err(|err| slot_error(err.kind().code(), err.to_string()))?
+        .ok_or_else(|| slot_error("save.not_found", format!("存档不存在：{}", root.display())))
+}
+
 /// 后台 Bevy 实例的配置参数。
 #[derive(Debug, Clone)]
 pub struct BevyBackendConfig {
@@ -70,6 +113,8 @@ pub struct BevyBackendConfig {
     /// None 时一条存盘路径都不接：ChunkPersistence 保持 NoStore，
     /// 启动不读、运行不写，完全不碰磁盘（headless / 单测）。
     pub save_dir: Option<PathBuf>,
+    /// 显式建档与打开要求可写的流式世界和独立的存档目录。
+    pub slot_mode: WorldSlotMode,
     /// 内存软上限的运行期句柄（Godot 写、Bevy 读）。
     ///
     /// Some 时把 [MemorySoftLimitOverride] 插进 World，覆盖
@@ -128,6 +173,7 @@ impl Default for BevyBackendConfig {
             // 两个新开关都取「零变化」的默认值：旧入口不需要知道它们存在。
             terrain_mode: TerrainMode::Eager,
             save_dir: None,
+            slot_mode: WorldSlotMode::Auto,
             memory_soft_limit: None,
             object_tables: None,
             mods: default_core_mods(),
@@ -156,6 +202,7 @@ struct CoreGameModule {
     voxel_lod: Option<Arc<Mutex<VoxelLodRuntime>>>,
     terrain_mode: TerrainMode,
     save_dir: Option<PathBuf>,
+    slot_mode: WorldSlotMode,
     memory_soft_limit: Option<MemorySoftLimitHandle>,
     object_tables: Option<ObjectTablesHandle>,
     mods: CoreMods,
@@ -164,6 +211,84 @@ struct CoreGameModule {
     packages: Vec<LoadedPackage>,
     read_only: bool,
     world_load_rejection: Option<WorldLoadRejectionHandle>,
+}
+
+fn validate_slot_assembly(
+    mode: WorldSlotMode,
+    selection: &[&str],
+    mods: &CoreMods,
+    overrides: &BTreeMap<String, i64>,
+    meta: Option<&game_engine::save::WorldMeta>,
+) -> Result<(), ModuleBuildFailure> {
+    let entries = crate::world::resolve_plugins(selection)
+        .map_err(|e| slot_error(e.code(), e.to_string()))?;
+    let ids: Vec<_> = entries.iter().map(|p| p.id).collect();
+    let required = if mode == WorldSlotMode::Create {
+        REQUIRED_WORLD_PLUGINS
+    } else {
+        &["streaming"][..]
+    };
+    if let Some(id) = required.iter().find(|id| !ids.contains(id)) {
+        return Err(slot_error(
+            "save.required_plugin",
+            format!("缺少必需插件：{id}"),
+        ));
+    }
+    let manifests = mods.manifests();
+    if let Some(m) = meta {
+        if ids.iter().copied().ne(m.plugins.iter().map(String::as_str)) {
+            return Err(slot_error(
+                "save.plugin_order_mismatch",
+                "存档的插件装配顺序与当前注册表不一致",
+            ));
+        }
+        for saved in &m.mods {
+            let current = manifests.iter().find(|p| p.id == saved.id).ok_or_else(|| {
+                slot_error(
+                    "save.missing_mod",
+                    format!("缺少存档所需 mod：{}", saved.id),
+                )
+            })?;
+            if current.version != saved.version {
+                return Err(slot_error(
+                    "save.mod_version_mismatch",
+                    format!(
+                        "{} 需要版本 {}，已安装 {}",
+                        saved.id, saved.version, current.version
+                    ),
+                ));
+            }
+        }
+        if let Some(extra) = manifests
+            .iter()
+            .find(|p| !m.mods.iter().any(|s| s.id == p.id))
+        {
+            return Err(slot_error(
+                "save.unexpected_mod",
+                format!("存档未启用 {}", extra.id),
+            ));
+        }
+    }
+    let table = game_engine::modding::ParamTable::resolve(&manifests, overrides)
+        .map_err(|e| slot_error("save.param", e.to_string()))?;
+    if let Some(m) = meta {
+        if table.world_values() != m.params {
+            return Err(slot_error(
+                "save.param",
+                "存档参数键、类型或精度与当前 schema 不一致",
+            ));
+        }
+    } else if let Some(key) = overrides.keys().find(|k| {
+        table
+            .get(k)
+            .is_none_or(|entry| entry.spec.scope != game_engine::modding::ParamScope::World)
+    }) {
+        return Err(slot_error(
+            "save.param",
+            format!("不是可存档的世界参数：{key}"),
+        ));
+    }
+    Ok(())
 }
 
 impl GameModule<CoreSpec> for CoreGameModule {
@@ -223,7 +348,38 @@ impl GameModule<CoreSpec> for CoreGameModule {
             app.insert_resource(ObserverDrivenStreamingPlayer);
         }
         // None 走默认 profile；Some 先归一 id（未知 id 结构化失败），再交给 build_with_profile。
-        let selection = match self.plugins.as_deref() {
+        let meta = if self.slot_mode != WorldSlotMode::Auto {
+            let Some(root) = self
+                .save_dir
+                .as_deref()
+                .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
+            else {
+                app.insert_resource(slot_error(
+                    "save.invalid_slot",
+                    "显式存档操作需要可写流式世界路径",
+                ));
+                return;
+            };
+            app.insert_resource(self.slot_mode);
+            if self.slot_mode == WorldSlotMode::Open {
+                match read_slot_meta(root) {
+                    Ok(meta) => Some(meta),
+                    Err(err) => {
+                        app.insert_resource(err);
+                        return;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let plugins = meta
+            .as_ref()
+            .map(|m| m.plugins.as_slice())
+            .or(self.plugins.as_deref());
+        let selection = match plugins {
             None if self.read_only => crate::world::readonly_plugin_selection(),
             None => default_plugin_selection(),
             Some(ids) => match intern_plugin_selection(ids) {
@@ -237,6 +393,20 @@ impl GameModule<CoreSpec> for CoreGameModule {
                 }
             },
         };
+        let packages: Vec<_> = self
+            .packages
+            .iter()
+            .filter(|pkg| {
+                meta.as_ref()
+                    .is_none_or(|m| m.mods.iter().any(|saved| saved.id == pkg.id()))
+            })
+            .collect();
+        let mut overrides = &self.param_overrides;
+        let saved_values;
+        if let Some(m) = &meta {
+            saved_values = m.params.iter().map(|p| (p.key.clone(), p.value)).collect();
+            overrides = &saved_values;
+        }
         // 装配失败不 panic：把稳定 code + 中文说明放进资源，由 runner 在
         // 发 Started 之前拦截并回传 Godot，然后以失败退出。
         // mod 包里的 Lua 脚本：先转成内存源，ScriptingPlugin 在 Startup 载入。
@@ -244,7 +414,7 @@ impl GameModule<CoreSpec> for CoreGameModule {
         #[cfg(feature = "scripting")]
         {
             let mut sources = crate::scripting::ScriptSources::default();
-            for package in &self.packages {
+            for package in &packages {
                 for script in &package.scripts {
                     sources.push(
                         format!("{}/{}", package.id(), script.path),
@@ -257,17 +427,44 @@ impl GameModule<CoreSpec> for CoreGameModule {
         // 目录式包追加在编译期 mod 之后：两者共享同一套拓扑排序与冲突校验。
         // `to_mod` 会 leak 清单与补丁文本（启动一次，进程生命周期）。
         let mut mods = self.mods.clone();
-        for package in &self.packages {
+        for package in &packages {
             mods = mods.push(package.to_mod::<CoreSpec>());
         }
-        if let Err(error) =
-            CoreGame.build_with_profile(app, mods, &self.param_overrides, &selection)
-        {
+        if self.slot_mode != WorldSlotMode::Auto {
+            if let Err(e) =
+                validate_slot_assembly(self.slot_mode, &selection, &mods, overrides, meta.as_ref())
+            {
+                app.insert_resource(e);
+                return;
+            }
+        }
+        if let Err(error) = CoreGame.build_with_profile(app, mods, overrides, &selection) {
             app.insert_resource(ModuleBuildFailure {
                 code: error.code().to_string(),
                 message: error.to_string(),
             });
             return;
+        }
+        if self.slot_mode == WorldSlotMode::Create {
+            let root = self.save_dir.as_ref().expect("explicit mode checked above");
+            let result = match root.parent() {
+                Some(parent) => {
+                    std::fs::create_dir_all(parent).and_then(|_| std::fs::create_dir(root))
+                }
+                None => Err(std::io::Error::other("无效的存档路径")),
+            };
+            if let Err(err) = result {
+                let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    "save.slot_exists"
+                } else {
+                    "save.io"
+                };
+                app.insert_resource(slot_error(
+                    code,
+                    format!("无法新建存档 {}：{err}", root.display()),
+                ));
+                return;
+            }
         }
         // 发布全局动作表：Godot 线程拿不到 `World`，动作名翻译与动作表查询
         // 都从这里取，否则 mod 动作在客户端永远「查无此名」。
@@ -325,6 +522,7 @@ pub fn run_bevy_backend(
             voxel_lod: config.voxel_lod,
             terrain_mode: config.terrain_mode,
             save_dir: config.save_dir,
+            slot_mode: config.slot_mode,
             memory_soft_limit: config.memory_soft_limit,
             object_tables: config.object_tables,
             mods: config.mods,
@@ -360,6 +558,7 @@ mod tests {
             voxel_lod: None,
             terrain_mode,
             save_dir,
+            slot_mode: WorldSlotMode::Auto,
             memory_soft_limit: None,
             object_tables: None,
             mods: default_core_mods(),
@@ -430,6 +629,91 @@ mod tests {
             9,
             "BevyBackendConfig 的 mods / param_overrides 必须进入 ParamTable"
         );
+    }
+
+    #[test]
+    fn explicit_slots_restore_independent_profiles_and_reject_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "voxel-slot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for (name, value) in [("A", 9), ("B", 3)] {
+            let path = root.join(name);
+            let mut create = module(TerrainMode::Streaming, Some(path.clone()));
+            create.slot_mode = WorldSlotMode::Create;
+            create.mods = CoreMods::new().push(BackendParamMod);
+            let mut profile = REQUIRED_WORLD_PLUGINS.to_vec();
+            if name == "B" {
+                profile.push("prediction");
+            }
+            create.plugins = Some(profile.iter().map(|id| id.to_string()).collect());
+            create
+                .param_overrides
+                .insert("test:backend.radius".into(), value);
+            let mut app = assembly_app();
+            create.build(&mut app);
+            assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+            app.finish();
+            app.cleanup();
+            app.update();
+            let meta = read_slot_meta(&path).unwrap();
+            assert!(!meta.bodies.is_empty());
+            assert_eq!(meta.params[0].value, value);
+            assert_eq!(
+                meta.plugins.iter().any(|id| id == "prediction"),
+                name == "B"
+            );
+            drop(app);
+            let mut duplicate = assembly_app();
+            create.build(&mut duplicate);
+            assert_eq!(
+                duplicate.world().resource::<ModuleBuildFailure>().code,
+                "save.slot_exists"
+            );
+        }
+        for (name, value) in [("B", 3), ("A", 9)] {
+            let path = root.join(name);
+            let mut open = module(TerrainMode::Streaming, Some(path.clone()));
+            open.slot_mode = WorldSlotMode::Open;
+            open.mods = CoreMods::new().push(BackendParamMod);
+            open.plugins = Some(vec!["bogus".into()]);
+            open.param_overrides
+                .insert("test:backend.radius".into(), 15);
+            let mut app = assembly_app();
+            open.build(&mut app);
+            assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+            assert_eq!(
+                app.world()
+                    .resource::<ParamTable>()
+                    .get_mod("test:backend", "radius")
+                    .unwrap()
+                    .value,
+                value
+            );
+            app.finish();
+            app.cleanup();
+            app.update();
+            assert!(
+                app.world()
+                    .resource::<crate::world::streaming::WorldLoadReport>()
+                    .loaded_from_save
+            );
+            drop(app);
+            let bytes = std::fs::read(path.join("world.meta")).unwrap();
+            open.mods = CoreMods::new();
+            let mut wrong = assembly_app();
+            open.build(&mut wrong);
+            assert_eq!(
+                wrong.world().resource::<ModuleBuildFailure>().code,
+                "save.missing_mod"
+            );
+            assert_eq!(bytes, std::fs::read(path.join("world.meta")).unwrap());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 静态表句柄复用：Godot 在起线程前持有 ObjectTablesHandle，

@@ -176,7 +176,8 @@ func _ready() -> void:
 		input.setup(_mgr, source_id)
 
 	if _mgr.has_signal("bev_started"):
-		_mgr.bev_started.connect(_on_bevy_started)
+		# 处理器会回调 manager；延后到 Rust process() 释放借用。
+		_mgr.bev_started.connect(_on_bevy_started, CONNECT_DEFERRED)
 	if _mgr.has_signal("bev_error"):
 		_mgr.bev_error.connect(_on_bevy_error)
 	if _mgr.has_signal("bev_stopped"):
@@ -198,13 +199,6 @@ func get_param_schema() -> Dictionary:
 	if _mgr == null or not _mgr.has_method("get_param_schema"):
 		return {"ok": false, "schema": [], "errors": [{"code": "param.unsupported", "message": "扩展缺少 get_param_schema()"}]}
 	return _mgr.get_param_schema()
-
-
-## 提交参数覆盖（薄代理，只搬运）；无 manager 时 ok=false，不静默丢参数。
-func set_param_overrides(values: Dictionary) -> Dictionary:
-	if _mgr == null or not _mgr.has_method("set_param_overrides"):
-		return {"ok": false, "count": 0, "errors": [{"code": "param.unsupported", "message": "扩展缺少 set_param_overrides()"}]}
-	return _mgr.set_param_overrides(values)
 
 
 ## 启动前确保 mod 包已扫描；返回 false 表示本次不应启动。
@@ -475,7 +469,7 @@ func _on_bevy_error(code: String, message: String) -> void:
 		_world_load_diff_pending = false
 		world_load_failed.emit(code, message)
 		if _mgr != null and _mgr.has_method("stop_bevy"):
-			_mgr.stop_bevy()
+			_mgr.call_deferred("stop_bevy")
 
 
 ## 只读读档成功后取一次装配差异。

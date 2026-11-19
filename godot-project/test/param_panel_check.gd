@@ -3,7 +3,7 @@ extends SceneTree
 ##
 ## 用假 schema 构造面板，覆盖：控件数量与类型、collect_values、set_value、
 ## reset_defaults、visible_if 隐藏（含跨 mod 同名 local key）、失败 schema 禁用
-## Apply、apply_to 成功 / 后端拒绝 / manager 缺失。
+## Apply、取消按钮。
 ##
 ## 运行方式（有 Godot 的机器）：
 ##   godot --headless --path godot-project -s test/param_panel_check.gd
@@ -15,26 +15,8 @@ var _checks := 0
 var _close_count := 0
 
 
-class FakeManager:
-	extends Node
-
-	var received: Dictionary = {}
-	var next_ok := true
-
-	func set_param_overrides(values: Dictionary) -> Dictionary:
-		received = values
-		if not next_ok:
-			return {
-				"ok": false,
-				"count": 0,
-				"errors": [{"code": "param.out_of_range", "message": "测试拒绝"}],
-			}
-		return {"ok": true, "count": values.size(), "errors": []}
-
-
 func _initialize() -> void:
 	var panel = PARAM_PANEL.new()
-	var manager := FakeManager.new()
 
 	# 假 schema：bool / int / fixed / enum / visible_if / 分组 / 世界作用域，
 	# 以及另一个 mod 的同名 local key（enable），用来验证不会跨 mod 误判。
@@ -141,18 +123,6 @@ func _initialize() -> void:
 	_check(int(values["test:alpha.mode"]) == 1, "reset enum")
 	_check(panel.rows()["test:alpha.count"]["row"].visible == true, "reset 后 count 重新可见")
 
-	# apply_to：成功时把 collect_values 原样交给 manager。
-	_check(panel.apply_to(manager) == true, "apply_to 成功应返回 true")
-	_check(manager.received.size() == 6, "manager 应收到 6 项")
-	_check(int(manager.received.get("test:alpha.ratio", -1)) == 50, "manager 收到 fixed 落盘整数")
-
-	# 后端拒绝：返回 false，且不应抛异常。
-	manager.next_ok = false
-	_check(panel.apply_to(manager) == false, "后端 ok=false 时 apply_to 返回 false")
-
-	# manager 为空：返回 false（push_error 会打印，属预期）。
-	_check(panel.apply_to(null) == false, "manager 为空时 apply_to 返回 false")
-
 	# 失败 schema：清空行、显示错误、禁用 Apply。
 	panel.load_schema({
 		"ok": false,
@@ -163,7 +133,6 @@ func _initialize() -> void:
 	_check(panel.schema_entries().is_empty(), "失败 schema 应清空 schema_entries")
 	_check(panel.apply_button().disabled == true, "失败 schema 应禁用 Apply")
 
-	manager.free()
 	panel.free()
 
 	if _failures.is_empty():

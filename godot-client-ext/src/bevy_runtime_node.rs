@@ -28,7 +28,7 @@ use game_core::bevy_backend::*;
 use game_core::mods::default_core_mods;
 use game_core::package::{load_package, scan_package_root, LoadedPackage};
 use game_core::param_schema::{
-    collect_param_schema, param_error_code, validate_param_overrides, ParamKind,
+    collect_param_schema, param_error_code, validate_param_overrides, ParamKind, ParamSchemaEntry,
 };
 use game_core::presentation::semantics::SemanticRegistry;
 use game_core::spec::ClientBridge;
@@ -43,7 +43,10 @@ use game_core::voxel::terrain::{
     nearest_block_distance_m, TerrainConfig, TerrainMode, VoxelLodRuntime,
 };
 use game_core::voxel::VoxelLodConfig;
-use game_core::world::WorldLoadRejectionHandle;
+use game_core::world::{
+    profile::{resolve_plugins, PLUGIN_REGISTRY},
+    WorldLoadRejectionHandle,
+};
 
 use crate::presentation_bridge;
 
@@ -108,13 +111,6 @@ pub struct BevyAppManager {
     /// 只服务默认 VerifyOptions；UI 若允许改 ticks / seed，应另行清空缓存。
     verification_cache: VerificationCache,
 
-    /// 待装配的参数覆盖值（全 key -> 落盘整数），由参数面板在启动前写入。
-    ///
-    /// 每次 start_backend 原样搬进 BevyBackendConfig 的 param_overrides；
-    /// 真正的语义校验在 CoreGame::build_with_profile 里由 ParamTable 完成，
-    /// 本节点只保证「面板提交时 schema 合法」。默认空表。
-    param_overrides: BTreeMap<String, i64>,
-
     /// 后台线程回传的最后一次错误 (code, message)。
     ///
     /// 句柄里没有拒绝信息时，`world_load_rejection()` 用它兜底：`save.*` 的
@@ -142,7 +138,6 @@ impl INode for BevyAppManager {
             world_load_rejection: WorldLoadRejectionHandle::default(),
             packages: Vec::new(),
             verification_cache: VerificationCache::new(),
-            param_overrides: BTreeMap::new(),
             last_error: None,
         }
     }
@@ -378,7 +373,15 @@ impl BevyAppManager {
             out.set("errors", &errors);
             return out;
         }
-        match scan_package_root(std::path::Path::new(&root)) {
+        let path = std::path::Path::new(&root);
+        // 未安装任何包（目录尚未创建）也是一次成功扫描，必须替换旧缓存。
+        // 权限错误、非目录或包损坏则保持原来的全有或全无契约。
+        let scanned = if matches!(path.try_exists(), Ok(false)) {
+            Ok(Vec::new())
+        } else {
+            scan_package_root(path)
+        };
+        match scanned {
             Ok(packages) => {
                 let mut list: Array<VarDictionary> = Array::new();
                 for package in &packages {
@@ -502,131 +505,106 @@ impl BevyAppManager {
     ///
     /// 失败时 ok=false、schema 为空数组，errors 是 [{ code, message }]，code 形如
     /// param.duplicate_key / param.invalid_spec / param.invalid_default。
-    /// 本方法只读，不触碰节点上待用的覆盖表。
+    /// 本方法只读；建档请使用随包选择过滤的 get_world_param_schema。
     #[func]
     fn get_param_schema(&self) -> VarDictionary {
-        let mut out = VarDictionary::new();
-        let mut schema: Array<VarDictionary> = Array::new();
-        let mut errors: Array<VarDictionary> = Array::new();
-
-        match collect_param_schema(&default_core_mods(), &self.packages) {
-            Ok(entries) => {
-                for entry in entries {
-                    let mut item = VarDictionary::new();
-                    item.set("key", entry.key.as_str());
-                    item.set("mod_id", entry.mod_id.as_str());
-                    item.set("local_key", entry.local_key.as_str());
-                    item.set("scope", entry.scope_code());
-                    item.set("kind", entry.kind.code());
-                    item.set("default", entry.default);
-                    item.set("min", entry.min.unwrap_or(-1));
-                    item.set("max", entry.max.unwrap_or(-1));
-                    item.set("step", entry.step.unwrap_or(-1));
-                    item.set("scale", entry.scale.map_or(-1, i64::from));
-                    let values: Vec<&str> = match &entry.kind {
-                        ParamKind::Enum { values } => values.iter().map(String::as_str).collect(),
-                        _ => Vec::new(),
-                    };
-                    item.set("values", &strings_to_packed(&values));
-                    item.set("group", entry.group.as_str());
-                    let mut visible_if = VarDictionary::new();
-                    if let Some((key, equals)) = &entry.visible_if {
-                        visible_if.set("key", key.as_str());
-                        visible_if.set("equals", *equals);
-                    }
-                    item.set("visible_if", &visible_if);
-                    schema.push(&item);
-                }
-                out.set("ok", true);
-            }
-            Err(error) => {
-                push_param_error(&mut errors, param_error_code(&error), &error.to_string());
-                out.set("ok", false);
-            }
-        }
-
-        out.set("schema", &schema);
-        out.set("errors", &errors);
-        out
+        schema_result(param_entries(&self.packages, false))
     }
 
-    /// 提交参数覆盖值（Dictionary：String 全 key -> 整数），按当前 schema 校验。
-    ///
-    /// 接受 World 与 Debug 两种作用域（参数面板会同时显示）。返回
-    /// { ok, count, errors }：成功时替换节点上待用的覆盖表，count 是条目数；
-    /// 失败时 ok=false、count=0，errors 每项 { code, message }，且**旧覆盖表保持不变**。
-    ///
-    /// code 形如 param.unknown_key / param.out_of_range / param.invalid_bool /
-    /// param.invalid_enum / param.invalid_override（key 不是 String，或 value 不是
-    /// 整数）。schema 本身采集失败时回传对应的 param.invalid_spec /
-    /// param.duplicate_key 等。
-    ///
-    /// 这里只做装配前校验；真正写进 ECS 是下一次 start_bevy_* 时
-    /// CoreGame::build_with_profile 的事。
+    /// 创建面板的纯查询。目录包使用 package:<id>，不与 profile id 混淆。
     #[func]
-    fn set_param_overrides(&mut self, params: VarDictionary) -> VarDictionary {
-        let mut errors: Array<VarDictionary> = Array::new();
-        let mut parsed: BTreeMap<String, i64> = BTreeMap::new();
-
-        for (key, value) in &params {
-            if key.get_type() != VariantType::STRING {
-                push_param_error(
-                    &mut errors,
-                    "param.invalid_override",
-                    "参数覆盖的 key 必须是 String",
-                );
-                continue;
-            }
-            let key = match key.try_to::<GString>() {
-                Ok(key) => key.to_string(),
-                Err(_) => {
-                    push_param_error(
-                        &mut errors,
-                        "param.invalid_override",
-                        "参数覆盖的 key 无法转换为 String",
-                    );
-                    continue;
-                }
-            };
-            if value.get_type() != VariantType::INT {
-                push_param_error(
-                    &mut errors,
-                    "param.invalid_override",
-                    &format!("参数覆盖 {key} 的值必须是整数"),
-                );
-                continue;
-            }
-            match value.try_to::<i64>() {
-                Ok(value) => {
-                    parsed.insert(key, value);
-                }
-                Err(_) => push_param_error(
-                    &mut errors,
-                    "param.invalid_override",
-                    &format!("参数覆盖 {key} 的值超出 i64 范围"),
-                ),
-            }
+    fn get_world_plugin_options(&self) -> Array<VarDictionary> {
+        let mut options = Array::new();
+        for entry in PLUGIN_REGISTRY {
+            let mut item = VarDictionary::new();
+            item.set("id", entry.id);
+            item.set("label", entry.id);
+            item.set("kind", "profile");
+            item.set("selected_by_default", entry.default_on);
+            item.set("required", REQUIRED_WORLD_PLUGINS.contains(&entry.id));
+            item.set("requires", &strings_to_packed(entry.requires));
+            options.push(&item);
         }
-
-        if !errors.is_empty() {
-            return param_override_result(false, 0, errors);
+        for package in &self.packages {
+            let mut item = VarDictionary::new();
+            item.set("id", format!("package:{}", package.id()));
+            item.set("label", package.id());
+            item.set("kind", "package");
+            item.set("selected_by_default", false);
+            item.set("required", false);
+            let deps: Vec<_> = package
+                .manifest
+                .load_after
+                .iter()
+                .filter(|id| self.packages.iter().any(|p| p.id() == id.as_str()))
+                .map(|id| format!("package:{id}"))
+                .collect();
+            let deps: Vec<_> = deps.iter().map(String::as_str).collect();
+            item.set("requires", &strings_to_packed(&deps));
+            options.push(&item);
         }
+        options
+    }
 
-        let entries = match collect_param_schema(&default_core_mods(), &self.packages) {
-            Ok(entries) => entries,
-            Err(error) => {
-                push_param_error(&mut errors, param_error_code(&error), &error.to_string());
-                return param_override_result(false, 0, errors);
-            }
+    #[func]
+    fn get_world_param_schema(&self, selection: PackedStringArray) -> VarDictionary {
+        let ids = presentation_bridge::packed_strings_to_vec(&selection);
+        schema_result(
+            world_selection(&ids, &self.packages)
+                .and_then(|(_, packages)| param_entries(&packages, true)),
+        )
+    }
+
+    /// ok 表示请求已提交；后台装配 / I/O 的最终结果沿用 bev_* 信号。
+    #[func]
+    fn create_bevy_world(
+        &mut self,
+        fixed_hz: f64,
+        runner_hz: f64,
+        save_dir: GString,
+        plugins: PackedStringArray,
+        params: VarDictionary,
+    ) -> VarDictionary {
+        let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
+            return failed_request(("save.invalid_path", "建档目录不能为空".into()));
         };
-        if let Err(error) = validate_param_overrides(&entries, &parsed) {
-            push_param_error(&mut errors, param_error_code(&error), &error.to_string());
-            return param_override_result(false, 0, errors);
+        let ids = presentation_bridge::packed_strings_to_vec(&plugins);
+        let (plugins, packages) = match world_selection(&ids, &self.packages) {
+            Ok(v) => v,
+            Err(e) => return failed_request(e),
+        };
+        let entries = match param_entries(&packages, true) {
+            Ok(v) => v,
+            Err(e) => return failed_request(e),
+        };
+        let overrides = match parse_overrides(params) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if let Err(e) = validate_param_overrides(&entries, &overrides) {
+            return failed_request((param_error_code(&e), e.to_string()));
         }
+        self.start_configured_backend(BevyBackendConfig {
+            plugins: Some(plugins),
+            packages,
+            param_overrides: overrides,
+            ..slot_config(fixed_hz, runner_hz, dir, WorldSlotMode::Create)
+        });
+        request_result(true, Array::new())
+    }
 
-        let count = parsed.len();
-        self.param_overrides = parsed;
-        param_override_result(true, count, errors)
+    #[func]
+    fn load_bevy_world(
+        &mut self,
+        fixed_hz: f64,
+        runner_hz: f64,
+        save_dir: GString,
+    ) -> VarDictionary {
+        let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
+            return failed_request(("save.invalid_path", "读档目录不能为空".into()));
+        };
+        self.start_backend(slot_config(fixed_hz, runner_hz, dir, WorldSlotMode::Open));
+        request_result(true, Array::new())
     }
 
     /// 启动体素性能场景：给定半径 / max_lod 的地形 + 每 tick 移动的观察者。
@@ -1261,6 +1239,173 @@ impl BevyAppManager {
     }
 }
 
+type RequestError = (&'static str, String);
+
+fn world_selection(
+    ids: &[String],
+    installed: &[LoadedPackage],
+) -> Result<(Vec<String>, Vec<LoadedPackage>), RequestError> {
+    let mut profile = Vec::new();
+    let mut packages = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for id in ids {
+        if !seen.insert(id.as_str()) {
+            return Err(("profile.duplicate_plugin", format!("插件被重复选择：{id}")));
+        }
+        if let Some(name) = id.strip_prefix("package:") {
+            let pkg = installed
+                .iter()
+                .find(|p| p.id() == name)
+                .ok_or_else(|| ("mod.package.missing", format!("找不到已选目录包 {name}")))?;
+            packages.push(pkg.clone())
+        } else {
+            profile.push(id.clone())
+        }
+    }
+    let refs: Vec<_> = profile.iter().map(String::as_str).collect();
+    let resolved = resolve_plugins(&refs).map_err(|e| (e.code(), e.to_string()))?;
+    for &id in REQUIRED_WORLD_PLUGINS {
+        if !resolved.iter().any(|entry| entry.id == id) {
+            return Err(("profile.required_plugin", format!("流式存档必须启用 {id}")));
+        }
+    }
+    Ok((profile, packages))
+}
+
+fn slot_config(
+    fixed_hz: f64,
+    runner_hz: f64,
+    dir: PathBuf,
+    slot_mode: WorldSlotMode,
+) -> BevyBackendConfig {
+    BevyBackendConfig {
+        fixed_hz,
+        runner_hz,
+        enable_demo: false,
+        terrain: Some(TerrainConfig::default()),
+        voxel_viewer: true,
+        terrain_mode: TerrainMode::Streaming,
+        save_dir: Some(dir),
+        slot_mode,
+        ..Default::default()
+    }
+}
+
+fn failed_request((code, message): RequestError) -> VarDictionary {
+    let mut errors = Array::new();
+    push_param_error(&mut errors, code, &message);
+    request_result(false, errors)
+}
+
+fn param_entries(
+    packages: &[LoadedPackage],
+    world_only: bool,
+) -> Result<Vec<ParamSchemaEntry>, RequestError> {
+    let mut entries = collect_param_schema(&default_core_mods(), packages)
+        .map_err(|e| (param_error_code(&e), e.to_string()))?;
+    if world_only {
+        entries.retain(|e| e.scope_code() == "world");
+    }
+    Ok(entries)
+}
+
+fn parse_overrides(params: VarDictionary) -> Result<BTreeMap<String, i64>, VarDictionary> {
+    let mut errors: Array<VarDictionary> = Array::new();
+    let mut parsed: BTreeMap<String, i64> = BTreeMap::new();
+
+    for (key, value) in &params {
+        if key.get_type() != VariantType::STRING {
+            push_param_error(
+                &mut errors,
+                "param.invalid_override",
+                "参数覆盖的 key 必须是 String",
+            );
+            continue;
+        }
+        let key = match key.try_to::<GString>() {
+            Ok(key) => key.to_string(),
+            Err(_) => {
+                push_param_error(
+                    &mut errors,
+                    "param.invalid_override",
+                    "参数覆盖的 key 无法转换为 String",
+                );
+                continue;
+            }
+        };
+        if value.get_type() != VariantType::INT {
+            push_param_error(
+                &mut errors,
+                "param.invalid_override",
+                &format!("参数覆盖 {key} 的值必须是整数"),
+            );
+            continue;
+        }
+        match value.try_to::<i64>() {
+            Ok(value) => {
+                parsed.insert(key, value);
+            }
+            Err(_) => push_param_error(
+                &mut errors,
+                "param.invalid_override",
+                &format!("参数覆盖 {key} 的值超出 i64 范围"),
+            ),
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(request_result(false, errors));
+    }
+
+    Ok(parsed)
+}
+
+fn schema_result(entries: Result<Vec<ParamSchemaEntry>, RequestError>) -> VarDictionary {
+    let mut out = VarDictionary::new();
+    let mut schema: Array<VarDictionary> = Array::new();
+    let mut errors: Array<VarDictionary> = Array::new();
+
+    match entries {
+        Ok(entries) => {
+            for entry in entries {
+                let mut item = VarDictionary::new();
+                item.set("key", entry.key.as_str());
+                item.set("mod_id", entry.mod_id.as_str());
+                item.set("local_key", entry.local_key.as_str());
+                item.set("scope", entry.scope_code());
+                item.set("kind", entry.kind.code());
+                item.set("default", entry.default);
+                item.set("min", entry.min.unwrap_or(-1));
+                item.set("max", entry.max.unwrap_or(-1));
+                item.set("step", entry.step.unwrap_or(-1));
+                item.set("scale", entry.scale.map_or(-1, i64::from));
+                let values: Vec<&str> = match &entry.kind {
+                    ParamKind::Enum { values } => values.iter().map(String::as_str).collect(),
+                    _ => Vec::new(),
+                };
+                item.set("values", &strings_to_packed(&values));
+                item.set("group", entry.group.as_str());
+                let mut visible_if = VarDictionary::new();
+                if let Some((key, equals)) = &entry.visible_if {
+                    visible_if.set("key", key.as_str());
+                    visible_if.set("equals", *equals);
+                }
+                item.set("visible_if", &visible_if);
+                schema.push(&item);
+            }
+            out.set("ok", true);
+        }
+        Err((code, message)) => {
+            push_param_error(&mut errors, code, &message);
+            out.set("ok", false);
+        }
+    }
+
+    out.set("schema", &schema);
+    out.set("errors", &errors);
+    out
+}
+
 /// 单个路径的验证：load_package -> verify_cached -> 字典。
 ///
 /// FFI 与单测共用；坏包走报告形状，不 panic。context 由调用方给已扫描包，
@@ -1335,11 +1480,10 @@ fn push_param_error(errors: &mut Array<VarDictionary>, code: &str, message: &str
     errors.push(&error);
 }
 
-/// set_param_overrides 的统一返回形状。
-fn param_override_result(ok: bool, count: usize, errors: Array<VarDictionary>) -> VarDictionary {
+/// 建档、读档同步受理结果。后续 I/O 错误由生命周期信号报告。
+fn request_result(ok: bool, errors: Array<VarDictionary>) -> VarDictionary {
     let mut out = VarDictionary::new();
     out.set("ok", ok);
-    out.set("count", i64::try_from(count).unwrap_or(i64::MAX));
     out.set("errors", &errors);
     out
 }
@@ -1382,6 +1526,11 @@ impl BevyAppManager {
     /// 参数（bool 换 bool 位置挪错也能编译通过）。`voxel_lod` 由本节点统一注入 ——
     /// 各启动入口都不持有 LOD 运行时句柄。
     fn start_backend(&mut self, mut config: BevyBackendConfig) {
+        config.packages = self.packages.clone();
+        self.start_configured_backend(config);
+    }
+
+    fn start_configured_backend(&mut self, mut config: BevyBackendConfig) {
         if self.worker.is_some() {
             self.shutdown_blocking();
         }
@@ -1398,8 +1547,6 @@ impl BevyAppManager {
         config.voxel_lod = Some(self.voxel_lod.clone());
         config.memory_soft_limit = Some(self.memory_soft_limit.clone());
         config.object_tables = Some(self.object_tables.clone());
-        config.packages = self.packages.clone();
-        config.param_overrides = self.param_overrides.clone();
         // 新会话从零开始：上一次的拒绝不能冒充这一次的。
         self.world_load_rejection.clear();
         self.last_error = None;
@@ -1501,6 +1648,85 @@ impl Drop for BevyAppManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_selection_rejects_missing_packages_and_unknown_profiles() {
+        let default_ids: Vec<_> = PLUGIN_REGISTRY
+            .iter()
+            .filter(|p| p.default_on)
+            .map(|p| p.id.to_owned())
+            .collect();
+        let (_, packages) = world_selection(&default_ids, &[]).unwrap();
+        assert!(packages.is_empty());
+        for (id, expected) in [
+            ("package:absent", "mod.package.missing"),
+            ("absent", "profile.unknown_plugin"),
+            (&default_ids[0], "profile.duplicate_plugin"),
+        ] {
+            let mut ids = default_ids.clone();
+            ids.push(id.to_owned());
+            assert_eq!(world_selection(&ids, &[]).unwrap_err().0, expected);
+        }
+        assert_eq!(
+            world_selection(&[], &[]).unwrap_err().0,
+            "profile.required_plugin"
+        );
+    }
+
+    #[test]
+    fn creation_schema_excludes_debug_and_unselected_packages() {
+        use game_core::package::{
+            PackageManifest, PackageParam, PackageParamScope, PackageParamType,
+        };
+        let pkg = LoadedPackage {
+            source: "example".into(),
+            data: vec![],
+            scripts: vec![],
+            manifest: PackageManifest {
+                id: "example".into(),
+                version: 1,
+                engine_api: 1,
+                load_after: vec![],
+                load_after_optional: vec![],
+                conflicts: vec![],
+                exclusive_groups: vec![],
+                actions: vec![],
+                presentation: vec![],
+                data: vec![],
+                scripts: vec![],
+                params: [
+                    ("public", PackageParamScope::World),
+                    ("debug", PackageParamScope::Debug),
+                ]
+                .into_iter()
+                .map(|(key, scope)| PackageParam {
+                    key: key.into(),
+                    scope,
+                    ty: PackageParamType::Bool,
+                    default: 0,
+                    group: String::new(),
+                    visible_if: None,
+                })
+                .collect(),
+            },
+        };
+        let installed = [pkg];
+        let mut ids: Vec<_> = PLUGIN_REGISTRY
+            .iter()
+            .filter(|p| p.default_on)
+            .map(|p| p.id.to_owned())
+            .collect();
+        let (_, none) = world_selection(&ids, &installed).unwrap();
+        assert!(!param_entries(&none, true)
+            .unwrap()
+            .iter()
+            .any(|e| e.mod_id == "example"));
+        ids.push("package:example".to_owned());
+        let (_, selected) = world_selection(&ids, &installed).unwrap();
+        let entries = param_entries(&selected, true).unwrap();
+        assert!(entries.iter().any(|e| e.key == "example.public"));
+        assert!(!entries.iter().any(|e| e.key == "example.debug"));
+    }
 
     /// GDScript 没有 Option：空字符串是「不要存档」的唯一表示，
     /// 非空则原样当路径（包括相对路径，交给引擎侧解析）。
