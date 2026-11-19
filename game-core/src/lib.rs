@@ -1,7 +1,7 @@
 //! game-core：确定性 ECS 模拟核心（无渲染）。
 //!
 //! - 单人模式：本地权威直跑（无网络）。
-//! - 局域网模式（规划中）：权威服务器 + 客户端预测副本，复用同一套系统。
+//! - 网络模式（可选 `net` 功能）：权威服务器 + 客户端预测副本，复用同一套系统。
 //!
 //! **边界铁律**：本 crate 不依赖 `godot` crate。跨边界类型要么在本 crate
 //! 定义（业务内容 / 载荷实例 / 组件），要么从 `game_engine` 取出（机制）；
@@ -17,13 +17,13 @@
 //! | `gameplay` | 玩法层（阶段集 + movement / death） |
 //! | [`input`] | 动作表与能力通道 |
 //! | [`privacy`] | 隐私组件与 `CorePrivacyScope` |
-//! | `prediction` | 预测 / 回滚绑定（单人路径） |
+//! | `prediction` | 预测 / 回滚与权威校正 |
 //! | [`param_schema`] | 装配前参数 schema（编译期 mod + 目录包合并，供 Godot 面板） |
 //! | [`presentation`] | 表现通道（payload / synced_components / sync / semantics / event） |
 //! | [`static_data`] | 静态数据（prototype / item / voxel 数值 + WorldTables） |
 //! | `voxel` | 体素世界层（Body / 停靠 / LOD / 地形；GameVoxelPlugin + TerrainPlugin） |
 //! | `world` | 世界确定性状态（Island / WorldSeed / WorldRng） |
-//! | `net`（`feature = "net"`） | replicon 可见性适配 |
+//! | `net`（`feature = "net"`） | Replicon 输入、快照、可见性和客户端角色装配 |
 //! | `dev` | 仅开发 / 演示场景（生产可整体删除） |
 
 /// 游戏版本字符串（取自 `Cargo.toml` 的 workspace 版本）。

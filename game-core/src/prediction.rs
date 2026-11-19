@@ -8,7 +8,12 @@
 //! 本地位移模型参数 [`MAX_SPEED`] / [`ACCEL`] / [`HISTORY_CAPACITY`] 在此定义，
 //! 并与 `dev` 场景共用；输入类型的唯一真值在 [`crate::input::snapshot`]。
 //!
-//! 局域网 reconciliation 尚未实现（服务端权威 + 客户端重演，本期不做）。
+//! 网络模式由 `NetPredictionPlugin` 在下一个逻辑 tick 前采纳权威基线并重演输入。
+
+#[cfg(feature = "net")]
+mod reconciliation;
+#[cfg(feature = "net")]
+pub use reconciliation::NetPredictionPlugin;
 
 use bevy::prelude::*;
 
@@ -19,17 +24,34 @@ use game_engine::rollback::{
 };
 
 use crate::gameplay::{Facing, Velocity, LOOK_SENSITIVITY};
-use crate::input::snapshot::PlayerInput;
+use crate::input::control::LocalPlayer;
+use crate::input::snapshot::{PlayerInput, ResolvedInput};
 use crate::input::SimulationTick;
 
 /// 预测快照：回滚的基线（参与预测的组件状态）。
+#[cfg_attr(feature = "net", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Snapshot {
+    #[cfg_attr(feature = "net", serde(with = "vec3_wire"))]
     pub translation: Vec3,
+    #[cfg_attr(feature = "net", serde(with = "vec3_wire"))]
     pub velocity: Vec3,
     /// 朝向 yaw（弧度）。移动方向由它决定，回滚重演必须带上，否则重演出的位移会偏。
     /// pitch 不影响位移，不进快照。
     pub yaw: f32,
+}
+
+// Keep the packet layout independent of Bevy serialization features.
+#[cfg(feature = "net")]
+mod vec3_wire {
+    use super::Vec3;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(v: &Vec3, serializer: S) -> Result<S::Ok, S::Error> {
+        v.to_array().serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec3, D::Error> {
+        <[f32; 3]>::deserialize(deserializer).map(Vec3::from_array)
+    }
 }
 
 impl Snapshot {
@@ -38,7 +60,7 @@ impl Snapshot {
     pub fn advance(self, input: &PlayerInput, max_speed: f32, accel: f32, dt: f32) -> Self {
         let d_yaw = input.look_yaw.to_num::<f32>();
         // 无视角输入时不碰 yaw：与 facing_system 一致，避免折回运算引入浮点噪声。
-        let yaw = if d_yaw == 0.0 {
+        let yaw = if d_yaw == 0.0 && input.look_pitch.to_bits() == 0 {
             self.yaw
         } else {
             Facing {
@@ -115,6 +137,64 @@ pub fn resimulate(
     state
 }
 
+#[cfg(feature = "net")]
+pub(crate) type LocalMotionFilter = (With<LocalPlayer>, Without<crate::net::NetworkPlayer>);
+#[cfg(not(feature = "net"))]
+pub(crate) type LocalMotionFilter = With<LocalPlayer>;
+
+/// Both roles consume filtered input after facing has advanced, once per fixed step.
+pub(crate) fn move_controlled_player<F: bevy::ecs::query::QueryFilter>(
+    time: Res<Time<Fixed>>,
+    // 直接读写真实速度组件（与 record_local_history 读的是同一份状态），
+    // 回滚重演因此不会丢动量。
+    // `Facing` 由 ensure_facing 补挂；缺失时按 yaw=0 处理（朝 -Z）。
+    mut query: Query<
+        (
+            &mut Transform,
+            &mut Velocity,
+            &ResolvedInput,
+            Option<&Facing>,
+        ),
+        F,
+    >,
+) {
+    let dt = time.timestep().as_secs_f32();
+
+    for (mut transform, mut velocity, input, facing) in &mut query {
+        // 移动相对朝向：facing_system（Decision）已先于本系统（Motion）更新 yaw。
+        let (translation, new_velocity) = apply_input(
+            transform.translation,
+            velocity.linear,
+            facing.map_or(0.0, |f| f.yaw),
+            input.0,
+            MAX_SPEED,
+            ACCEL,
+            dt,
+        );
+        transform.translation = translation;
+        velocity.linear = new_velocity;
+    }
+}
+
+/// 同时装配演示与网络时，只推进一次本地玩家。
+pub(crate) struct LocalMotionPlugin;
+impl LocalMotionPlugin {
+    pub(crate) fn install(app: &mut App) {
+        if !app.is_plugin_added::<Self>() {
+            app.add_plugins(Self);
+        }
+    }
+}
+impl Plugin for LocalMotionPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            FixedUpdate,
+            move_controlled_player::<LocalMotionFilter>
+                .in_set(crate::gameplay::GameplaySet::Motion),
+        );
+    }
+}
+
 /// 回滚历史容量（tick 数）。业务容量常量，属 game-core。
 pub const HISTORY_CAPACITY: usize = 256;
 
@@ -133,7 +213,7 @@ impl RollbackState for Snapshot {
     }
 
     fn sample(&self) -> Self::Sample {
-        RenderTransform::from_translation(self.translation)
+        RenderTransform::from_translation(self.translation).with_yaw(self.yaw)
     }
 
     fn lerp(a: &Self::Sample, b: &Self::Sample, alpha: f32) -> Self::Sample {
@@ -144,8 +224,7 @@ impl RollbackState for Snapshot {
 /// 每个逻辑 tick：从 Transform / Velocity 抽取本地实体的 Snapshot，
 /// 写入其 RenderHistory。
 ///
-/// 单人下所有实体都是本地实体，因此不做额外权限过滤；局域网里由本 crate 的
-/// net 路径决定哪些实体写 history 并触发重演（P3/P4，本期不做）。
+/// 远端实体只记录收包历史，绝不能用本地 tick 覆盖。
 pub fn record_local_history(
     tick: Res<SimulationTick>,
     mut query: Query<(
@@ -156,6 +235,9 @@ pub fn record_local_history(
     )>,
 ) {
     for (transform, velocity, facing, mut history) in &mut query {
+        if history.policy != game_engine::rollback::RenderPolicy::Predicted {
+            continue;
+        }
         history.history.insert(
             tick.0,
             Snapshot {
@@ -371,6 +453,83 @@ mod tests {
     }
 
     #[test]
+    fn owner_forward_step_matches_replay_when_motion_is_installed_twice() {
+        use crate::gameplay::{CameraPlugin, GameplayPlugin};
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins((GameplayPlugin, CameraPlugin));
+        LocalMotionPlugin::install(&mut app);
+        LocalMotionPlugin::install(&mut app);
+        app.insert_resource(Time::<Fixed>::from_hz(30.0));
+        let dt = app
+            .world()
+            .resource::<Time<Fixed>>()
+            .timestep()
+            .as_secs_f32();
+        let start = Snapshot {
+            translation: Vec3::ZERO,
+            velocity: Vec3::Z,
+            yaw: 0.92,
+        };
+        let input = PlayerInput {
+            move_y: FixedPoint::from_num(1),
+            look_yaw: FixedPoint::from_num(0.1),
+            ..PlayerInput::NONE
+        };
+        let owner = app
+            .world_mut()
+            .spawn((
+                LocalPlayer,
+                Transform::default(),
+                Velocity {
+                    linear: start.velocity,
+                },
+                Facing {
+                    yaw: start.yaw,
+                    pitch: 0.0,
+                },
+                ResolvedInput(input),
+            ))
+            .id();
+        let mut replay = start;
+        for _ in 0..6 {
+            app.world_mut().run_schedule(FixedUpdate);
+            replay = replay.step(&input, dt);
+            assert_eq!(
+                app.world().get::<Transform>(owner).unwrap().translation,
+                replay.translation
+            );
+            assert_eq!(
+                app.world().get::<Velocity>(owner).unwrap().linear,
+                replay.velocity
+            );
+            assert_eq!(app.world().get::<Facing>(owner).unwrap().yaw, replay.yaw);
+        }
+    }
+
+    #[test]
+    fn recording_locally_does_not_fabricate_remote_samples() {
+        let mut app = App::new();
+        app.insert_resource(SimulationTick(9))
+            .add_systems(FixedUpdate, record_local_history);
+        let e = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                Velocity { linear: Vec3::ZERO },
+                RenderHistory::<Snapshot>::interpolated(5, 2),
+            ))
+            .id();
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(app
+            .world()
+            .get::<RenderHistory<Snapshot>>(e)
+            .unwrap()
+            .history
+            .is_empty());
+    }
+
+    #[test]
     fn single_player_history_and_sampler_close_the_loop() {
         use crate::presentation::PresentedTransform;
         use game_engine::rollback::RenderClock;
@@ -389,6 +548,10 @@ mod tests {
             .world_mut()
             .spawn((
                 Transform::from_xyz(3.0, 0.0, 0.0),
+                Facing {
+                    yaw: 0.42,
+                    pitch: 0.0,
+                },
                 Velocity {
                     linear: Vec3::new(1.0, 0.0, 0.0),
                 },
@@ -418,6 +581,8 @@ mod tests {
             .entity(entity)
             .get::<PresentedTransform>()
             .unwrap();
+        assert_eq!(presented.curr.yaw, 0.42);
+        assert_eq!(presented.prev.yaw, 0.42);
         assert_eq!(presented.curr.position, [3.0, 0.0, 0.0]);
         assert_eq!(presented.prev.position, [3.0, 0.0, 0.0]);
     }

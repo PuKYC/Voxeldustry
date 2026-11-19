@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 
 use bevy::prelude::*;
 
-use crate::input::SimulationTick;
+use crate::input::{tick_delta, SimulationTick};
 use crate::presentation::interp::{
     advance_render_transforms, record_tick_clock, PresentedTransform, RenderClockState,
     RenderTransform,
@@ -70,6 +70,7 @@ type BracketNeighbours<'a, S> = (&'a (u32, S), &'a (u32, S));
 
 /// 某实体按 tick 的状态历史（环形缓冲，tick 单调递增）。
 ///
+/// Tick 按回绕序号比较；同一窗口内的时间跨度必须小于 2³¹ tick。
 /// 同一 tick 重复写入表示覆盖（回滚重演后重写）。容量满时丢弃最旧一条。
 #[derive(Clone, Debug)]
 pub struct StateHistory<S> {
@@ -93,7 +94,10 @@ impl<S> StateHistory<S> {
 
     /// 插入 / 覆盖某 tick。
     pub fn insert(&mut self, tick: u32, state: S) {
-        match self.entries.binary_search_by_key(&tick, |(t, _)| *t) {
+        match self
+            .entries
+            .binary_search_by(|(t, _)| tick_delta(*t, tick).cmp(&0))
+        {
             Ok(index) => self.entries[index].1 = state,
             Err(index) => {
                 self.entries.insert(index, (tick, state));
@@ -107,7 +111,7 @@ impl<S> StateHistory<S> {
     /// 取某 tick 的状态。
     pub fn get(&self, tick: u32) -> Option<&S> {
         self.entries
-            .binary_search_by_key(&tick, |(t, _)| *t)
+            .binary_search_by(|(t, _)| tick_delta(*t, tick).cmp(&0))
             .ok()
             .map(|index| &self.entries[index].1)
     }
@@ -119,16 +123,24 @@ impl<S> StateHistory<S> {
         if self.entries.is_empty() {
             return None;
         }
-        let ge = self.entries.partition_point(|(t, _)| *t < tick);
+        let ge = self
+            .entries
+            .partition_point(|(t, _)| tick_delta(*t, tick) < 0);
         let hi = ge.min(self.entries.len() - 1);
-        let le = self.entries.partition_point(|(t, _)| *t <= tick);
+        let le = self
+            .entries
+            .partition_point(|(t, _)| tick_delta(*t, tick) <= 0);
         let lo = le.saturating_sub(1);
         Some((&self.entries[lo], &self.entries[hi]))
     }
 
     /// 回滚：丢弃所有 tick > tick 的历史，准备重演重写。
     pub fn truncate_after(&mut self, tick: u32) {
-        while self.entries.back().is_some_and(|(t, _)| *t > tick) {
+        while self
+            .entries
+            .back()
+            .is_some_and(|(t, _)| tick_delta(*t, tick) > 0)
+        {
             self.entries.pop_back();
         }
     }
@@ -229,7 +241,7 @@ pub fn sample_endpoints<'a, S: RollbackState>(
     match policy {
         RenderPolicy::Predicted => history.latest_two(),
         RenderPolicy::Interpolated { delay_ticks } => {
-            let target = clock.tick.saturating_sub(delay_ticks);
+            let target = clock.tick.wrapping_sub(delay_ticks);
             let (lo, hi) = history.bracket(target)?;
             Some((&lo.1, &hi.1))
         }
@@ -352,6 +364,30 @@ mod tests {
         assert_eq!(history.latest_tick(), Some(5));
         let (lo, hi) = history.bracket(2).expect("应有包围端点");
         assert_eq!((lo.0, hi.0), (1, 3));
+    }
+
+    #[test]
+    fn delayed_interpolation_brackets_across_rollover() {
+        let mut history = StateHistory::new(3);
+        history.insert(u32::MAX - 3, state(1.0));
+        history.insert(1, state(4.0));
+        history.insert(u32::MAX - 1, state(2.0)); // late arrival
+        history.insert(2, state(5.0));
+        assert_eq!(history.latest_tick(), Some(2));
+        assert!(history.get(u32::MAX - 3).is_none());
+        let (prev, curr) = sample_endpoints(
+            &history,
+            RenderPolicy::Interpolated { delay_ticks: 2 },
+            &RenderClock {
+                tick: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // The target is MAX-1, not tick zero between MAX-1 and 1.
+        assert_eq!((prev.sample(), curr.sample()), (2.0, 2.0));
+        let (lo, hi) = history.bracket(0).unwrap();
+        assert_eq!((lo.0, hi.0), (u32::MAX - 1, 1));
     }
 
     #[test]

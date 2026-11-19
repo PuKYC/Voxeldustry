@@ -8,9 +8,13 @@
 //! 需要的调用方请直接 `use crate::static_data::prototype::*`。
 
 pub mod event;
+#[cfg(feature = "net")]
+pub mod owner_visual;
 mod synced_components;
 pub use synced_components::register_synced_components;
 pub mod payload;
+#[cfg(feature = "net")]
+pub mod remote;
 pub mod semantics;
 pub mod sync;
 // 体素 mesh 的原始体素组件 + rect -> 四边形几何契约（唯一通道 = RawVoxels）。

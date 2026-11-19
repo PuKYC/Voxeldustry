@@ -95,6 +95,7 @@ pub struct ResolvedInput(pub PlayerInput);
 pub struct InputBuffer {
     entries: VecDeque<(u32, PlayerInput)>,
     max_len: usize,
+    first_recorded: Option<u32>,
 }
 
 impl InputBuffer {
@@ -103,6 +104,7 @@ impl InputBuffer {
     pub fn new(max_len: usize) -> Self {
         Self {
             entries: VecDeque::new(),
+            first_recorded: None,
             max_len: max_len.max(1),
         }
     }
@@ -115,6 +117,7 @@ impl InputBuffer {
                 return;
             }
         }
+        self.first_recorded.get_or_insert(tick);
         self.entries.push_back((tick, input));
         while self.entries.len() > self.max_len {
             self.entries.pop_front();
@@ -126,7 +129,12 @@ impl InputBuffer {
         self.entries
             .iter()
             .copied()
-            .filter(move |(t, _)| *t >= tick)
+            .filter(move |(t, _)| super::tick_delta(*t, tick) >= 0)
+    }
+
+    /// First tick recorded since creation or clear, even after eviction.
+    pub fn first_recorded_tick(&self) -> Option<u32> {
+        self.first_recorded
     }
 
     pub fn len(&self) -> usize {
@@ -143,6 +151,7 @@ impl InputBuffer {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.first_recorded = None;
     }
 }
 

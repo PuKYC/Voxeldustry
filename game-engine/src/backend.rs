@@ -232,11 +232,6 @@ pub fn run_headless<S: GameSpec, M: GameModule<S>>(
         return ExitCode::FAILURE;
     }
 
-    let _ = life_tx.send(FromBevy {
-        session,
-        payload: BevyLifecycleMsg::Started,
-    });
-
     // 自定义 Runner。bridge 在装配后不再使用，直接移入闭包，省一次 clone。
     app.set_runner(move |app| run_app_loop(app, &config, &bridge));
 
@@ -313,6 +308,16 @@ fn run_app_loop<S: GameSpec>(
     let mut exit = AppExit::Success;
     app.finish();
     app.cleanup();
+    // Startup 恢复存档或提交初始快照，可能发出 Error + AppExit。
+    // 仅在首次 update 成功后确认 Started，不能先通知前端进入世界。
+    app.update();
+    if let Some(requested) = app.should_exit() {
+        return requested;
+    }
+    let _ = channels.life_tx.send(FromBevy {
+        session: channels.session,
+        payload: BevyLifecycleMsg::Started,
+    });
 
     loop {
         drain_control_messages(
@@ -481,7 +486,7 @@ mod tests {
     #[test]
     fn system_app_exit_stops_the_loop_with_its_code() {
         let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
-        let (life_tx, _life_rx) = crossbeam_channel::unbounded::<FromBevy>();
+        let (life_tx, life_rx) = crossbeam_channel::unbounded::<FromBevy>();
         let bridge = ClientBridge::with_semantics(7, NoSemantics);
 
         let mut app = App::new();
@@ -506,5 +511,11 @@ mod tests {
         let exit = run_app_loop::<DefaultSpec>(app, &EngineConfig::default(), &bridge);
         assert!(exit.is_error(), "run_app_loop 没捕获系统写入的 AppExit");
         assert_eq!(app_exit_code(&exit), 1);
+        assert!(
+            !life_rx
+                .try_iter()
+                .any(|m| matches!(m.payload, BevyLifecycleMsg::Started)),
+            "首帧失败不能先确认启动成功"
+        );
     }
 }

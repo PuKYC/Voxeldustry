@@ -34,6 +34,18 @@ pub const TAG_LEAF: u8 = 1;
 /// 分支节点标签。
 pub const TAG_BRANCH: u8 = 2;
 
+/// 只枚举存在的子节点；每次取最低置位，保持存档所需的下标升序。
+fn child_indices(mut mask: u8) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let index = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(index)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -45,6 +57,14 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn child_indices_follow_wire_order_for_every_mask() {
+        for mask in 0..=u8::MAX {
+            let expected = (0..8).filter(|i| mask & (1 << i) != 0);
+            assert!(child_indices(mask).eq(expected), "mask: {mask:08b}");
+        }
+    }
 
     fn build_tree(seed: u8) -> (VoxTree<u8>, VoxInterner<u8>) {
         let mut interner = VoxInterner::<u8>::with_memory_budget(1 << 16);

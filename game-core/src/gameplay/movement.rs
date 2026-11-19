@@ -5,6 +5,11 @@ use game_engine::strategy::{MovementModel, MovementStrategy};
 use crate::input::control::LocalPlayer;
 use crate::spec::CoreSpec;
 
+#[cfg(feature = "net")]
+type GenericBody = (Without<LocalPlayer>, Without<crate::net::NetworkPlayer>);
+#[cfg(not(feature = "net"))]
+type GenericBody = Without<LocalPlayer>;
+
 pub fn integrate_position(translation: Vec3, velocity: Vec3, dt: f32) -> Vec3 {
     translation + velocity * dt
 }
@@ -56,7 +61,7 @@ impl MovementModel for LinearMovementModel {
 /// 本地可控实体（`LocalPlayer`）的位移由其输入控制器独占，通用速度积分器跳过。
 pub fn movement_system(
     time: Res<Time<Fixed>>,
-    mut query: Query<(&mut Transform, &Velocity), Without<LocalPlayer>>,
+    mut query: Query<(&mut Transform, &Velocity), GenericBody>,
     strategy: Res<MovementStrategy<CoreSpec>>,
 ) {
     // 运行期逻辑步长的唯一真值是 `Time<Fixed>`（由 EngineConfig.fixed_hz 注入）。
@@ -73,7 +78,7 @@ pub fn movement_system(
 /// 避免与输入模型对同一份 `Velocity` 重复积分。
 pub fn drag_system(
     time: Res<Time<Fixed>>,
-    mut query: Query<&mut Velocity, Without<LocalPlayer>>,
+    mut query: Query<&mut Velocity, GenericBody>,
     strategy: Res<MovementStrategy<CoreSpec>>,
 ) {
     let dt = time.timestep().as_secs_f32();

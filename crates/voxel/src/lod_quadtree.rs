@@ -18,7 +18,7 @@
 //! 与 godot_voxel 的差别：godot_voxel 在八叉树里按观察者距离自顶向下分裂，
 //! 我们保留自下而上的历史合并语义（逐块与旧实现一致），只叠加平衡修正。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// `lod` 上限：`1 << 15 = 32768` 个基础子块跨度，足够覆盖任何地形半径，
 /// 同时保证 `1i32 << lod` 不溢出。
@@ -83,47 +83,27 @@ where
     for level in 0..max_lod {
         let size = 1i32 << level;
         let parent_size = size * 2;
-        let mut parents: BTreeSet<(i32, i32)> = BTreeSet::new();
-        for (&(x, z), &cell_level) in cells.iter() {
-            if cell_level != level {
-                continue;
-            }
-            parents.insert((
-                x.div_euclid(parent_size) * parent_size,
-                z.div_euclid(parent_size) * parent_size,
-            ));
+        // 可合并的父块必有一个与父原点重合的子块，以它作为唯一候选。
+        let merges: Vec<_> = cells
+            .iter()
+            .filter_map(|(&(x, z), &lod)| {
+                if lod != level || x % parent_size != 0 || z % parent_size != 0 {
+                    return None;
+                }
+                let siblings = [(x + size, z), (x, z + size), (x + size, z + size)];
+                (siblings.iter().all(|p| cells.get(p) == Some(&level))
+                    && may_coarsen(x, z, parent_size, level + 1))
+                .then_some(((x, z), siblings))
+            })
+            .collect();
+        if merges.is_empty() {
+            break; // 没有产生更高层的叶子。
         }
-
-        let mut merges: Vec<(i32, i32)> = Vec::new();
-        for &(px, pz) in parents.iter() {
-            let children = [
-                (px, pz),
-                (px + size, pz),
-                (px, pz + size),
-                (px + size, pz + size),
-            ];
-            if children
-                .iter()
-                .any(|child| cells.get(child) != Some(&level))
-            {
-                continue;
+        for (origin, siblings) in merges {
+            for sibling in siblings {
+                cells.remove(&sibling);
             }
-            if !may_coarsen(px, pz, parent_size, level + 1) {
-                continue;
-            }
-            merges.push((px, pz));
-        }
-
-        for (px, pz) in merges {
-            for child in [
-                (px, pz),
-                (px + size, pz),
-                (px, pz + size),
-                (px + size, pz + size),
-            ] {
-                cells.remove(&child);
-            }
-            cells.insert((px, pz), level + 1);
+            cells.insert(origin, level + 1);
         }
     }
 
@@ -138,28 +118,36 @@ where
 fn balance_2_to_1(cells: &mut BTreeMap<(i32, i32), u8>, radius: i32, max_lod: u8) {
     let extent = radius.max(1);
     loop {
-        let mut to_split: BTreeSet<(i32, i32)> = BTreeSet::new();
-
-        for x in -radius..extent {
-            for z in -radius..extent {
-                let Some(a_lod) = leaf_lod(cells, x, z, max_lod) else {
-                    continue;
-                };
-                for (nx, nz) in [(x + 1, z), (x, z + 1)] {
-                    if nx >= extent || nz >= extent {
-                        continue;
-                    }
-                    let Some(b_lod) = leaf_lod(cells, nx, nz, max_lod) else {
-                        continue;
-                    };
-                    if a_lod >= b_lod + 2 {
-                        to_split.insert((aligned_origin(x, a_lod), aligned_origin(z, a_lod)));
-                    } else if b_lod >= a_lod + 2 {
-                        to_split.insert((aligned_origin(nx, b_lod), aligned_origin(nz, b_lod)));
-                    }
+        let to_split: Vec<_> = cells
+            .iter()
+            .filter_map(|(&(x, z), &lod)| {
+                if lod < 2 {
+                    return None;
                 }
-            }
-        }
+                let span = 1 << lod;
+                let half = span / 2;
+                // 每条边分两半。由于叶子按跨度对齐，若探针命中 lod-1 或更粗的
+                // 邻居，它必覆盖整个半边；否则此处已违反 2:1。区域外不算邻居。
+                let neighbours = [
+                    (x - 1, z),
+                    (x - 1, z + half),
+                    (x + span, z),
+                    (x + span, z + half),
+                    (x, z - 1),
+                    (x + half, z - 1),
+                    (x, z + span),
+                    (x + half, z + span),
+                ];
+                neighbours
+                    .into_iter()
+                    .any(|(nx, nz)| {
+                        (-radius..extent).contains(&nx)
+                            && (-radius..extent).contains(&nz)
+                            && leaf_lod(cells, nx, nz, max_lod).is_some_and(|other| other + 1 < lod)
+                    })
+                    .then_some((x, z))
+            })
+            .collect();
 
         if to_split.is_empty() {
             return;
@@ -383,6 +371,25 @@ mod tests {
         // 允许区域仍保留粗叶子，近处仍保留 LOD0。
         assert!(leaves.iter().any(|leaf| leaf.lod == 2));
         assert!(leaves.iter().any(|leaf| leaf.lod == 0));
+    }
+
+    #[test]
+    fn balancing_detects_a_refined_neighbour_on_either_half_of_each_edge() {
+        for (x, z) in [
+            (-2, 0),
+            (-2, 2),
+            (4, 0),
+            (4, 2),
+            (0, -2),
+            (2, -2),
+            (0, 4),
+            (2, 4),
+        ] {
+            // 仅指定的 2×2 区域保持 LOD0，其余尽量合并。
+            let leaves = restricted_quadtree(8, 2, |px, pz, _, _| (px, pz) != (x, z));
+            assert_valid_partition(&leaves, 8, 2);
+            assert_eq!(two_to_one_violations(&leaves, 8, 2), 0, "细块: ({x},{z})");
+        }
     }
 
     #[test]

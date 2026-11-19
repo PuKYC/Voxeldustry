@@ -8,10 +8,10 @@ use std::io::{self, Read};
 
 use crate::store::{
     BlockId, ChunkKey, Lod, MaxDepth, VoxInterner, VoxOpsConfig, VoxTree, VoxelTrait, EMPTY_CHILD,
-    MAX_ALLOWED_DEPTH, MAX_CHILDREN,
+    MAX_ALLOWED_DEPTH,
 };
 
-use super::{MAGIC, TAG_BRANCH, TAG_EMPTY, TAG_LEAF, VERSION};
+use super::{child_indices, MAGIC, TAG_BRANCH, TAG_EMPTY, TAG_LEAF, VERSION};
 
 /// 体积导入结果：按 `ChunkKey` 升序的子块树与共享的 interner。
 pub type ImportedVolume<T> = (BTreeMap<ChunkKey, VoxTree<T>>, VoxInterner<T>);
@@ -44,16 +44,6 @@ fn read_i32<R: Read>(reader: &mut R) -> io::Result<i32> {
     Ok(i32::from_le_bytes(bytes))
 }
 
-fn types_from_children(children: &[BlockId; MAX_CHILDREN]) -> u8 {
-    let mut types = 0u8;
-    for (i, child) in children.iter().enumerate() {
-        if child.is_leaf() {
-            types |= 1 << i;
-        }
-    }
-    types
-}
-
 fn read_node<R: Read, T: VoxelTrait>(
     reader: &mut R,
     interner: &mut VoxInterner<T>,
@@ -74,12 +64,12 @@ fn read_node<R: Read, T: VoxelTrait>(
                 return Ok(BlockId::EMPTY);
             }
             let mut children = EMPTY_CHILD;
-            for (i, child) in children.iter_mut().enumerate() {
-                if mask & (1 << i) != 0 {
-                    *child = read_node(reader, interner)?;
-                }
+            let mut types = 0;
+            for i in child_indices(mask) {
+                let child = read_node(reader, interner)?;
+                types |= u8::from(child.is_leaf()) << i;
+                children[i] = child;
             }
-            let types = types_from_children(&children);
             Ok(interner.get_or_create_branch(children, types, mask))
         }
         _ => Err(invalid("voxel io: unknown node tag")),
@@ -159,12 +149,12 @@ fn clone_node_into<T: VoxelTrait>(
         } else {
             let children = src.get_children(&id);
             let mut cloned_children = EMPTY_CHILD;
-            for i in 0..MAX_CHILDREN {
-                if mask & (1 << i) != 0 {
-                    cloned_children[i] = clone_node_into(children[i], src, dst, memo);
-                }
+            let mut types = 0;
+            for i in child_indices(mask) {
+                let child = clone_node_into(children[i], src, dst, memo);
+                types |= u8::from(child.is_leaf()) << i;
+                cloned_children[i] = child;
             }
-            let types = types_from_children(&cloned_children);
             dst.get_or_create_branch(cloned_children, types, mask)
         }
     };

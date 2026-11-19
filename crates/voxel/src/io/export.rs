@@ -7,7 +7,7 @@ use std::io::{self, Write};
 
 use crate::store::{BlockId, ChunkKey, Lod, VoxInterner, VoxOpsConfig, VoxTree, VoxelTrait};
 
-use super::{MAGIC, TAG_BRANCH, TAG_EMPTY, TAG_LEAF, VERSION};
+use super::{child_indices, MAGIC, TAG_BRANCH, TAG_EMPTY, TAG_LEAF, VERSION};
 
 fn write_node<W: Write, T: VoxelTrait>(
     out: &mut W,
@@ -22,15 +22,12 @@ fn write_node<W: Write, T: VoxelTrait>(
         return interner.get_value(id).write_as_le(out);
     }
 
-    out.write_all(&[TAG_BRANCH])?;
     let mask = id.mask();
-    out.write_all(&[mask])?;
+    out.write_all(&[TAG_BRANCH, mask])?;
 
     let children = interner.get_children(id);
-    for (i, child) in children.iter().enumerate() {
-        if mask & (1 << i) != 0 {
-            write_node(out, interner, child)?;
-        }
+    for i in child_indices(mask) {
+        write_node(out, interner, &children[i])?;
     }
     Ok(())
 }

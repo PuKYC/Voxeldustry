@@ -1,64 +1,878 @@
-//! 网络适配入口（feature = "net"）。
-//!
-//! 单人不编译本模块。局域网 / 专用服务器按以下顺序装配：
-//!
-//! RepliconPlugins（ServerPlugin 或 ClientPlugin + 传输）
-//!   -> CoreNetSharedPlugin        // 两端都要
-//!   -> CoreNetServerAoiPlugin     // 仅服务端
-//!
-//! 本模块只做两件事：
-//! 1. 注册组件级可见性 filter（CoreRequiredPerception）——两端顺序必须一致；
-//! 2. 服务端把 AOI 的 Enter/Leave 翻译成 replicon 的可见性位。
-//!
-//! AOI 桥必须在 RepliconPlugins 之后添加，否则 AoiVisibilityBit 的
-//! FromWorld 拿不到 FilterRegistry / ReplicationRegistry。
+//! Transport-independent Replicon protocol. Install Replicon and the normal core
+//! simulation first, then exactly one role plugin. Only Replicated entities opt in.
+use crate::{
+    gameplay::GameplaySet,
+    input::capability::*,
+    prediction::{move_controlled_player, HISTORY_CAPACITY},
+    privacy::*,
+    static_data::prototype::{Prototype, PrototypeId},
+};
+pub use crate::{
+    gameplay::{Facing, Velocity},
+    prediction::{NetPredictionPlugin, Snapshot, ACCEL, MAX_SPEED},
+};
+use bevy::{ecs::entity::EntityHashMap, prelude::*};
+use bevy_replicon::prelude::*;
+use game_engine::net::AoiReplicationBridgePlugin;
+pub use game_engine::{
+    identity::StableEntityId,
+    input::{ControlledBy, InputSourceId, PlayerInput},
+    net::NetworkPlayer,
+};
+use game_engine::{
+    input::{
+        ControlsEntity, InputAvailability, InputBuffer, InputSet, InputSource, LocalPlayer,
+        RawResolved, ResolvedInput, SimulationTick,
+    },
+    presentation::{PresentedTransform, RenderTransform},
+    rollback::RenderHistory,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 
-use bevy::prelude::*;
+#[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuthoritativeSnapshot {
+    pub tick: u32,
+    /// Last consumed input when this pose was sampled, not a live watermark.
+    pub input_tick: Option<u32>,
+    pub state: Snapshot,
+}
 
-use crate::privacy::register_component_visibility;
-use game_engine::perception::net::AoiReplicationBridgePlugin;
+/// A later consumed input that left the sampled pose unchanged. Never apply to another pose.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerInputAck {
+    pub pose_tick: u32,
+    pub input_tick: u32,
+}
 
-/// 两端共用：注册 CoreRequiredPerception 的 VisibilityFilter。
-pub struct CoreNetSharedPlugin;
+// Server-only. Install alongside owner data; no connection/entity ID is sent on the wire.
+#[derive(Component)]
+#[component(immutable)]
+struct AckRecipient(Entity);
 
-impl Plugin for CoreNetSharedPlugin {
-    fn build(&self, app: &mut App) {
-        register_component_visibility(app);
+impl VisibilityFilter for AckRecipient {
+    type ClientComponent = AuthorizedClient;
+    type Scope = SingleComponent<OwnerInputAck>;
+
+    fn is_visible(&self, client: Entity, authorized: Option<&AuthorizedClient>) -> bool {
+        authorized.is_some() && self.0 == client
     }
 }
 
-/// 仅服务端：把 AOI 进出视野翻译成 replicon 可见性位。
-pub struct CoreNetServerAoiPlugin;
+/// No target/source IDs on the wire. Replicon authenticates the sender connection.
+#[derive(Message, Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ClientInput {
+    pub tick: u32,
+    pub input: PlayerInput,
+}
 
+/// Assigned by the login/session layer; never used to authorize a server input.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct LocalNetworkPlayer {
+    pub id: StableEntityId,
+    pub source: InputSourceId,
+}
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BindLocalPlayerSet;
+
+impl From<Prototype> for PrototypeId {
+    fn from(p: Prototype) -> Self {
+        p.0
+    }
+}
+impl From<PrototypeId> for Prototype {
+    fn from(p: PrototypeId) -> Self {
+        Self(p)
+    }
+}
+
+// Replicate capability components, not resolved input or local authority markers.
+// As these are zero-sized markers, the wire representation is the unit value.
+macro_rules! flags { ($($c:ty),+) => {
+    $(impl From<$c> for () {fn from(_: $c)->Self {}}
+    impl From<()> for $c {fn from(_:())->Self {Self::default()}})*
+    fn register_flags(app:&mut App) { $(app.replicate_as::<$c,()>();)* }
+}; }
+flags!(
+    MoveChannel,
+    JumpChannel,
+    GlideChannel,
+    FlightChannel,
+    AttackChannel,
+    BreakBlockChannel,
+    PlaceBlockChannel,
+    SprintChannel,
+    LookChannel,
+    Rooted,
+    Stunned
+);
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct DisabledMask(u64);
+impl From<InputDisabled> for DisabledMask {
+    fn from(value: InputDisabled) -> Self {
+        Self(value.0)
+    }
+}
+impl From<DisabledMask> for InputDisabled {
+    fn from(value: DisabledMask) -> Self {
+        Self(value.0)
+    }
+}
+impl From<ModActionChannel> for u64 {
+    fn from(value: ModActionChannel) -> Self {
+        value.0
+    }
+}
+impl From<u64> for ModActionChannel {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+impl From<InteractChannel> for game_engine::math::FixedPoint {
+    fn from(value: InteractChannel) -> Self {
+        value.range
+    }
+}
+impl From<game_engine::math::FixedPoint> for InteractChannel {
+    fn from(range: game_engine::math::FixedPoint) -> Self {
+        Self { range }
+    }
+}
+
+pub struct CoreNetSharedPlugin;
+impl Plugin for CoreNetSharedPlugin {
+    fn build(&self, app: &mut App) {
+        // Prediction/replay integrates one dt per input. Bind the exact duration
+        // (not rounded Hz) to Replicon's normal connection compatibility check.
+        let step = app.world().resource::<Time<Fixed>>().timestep();
+        app.world_mut()
+            .resource_mut::<ProtocolHasher>()
+            .add_custom(("core-motion-step-v1", step.as_secs(), step.subsec_nanos()));
+        app.add_systems(First, move |mut fixed: ResMut<Time<Fixed>>| {
+            if fixed.timestep() != step {
+                warn!("Restoring network fixed timestep to negotiated {step:?}");
+                fixed.set_timestep(step);
+            }
+        });
+        app.replicate::<StableEntityId>()
+            .replicate::<AuthoritativeSnapshot>()
+            .replicate::<OwnerInputAck>()
+            .replicate_as::<Prototype, PrototypeId>()
+            .replicate_as::<InputDisabled, DisabledMask>()
+            .replicate_as::<ModActionChannel, u64>()
+            .replicate_as::<InteractChannel, game_engine::math::FixedPoint>()
+            .replicate::<crate::presentation::payload::PresentationState>()
+            .replicate::<crate::presentation::payload::InteractionHint>()
+            .replicate::<ExactHealth>()
+            .replicate::<InventoryContents>()
+            .replicate::<StealthDetail>()
+            .add_client_message::<ClientInput>(Channel::Ordered);
+        register_flags(app);
+    }
+}
+
+pub struct CoreNetServerAoiPlugin;
 impl Plugin for CoreNetServerAoiPlugin {
     fn build(&self, app: &mut App) {
+        register_component_visibility(app);
         app.add_plugins(AoiReplicationBridgePlugin);
     }
 }
 
-/// 服务端便捷组合（共享 filter + AOI 桥）。
 pub struct CoreNetServerPlugin;
-
 impl Plugin for CoreNetServerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((CoreNetSharedPlugin, CoreNetServerAoiPlugin));
+        app.add_plugins((CoreNetSharedPlugin, CoreNetServerAoiPlugin))
+            .add_visibility_filter::<AckRecipient>()
+            .init_resource::<Incoming>()
+            .init_resource::<ServerInputStats>()
+            .add_systems(PreUpdate, receive_inputs.after(ServerSystems::Receive))
+            .add_systems(
+                FixedPreUpdate,
+                consume_inputs
+                    .after(InputSet::Availability)
+                    .before(InputSet::Apply),
+            )
+            .add_systems(
+                FixedUpdate,
+                move_controlled_player::<With<NetworkPlayer>>.in_set(GameplaySet::Motion),
+            )
+            .add_systems(FixedPostUpdate, capture);
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    avatar: Option<Entity>,
+    last: Option<u32>,
+    ack: Option<u32>,
+    queue: VecDeque<ClientInput>,
+    continuous: PlayerInput,
+    hold_left: u8,
+}
+#[derive(Resource, Default)]
+struct Incoming(EntityHashMap<Inbox>);
+const QUEUE_LIMIT: usize = 32;
+/// Maximum missing fixed ticks bridged after an actual input sample.
+pub const INPUT_HOLD_TICKS: u8 = 3;
+
+#[derive(Resource, Default, Debug)]
+pub struct ServerInputStats {
+    /// Accepted samples evicted before simulation consumed them.
+    pub overflow_drops: u64,
+    /// Avatar-ticks on which non-neutral continuous input was reused.
+    pub held_ticks: u64,
+}
+
+impl Inbox {
+    // Ordered transport: duplicates and old ticks must not refresh the hold window.
+    fn push(&mut self, msg: ClientInput) -> bool {
+        if self
+            .last
+            .is_some_and(|last| (msg.tick.wrapping_sub(last) as i32) <= 0)
+        {
+            return false;
+        }
+        self.last = Some(msg.tick);
+        let overflow = self.queue.len() == QUEUE_LIMIT;
+        if overflow {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(msg);
+        overflow
+    }
+}
+fn receive_inputs(
+    mut msgs: MessageReader<FromClient<ClientInput>>,
+    mut stats: ResMut<ServerInputStats>,
+    owners: Query<(Entity, &NetworkPlayer)>,
+    clients: Query<(), With<AuthorizedClient>>,
+    mut incoming: ResMut<Incoming>,
+) {
+    let mut bound = EntityHashMap::default();
+    for (avatar, owner) in &owners {
+        bound
+            .entry(owner.client)
+            .and_modify(|e| *e = None)
+            .or_insert(Some(avatar));
+    }
+    incoming
+        .0
+        .retain(|c, q| clients.contains(*c) && bound.get(c) == Some(&q.avatar));
+    for msg in msgs.read() {
+        let Some(c) = msg.client_id.entity() else {
+            continue;
+        };
+        let Some(&Some(avatar)) = bound.get(&c) else {
+            continue;
+        };
+        if !clients.contains(c) {
+            continue;
+        }
+        let q = incoming.0.entry(c).or_default();
+        q.avatar = Some(avatar);
+        if q.push(msg.message) {
+            stats.overflow_drops = stats.overflow_drops.saturating_add(1);
+        }
+    }
+}
+fn consume_inputs(
+    mut incoming: ResMut<Incoming>,
+    mut stats: ResMut<ServerInputStats>,
+    clients: Query<(), With<AuthorizedClient>>,
+    owners: Query<(Entity, &NetworkPlayer)>,
+    mut players: Query<(Entity, &NetworkPlayer, &InputAvailability, &mut RawResolved)>,
+) {
+    use game_engine::math::FixedPoint;
+    // Ownership can change between PreUpdate and a fixed step (including catch-up steps).
+    incoming.0.retain(|c, q| {
+        clients.contains(*c)
+            && q.avatar
+                .is_some_and(|a| owners.get(a).is_ok_and(|(_, o)| o.client == *c))
+    });
+    for (avatar, owner) in &owners {
+        if incoming
+            .0
+            .get(&owner.client)
+            .is_some_and(|q| q.avatar != Some(avatar))
+        {
+            incoming.0.remove(&owner.client);
+        }
+    }
+    let one = FixedPoint::from_num(1);
+    for (avatar, owner, caps, mut raw) in &mut players {
+        raw.0 = PlayerInput::NONE;
+        let Some(q) = incoming
+            .0
+            .get_mut(&owner.client)
+            .filter(|q| q.avatar == Some(avatar))
+        else {
+            continue;
+        };
+        let fresh = q.queue.pop_front();
+        let mut i = if let Some(msg) = fresh {
+            q.ack = Some(msg.tick);
+            q.hold_left = INPUT_HOLD_TICKS;
+            msg.input
+        } else if q.hold_left != 0 {
+            q.hold_left -= 1;
+            q.continuous
+        } else {
+            continue;
+        };
+        i = i.filtered(caps.mask);
+        if !caps.look {
+            i = i.without_look();
+        }
+        i.move_x = i.move_x.clamp(-one, one);
+        i.move_y = i.move_y.clamp(-one, one);
+        let allowed =
+            |name| caps.mask & crate::input::actions::mask_of_name(name).unwrap_or(0) != 0;
+        if !allowed(if i.move_x < 0 {
+            "move_left"
+        } else {
+            "move_right"
+        }) {
+            i.move_x = FixedPoint::ZERO;
+        }
+        if !allowed(if i.move_y < 0 {
+            "move_back"
+        } else {
+            "move_forward"
+        }) {
+            i.move_y = FixedPoint::ZERO;
+        }
+        raw.0 = i;
+        // Explicit allowlist: new/mod actions are never replayed by default. Use the
+        // filtered result so restoring a permission cannot resurrect a revoked hold.
+        q.continuous = PlayerInput {
+            move_x: i.move_x,
+            move_y: i.move_y,
+            held: i.held
+                & crate::input::actions::mask_of_names([
+                    "move_left",
+                    "move_right",
+                    "move_forward",
+                    "move_back",
+                    "sprint",
+                    "glide",
+                    "crouch",
+                ]),
+            ..PlayerInput::NONE
+        };
+        if fresh.is_none() && i != PlayerInput::NONE {
+            stats.held_ticks = stats.held_ticks.saturating_add(1);
+        }
+    }
+}
+type Captured<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        Option<&'static Velocity>,
+        Option<&'static Facing>,
+        Option<&'static NetworkPlayer>,
+        Option<&'static AuthoritativeSnapshot>,
+        Option<&'static AckRecipient>,
+        Option<&'static OwnerInputAck>,
+    ),
+    With<Replicated>,
+>;
+
+fn capture(
+    mut commands: Commands,
+    tick: Res<SimulationTick>,
+    incoming: Res<Incoming>,
+    players: Captured,
+) {
+    for (entity, t, v, f, owner, previous, recipient, prior_ack) in &players {
+        let next = AuthoritativeSnapshot {
+            tick: tick.0,
+            input_tick: owner
+                .and_then(|o| incoming.0.get(&o.client))
+                .filter(|q| q.avatar == Some(entity))
+                .and_then(|q| q.ack),
+            state: Snapshot {
+                translation: t.translation,
+                velocity: v.map_or(Vec3::ZERO, |v| v.linear),
+                yaw: f.map_or(0., |f| f.yaw),
+            },
+        };
+        let mut e = commands.entity(entity);
+        // A handoff changes the input timeline, even at exactly the same pose.
+        let handoff = owner.map(|o| o.client) != recipient.map(|r| r.0);
+        if handoff {
+            if let Some(owner) = owner {
+                e.insert(AckRecipient(owner.client));
+            } else {
+                e.remove::<AckRecipient>();
+            }
+        }
+        if let Some(pose) = previous.filter(|p| !handoff && p.state == next.state) {
+            if let Some(input_tick) = next.input_tick.filter(|ack| Some(*ack) != pose.input_tick) {
+                let ack = OwnerInputAck {
+                    pose_tick: pose.tick,
+                    input_tick,
+                };
+                if prior_ack != Some(&ack) {
+                    e.insert(ack);
+                }
+            }
+        } else {
+            e.insert(next);
+            if prior_ack.is_some() {
+                e.remove::<OwnerInputAck>();
+            }
+        }
+    }
+}
+
+pub struct CoreNetClientPlugin;
+impl Plugin for CoreNetClientPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            CoreNetSharedPlugin,
+            crate::prediction::NetPredictionPlugin,
+            crate::presentation::remote::RemotePresentationPlugin,
+        ))
+        .add_systems(
+            OnExit(ClientState::Connected),
+            disconnect.before(ClientSystems::Reset),
+        )
+        .configure_sets(PreUpdate, BindLocalPlayerSet.after(ClientSystems::Receive))
+        .add_systems(PreUpdate, bind_local.in_set(BindLocalPlayerSet))
+        .add_systems(
+            FixedPreUpdate,
+            send_input
+                .after(InputSet::Apply)
+                .run_if(in_state(ClientState::Connected)),
+        );
+    }
+}
+/// Replicon resets transport state but deliberately leaves remote entities to the game.
+fn disconnect(
+    mut commands: Commands,
+    replicas: Query<Entity, (With<Remote>, Allow<bevy::ecs::entity_disabling::Disabled>)>,
+    staging: Option<Res<game_engine::input::InputStaging>>,
+) {
+    for e in &replicas {
+        commands.entity(e).try_despawn();
+    }
+    commands.remove_resource::<LocalNetworkPlayer>();
+    if let Some(staging) = staging {
+        staging.clear();
+    }
+}
+
+#[derive(Component)]
+struct LocalBinding(InputSourceId);
+type Bindable<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Option<&'static StableEntityId>,
+        Option<&'static AuthoritativeSnapshot>,
+        Option<&'static LocalBinding>,
+    ),
+    Or<(With<AuthoritativeSnapshot>, With<LocalBinding>)>,
+>;
+
+fn bind_local(mut commands: Commands, local: Option<Res<LocalNetworkPlayer>>, players: Bindable) {
+    for (e, id, snapshot, binding) in &players {
+        if let (Some(l), Some(snapshot)) = (local.as_ref().filter(|l| id == Some(&l.id)), snapshot)
+        {
+            if binding.is_some_and(|b| b.0 == l.source) {
+                continue;
+            }
+            let s = snapshot.state;
+            let pose = RenderTransform::from_translation(s.translation).with_yaw(s.yaw);
+            let mut presented = PresentedTransform::default();
+            presented.set_sampled(pose, pose);
+            commands.entity(e).insert((
+                LocalBinding(l.source),
+                LocalPlayer,
+                ControlledBy { source: l.source },
+                InputSource { id: l.source },
+                ControlsEntity { target: l.id },
+                presented,
+                InputBuffer::default(),
+                RawResolved::default(),
+                ResolvedInput::default(),
+                InputAvailability::default(),
+                Transform::from_translation(s.translation),
+                Velocity { linear: s.velocity },
+                Facing {
+                    yaw: s.yaw,
+                    pitch: 0.,
+                },
+                RenderHistory::<Snapshot>::predicted(HISTORY_CAPACITY),
+            ));
+        } else if binding.is_some() {
+            commands.entity(e).remove::<(
+                LocalBinding,
+                LocalPlayer,
+                ControlledBy,
+                InputSource,
+                ControlsEntity,
+                InputBuffer,
+                RawResolved,
+                ResolvedInput,
+                InputAvailability,
+                RenderHistory<Snapshot>,
+                Velocity,
+                Facing,
+            )>();
+            if snapshot.is_some() {
+                // Let remote ingestion keep the displayed endpoints across this frame.
+                commands
+                    .entity(e)
+                    .insert(crate::presentation::remote::OwnerHandoff);
+            } else {
+                commands
+                    .entity(e)
+                    .remove::<(Transform, PresentedTransform)>();
+            }
+        }
+    }
+}
+fn send_input(
+    tick: Res<SimulationTick>,
+    players: Query<&ResolvedInput, With<LocalBinding>>,
+    mut msgs: MessageWriter<ClientInput>,
+) {
+    if let Ok(i) = players.single() {
+        msgs.write(ClientInput {
+            tick: tick.0,
+            input: i.0,
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use game_engine::math::FixedPoint;
 
-    /// 在已初始化 replicon 注册表的 App 上，服务端组合应能完成插件构建
-    /// （AoiVisibilityBit::from_world 会分配 FilterBit）。
     #[test]
-    fn server_net_plugin_builds_after_registries() {
+    fn owner_to_remote_keeps_render_endpoints_and_stops_integrating() {
+        use crate::presentation::remote::RemotePresentationPlugin;
+        use game_engine::presentation::interp::advance_render_transforms;
+
         let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
-        app.init_resource::<bevy_replicon::server::visibility::registry::FilterRegistry>();
-        app.init_resource::<bevy_replicon::shared::replication::registry::ReplicationRegistry>();
-        app.add_plugins(CoreNetServerPlugin);
-        app.finish();
-        app.cleanup();
+        let id = StableEntityId(3);
+        app.init_resource::<Time<Fixed>>()
+            .add_plugins((RemotePresentationPlugin, crate::gameplay::MovementPlugin))
+            .add_systems(PreUpdate, bind_local.in_set(BindLocalPlayerSet))
+            .add_systems(FixedPostUpdate, advance_render_transforms)
+            .insert_resource(LocalNetworkPlayer {
+                id,
+                source: InputSourceId(1),
+            });
+        let snapshot = AuthoritativeSnapshot {
+            tick: 100,
+            input_tick: None,
+            state: Snapshot {
+                translation: 5. * Vec3::X,
+                velocity: Vec3::X,
+                yaw: 0.5,
+            },
+        };
+        let e = app.world_mut().spawn((id, snapshot)).id();
+        app.world_mut().run_schedule(PreUpdate);
+        assert!(app.world().get::<LocalPlayer>(e).is_some());
+        let before = RenderTransform::from_translation(8. * Vec3::X).with_yaw(1.);
+        let predicted = RenderTransform::from_translation(9. * Vec3::X).with_yaw(1.);
+        app.world_mut()
+            .get_mut::<PresentedTransform>(e)
+            .unwrap()
+            .set_sampled(before, predicted);
+        app.world_mut().get_mut::<Transform>(e).unwrap().translation = 9. * Vec3::X;
+        app.world_mut().remove_resource::<LocalNetworkPlayer>();
+        app.world_mut().run_schedule(PreUpdate);
+        // No fixed step yet: the renderer may still be between these endpoints.
+        let p = app.world().get::<PresentedTransform>(e).unwrap();
+        assert_eq!((p.prev, p.curr), (before, predicted));
+        assert!(app.world().get::<Velocity>(e).is_none());
+        assert!(app.world().get::<RenderHistory<Snapshot>>(e).is_none());
+        assert!(app.world().get::<LocalPlayer>(e).is_none());
+        let auth = RenderTransform::from_translation(snapshot.state.translation).with_yaw(0.5);
+        for prev in [predicted, auth, auth] {
+            app.world_mut().run_schedule(FixedUpdate);
+            app.world_mut().run_schedule(FixedPostUpdate);
+            let p = app.world().get::<PresentedTransform>(e).unwrap();
+            assert_eq!((p.prev, p.curr), (prev, auth));
+            assert_eq!(
+                app.world().get::<Transform>(e).unwrap().translation,
+                snapshot.state.translation
+            );
+        }
+        app.world_mut()
+            .entity_mut(e)
+            .remove::<AuthoritativeSnapshot>();
+        app.world_mut().run_schedule(PreUpdate);
+        assert!(app.world().get::<Transform>(e).is_none());
+        assert!(app.world().get::<PresentedTransform>(e).is_none());
+    }
+
+    #[test]
+    fn protocol_hash_binds_fixed_step_and_clock_cannot_drift() {
+        fn configured(hz: f64) -> App {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                bevy::state::app::StatesPlugin,
+                RepliconPlugins,
+            ));
+            app.insert_resource(Time::<Fixed>::from_hz(hz));
+            app.add_plugins(CoreNetSharedPlugin).finish();
+            app.cleanup();
+            app
+        }
+        let mut server = configured(60.0);
+        let client = configured(60.0);
+        let incompatible = configured(30.0);
+        let hash = *server.world().resource::<ProtocolHash>();
+        assert_eq!(hash, *client.world().resource::<ProtocolHash>());
+        assert_ne!(hash, *incompatible.world().resource::<ProtocolHash>());
+        server.insert_resource(Time::<Fixed>::from_hz(30.0));
+        server.update();
+        assert_eq!(
+            server.world().resource::<Time<Fixed>>().timestep(),
+            client.world().resource::<Time<Fixed>>().timestep()
+        );
+    }
+
+    fn message(tick: u32) -> ClientInput {
+        ClientInput {
+            tick,
+            input: PlayerInput::NONE,
+        }
+    }
+
+    #[test]
+    fn idle_ack_only_references_unchanged_pose_until_motion_resamples() {
+        let mut app = App::new();
+        app.init_resource::<Incoming>()
+            .insert_resource(SimulationTick(1))
+            .add_systems(Update, capture);
+        let client = app.world_mut().spawn_empty().id();
+        let e = app
+            .world_mut()
+            .spawn((Replicated, Transform::default(), NetworkPlayer { client }))
+            .id();
+        app.update();
+        app.world_mut().resource_mut::<SimulationTick>().0 = 2;
+        app.update();
+        assert_eq!(app.world().get::<AuthoritativeSnapshot>(e).unwrap().tick, 1);
+        app.world_mut().resource_mut::<Incoming>().0.insert(
+            client,
+            Inbox {
+                avatar: Some(e),
+                ack: Some(47),
+                ..default()
+            },
+        );
+        app.update();
+        let snapshot = app.world().get::<AuthoritativeSnapshot>(e).unwrap();
+        assert_eq!((snapshot.tick, snapshot.input_tick), (1, None));
+        assert_eq!(
+            app.world().get::<OwnerInputAck>(e),
+            Some(&OwnerInputAck {
+                pose_tick: 1,
+                input_tick: 47
+            })
+        );
+        app.world_mut().resource_mut::<SimulationTick>().0 = 3;
+        app.world_mut().get_mut::<Transform>(e).unwrap().translation = Vec3::X;
+        app.update();
+        let snapshot = app.world().get::<AuthoritativeSnapshot>(e).unwrap();
+        assert_eq!((snapshot.tick, snapshot.input_tick), (3, Some(47)));
+        assert!(app.world().get::<OwnerInputAck>(e).is_none());
+    }
+
+    #[test]
+    fn queue_wraps_rejects_replays_and_bounds_backlog() {
+        let mut q = Inbox::default();
+        for tick in [u32::MAX - 1, u32::MAX, 0, u32::MAX, 0, 1] {
+            q.push(message(tick));
+        }
+        assert_eq!(
+            q.queue.iter().map(|m| m.tick).collect::<Vec<_>>(),
+            [u32::MAX - 1, u32::MAX, 0, 1]
+        );
+        for tick in 2..100 {
+            q.push(message(tick));
+        }
+        assert_eq!(q.queue.len(), QUEUE_LIMIT);
+        assert_eq!(q.queue.front().unwrap().tick, 100 - QUEUE_LIMIT as u32);
+    }
+
+    #[test]
+    fn bounded_hold_never_repeats_edges_or_advances_ack() {
+        let mut app = App::new();
+        app.init_resource::<Incoming>()
+            .init_resource::<ServerInputStats>()
+            .add_message::<FromClient<ClientInput>>()
+            .add_systems(PreUpdate, receive_inputs)
+            .add_systems(FixedPreUpdate, consume_inputs);
+        let world = app.world_mut();
+        let client = world.spawn(AuthorizedClient).id();
+        let caps = InputAvailability {
+            look: true,
+            mask: u64::MAX,
+            ..default()
+        };
+        let avatar = world
+            .spawn((NetworkPlayer { client }, caps, RawResolved::default()))
+            .id();
+        let sprint = crate::input::actions::mask_of_name("sprint").unwrap();
+        let jump = crate::input::actions::mask_of_name("jump").unwrap();
+        let input = PlayerInput {
+            move_x: FixedPoint::from_num(1),
+            held: sprint | jump,
+            pressed: jump,
+            released: jump,
+            look_yaw: FixedPoint::from_num(1),
+            look_pitch: FixedPoint::from_num(-1),
+            ..default()
+        };
+        for tick in 0..=QUEUE_LIMIT as u32 {
+            world.write_message(FromClient {
+                client_id: ClientId::Client(client),
+                message: ClientInput { tick, input },
+            });
+        }
+        world.run_schedule(PreUpdate);
+        assert_eq!(world.resource::<ServerInputStats>().overflow_drops, 1);
+        assert_eq!(world.resource::<Incoming>().0[&client].ack, None);
+        for tick in 1..=QUEUE_LIMIT as u32 {
+            world.run_schedule(FixedPreUpdate);
+            assert_eq!(world.get::<RawResolved>(avatar).unwrap().0, input);
+            assert_eq!(world.resource::<Incoming>().0[&client].ack, Some(tick));
+        }
+        // A replay does not extend the deadline. Permissions are rechecked each tick.
+        world.write_message(FromClient {
+            client_id: ClientId::Client(client),
+            message: ClientInput {
+                tick: QUEUE_LIMIT as u32,
+                input,
+            },
+        });
+        world.run_schedule(PreUpdate);
+        for n in 0..INPUT_HOLD_TICKS {
+            if n == 1 {
+                world.get_mut::<InputAvailability>(avatar).unwrap().mask = sprint;
+            } else {
+                *world.get_mut::<InputAvailability>(avatar).unwrap() = caps;
+            }
+            world.run_schedule(FixedPreUpdate);
+            assert_eq!(
+                world.get::<RawResolved>(avatar).unwrap().0,
+                PlayerInput {
+                    held: sprint,
+                    move_x: if n == 0 {
+                        input.move_x
+                    } else {
+                        FixedPoint::ZERO
+                    },
+                    ..PlayerInput::NONE
+                }
+            );
+            assert_eq!(
+                world.resource::<Incoming>().0[&client].ack,
+                Some(QUEUE_LIMIT as u32)
+            );
+        }
+        world.run_schedule(FixedPreUpdate);
+        assert_eq!(
+            world.get::<RawResolved>(avatar).unwrap().0,
+            PlayerInput::NONE
+        );
+        assert_eq!(
+            world.resource::<ServerInputStats>().held_ticks,
+            u64::from(INPUT_HOLD_TICKS)
+        );
+
+        world.write_message(FromClient {
+            client_id: ClientId::Client(client),
+            message: ClientInput {
+                tick: QUEUE_LIMIT as u32 + 1,
+                input,
+            },
+        });
+        world.run_schedule(PreUpdate);
+        world.entity_mut(client).remove::<AuthorizedClient>();
+        world.run_schedule(FixedPreUpdate);
+        assert_eq!(
+            world.get::<RawResolved>(avatar).unwrap().0,
+            PlayerInput::NONE
+        );
+        assert!(world.resource::<Incoming>().0.is_empty());
+    }
+
+    #[test]
+    fn routed_input_requires_unique_authorized_owner_and_current_capabilities() {
+        let mut app = App::new();
+        app.init_resource::<Incoming>()
+            .init_resource::<ServerInputStats>()
+            .add_message::<FromClient<ClientInput>>()
+            .add_systems(Update, (receive_inputs, consume_inputs).chain());
+        let client = app.world_mut().spawn(AuthorizedClient).id();
+        let other = app.world_mut().spawn_empty().id();
+        let caps = InputAvailability {
+            mask: crate::input::actions::mask_of_name("move_right").unwrap(),
+            ..Default::default()
+        };
+        let target = app
+            .world_mut()
+            .spawn((NetworkPlayer { client }, caps, RawResolved::default()))
+            .id();
+        let denied = app
+            .world_mut()
+            .spawn((
+                NetworkPlayer { client: other },
+                caps,
+                RawResolved::default(),
+            ))
+            .id();
+        let input = PlayerInput {
+            move_x: FixedPoint::from_num(42),
+            move_y: FixedPoint::from_num(-1),
+            ..Default::default()
+        };
+        for c in [other, client] {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Client(c),
+                message: ClientInput { tick: 9, input },
+            });
+        }
+        app.update();
+        assert_eq!(
+            app.world().get::<RawResolved>(target).unwrap().0,
+            PlayerInput {
+                move_x: FixedPoint::from_num(1),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            app.world().get::<RawResolved>(denied).unwrap().0,
+            PlayerInput::NONE
+        );
+        assert_eq!(app.world().resource::<Incoming>().0[&client].ack, Some(9));
+        app.world_mut().spawn(NetworkPlayer { client });
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Client(client),
+            message: ClientInput { tick: 10, input },
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<RawResolved>(target).unwrap().0,
+            PlayerInput::NONE
+        );
+        assert!(app.world().resource::<Incoming>().0.is_empty());
     }
 }

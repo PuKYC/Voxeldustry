@@ -14,11 +14,10 @@
 use bevy::prelude::*;
 
 use super::spawn_local_player;
-use crate::gameplay::{spawn_camera_rig, Facing, GameplaySet, Velocity};
+use crate::gameplay::{spawn_camera_rig, GameplaySet};
 use crate::input::control::{InputSourceId, LocalPlayer};
-use crate::input::snapshot::ResolvedInput;
 use crate::input::SimulationTick;
-use crate::prediction::{apply_input, ACCEL, MAX_SPEED};
+use crate::prediction::LocalMotionPlugin;
 use crate::presentation::event::{PresentationEvent, SoundId};
 use crate::presentation::payload::PresentationState;
 use crate::presentation::{PresentationEventQueue, PresentedTransform};
@@ -53,12 +52,10 @@ pub struct DemoPlugin;
 
 impl Plugin for DemoPlugin {
     fn build(&self, app: &mut App) {
+        LocalMotionPlugin::install(app);
         app.add_systems(Startup, spawn_demo_world)
             // 位移挂在 Motion 阶段，保证回滚历史每 tick 记录到推进后的 Transform。
-            .add_systems(
-                FixedUpdate,
-                (demo_move_player, demo_move_drifters).in_set(GameplaySet::Motion),
-            )
+            .add_systems(FixedUpdate, demo_move_drifters.in_set(GameplaySet::Motion))
             .add_systems(FixedUpdate, demo_emit_events.in_set(GameplaySet::Reaction));
     }
 }
@@ -204,40 +201,6 @@ fn solid_box_volume(
     volume
 }
 
-/// 玩家：消费 `ResolvedInput`（**已经过能力过滤**），推进。
-fn demo_move_player(
-    time: Res<Time<Fixed>>,
-    // 直接读写真实速度组件（与 record_local_history 读的是同一份状态），
-    // 回滚重演因此不会丢动量。
-    // `Facing` 由 ensure_facing 补挂；缺失时按 yaw=0 处理（朝 -Z）。
-    mut query: Query<
-        (
-            &mut Transform,
-            &mut Velocity,
-            &ResolvedInput,
-            Option<&Facing>,
-        ),
-        With<LocalPlayer>,
-    >,
-) {
-    let dt = time.delta_secs();
-
-    for (mut transform, mut velocity, input, facing) in &mut query {
-        // 移动相对朝向：facing_system（Decision）已先于本系统（Motion）更新 yaw。
-        let (translation, new_velocity) = apply_input(
-            transform.translation,
-            velocity.linear,
-            facing.map_or(0.0, |f| f.yaw),
-            input.0,
-            MAX_SPEED,
-            ACCEL,
-            dt,
-        );
-        transform.translation = translation;
-        velocity.linear = new_velocity;
-    }
-}
-
 /// 游荡实体：位置**只由 tick 决定**（可回放），沿 X 轴来回。
 fn demo_move_drifters(
     tick: Res<SimulationTick>,
@@ -317,7 +280,9 @@ mod tests {
     /// 零的 `Velocity`，P3 的 step/resimulate 因此会丢动量。
     #[test]
     fn local_player_snapshot_velocity_is_nonzero_after_moving() {
-        use crate::input::snapshot::PlayerInput;
+        use crate::gameplay::Velocity;
+        use crate::input::snapshot::{PlayerInput, ResolvedInput};
+        use crate::prediction::{move_controlled_player, LocalMotionFilter};
         use crate::prediction::{record_local_history, Snapshot, HISTORY_CAPACITY};
         use game_engine::math::FixedPoint;
         use game_engine::rollback::RenderHistory;
@@ -332,7 +297,11 @@ mod tests {
         app.insert_resource(SimulationTick(1));
         app.add_systems(
             FixedUpdate,
-            (demo_move_player, record_local_history).chain(),
+            (
+                move_controlled_player::<LocalMotionFilter>,
+                record_local_history,
+            )
+                .chain(),
         );
 
         let entity = app

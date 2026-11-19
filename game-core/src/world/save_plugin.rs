@@ -293,7 +293,7 @@ fn save_now_system(world: &mut World, mut cursor: Local<MessageCursor<SaveNow>>)
 /// 顺序固定：生成器版本检查 -> 刷新路径 -> [SaveStore::quiesce] 屏障 ->
 /// [capture_world] 采集 -> [write_capture] 落盘 -> 记账。失败只记
 /// [WorldSaveStatus::last_error]，不 panic、不前进 saves / last_world_tick。
-fn perform_save(world: &mut World, tick: u64) {
+pub(super) fn perform_save(world: &mut World, tick: u64) {
     // 只读会话：连采集都不做。SavePaths 已经在 store 层拒绝写入，这里提前
     // 返回只是省掉一次全量采集与后台任务，并给出一条明确日志。
     if world.contains_resource::<ReadOnlySession>() {

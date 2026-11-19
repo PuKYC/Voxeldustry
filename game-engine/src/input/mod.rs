@@ -44,6 +44,12 @@ pub use staging::{InputStaging, TickInput};
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct SimulationTick(pub u32);
 
+/// Signed distance in the wrapping tick sequence. Ordered windows must span less
+/// than half the u32 range; ticks exactly half a range apart are ambiguous.
+pub fn tick_delta(tick: u32, reference: u32) -> i32 {
+    tick.wrapping_sub(reference) as i32
+}
+
 /// 只读会话标记：装配前插入，冻结模拟时钟与整条输入链路。
 ///
 /// 只读模式仍然照常跑 `FixedUpdate`（流式加载 / 存档 tick 依赖它），

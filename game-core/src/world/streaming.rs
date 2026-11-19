@@ -222,7 +222,12 @@ impl Plugin for StreamingWorldPlugin {
         // 顺序无关（CoreGame 先加 TerrainPlugin）。
         app.add_systems(
             Startup,
-            (bootstrap_streaming_world, attach_terrain_body).chain(),
+            (
+                bootstrap_streaming_world,
+                attach_terrain_body,
+                persist_new_slot,
+            )
+                .chain(),
         );
 
         // 玩家观察者必须在 Anchor 之前补齐 LogicPos / BodyRef / Observer，
@@ -335,8 +340,8 @@ fn reclaim_after_load(world: &World, paths: &SavePaths) {
 ///
 /// 读档成功时**直接 return**：世界里已经有存档恢复出来的 body / 块，不能再
 /// spawn 空容器，否则会出现一个空地形体外加一个读回来的地形体。无 SaveRoot、
-/// world.meta 不存在、**损坏**档三种情况共用下面同一条新建路径；损坏档只降级
-/// （error!）不 panic，避免玩家被一份坏档永久卡在启动。身份不符的档则相反：
+/// world.meta 不存在、**损坏**档三种情况仅在旧 Auto 入口共用新建路径。
+/// 显式打开不会降级，找不到档或读档失败都拒绝启动。身份不符的档同样：
 /// 走 [reject_world_load] 拒绝并返回，既不建新世界也不覆盖原档。
 ///
 /// 这里必须能在没有任何 SaveStore 时运行（无 SaveRoot 的 headless / 单测），
@@ -387,6 +392,21 @@ fn bootstrap_streaming_world(world: &mut World) {
                 return;
             }
             Ok(None) => {
+                if world.get_resource::<crate::bevy_backend::WorldSlotMode>()
+                    == Some(&crate::bevy_backend::WorldSlotMode::Open)
+                {
+                    reject_world_load(
+                        world,
+                        &SaveError::semantic(
+                            "open.world.meta",
+                            game_engine::save::SaveErrorKind::Missing {
+                                what: "world.meta",
+                                id: 0,
+                            },
+                        ),
+                    );
+                    return;
+                }
                 info!("world: 没有存档，按新世界启动");
                 if read_only {
                     // 只读入口明确指向一个不存在 / 没有 world.meta 的目录：
@@ -395,7 +415,11 @@ fn bootstrap_streaming_world(world: &mut World) {
                     return;
                 }
             }
-            Err(error) if read_only || error.kind().is_world_rejection() => {
+            Err(error)
+                if read_only
+                    || world.contains_resource::<crate::bevy_backend::WorldSlotMode>()
+                    || error.kind().is_world_rejection() =>
+            {
                 // 身份不符（mod / 插件 / 动作表 / 参数 / 版本）：档本身是好的，
                 // 只是与当前装配不同。这里既不建新世界也不落盘，原档原样留给玩家。
                 // 只读会话对任何读档错误都走这条路：只读绝不降级新建世界。
@@ -437,6 +461,31 @@ fn bootstrap_streaming_world(world: &mut World) {
     world.spawn((volume, game_engine::voxel::VoxelCollider));
     #[cfg(not(feature = "physics"))]
     world.spawn(volume);
+}
+
+/// 在第一个模拟 tick 前提交新存档，成功后才确认启动。
+fn persist_new_slot(world: &mut World) {
+    if world.get_resource::<crate::bevy_backend::WorldSlotMode>()
+        != Some(&crate::bevy_backend::WorldSlotMode::Create)
+        || world.contains_resource::<SaveBlocked>()
+    {
+        return;
+    }
+    super::save_plugin::perform_save(world, 0);
+    if let Some(message) = world
+        .resource::<super::save_plugin::WorldSaveStatus>()
+        .last_error
+        .clone()
+    {
+        let error = SaveError::semantic(
+            "create.world.meta",
+            game_engine::save::SaveErrorKind::Payload {
+                what: "initial save",
+                detail: message,
+            },
+        );
+        reject_world_load(world, &error);
+    }
 }
 
 /// 世界身份不符（mod / 插件 / 动作表 / 参数 / 版本）：**拒绝**读档。
