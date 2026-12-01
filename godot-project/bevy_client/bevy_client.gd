@@ -61,7 +61,11 @@ enum Mode {
 
 @export_group("Input")
 ## 自动注册 InputMap、采集 held/pressed/released 并每帧提交给 Bevy。
-@export var enable_input: bool = true
+@export var enable_input: bool = true:
+	set(value):
+		enable_input = value
+		if is_node_ready():
+			_sync_gameplay_input_enabled()
 ## true 时只有鼠标被捕获（Input.MOUSE_MODE_CAPTURED）才把鼠标位移当视角输入。
 ## CameraRig 在 FOLLOW_BACKEND 模式下会自动打开，避免光标在窗口里划过时视角乱转。
 @export var look_requires_mouse_capture: bool = false
@@ -82,6 +86,8 @@ signal entity_state_changed(entity: EntityData)
 signal entity_removed(entity: EntityData, reason: int)
 signal bevy_error(code: String, message: String)
 signal bevy_stopped(exit_code: int)
+## 只发布当前已启动世界的 Mod UI 数据和对应的注册表。
+signal mod_ui_changed(snapshot: Dictionary)
 ## 读档被拒绝（code 以 "save." 开头）：世界身份与存档不一致，原档保留未覆盖。
 ## 与 bevy_error 同时发出，区别是它只表达「世界打不开」这一类可展示的拒绝。
 signal world_load_failed(code: String, message: String)
@@ -120,9 +126,13 @@ var render_alpha: float = 1.0
 var last_error: Dictionary = {}
 ## 只读打开后等待「world 已加载」再取一次差异；取到或后端停止即清零。
 var _world_load_diff_pending: bool = false
+var _backend_started := false
+var _input_configured := false
+var _mod_ui_snapshot: Dictionary = {}
 
 
 func _ready() -> void:
+	input.set_gameplay_input_enabled(false)
 	# 供 UiRoot 在任意场景里找到表现层组合根（不依赖固定节点路径）。
 	add_to_group("bevy_client")
 	_mgr = get_node_or_null(manager_path)
@@ -172,12 +182,14 @@ func _ready() -> void:
 	presenter.vfx_library = vfx_library
 	presenter.bind(events, _registry, _container, tables, view_layer)
 
-	if enable_input:
-		input.setup(_mgr, source_id)
+	_sync_gameplay_input_enabled()
 
 	if _mgr.has_signal("bev_started"):
 		# 处理器会回调 manager；延后到 Rust process() 释放借用。
 		_mgr.bev_started.connect(_on_bevy_started, CONNECT_DEFERRED)
+	else:
+		_backend_started = true
+		_sync_gameplay_input_enabled()
 	if _mgr.has_signal("bev_error"):
 		_mgr.bev_error.connect(_on_bevy_error)
 	if _mgr.has_signal("bev_stopped"):
@@ -402,16 +414,34 @@ func input_channels() -> Array:
 
 
 func _input(event: InputEvent) -> void:
-	if enable_input and event is InputEventMouseMotion:
+	if not enable_input:
+		return
+	if event is InputEventMouseMotion:
 		if look_requires_mouse_capture and Input.mouse_mode != Input.MOUSE_MODE_CAPTURED:
 			return
 		input.on_mouse_motion((event as InputEventMouseMotion).relative)
+	else:
+		input.on_physical_input(event)
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		input.set_gameplay_input_focused(false)
+	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
+		input.set_gameplay_input_focused(true)
+	elif is_node_ready() and (what == NOTIFICATION_DISABLED or what == NOTIFICATION_ENABLED):
+		_sync_gameplay_input_enabled()
+
+
+func _sync_gameplay_input_enabled() -> void:
+	if enable_input and not _input_configured and _mgr != null:
+		input.setup(_mgr, source_id)
+		_input_configured = true
+	input.set_gameplay_input_enabled(enable_input and _backend_started and can_process())
 
 
 func _process(_dt: float) -> void:
-	# 菜单打开时不提交玩法输入：暂停期间攒的帧在 resume 后没有意义。
-	if enable_input and UiState.accepts_gameplay_input():
-		input.collect_and_submit()
+	input.collect_and_submit()
 
 	var frame := _bridge.take_frame()
 	if not frame.is_empty() and int(frame["command_count"]) > 0:
@@ -453,11 +483,40 @@ func _on_entity_released(e: EntityData, reason: int) -> void:
 	entity_removed.emit(e, reason)
 
 
+## 后创建的 HUD 读取同一份当前世界快照，不直接向管理节点扫描已安装包。
+func mod_ui_snapshot() -> Dictionary:
+	return _mod_ui_snapshot
+
+
+func _refresh_mod_ui_snapshot() -> void:
+	if not _mgr.has_method("get_active_mod_ui"):
+		return
+	var packages: Array = _mgr.get_active_mod_ui()
+	if packages.is_empty():
+		_set_mod_ui_snapshot({})
+		return
+	_set_mod_ui_snapshot({"packages": packages, "actions": _mgr.get_action_table(),
+		"payloads": _mgr.get_mod_payload_table()})
+
+
+func _set_mod_ui_snapshot(snapshot: Dictionary) -> void:
+	if _mod_ui_snapshot == snapshot:
+		return
+	_mod_ui_snapshot = snapshot
+	mod_ui_changed.emit(snapshot)
+
+
 ## 后端启动 = App 装配完成：此时 Rust 侧已发布全局动作表（含 mod 动作），
 ## 补注册一次，mod 动作才会进 Godot 的 InputMap。
 func _on_bevy_started() -> void:
+	# Started 延后执行：如果同一次 Rust 更新已经停止，不要重新收集输入。
+	if _mgr.has_method("is_bevy_running") and not _mgr.is_bevy_running():
+		return
+	_backend_started = true
 	if enable_input:
 		input.refresh_actions()
+	_sync_gameplay_input_enabled()
+	_refresh_mod_ui_snapshot()
 
 
 func _on_bevy_error(code: String, message: String) -> void:
@@ -466,6 +525,7 @@ func _on_bevy_error(code: String, message: String) -> void:
 	# 读档拒绝：世界停在「已 Started 但没建世界」的半死状态，必须在这里收尾。
 	# 同时通知外部（差异面板），再走既有 stop 入口把后端线程干净停掉。
 	if code.begins_with("save."):
+		_set_mod_ui_snapshot({})
 		_world_load_diff_pending = false
 		world_load_failed.emit(code, message)
 		if _mgr != null and _mgr.has_method("stop_bevy"):
@@ -506,7 +566,10 @@ func _on_input_look_changed(available: bool) -> void:
 
 
 func _on_bevy_stopped(exit_code: int) -> void:
+	_backend_started = false
+	input.set_gameplay_input_enabled(false)
 	# 后端停止后不会再有 INPUTCAPS：先清空能力上下文，再通知外部。
 	_world_load_diff_pending = false
 	input_context.reset()
+	_set_mod_ui_snapshot({})
 	bevy_stopped.emit(exit_code)

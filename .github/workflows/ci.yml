@@ -400,9 +400,10 @@ jobs:
           # 端到端：Godot 资源库 -> face_material_map -> gdext mesher -> 逐面材质 id
           godot --headless --path godot-project --script res://test/voxel_binding_check.gd
 
-      - name: World launcher check (headless)
+      - name: UI and active Mod world check (headless)
         if: matrix.name == 'linux-x86_64'
-        run: godot --headless --path godot-project --script res://test/world_launcher_check.gd
+        timeout-minutes: 10
+        run: bash tools/ui_check.sh --mod-ui
 
       # 作者改了 defs 却没重跑 bake 时，CI 通过这里发现（tiles/*.res 会与参数不一致）。
       - name: Voxel material assets are up to date

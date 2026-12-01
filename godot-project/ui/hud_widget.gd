@@ -12,6 +12,7 @@ enum Tray {
 	LEFT,
 	RIGHT,
 	CENTER,
+	VIEWPORT_CENTER, ## 只用于与相机投影对齐的元素，不受 SafeArea 内缩。
 }
 
 enum Align {

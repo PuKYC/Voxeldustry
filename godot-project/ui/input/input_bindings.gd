@@ -126,15 +126,18 @@ static func ui_button_units(size_role: String) -> float:
 ## 动作 -> 通道 key（channels 反查）；查不到时按动作名当通道 key 兜底，
 ## 方便测试直接注入 {action: [present, available]}，也兼容未来无通道表的情况。
 static func channel_key_for_action(action: String, channels: Array) -> String:
+	return String(_channel_for_action(action, channels).get("key", action))
+
+
+static func _channel_for_action(action: String, channels: Array) -> Dictionary:
 	for raw in channels:
-		if not (raw is Dictionary):
+		if not raw is Dictionary:
 			continue
 		var row: Dictionary = raw
-		var actions: Array = row.get("actions", [])
-		for candidate in actions:
+		for candidate in row.get("actions", []):
 			if String(candidate) == action:
-				return String(row.get("key", ""))
-	return action
+				return row
+	return {}
 
 
 ## 取某个动作对应通道的 [present, available]；没有记录时视为 [false, false]。
@@ -162,7 +165,7 @@ static func slots_for_layout(layout: int, target_kind: int = TARGET_NONE) -> Arr
 
 
 ## 按布局解析触屏按钮槽位。返回每个配置槽一条（含 visible=false 的）：
-##   { role, action, label, visible, available, size_role }
+##   { role, action, label, mode, visible, available, size_role }
 ## visible 只由「候选动作的通道 present」决定（interact 还要 context.interact_enabled）；
 ## available=false 时按钮置灰但位置保留（不位移，避免布局跳动）。
 static func resolve_touch(layout: int, channels: Array, states: Dictionary, context: Dictionary) -> Array:
@@ -204,6 +207,7 @@ static func resolve_touch(layout: int, channels: Array, states: Dictionary, cont
 			"role": role,
 			"action": resolved,
 			"label": label_for_action(resolved),
+			"mode": String(_channel_for_action(resolved, channels).get("mode", "button")),
 			"visible": visible,
 			"available": available,
 			"size_role": size_role,

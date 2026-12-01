@@ -6,7 +6,7 @@ extends SceneTree
 ## 2. user://ui_settings.cfg 落盘：保存 -> 改字段 -> reset -> load 恢复；
 ## 3. 文件损坏 / 缺失 / 字段缺失 / 类型不符 / 越界时回默认并 clamp；
 ## 4. 暂停菜单设置区：按钮 pressed / TouchSlider gui_input -> 信号值与 Label 文案，
-##    refresh_settings_controls() 不回环；
+##    refresh_settings_controls() 不回环；手机窄屏 1.3×、非对称安全区、实际 GUI 输入及用户缩放恢复；
 ## 5. touch_controls 左手镜像：摇杆在右、视角区在左 55%、避让 reserve 落 bottom_end；
 ## 6. FLOATING 摇杆：按下处显示 / 位置跟随 / 拖动改方向 / 抬手隐藏复位并释放避让；
 ## 7. HealthBar 角色映射：键鼠 / 手柄 BOTTOM+BEGIN，TOUCH TOP+BEGIN；
@@ -43,6 +43,7 @@ func _run() -> void:
 	_test_persistence()
 	_test_load_fallbacks()
 	await _test_pause_menu_settings()
+	await _test_phone_pause_menu()
 	await _test_touch_controls_mirror()
 	await _test_floating_joystick()
 	_test_health_bar_mapping()
@@ -60,6 +61,7 @@ func _test_defaults_and_units() -> void:
 	_check(UiState.settings_path() == "user://ui_settings.cfg",
 		"settings_path = user://ui_settings.cfg（实际 %s）" % UiState.settings_path())
 	_check(UiState.action_layout == UiState.ActionLayout.CONTEXT, "默认操作布局 = CONTEXT")
+	_check(is_equal_approx(UiState.user_scale, 1.0), "默认用户 UI 倍率 = 1.0")
 	_check(is_equal_approx(UiState.button_scale, 1.0), "默认按钮大小 = 1.0")
 	_check(is_equal_approx(UiState.button_opacity, 0.75), "默认按钮透明度 = 0.75")
 	_check(UiState.left_handed == false, "默认右手模式")
@@ -239,18 +241,16 @@ func _test_pause_menu_settings() -> void:
 	menu.left_handed_changed.connect(_on_left_handed_signal)
 	menu.joystick_mode_changed.connect(_on_joystick_mode_signal)
 
-	# 控件存在且插在 Back 之前。
+	# 设置控件属于滚动内容，Back 是独立页脚。
 	var back: Button = menu.get_node("%BackButton")
+	var scroll: ScrollContainer = menu.get_node("%PageScroll")
 	_check(menu.action_layout_button() != null, "设置区：操作布局按钮已创建")
 	_check(menu.button_scale_slider() != null, "设置区：按钮大小滑条已创建")
 	_check(menu.button_opacity_slider() != null, "设置区：按钮透明度滑条已创建")
 	_check(menu.left_handed_button() != null, "设置区：左手模式按钮已创建")
 	_check(menu.joystick_mode_button() != null, "设置区：摇杆模式按钮已创建")
-	if menu.action_layout_button() != null and back != null:
-		_check(menu.action_layout_button().get_index() < back.get_index(),
-			"设置区控件插在 Back 之前（button=%d back=%d）" % [
-				menu.action_layout_button().get_index(), back.get_index(),
-			])
+	_check(scroll.is_ancestor_of(menu.action_layout_button()) and not scroll.is_ancestor_of(back),
+		"Settings 可滚动、Back 不在滚动内容中")
 
 	# 初值来自 UiState，且 refresh 不回环。
 	_check(menu.action_layout_button().text.contains("Context"),
@@ -261,8 +261,9 @@ func _test_pause_menu_settings() -> void:
 	_check(menu.joystick_mode_button().text.contains("FIXED"), "初值：Joystick FIXED")
 
 	# 展开 Settings，等容器布局出真实尺寸。
-	menu.visible = true
-	menu.call("_on_settings_pressed")
+	menu.open()
+	await _settle_gui()
+	_tap(_gui_rect(menu.get_node("%SettingsButton")).get_center())
 	await process_frame
 	await process_frame
 
@@ -367,6 +368,226 @@ func _on_left_handed_signal(value: bool) -> void:
 func _on_joystick_mode_signal(value: int) -> void:
 	_got_joystick_mode = value
 	_signal_counts["joystick"] += 1
+
+
+# ───────────────────────── 窄屏手机：真实 GUI 路由 ─────────────────────────
+
+func _test_phone_pause_menu() -> void:
+	UiState.reset()
+	var prior_size := root.size
+	var prior_scale := root.content_scale_factor
+	root.size = Vector2i(640, 280)
+	var ui := _PhoneUiRoot.new()
+	ui.load_persisted_settings = false
+	root.add_child(ui)
+	ui.open_pause_menu()
+	await _settle_gui()
+
+	var menu := ui.pause_menu
+	var settings := menu.get_node("%SettingsButton") as Button
+	var resume := menu.get_node("%ResumeButton") as Button
+	var back := menu.get_node("%BackButton") as Button
+	var slider := menu.get_node("%ScaleSlider") as HSlider
+	var label := menu.get_node("%ScaleValue") as Label
+	var scroll := menu.get_node("%PageScroll") as ScrollContainer
+	var base_scale := root.content_scale_factor
+	var scale_events: Array[float] = []
+	menu.ui_scale_changed.connect(func(value: float) -> void: scale_events.append(value))
+	_check(UiState.platform == UiState.Platform.PHONE and base_scale > 1.0,
+		"手机：UiRoot 使用独立于用户倍率的基础缩放")
+	_check(root.gui_get_focus_owner() == resume, "暂停主页初始焦点 = Resume")
+
+	_tap(_gui_rect(settings).get_center())
+	await _settle_gui()
+	_check(back.is_visible_in_tree() and root.gui_get_focus_owner() == back,
+		"触摸 Settings 进入设置页，初始焦点 = Back")
+	var slider_rect := _gui_rect(slider)
+	_tap(Vector2(slider_rect.end.x - 2.0, slider_rect.get_center().y))
+	await _settle_gui()
+	_check(is_equal_approx(UiState.user_scale, 1.3) and scale_events.size() == 1,
+		"触摸 UI Scale 右端立即设置 1.30×，不回环")
+	_check(is_equal_approx(root.content_scale_factor, base_scale * 1.3) and label.text == "UI Scale: 1.30",
+		"手机：实际缩放是基础缩放 × 用户倍率，文案只显示用户倍率")
+	var config := ConfigFile.new()
+	_check(config.load(UiState.settings_path()) == OK
+			and is_equal_approx(float(config.get_value("ui", "user_scale", -1.0)), 1.3),
+		"设置页真实触摸触发落盘，仅保存用户倍率 1.30")
+	_assert_phone_safe_layout(menu, back)
+	await _test_phone_pause_navigation(menu)
+
+	_tap(_gui_rect(back).get_center())
+	await _settle_gui()
+	_check(not back.is_visible_in_tree() and resume.is_visible_in_tree(), "触摸固定 Back 返回主页")
+	_check(root.gui_get_focus_owner() == settings and _gui_rect(scroll).encloses(_gui_rect(settings)),
+		"返回后焦点和可见位置回到 Settings 入口")
+	_key_tap(KEY_ENTER)
+	await _settle_gui()
+	_check(back.is_visible_in_tree() and scroll.scroll_vertical == 0, "键盘重进设置页从滚动顶部开始")
+	_key_tap(KEY_ESCAPE)
+	await _settle_gui()
+	_check(ui.pause_menu.is_open() and root.gui_get_focus_owner() == settings,
+		"Esc 在设置页只返回上一页，不恢复游戏")
+	_key_tap(KEY_ESCAPE)
+	_check(not ui.pause_menu.is_open() and not UiState.is_menu_open(), "主页 Esc 恢复游戏")
+	ui.queue_free()
+	await _settle_gui()
+
+	UiState.reset()
+	_check(is_equal_approx(UiState.user_scale, UiState.DEFAULT_USER_SCALE), "清掉内存后用户倍率回默认")
+	var restored := _PhoneUiRoot.new()
+	root.add_child(restored)
+	restored.open_pause_menu()
+	await _settle_gui()
+	_tap(_gui_rect(restored.pause_menu.get_node("%SettingsButton")).get_center())
+	await _settle_gui()
+	var restored_slider := restored.pause_menu.get_node("%ScaleSlider") as HSlider
+	var restored_label := restored.pause_menu.get_node("%ScaleValue") as Label
+	_check(is_equal_approx(UiState.user_scale, 1.3) and is_equal_approx(restored_slider.value, 1.3)
+			and restored_label.text == "UI Scale: 1.30", "新 UiRoot 从文件恢复用户倍率与设置控件")
+	_check(is_equal_approx(root.content_scale_factor, base_scale * 1.3), "重开时重新叠加设备基础缩放")
+	restored.close_pause_menu()
+	restored.queue_free()
+	await _settle_gui()
+	root.size = prior_size
+	root.content_scale_factor = prior_scale
+	UiState.reset()
+	_remove_settings_file()
+
+
+func _assert_phone_safe_layout(menu: Control, back: Button) -> void:
+	var panel := menu.get_node("%Panel") as PanelContainer
+	var scroll := menu.get_node("%PageScroll") as ScrollContainer
+	var safe := _PhoneUiRoot.PIXEL_SAFE_AREA
+	var units_per_px := root.get_visible_rect().size / Vector2(root.size)
+	var expected := Rect2(safe.position * units_per_px, safe.size * units_per_px)
+	var panel_rect := _gui_rect(panel)
+	var footer_rect := _gui_rect(back)
+	_check(UiState.logical_width < UiRoot.TIGHT_WIDTH and UiState.compact_level == 2 and panel.size.x < 544.0,
+		"1.30× 触发极窄布局（逻辑 %.0fx%.0f，面板宽 %.0f）" % [UiState.logical_width, UiState.logical_height, panel.size.x])
+	_check(expected.encloses(panel_rect) and panel_rect.get_center().distance_to(expected.get_center()) < 1.0,
+		"面板在非对称安全区内并以安全区居中（%s；面板 %s）" % [expected, panel_rect])
+	_check(expected.encloses(footer_rect) and footer_rect.position.y >= _gui_rect(scroll).end.y,
+		"固定 Back 全部可点击，不与滚动区重叠")
+
+
+func _test_phone_pause_navigation(menu: Control) -> void:
+	var back := menu.get_node("%BackButton") as Button
+	var slider := menu.get_node("%ScaleSlider") as HSlider
+	var scroll := menu.get_node("%PageScroll") as ScrollContainer
+	var joystick_mode: Button = menu.joystick_mode_button()
+	var action_layout: Button = menu.action_layout_button()
+	var footer_rect := _gui_rect(back)
+	var scroll_rect := _gui_rect(scroll)
+	var layout_events: Array[int] = []
+	menu.action_layout_changed.connect(func(value: int) -> void: layout_events.append(value))
+	_check(scroll.clip_contents and not scroll_rect.intersects(_gui_rect(joystick_mode)),
+		"长设置页被裁剪，尾部控件初始在屏幕滚动区外")
+
+	_key_tap(KEY_TAB)
+	_check(root.gui_get_focus_owner() == slider, "Tab 从 Back 循环到第一个设置控件")
+	_key_tap(KEY_TAB, true)
+	_check(root.gui_get_focus_owner() == back, "Shift+Tab 回到固定 Back")
+	_dpad_tap(JOY_BUTTON_DPAD_UP)
+	await _settle_gui()
+	_check(root.gui_get_focus_owner() == joystick_mode and scroll.scroll_vertical > 0
+			and scroll_rect.encloses(_gui_rect(joystick_mode)), "手柄向上聚焦末项且自动滚动到可见位置")
+	_dpad_tap(JOY_BUTTON_DPAD_DOWN)
+	_check(root.gui_get_focus_owner() == back, "手柄向下回到固定 Back")
+	_key_tap(KEY_TAB)
+	await _settle_gui()
+	_check(root.gui_get_focus_owner() == slider and scroll_rect.encloses(_gui_rect(slider)),
+		"键盘聚焦第一项时自动滚回顶部")
+
+	# 即使指针在滑条上，滚轮也只能滚动页面。
+	var previous_scroll := scroll.scroll_vertical
+	var wheel := InputEventMouseButton.new()
+	wheel.button_index = MOUSE_BUTTON_WHEEL_DOWN
+	wheel.position = _gui_rect(slider).get_center()
+	wheel.pressed = true
+	root.push_input(wheel, true)
+	await _settle_gui()
+	_check(scroll.scroll_vertical > previous_scroll, "滑条上的滚轮仍滚动设置页")
+	_check(is_equal_approx(slider.value, 1.3) and is_equal_approx(UiState.user_scale, 1.3),
+		"滚轮浏览设置时不会改用户倍率")
+
+	# 先从留白滑动到按钮，再从按钮本身开始滑动：进入拖动后必须取消按钮按下。
+	var to_button := _gui_rect(action_layout).get_center().y - scroll_rect.get_center().y
+	_swipe(scroll_rect.position + Vector2(3.0, scroll_rect.size.y * 0.85), Vector2(0.0, -to_button))
+	await _settle_gui()
+	var action_hit := scroll_rect.intersection(_gui_rect(action_layout))
+	_check(action_hit.has_area(), "单指滑动可找到原本在滚动区外的布局按钮")
+	previous_scroll = scroll.scroll_vertical
+	_swipe(action_hit.get_center(), Vector2(0.0, -40.0))
+	await _settle_gui()
+	_check(scroll.scroll_vertical > previous_scroll and layout_events.is_empty() and not action_layout.is_pressed(),
+		"从按钮上拖动只滚动，不误触发设置")
+	_tap(scroll_rect.intersection(_gui_rect(action_layout)).get_center())
+	_check(layout_events == [UiState.ActionLayout.SPLIT], "拖动结束后，点按同一按钮仍能更改设置")
+	_check(footer_rect.is_equal_approx(_gui_rect(back)), "滚动与焦点变化不移动固定 Back")
+
+
+class _PhoneUiRoot extends UiRoot:
+	# 640×280 横屏的模拟平台安全区：左 111、上 16、右 35、下 31 像素。
+	const PIXEL_SAFE_AREA := Rect2(Vector2(111, 16), Vector2(494, 233))
+
+	func _init() -> void:
+		debug_force_mobile = true
+		enable_touch_controls = false
+		scheme_switch_cooldown = 0.0
+
+	func _display_safe_insets() -> Vector4:
+		var window_size := Vector2(get_window().size)
+		var units_per_px := get_viewport().get_visible_rect().size / window_size
+		var begin := PIXEL_SAFE_AREA.position * units_per_px
+		var end := (window_size - PIXEL_SAFE_AREA.end) * units_per_px
+		return Vector4(begin.x, begin.y, end.x, end.y)
+
+
+func _settle_gui() -> void:
+	for frame in 3:
+		await process_frame
+
+
+func _gui_rect(control: Control) -> Rect2:
+	return control.get_global_transform_with_canvas() * Rect2(Vector2.ZERO, control.size)
+
+
+func _tap(position: Vector2) -> void:
+	_screen_touch(position, true)
+	_screen_touch(position, false)
+
+
+func _swipe(position: Vector2, delta: Vector2) -> void:
+	_screen_touch(position, true)
+	var drag := InputEventScreenDrag.new()
+	drag.position = position + delta
+	drag.relative = delta
+	root.push_input(drag, true)
+	_screen_touch(drag.position, false)
+
+
+func _screen_touch(position: Vector2, pressed: bool) -> void:
+	var touch := InputEventScreenTouch.new()
+	touch.position = position
+	touch.pressed = pressed
+	root.push_input(touch, true)
+
+
+func _key_tap(key: Key, shift: bool = false) -> void:
+	for down: bool in [true, false]:
+		var event := InputEventKey.new()
+		event.keycode = key
+		event.shift_pressed = shift
+		event.pressed = down
+		root.push_input(event, true)
+
+
+func _dpad_tap(button: JoyButton) -> void:
+	for down: bool in [true, false]:
+		var event := InputEventJoypadButton.new()
+		event.button_index = button
+		event.pressed = down
+		root.push_input(event, true)
 
 
 # ───────────────────────── 5. 触屏左手镜像 ─────────────────────────

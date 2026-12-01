@@ -1,18 +1,9 @@
 class_name ActionButton
 extends Control
-## 动作按钮：自绘圆角矩形 + Label，不依赖原生 Button。
-##
-## 由 ActionCluster 统一创建、排布、显隐与回收（按钮不再继承 HudWidget、不再
-## 注册进 HudRegistry —— 一个动作簇只占一个 HUD 槽位）。本类只负责：
-## 1) 一根手指 = 一次按下：按 InputEventScreenTouch.index 匹配，多指各自独立；
-## 2) 按下注入 Input.action_press(action)、抬起 Input.action_release(action)；
-## 3) 释放时机可控：不可用 / 隐藏 / 失焦 / 退出树都会立即 release（防粘键）；
-## 4) toggle 模式保留 0.1s 自动释放，形成一次完整边沿。
-##
-## 尺寸 / 透明度由簇通过 apply_size() / set_opacity() 下发；available=false 时
-## 置灰并立即释放，但控件矩形不变（避免布局跳动）。
+## 自绘按钮；一个手指、鼠标或 ui_accept 源独占一次手势。
+## button / hold 跟随手势；toggle 只提交一次请求，亮态始终由 set_active 提供。
 
-## toggle 模式点按后保持按下的时长（秒），之后 release 形成一次完整边沿。
+## 独立预览/旧测试的 InputMap 没有 pulse API，短暂保持以兼容按帧采样。
 const TOGGLE_RELEASE_DELAY := 0.1
 const FONT_RATIO := 0.22
 const FONT_MIN := 12
@@ -25,27 +16,27 @@ const COLOR_BG := Color(0.08, 0.10, 0.14, 0.55)
 const COLOR_BG_PRESSED := Color(0.24, 0.52, 0.86, 0.85)
 const COLOR_BG_DISABLED := Color(0.10, 0.10, 0.10, 0.35)
 const COLOR_BORDER := Color(1.0, 1.0, 1.0, 0.55)
+const COLOR_BORDER_FOCUSED := Color(1.0, 1.0, 1.0, 1.0)
 const COLOR_BORDER_DISABLED := Color(1.0, 1.0, 1.0, 0.18)
 const COLOR_TEXT_DISABLED := Color(1.0, 1.0, 1.0, 0.40)
 
+enum Gesture { NONE, TOUCH, MOUSE, ACCEPT }
+
 ## 稳定 id（"btn_" + role），测试 / 调试友好。
 var widget_id: StringName = &""
-## 要注入的 InputMap 动作名（例如 "attack"）。
 var _action := ""
-## 通道模式：hold / toggle / button ...
-var _mode := ""
-## 当前通道是否 present（显隐由簇决定，这里只用于隐藏时 release）。
+var _mode := "button"
 var _present := true
-## 通道状态：available 控制置灰 + 立即释放。
 var _available := true
-## 当前是否处于「按下」状态（toggle 自动释放后变回 false）。
-var _pressed := false
-## 当前跟踪的触摸手指 index；-1 = 没有。
+var _active := false
+var _gesture := Gesture.NONE
 var _touch_index := -1
-## 每次 press 自增；toggle 定时器只释放自己那一次按下。
-var _press_generation := 0
-## 当前边长（像素）与不透明度。
-var _size_px := 0.0
+var _accept_event: InputEvent = null
+var _focusable := false
+var _held := false
+var _fallback_generation := 0
+var _sink: Object = null
+var _size_px := MIN_SIZE
 var _opacity := 0.75
 
 var _label: Label = null
@@ -61,14 +52,11 @@ func _init() -> void:
 
 func _ready() -> void:
 	_ensure_style()
-	_ensure_label()
 	_apply_label()
 	_refresh_visual()
 
 
-# ───────────────────────── 配置（簇 / 测试共用） ─────────────────────────
-
-## 兼容旧测试入口：字典里取 id / label / action / mode，其余字段忽略。
+## 兼容旧入口：读取 id / label / action / mode。
 func configure(spec: Dictionary) -> void:
 	if spec.is_empty():
 		return
@@ -78,15 +66,33 @@ func configure(spec: Dictionary) -> void:
 		name = id
 	set_action(String(spec.get("action", "")))
 	set_label(String(spec.get("label", "")))
-	set_mode(String(spec.get("mode", "")))
+	set_mode(String(spec.get("mode", "button")))
+
+
+## BevyInput uses this node's instance id to isolate releases from other sources.
+func set_virtual_input(sink: Object) -> void:
+	if _sink == sink:
+		return
+	release()
+	_sink = sink
+
+
+## Mod panel buttons opt in to native focus and ui_accept. Touch HUD buttons don't.
+func set_focusable(value: bool) -> void:
+	if _focusable == value:
+		return
+	_focusable = value
+	if not value and _gesture == Gesture.ACCEPT:
+		release()
+	_update_focus_mode()
 
 
 func set_action(action: String) -> void:
 	if _action == action:
 		return
-	if _pressed:
-		release()
+	release()
 	_action = action
+	set_active(false)
 
 
 func action_name() -> String:
@@ -94,6 +100,8 @@ func action_name() -> String:
 
 
 func set_label(text: String) -> void:
+	if _label_text == text:
+		return
 	_label_text = text
 	_apply_label()
 
@@ -102,33 +110,50 @@ func label_text() -> String:
 	return _label_text
 
 
-## 兼容别名：与 Label 语义一致。
 func text() -> String:
 	return _label_text
 
 
 func set_mode(mode: String) -> void:
-	_mode = mode
+	var resolved := mode if mode in ["hold", "toggle", "pulse"] else "button"
+	if _mode == resolved:
+		return
+	release()
+	_mode = resolved
+	set_active(false)
 
 
 func mode() -> String:
 	return _mode
 
 
-## 通道状态变化：present=false 隐藏；available=false 置灰并立刻释放（不粘键）。
-func set_channel_state(present: bool, available: bool) -> void:
-	_present = present
-	_available = available
-	if not present or not available:
-		release()
-	visible = present
+func set_active(value: bool) -> void:
+	if _active == value:
+		return
+	_active = value
 	_refresh_visual()
 
 
+func is_active() -> bool:
+	return _active
+
+
+## 通道状态变化：不可见/不可用时立即释放；不可用只置灰，不移动按钮。
+func set_channel_state(present: bool, available: bool) -> void:
+	_present = present
+	set_available(available)
+	if not present:
+		release()
+	visible = present
+
+
 func set_available(value: bool) -> void:
+	if _available == value:
+		return
 	_available = value
 	if not value:
 		release()
+	_update_focus_mode()
 	_refresh_visual()
 
 
@@ -141,7 +166,7 @@ func is_available() -> bool:
 
 
 func is_holding() -> bool:
-	return _pressed
+	return _held
 
 
 func size_px() -> float:
@@ -152,15 +177,13 @@ func size_px() -> float:
 func apply_size(px: float) -> void:
 	var side := maxf(px, MIN_SIZE)
 	_size_px = side
-	custom_minimum_size = Vector2(side, side)
-	size = custom_minimum_size
-	if _label != null:
-		var font_size := int(clampf(side * FONT_RATIO, float(FONT_MIN), float(FONT_MAX)))
-		_label.add_theme_font_size_override("font_size", font_size)
+	var target := Vector2(side, side)
+	custom_minimum_size = target
+	size = target
+	_update_label_font()
 	queue_redraw()
 
 
-## 不透明度：空闲 alpha = opacity，按下时变亮（alpha 更高）。
 func set_opacity(value: float) -> void:
 	_opacity = clampf(value, 0.05, 1.0)
 	_refresh_visual()
@@ -170,103 +193,150 @@ func opacity() -> float:
 	return _opacity
 
 
-## 立刻松手并释放动作（隐藏 / 菜单 / 失焦 / 退出 / 方案切走 / 回收时调用）。
+## 取消当前手势，也立即释放仍存在的输入源（含 InputMap 兼容脉冲）。
 func release() -> void:
-	_touch_index = -1
-	if not _pressed:
-		return
-	_pressed = false
-	_press_generation += 1
+	_end_gesture()
 	_release_action()
-	_refresh_visual()
 
-
-# ───────────────────────── 触摸 / 鼠标 ─────────────────────────
 
 func _gui_input(event: InputEvent) -> void:
 	if event is InputEventScreenTouch:
-		var touch := event as InputEventScreenTouch
-		if touch.pressed:
-			# 一个按钮只跟一根手指；已有手指按着时忽略后来的手指。
-			if _touch_index != -1:
-				return
-			if not _available or not is_visible_in_tree():
-				return
-			_touch_index = touch.index
-			_press()
-			accept_event()
-		elif touch.index == _touch_index:
-			_touch_index = -1
-			_lift()
-			accept_event()
+		_touch_input(event as InputEventScreenTouch)
 	elif event is InputEventMouseButton:
-		var mouse := event as InputEventMouseButton
-		if mouse.button_index != MOUSE_BUTTON_LEFT:
+		_mouse_input(event as InputEventMouseButton)
+	elif _focusable:
+		_accept_input(event)
+
+
+func _touch_input(touch: InputEventScreenTouch) -> void:
+	if touch.pressed and not touch.canceled:
+		if not _begin_gesture(Gesture.TOUCH):
 			return
-		if mouse.pressed:
-			if not _available or not is_visible_in_tree():
-				return
-			_press()
+		_touch_index = touch.index
+	elif _gesture == Gesture.TOUCH and touch.index == _touch_index:
+		if touch.canceled:
+			release()
 		else:
-			_lift()
+			_end_gesture()
+	else:
+		return
+	accept_event()
+
+
+func _mouse_input(mouse: InputEventMouseButton) -> void:
+	if mouse.button_index != MOUSE_BUTTON_LEFT or mouse.device == InputEvent.DEVICE_ID_EMULATION:
+		return
+	if mouse.pressed and not mouse.is_canceled():
+		if not _begin_gesture(Gesture.MOUSE):
+			return
+	elif _gesture == Gesture.MOUSE:
+		if mouse.is_canceled():
+			release()
+		else:
+			_end_gesture()
+	else:
+		return
+	accept_event()
+
+
+func _accept_input(event: InputEvent) -> void:
+	if _gesture == Gesture.ACCEPT and event.device == _accept_event.device and _accept_event.is_match(event):
+		if not event.is_pressed():
+			_end_gesture()
+		accept_event()
+	elif has_focus() and event.is_action_pressed(&"ui_accept") and _begin_gesture(Gesture.ACCEPT):
+		_accept_event = event
 		accept_event()
 
 
-func _press() -> void:
-	if _pressed or not _present or not _available:
-		return
-	_pressed = true
-	_press_generation += 1
-	if not _action.is_empty() and InputMap.has_action(_action):
+func _begin_gesture(gesture: Gesture) -> bool:
+	if _gesture != Gesture.NONE or not _present or not _available or not is_visible_in_tree():
+		return false
+	if _action.is_empty():
+		return false
+	_gesture = gesture
+	if _is_pulse_mode():
+		_pulse_action()
+	else:
+		_press_action()
+	return true
+
+
+func _end_gesture() -> void:
+	_gesture = Gesture.NONE
+	_touch_index = -1
+	_accept_event = null
+	if not _is_pulse_mode():
+		_release_action()
+
+
+## Mod button aliases pulse, while existing core button mode stays momentary.
+func _is_pulse_mode() -> bool:
+	return _mode == "toggle" or _mode == "pulse"
+
+
+func _press_action() -> void:
+	if is_instance_valid(_sink):
+		_held = true
+		_sink.set_virtual_action(get_instance_id(), _action, 1.0)
+	elif InputMap.has_action(_action):
+		_held = true
 		Input.action_press(_action)
-	if _mode == "toggle":
-		_schedule_toggle_release(_press_generation)
 	_refresh_visual()
 
 
-## 手指 / 鼠标抬起：hold 模式立刻释放；toggle 模式等 0.1s 的自动边沿。
-func _lift() -> void:
-	if _mode == "toggle":
+func _pulse_action() -> void:
+	if is_instance_valid(_sink):
+		_sink.pulse_virtual_action(get_instance_id(), _action)
 		return
-	release()
-
-
-func _schedule_toggle_release(generation: int) -> void:
-	if not is_inside_tree():
-		release()
+	_release_action()
+	_press_action()
+	if not _held:
 		return
+	_fallback_generation += 1
 	var timer := get_tree().create_timer(TOGGLE_RELEASE_DELAY)
-	timer.timeout.connect(_finish_toggle.bind(generation), CONNECT_ONE_SHOT)
+	timer.timeout.connect(_finish_fallback_pulse.bind(_fallback_generation), CONNECT_ONE_SHOT)
 
 
-## 只释放自己那一次按下，避免把之后的新按下误释放。
-func _finish_toggle(generation: int) -> void:
-	if generation != _press_generation:
-		return
-	release()
+func _finish_fallback_pulse(generation: int) -> void:
+	if generation == _fallback_generation:
+		_release_action()
 
 
 func _release_action() -> void:
-	if _action.is_empty():
+	if not _held:
 		return
-	if InputMap.has_action(_action):
+	_held = false
+	_fallback_generation += 1
+	if is_instance_valid(_sink):
+		_sink.set_virtual_action(get_instance_id(), _action, 0.0)
+	elif InputMap.has_action(_action):
 		Input.action_release(_action)
+	_refresh_visual()
 
 
-# ───────────────────────── 生命周期 / 防粘键 ─────────────────────────
+func _update_focus_mode() -> void:
+	focus_mode = Control.FOCUS_ALL if _focusable and _available else Control.FOCUS_NONE
+
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_VISIBILITY_CHANGED and not is_visible_in_tree():
-		release()
-	elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
-		release()
+	match what:
+		NOTIFICATION_VISIBILITY_CHANGED:
+			if not is_visible_in_tree():
+				release()
+		NOTIFICATION_PAUSED, NOTIFICATION_WM_WINDOW_FOCUS_OUT:
+			release()
+		NOTIFICATION_FOCUS_EXIT:
+			if _gesture == Gesture.ACCEPT:
+				release()
+			_refresh_visual()
+		NOTIFICATION_FOCUS_ENTER:
+			_refresh_visual()
 
 
 func _exit_tree() -> void:
 	release()
 
-
-# ───────────────────────── 自绘 ─────────────────────────
 
 func _ensure_style() -> void:
 	if _box != null:
@@ -277,7 +347,7 @@ func _ensure_style() -> void:
 
 
 func _ensure_label() -> void:
-	if _label != null and is_instance_valid(_label):
+	if _label != null:
 		return
 	_label = Label.new()
 	_label.name = "Label"
@@ -285,32 +355,36 @@ func _ensure_label() -> void:
 	_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_label.add_theme_font_size_override("font_size", int(FONT_MIN))
+	_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.9))
 	_label.add_theme_constant_override("outline_size", 4)
 	add_child(_label)
+	_update_label_font()
+
+
+func _update_label_font() -> void:
+	if _label != null:
+		var font_size := int(clampf(_size_px * FONT_RATIO, float(FONT_MIN), float(FONT_MAX)))
+		_label.add_theme_font_size_override("font_size", font_size)
 
 
 func _apply_label() -> void:
 	_ensure_label()
-	if _label != null:
-		_label.text = _label_text
+	_label.text = _label_text
 
 
 func _refresh_visual() -> void:
+	var highlighted := _available and (_active or (_held and _mode != "toggle"))
 	if _box != null:
-		_box.bg_color = COLOR_BG_DISABLED if not _available else (COLOR_BG_PRESSED if _pressed else COLOR_BG)
-		_box.border_color = COLOR_BORDER_DISABLED if not _available else COLOR_BORDER
+		_box.bg_color = COLOR_BG_DISABLED if not _available else (COLOR_BG_PRESSED if highlighted else COLOR_BG)
+		_box.border_color = COLOR_BORDER_DISABLED if not _available else (COLOR_BORDER_FOCUSED if has_focus() else COLOR_BORDER)
 	if _label != null:
 		_label.modulate = COLOR_TEXT_DISABLED if not _available else Color.WHITE
-	var alpha := _opacity
-	if _pressed:
-		alpha = minf(1.0, _opacity + 0.2)
+	var alpha := minf(1.0, _opacity + 0.2) if highlighted else _opacity
 	modulate = Color(1.0, 1.0, 1.0, alpha)
 	queue_redraw()
 
 
 func _draw() -> void:
-	if _box == null:
-		return
-	draw_style_box(_box, Rect2(Vector2.ZERO, size))
+	if _box != null:
+		draw_style_box(_box, Rect2(Vector2.ZERO, size))

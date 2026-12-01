@@ -2,7 +2,7 @@ class_name Crosshair
 extends HudWidget
 ## 屏幕中心准星：只在视角轴（LookChannel）开放时显示。
 ##
-## 不写坐标：tray=CENTER 由 UiRoot 的 CenterContainer 居中；
+## 不写坐标：tray=VIEWPORT_CENTER 对齐真正的视口中心，与相机射线一致；
 ## 尺寸取 custom_minimum_size 24x24，绘制始终以控件中心为原点。
 ## 无 client（纯 UI 预览 / 无编辑器 headless 冒烟）时保持隐藏，不做任何轮询。
 

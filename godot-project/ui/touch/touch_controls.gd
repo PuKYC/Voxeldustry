@@ -88,11 +88,11 @@ func attach(root: Node) -> void:
 
 ## 期 3 设置变更（UiRoot._apply_ui_settings 调用）：重读左手 / 摇杆模式并重排。
 func refresh_settings() -> void:
-	_left_handed = UiState.left_handed
 	var floating := UiState.joystick_mode == UiState.JoystickMode.FLOATING
-	if floating != _floating_mode:
-		_floating_mode = floating
-		_deactivate_floating(false)
+	if floating != _floating_mode or _left_handed != UiState.left_handed:
+		_release_all()
+	_left_handed = UiState.left_handed
+	_floating_mode = floating
 	if _joystick != null and is_instance_valid(_joystick):
 		_joystick.radius = _effective_joystick_radius()
 	refresh_layout()
@@ -128,6 +128,7 @@ func _build_look_area() -> void:
 func _layout_children() -> void:
 	if not is_inside_tree():
 		return
+	_sync_joystick_input()
 	var view := size
 	if view.x < 1.0 or view.y < 1.0:
 		return
@@ -151,6 +152,9 @@ func _layout_children() -> void:
 			)
 		# FIXED：摇杆常驻；FLOATING：未激活时隐藏，按下处才出现。
 		_joystick.visible = not _uses_floating_zone() or _floating_active
+		_joystick.mouse_filter = (
+			Control.MOUSE_FILTER_IGNORE if _uses_floating_zone() else Control.MOUSE_FILTER_STOP
+		)
 	if _joystick_zone != null:
 		var zone_width := maxf(0.0, view.x * FLOAT_ZONE_WIDTH_RATIO)
 		var zone_x := 0.0 if not _left_handed else view.x - zone_width
@@ -232,13 +236,24 @@ func _resolve_ui_root():
 func _client_node():
 	if _client != null and is_instance_valid(_client):
 		return _client
-	if _ui_root != null:
+	if is_instance_valid(_ui_root):
 		var root_client = _ui_root.get("client")
-		if root_client != null:
+		if is_instance_valid(root_client):
 			return root_client
 	if is_inside_tree():
 		return get_tree().get_first_node_in_group("bevy_client")
 	return null
+
+
+func _sync_joystick_input() -> void:
+	if _joystick == null:
+		return
+	var client = _client_node()
+	var input: Variant = client.get("input") if client != null else null
+	var sink: Object = null
+	if input is Object and is_instance_valid(input) and input.has_method("set_virtual_action"):
+		sink = input
+	_joystick.set_virtual_input(sink)
 
 
 # ───────────────────────── 视角区 ─────────────────────────
@@ -281,7 +296,7 @@ func apply_look_delta(relative: Vector2) -> void:
 # ───────────────────────── 浮动摇杆 ─────────────────────────
 
 func _on_joystick_zone_gui_input(event: InputEvent) -> void:
-	if not _uses_floating_zone() or _joystick == null:
+	if not _uses_floating_zone() or _joystick == null or not UiState.accepts_gameplay_input():
 		return
 	if event is InputEventScreenTouch:
 		var touch := event as InputEventScreenTouch
@@ -316,7 +331,7 @@ func _activate_floating(zone_position: Vector2) -> void:
 	_floating_active = true
 	_joystick.position = center - half
 	_joystick.visible = true
-	_joystick.begin_touch(_floating_touch_index, half)
+	_joystick.begin_touch(_floating_touch_index, _zone_to_joystick(zone_position))
 	_update_touch_regions()
 
 
@@ -369,13 +384,11 @@ func _refresh_visibility() -> void:
 
 ## 松开摇杆并清掉视角手势（动作按钮由 ActionButtonHost / ActionCluster 自己释放）。
 func _release_all() -> void:
-	if _joystick != null and is_instance_valid(_joystick) and _joystick.has_method("reset"):
-		_joystick.reset()
 	_look_touches.clear()
 	if _uses_floating_zone():
 		_deactivate_floating(false)
-		if _joystick != null and is_instance_valid(_joystick):
-			_joystick.visible = false
+	elif is_instance_valid(_joystick):
+		_joystick.reset()
 
 
 func _notification(what: int) -> void:

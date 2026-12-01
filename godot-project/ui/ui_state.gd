@@ -43,6 +43,9 @@ const SETTINGS_PATH := "user://ui_settings.cfg"
 const SETTINGS_SECTION := "ui"
 
 ## 设置默认值与范围（reset() / load_settings() 的校验边界）。
+const DEFAULT_USER_SCALE := 1.0
+const USER_SCALE_MIN := 0.8
+const USER_SCALE_MAX := 1.3
 const DEFAULT_BUTTON_SCALE := 1.0
 const DEFAULT_BUTTON_OPACITY := 0.75
 const BUTTON_SCALE_MIN := 0.8
@@ -83,6 +86,8 @@ static var logical_height: float = 1080.0
 static var compact_level: int = 0
 
 ## 期 3 设置（落盘 user://ui_settings.cfg，由暂停菜单的设置区修改）。
+## 用户倍率，不含设备基础缩放；ui_scale 仍是实际的 Window 缩放。
+static var user_scale: float = DEFAULT_USER_SCALE
 static var action_layout: int = ActionLayout.CONTEXT
 ## 动作按钮整体缩放（0.8 .. 1.3）。
 static var button_scale: float = DEFAULT_BUTTON_SCALE
@@ -162,6 +167,9 @@ static func load_settings() -> void:
 		var raw_version: Variant = config.get_value(SETTINGS_SECTION, "version")
 		if raw_version is int:
 			version = int(raw_version)
+	var scale_multiplier: Variant = config.get_value(SETTINGS_SECTION, "user_scale", DEFAULT_USER_SCALE)
+	if _is_number(scale_multiplier) and is_finite(float(scale_multiplier)):
+		user_scale = clampf(float(scale_multiplier), USER_SCALE_MIN, USER_SCALE_MAX)
 	if config.has_section_key(SETTINGS_SECTION, "action_layout"):
 		var action_layout_value: Variant = config.get_value(SETTINGS_SECTION, "action_layout")
 		if action_layout_value is int:
@@ -190,6 +198,7 @@ static func load_settings() -> void:
 static func save_settings() -> void:
 	var config := ConfigFile.new()
 	config.set_value(SETTINGS_SECTION, "version", SETTINGS_VERSION)
+	config.set_value(SETTINGS_SECTION, "user_scale", user_scale)
 	config.set_value(SETTINGS_SECTION, "action_layout", action_layout)
 	config.set_value(SETTINGS_SECTION, "button_scale", button_scale)
 	config.set_value(SETTINGS_SECTION, "button_opacity", button_opacity)
@@ -215,6 +224,7 @@ static func reset() -> void:
 
 
 static func _apply_settings_defaults() -> void:
+	user_scale = DEFAULT_USER_SCALE
 	action_layout = ActionLayout.CONTEXT
 	button_scale = DEFAULT_BUTTON_SCALE
 	button_opacity = DEFAULT_BUTTON_OPACITY

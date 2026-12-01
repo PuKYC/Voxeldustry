@@ -21,6 +21,9 @@ bevy_mod_scripting = { version = "=0.21.1", default-features = false, features =
 rstar = { workspace = true }
 crossbeam-channel = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { workspace = true, features = ["android-game-activity"] }
 

@@ -1,9 +1,14 @@
-[gd_scene load_steps=4 format=3]
+[gd_scene load_steps=5 format=3]
 
 [ext_resource type="Script" path="res://ui/screens/pause_menu.gd" id="1_pause_menu"]
 [ext_resource type="Script" path="res://ui/widgets/touch_slider.gd" id="2_touch_slider"]
+[ext_resource type="Script" path="res://ui/widgets/touch_scroll_container.gd" id="3_touch_scroll"]
 
 [sub_resource type="StyleBoxFlat" id="StyleBoxFlat_panel"]
+content_margin_left = 0.0
+content_margin_top = 0.0
+content_margin_right = 0.0
+content_margin_bottom = 0.0
 bg_color = Color(0.0705882, 0.0784314, 0.0941176, 0.94)
 border_width_left = 1
 border_width_top = 1
@@ -35,123 +40,164 @@ grow_horizontal = 2
 grow_vertical = 2
 color = Color(0, 0, 0, 0.619608)
 
-[node name="Center" type="CenterContainer" parent="."]
-layout_mode = 1
-anchors_preset = 15
-anchor_right = 1.0
-anchor_bottom = 1.0
-grow_horizontal = 2
-grow_vertical = 2
-mouse_filter = 2
-
-[node name="Panel" type="PanelContainer" parent="Center"]
-custom_minimum_size = Vector2(480, 0)
-layout_mode = 2
+[node name="Panel" type="PanelContainer" parent="."]
+unique_name_in_owner = true
+layout_mode = 0
 theme_override_styles/panel = SubResource("StyleBoxFlat_panel")
 
-[node name="Margin" type="MarginContainer" parent="Center/Panel"]
+[node name="Margin" type="MarginContainer" parent="Panel"]
+unique_name_in_owner = true
 layout_mode = 2
-theme_override_constants/margin_left = 32
-theme_override_constants/margin_top = 28
-theme_override_constants/margin_right = 32
-theme_override_constants/margin_bottom = 28
 
-[node name="VBox" type="VBoxContainer" parent="Center/Panel/Margin"]
+[node name="Layout" type="VBoxContainer" parent="Panel/Margin"]
+unique_name_in_owner = true
 layout_mode = 2
-theme_override_constants/separation = 14
+theme_override_constants/separation = 8
 
-[node name="Title" type="Label" parent="Center/Panel/Margin/VBox"]
+[node name="PageScroll" type="ScrollContainer" parent="Panel/Margin/Layout"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_vertical = 3
+follow_focus = true
+horizontal_scroll_mode = 0
+script = ExtResource("3_touch_scroll")
+
+[node name="ScrollGutter" type="MarginContainer" parent="Panel/Margin/Layout/PageScroll"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/margin_left = 8
+theme_override_constants/margin_right = 8
+
+[node name="Pages" type="VBoxContainer" parent="Panel/Margin/Layout/PageScroll/ScrollGutter"]
+layout_mode = 2
+
+[node name="MainPanel" type="VBoxContainer" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="Title" type="Label" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/MainPanel"]
 layout_mode = 2
 theme_override_font_sizes/font_size = 36
 text = "PAUSED"
 horizontal_alignment = 1
+clip_text = true
 
-[node name="ResumeButton" type="Button" parent="Center/Panel/Margin/VBox"]
+[node name="SettingsButton" type="Button" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/MainPanel"]
 unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 58)
+custom_minimum_size = Vector2(0, 58)
 layout_mode = 2
-text = "Resume"
-
-[node name="SettingsButton" type="Button" parent="Center/Panel/Margin/VBox"]
-unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 58)
-layout_mode = 2
+mouse_filter = 1
 text = "Settings"
+text_overrun_behavior = 3
 
-[node name="DebugButton" type="Button" parent="Center/Panel/Margin/VBox"]
+[node name="ModsButton" type="Button" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/MainPanel"]
 unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 58)
+visible = false
+custom_minimum_size = Vector2(0, 58)
 layout_mode = 2
+mouse_filter = 1
+text = "Mods"
+text_overrun_behavior = 3
+
+[node name="DebugButton" type="Button" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/MainPanel"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 58)
+layout_mode = 2
+mouse_filter = 1
 text = "Debug"
+text_overrun_behavior = 3
 
-[node name="SettingsPanel" type="VBoxContainer" parent="Center/Panel/Margin/VBox"]
+[node name="QuitButton" type="Button" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/MainPanel"]
 unique_name_in_owner = true
-visible = false
+custom_minimum_size = Vector2(0, 58)
 layout_mode = 2
-theme_override_constants/separation = 10
+mouse_filter = 1
+text = "Quit"
+text_overrun_behavior = 3
 
-[node name="ScaleTitle" type="Label" parent="Center/Panel/Margin/VBox/SettingsPanel"]
-layout_mode = 2
-theme_override_font_sizes/font_size = 20
-text = "UI SCALE"
-horizontal_alignment = 1
-
-[node name="ScaleSlider" type="HSlider" parent="Center/Panel/Margin/VBox/SettingsPanel"]
-unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 64)
-layout_mode = 2
-min_value = 0.8
-max_value = 1.3
-step = 0.05
-value = 1.0
-script = ExtResource("2_touch_slider")
-
-[node name="ScaleValue" type="Label" parent="Center/Panel/Margin/VBox/SettingsPanel"]
-unique_name_in_owner = true
-layout_mode = 2
-theme_override_font_sizes/font_size = 18
-text = "UI Scale: 1.00"
-horizontal_alignment = 1
-
-[node name="BackButton" type="Button" parent="Center/Panel/Margin/VBox/SettingsPanel"]
-unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 50)
-layout_mode = 2
-text = "Back"
-
-[node name="DebugPanel" type="VBoxContainer" parent="Center/Panel/Margin/VBox"]
-unique_name_in_owner = true
-visible = false
-layout_mode = 2
-theme_override_constants/separation = 10
-
-[node name="DebugOverlayButton" type="Button" parent="Center/Panel/Margin/VBox/DebugPanel"]
-unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 58)
-layout_mode = 2
-text = "Debug Overlay: OFF"
-
-[node name="ForceTouchButton" type="Button" parent="Center/Panel/Margin/VBox/DebugPanel"]
-unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 58)
-layout_mode = 2
-text = "Force TOUCH: OFF"
-
-[node name="DebugBackButton" type="Button" parent="Center/Panel/Margin/VBox/DebugPanel"]
-unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 50)
-layout_mode = 2
-text = "Back"
-
-[node name="Hint" type="Label" parent="Center/Panel/Margin/VBox"]
+[node name="Hint" type="Label" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/MainPanel"]
 unique_name_in_owner = true
 layout_mode = 2
 theme_override_font_sizes/font_size = 16
 text = "Esc to resume"
 horizontal_alignment = 1
+clip_text = true
 
-[node name="QuitButton" type="Button" parent="Center/Panel/Margin/VBox"]
+[node name="SettingsPanel" type="VBoxContainer" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages"]
 unique_name_in_owner = true
-custom_minimum_size = Vector2(380, 58)
+visible = false
 layout_mode = 2
-text = "Quit"
+theme_override_constants/separation = 10
+
+[node name="ScaleTitle" type="Label" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/SettingsPanel"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 20
+text = "UI SCALE"
+horizontal_alignment = 1
+clip_text = true
+
+[node name="ScaleSlider" type="HSlider" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/SettingsPanel"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 64)
+layout_mode = 2
+min_value = 0.8
+max_value = 1.3
+step = 0.05
+value = 1.0
+scrollable = false
+script = ExtResource("2_touch_slider")
+
+[node name="ScaleValue" type="Label" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/SettingsPanel"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 18
+text = "UI Scale: 1.00"
+horizontal_alignment = 1
+clip_text = true
+
+[node name="DebugPanel" type="VBoxContainer" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="DebugOverlayButton" type="Button" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/DebugPanel"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 58)
+layout_mode = 2
+mouse_filter = 1
+text = "Debug Overlay: OFF"
+text_overrun_behavior = 3
+
+[node name="ForceTouchButton" type="Button" parent="Panel/Margin/Layout/PageScroll/ScrollGutter/Pages/DebugPanel"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 58)
+layout_mode = 2
+mouse_filter = 1
+text = "Force TOUCH: OFF"
+text_overrun_behavior = 3
+
+[node name="ResumeButton" type="Button" parent="Panel/Margin/Layout"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 54)
+layout_mode = 2
+text = "Resume"
+text_overrun_behavior = 3
+
+[node name="BackButton" type="Button" parent="Panel/Margin/Layout"]
+unique_name_in_owner = true
+visible = false
+custom_minimum_size = Vector2(0, 54)
+layout_mode = 2
+text = "Back"
+text_overrun_behavior = 3
+
+[node name="DebugBackButton" type="Button" parent="Panel/Margin/Layout"]
+unique_name_in_owner = true
+visible = false
+custom_minimum_size = Vector2(0, 54)
+layout_mode = 2
+text = "Back"
+text_overrun_behavior = 3

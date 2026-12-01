@@ -9,7 +9,7 @@ extends SceneTree
 ## 3. InputBindings.remap_actions：CONTEXT + target=BLOCK 时 attack -> break_block，SPLIT 原样；
 ## 4. ActionCluster：主按钮钉在簇右下（左手左下）、interact 出现前后主按钮不位移、
 ##    按钮不出簇、无槽位时按钮数 0；
-## 5. ActionButton：ScreenTouch 注入动作 / 释放 / 不可用立即释放且矩形不变 / toggle 自动释放；
+## 5. ActionButton：真实矩形 / 溢出、独立输入源、模式语义、预设切换及键盘焦点释放；
 ## 6. BevyInputContext：INTERACTION 载荷 -> interaction_target_changed（去抖 / 实体切换复位）、
 ##    channel_states 快照。
 ##
@@ -54,7 +54,13 @@ func _run() -> void:
 	_test_hints()
 	_test_remap()
 	await _test_cluster()
+	await _test_cluster_region()
+	await _test_short_mobile_cluster()
+	await _test_host_rebind()
+	await _test_host_external_slots()
 	await _test_button()
+	await _test_virtual_button()
+	await _test_focus_button()
 	await _test_input_context()
 	await _test_bevy_input()
 	_release_actions()
@@ -80,6 +86,7 @@ func _test_resolve_context() -> void:
 	_check(bool(primary.get("visible", false)) and bool(primary.get("available", false)),
 		"CONTEXT：primary 可见且可用")
 	_check(String(primary.get("size_role", "")) == "main", "CONTEXT：primary 尺寸角色 main")
+	_check(primary.get("mode") == "button", "CONTEXT：普通按钮使用通道 button 模式")
 	var secondary := InputBindings.entry_for_role(entries, "secondary")
 	_check(String(secondary.get("action", "")) == "place_block", "CONTEXT：secondary = place_block")
 	_check(String(secondary.get("label", "")) == "Place", "CONTEXT：secondary 文案 Place")
@@ -91,15 +98,22 @@ func _test_resolve_context() -> void:
 		"CONTEXT：glide 通道 present 时可见")
 	_check(bool(InputBindings.entry_for_role(entries, "flight").get("visible", false)),
 		"CONTEXT：flight 通道 present 时可见")
+	_check(InputBindings.entry_for_role(entries, "glide").get("mode") == "hold",
+		"CONTEXT：glide 继承 hold 模式")
+	_check(InputBindings.entry_for_role(entries, "flight").get("mode") == "toggle",
+		"CONTEXT：flight 继承 toggle 模式")
 
 	# target = BLOCK：主按钮候选顺序反转。
+	var mixed_modes := CHANNELS.duplicate(true)
+	mixed_modes[6]["mode"] = "hold"
 	var block_entries := InputBindings.resolve_touch(
-		InputBindings.Layout.CONTEXT, CHANNELS, _states(),
+		InputBindings.Layout.CONTEXT, mixed_modes, _states(),
 		{ "target_kind": InputBindings.TARGET_BLOCK, "interact_enabled": false })
 	var block_primary := InputBindings.entry_for_role(block_entries, "primary")
 	_check(String(block_primary.get("action", "")) == "break_block",
 		"CONTEXT+BLOCK：主按钮变 break_block（实际 %s）" % str(block_primary.get("action", "")))
 	_check(String(block_primary.get("label", "")) == "Break", "CONTEXT+BLOCK：文案 Break")
+	_check(block_primary.get("mode") == "hold", "CONTEXT+BLOCK：模式跟随实际候选通道")
 
 	# interact_enabled 控制 interact 显隐。
 	var interact_entries := InputBindings.resolve_touch(
@@ -196,6 +210,7 @@ func _test_states_and_fallback() -> void:
 	var fallback_primary := InputBindings.entry_for_role(fallback_entries, "primary")
 	_check(bool(fallback_primary.get("visible", false)) and bool(fallback_primary.get("available", false)),
 		"兜底：无通道表时按动作名匹配 states")
+	_check(fallback_primary.get("mode") == "button", "兜底：无通道表时使用 button 模式")
 
 
 # ───────────────────────── 3. hint_text ─────────────────────────
@@ -335,7 +350,219 @@ func _test_cluster() -> void:
 	await process_frame
 
 
-# ───────────────────────── 6. ActionButton ─────────────────────────
+func _test_cluster_region() -> void:
+	var viewport := SubViewport.new()
+	viewport.size = Vector2i(620, 420)
+	root.add_child(viewport)
+	var slot := HudSlot.new()
+	slot.edge = HudSlot.Edge.BOTTOM
+	slot.align = HudSlot.Align.END
+	slot.reserve = Vector2(0.0, 10.0)
+	slot.set_inset(Vector4(11.0, 17.0, 9.0, 13.0))
+	slot.position = Vector2(23.0, 19.0)
+	slot.size = Vector2(380.0, 280.0)
+	viewport.add_child(slot)
+	var cluster := ActionCluster.new()
+	slot.add_child(cluster)
+	var core := InputBindings.resolve_touch(InputBindings.Layout.CONTEXT, CHANNELS, _states(),
+		{"interact_enabled": true})
+	var optional := _mod_slot()
+	cluster.apply_slots(core)
+	await process_frame
+	slot.layout_rects()
+	var before_pin := cluster.button_for("primary").get_global_rect()
+	cluster.apply_slots(core + [optional])
+	await process_frame
+	slot.layout_rects()
+	_check(cluster.slot_rects().has(optional.role), "region: optional fits in a larger slot")
+	_check(cluster.button_for("primary").get_global_rect() == before_pin,
+		"region: a fitting shortcut cannot displace the primary anchor")
+	_check_hit_rects(cluster, slot)
+
+	var sink := _StubVirtualInput.new()
+	cluster.set_virtual_input(sink)
+	var shortcut := cluster.button_for(optional.role)
+	_touch(shortcut, 2, true)
+	# 148 x 96 usable after padding: exactly six 44 x 44 hit targets with 8 px gaps.
+	# Change insets without changing the viewport or slot size.
+	slot.set_inset(Vector4(11.0, 17.0, 197.0, 133.0))
+	await process_frame
+	await process_frame
+	slot.layout_rects()
+	_check(cluster.buttons().size() == core.size(), "region: all six core roles fit at minimum size")
+	_check(not shortcut.visible and not cluster.slot_rects().has(optional.role),
+		"region: optional shortcut hides when only core roles fit")
+	_check(sink.events == [[shortcut.get_instance_id(), optional.action, 1.0],
+		[shortcut.get_instance_id(), optional.action, 0.0]], "region: overflow releases the held shortcut")
+	_check_hit_rects(cluster, slot)
+	var with_overflow := cluster.slot_rects()
+	cluster.apply_slots(core)
+	_check(cluster.slot_rects() == with_overflow, "region: no-fit optional does not change core layout")
+	cluster.set_left_handed(true)
+	slot.align = HudSlot.Align.BEGIN
+	slot.layout_rects()
+	var left_anchor := cluster.button_for("primary").get_global_rect()
+	_check(is_equal_approx(left_anchor.position.x, slot.position.x + slot.inset.x + ActionCluster.PADDING),
+		"region: mirrored primary respects left inset")
+	_check_hit_rects(cluster, slot)
+	viewport.queue_free()
+	await process_frame
+
+
+func _test_short_mobile_cluster() -> void:
+	var saved_size := root.size
+	var saved_factor := root.content_scale_factor
+	var saved_layout := UiState.action_layout
+	var saved_scheme := UiState.scheme
+	var saved_scale := UiState.user_scale
+	UiState.action_layout = UiState.ActionLayout.SPLIT
+	root.size = Vector2i(2400, 900)
+	var ui := (load("res://ui/ui_root.tscn") as PackedScene).instantiate() as UiRoot
+	ui.debug_force_mobile = true
+	ui.load_persisted_settings = false
+	root.add_child(ui)
+	ui._set_scheme(UiState.Scheme.TOUCH)
+	ui.set_ui_scale(1.3)
+	var host := ui.action_host
+	host.apply_channels(CHANNELS)
+	host.set_interaction_target(InputBindings.TARGET_BLOCK, true)
+	var cluster := host.cluster()
+	await process_frame
+	await process_frame
+	var slot := cluster.get_parent() as HudSlot
+	slot.layout_rects()
+	var core: Dictionary = {}
+	for role in cluster.slot_rects():
+		core[role] = cluster.button_for(role).get_global_rect()
+	_check(core.size() == 7 and core.has("flight"), "short mobile: all seven split roles fit at maximum UI zoom")
+	var pause := ui.registry.get_widget(&"pause_button")
+	var optional := _mod_slot()
+	host.set_external_slots([optional])
+	slot.layout_rects()
+	for role in core:
+		_check(cluster.button_for(role).get_global_rect() == core[role],
+			"short mobile: Mod pin never displaces " + role)
+	_check_hit_rects(cluster, slot)
+	_check(not cluster.get_global_rect().intersects(pause.get_global_rect()), "short mobile: cluster clears the Pause button")
+	ui.queue_free()
+	await process_frame
+	root.size = saved_size
+	root.content_scale_factor = saved_factor
+	UiState.action_layout = saved_layout
+	UiState.scheme = saved_scheme
+	UiState.user_scale = saved_scale
+
+
+func _check_hit_rects(cluster: ActionCluster, slot: HudSlot) -> void:
+	var content := slot.content_rect()
+	content.position += slot.get_global_position()
+	var checked: Array[Rect2] = []
+	for role in cluster.slot_rects():
+		var button := cluster.button_for(role)
+		var actual := button.get_global_rect()
+		_check(content.encloses(actual), "region: %s actual hit rect is enclosed" % role)
+		_check(button.get_rect() == cluster.slot_rects()[role], "region: %s reports actual hit rect" % role)
+		_check(actual.size.x >= ActionButton.MIN_SIZE and actual.size.y >= ActionButton.MIN_SIZE,
+			"region: %s respects the minimum hit size" % role)
+		for other in checked:
+			_check(not actual.intersects(other), "region: %s does not overlap another hit rect" % role)
+		checked.append(actual)
+
+
+func _mod_slot() -> Dictionary:
+	return {"role": "mod:test:sample", "action": "mod_test", "label": "Long Mod Shortcut Label",
+		"mode": "hold", "visible": true, "available": true, "size_role": "sub", "active": false}
+
+
+# ───────────────────────── 6. ActionButtonHost ─────────────────────────
+
+func _test_host_rebind() -> void:
+	var previous_layout := UiState.action_layout
+	var previous_scheme := UiState.scheme
+	var viewport := _make_host_viewport()
+	var ui := viewport.get_child(0) as _StubHostRoot
+	var host := ui.host
+	var sink := ui.client.input
+	var primary := host.cluster().button_for("primary")
+	var jump := host.cluster().button_for("jump")
+	_check(host.cluster().button_for("glide").mode() == "hold", "host: hold mode reaches the button")
+	_check(host.cluster().button_for("flight").mode() == "toggle", "host: toggle mode reaches the button")
+	_touch(primary, 0, true)
+	host.set_interaction_target(InputBindings.TARGET_BLOCK, false)
+	_touch(primary, 0, false)
+	_check(primary.action_name() == "break_block" and sink.events == [
+		[primary.get_instance_id(), "attack", 1.0], [primary.get_instance_id(), "attack", 0.0]],
+		"host: action change releases exactly the previous resolved action through client.input")
+
+	_touch(primary, 1, true)
+	_touch(jump, 2, true)
+	UiState.action_layout = UiState.ActionLayout.SPLIT
+	host.refresh_settings()
+	_check(not primary.visible and primary.action_name().is_empty() and not primary.is_holding(),
+		"host: obsolete role loses its hit rect, action and held state")
+	_check(not host.cluster().slot_rects().has("primary") and jump.visible,
+		"host: shared role remains but obsolete role is not laid out")
+	_check(sink.events.slice(2) == [[primary.get_instance_id(), "break_block", 1.0],
+		[jump.get_instance_id(), "jump", 1.0], [primary.get_instance_id(), "break_block", 0.0],
+		[jump.get_instance_id(), "jump", 0.0]], "host: preset change releases all, including shared roles")
+	_touch(jump, 2, false)
+	_check(sink.events.size() == 6, "host: old finger-up after preset change cannot release another action")
+
+	var split := host.cluster().button_for("break_block")
+	_touch(split, 3, true)
+	host.set_channel_state("break_block", true, false)
+	_check(split.visible and not split.is_holding() and sink.events.back() ==
+		[split.get_instance_id(), "break_block", 0.0], "host: unavailable role releases and stays visible")
+	host.set_channel_state("break_block", true, true)
+	_check(not split.is_holding(), "host: restoring availability does not resume old contact")
+	viewport.queue_free()
+	await process_frame
+	UiState.action_layout = previous_layout
+	UiState.scheme = previous_scheme
+
+
+func _test_host_external_slots() -> void:
+	var previous_layout := UiState.action_layout
+	var previous_scheme := UiState.scheme
+	var viewport := _make_host_viewport()
+	var ui := viewport.get_child(0) as _StubHostRoot
+	var host := ui.host
+	var optional := _mod_slot()
+	host.set_external_slots([{"role": "jump", "action": "invalid"}, optional, optional])
+	var pinned := host.cluster().button_for(optional.role)
+	_check(pinned != null and pinned.visible and host.cluster().button_for("jump").action_name() == "jump",
+		"host: unique namespaced shortcut accepted without replacing core")
+	_touch(pinned, 4, true)
+	host.set_external_slots([])
+	_check(host.cluster().button_for(optional.role) == null and not pinned.is_inside_tree(),
+		"host: unpin removes the stale Mod button")
+	_check(ui.client.input.events == [[pinned.get_instance_id(), optional.action, 1.0],
+		[pinned.get_instance_id(), optional.action, 0.0]], "host: unpin releases a held shortcut")
+	viewport.queue_free()
+	await process_frame
+	UiState.action_layout = previous_layout
+	UiState.scheme = previous_scheme
+
+
+func _make_host_viewport() -> SubViewport:
+	UiState.action_layout = UiState.ActionLayout.CONTEXT
+	UiState.scheme = UiState.Scheme.TOUCH
+	var viewport := SubViewport.new()
+	viewport.size = Vector2i(900, 620)
+	root.add_child(viewport)
+	var ui := _StubHostRoot.new()
+	viewport.add_child(ui)
+	ui.client = _StubClient.new()
+	ui.client.input = _StubVirtualInput.new()
+	ui.add_child(ui.client)
+	ui.host = ActionButtonHost.new()
+	ui.add_child(ui.host)
+	ui.host.setup(ui, null)
+	ui.host.apply_channels(CHANNELS)
+	return viewport
+
+
+# ───────────────────────── 7. ActionButton ─────────────────────────
 
 func _test_button() -> void:
 	var button := ActionButton.new()
@@ -396,7 +623,94 @@ func _test_button() -> void:
 	await process_frame
 
 
-# ───────────────────────── 7. BevyInputContext ─────────────────────────
+func _test_virtual_button() -> void:
+	var button := ActionButton.new()
+	root.add_child(button)
+	var sink := _StubVirtualInput.new()
+	button.set_virtual_input(sink)
+	button.set_action("flight_toggle")
+	button.set_mode("toggle")
+	var source := button.get_instance_id()
+	var alpha := button.modulate.a
+	_touch(button, 4, true)
+	_touch(button, 4, true)
+	_touch(button, 3, false)
+	_touch(button, 5, true)
+	_check(sink.events == [[source, "flight_toggle", "pulse"]],
+		"virtual: toggle requests exactly once until the matching touch ends")
+	_check(not button.is_active() and not button.is_holding() and button.modulate.a == alpha,
+		"virtual: toggle does not locally latch, hold or highlight")
+	_touch(button, 4, false)
+	button.set_active(true)
+	_touch(button, 5, true)
+	_touch(button, 5, false)
+	_check(sink.events.size() == 2 and sink.events.back() == [source, "flight_toggle", "pulse"],
+		"virtual: fresh contact requests a new toggle")
+	_check(button.is_active() and button.modulate.a > alpha, "virtual: only authoritative state sets active")
+	button.set_active(false)
+	_check(button.modulate.a == alpha, "virtual: authoritative false clears active")
+
+	sink.events.clear()
+	button.set_mode("hold")
+	_touch(button, 6, true)
+	_touch(button, 5, false)
+	_check(button.is_holding() and sink.events == [[source, "flight_toggle", 1.0]],
+		"virtual: hold ignores a different touch release")
+	var cancel := InputEventScreenTouch.new()
+	cancel.index = 6
+	cancel.canceled = true
+	button._gui_input(cancel)
+	_check(not button.is_holding() and sink.events.back() == [source, "flight_toggle", 0.0],
+		"virtual: canceled touch drops its source")
+
+	sink.events.clear()
+	button.set_mode("pulse")
+	_touch(button, 7, true)
+	_touch(button, 7, false)
+	_check(sink.events == [[source, "flight_toggle", "pulse"]], "virtual: Mod button alias emits a pulse")
+	button.queue_free()
+	await process_frame
+
+
+func _test_focus_button() -> void:
+	var button := ActionButton.new()
+	root.add_child(button)
+	var sink := _StubVirtualInput.new()
+	button.configure({"action": "mod_focus", "mode": "hold"})
+	button.set_virtual_input(sink)
+	_check(button.focus_mode == Control.FOCUS_NONE, "focus: HUD touch button not focusable by default")
+	button.set_focusable(true)
+	button.grab_focus()
+	_check(button.has_focus(), "focus: Mod action can take native focus")
+	var press := InputEventKey.new()
+	press.keycode = KEY_ENTER
+	press.pressed = true
+	button._gui_input(press)
+	var lift := InputEventKey.new()
+	lift.keycode = KEY_SPACE
+	button._gui_input(lift)
+	_check(button.is_holding(), "focus: ui_accept down waits for the same key up")
+	lift.keycode = KEY_ENTER
+	button._gui_input(lift)
+	var source := button.get_instance_id()
+	_check(sink.events == [[source, "mod_focus", 1.0], [source, "mod_focus", 0.0]],
+		"focus: native ui_accept key-up releases the same source")
+	button._gui_input(press)
+	button.release_focus()
+	_check(not button.is_holding() and sink.events.size() == 4 and sink.events.back() ==
+		[source, "mod_focus", 0.0], "focus: leaving focused control cancels a keyboard hold")
+	button.queue_free()
+	await process_frame
+
+
+func _touch(button: ActionButton, index: int, down: bool) -> void:
+	var event := InputEventScreenTouch.new()
+	event.index = index
+	event.pressed = down
+	button._gui_input(event)
+
+
+# ───────────────────────── 8. BevyInputContext ─────────────────────────
 
 func _test_input_context() -> void:
 	var stub := _StubClient.new()
@@ -449,7 +763,7 @@ func _test_input_context() -> void:
 	await process_frame
 
 
-# ───────────────────────── 8. BevyInput 提交前重映射 ─────────────────────────
+# ───────────────────────── 9. BevyInput 提交前重映射 ─────────────────────────
 
 func _test_bevy_input() -> void:
 	# 动作表 / 提交替身：只验证「提交前按交互目标重映射」这一层。
@@ -577,6 +891,28 @@ func _finish() -> void:
 		quit(1)
 
 
+class _StubHostRoot:
+	extends Node
+
+	var client: _StubClient
+	var host: ActionButtonHost
+
+	func get_client() -> Node:
+		return client
+
+
+class _StubVirtualInput:
+	extends RefCounted
+
+	var events: Array = []
+
+	func set_virtual_action(source: int, action: String, strength: float) -> void:
+		events.append([source, action, strength])
+
+	func pulse_virtual_action(source: int, action: String) -> void:
+		events.append([source, action, "pulse"])
+
+
 ## 只记录 listen_component 回调的最小 client 替身。
 class _StubClient:
 	extends Node
@@ -584,6 +920,8 @@ class _StubClient:
 	signal entity_removed(entity, reason)
 
 	var channels_override: Array = []
+	var input: _StubVirtualInput
+	var input_context: BevyInputContext
 	var _callbacks: Dictionary = {}
 
 	func input_channels() -> Array:

@@ -76,6 +76,8 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 | `android-apk` | `Android arm64` | `build/android/game.apk`（export_format 0） |
 | `android-aab` | `Android arm64` | `build/android/game.aab`（export_format 1） |
 
+`linux-x86_64` 腿在导出前阻塞执行 `bash tools/ui_check.sh --mod-ui`：独立用户数据目录内验证 HUD、窄屏菜单、输入、世界启动器以及已选 Mod 侧车的建档 / 读档与停止清理。不是 Android 真机验证。
+
 Android 腿还要：装 ADB、JDK 17、Android SDK（`platform-tools`、`platforms;android-35`、`build-tools;35.0.1`、`cmake;3.10.2.4988404`、`ndk;28.1.13356709`）、建 debug keystore、写 `editor_settings-4.7.tres` 的 SDK 路径、临时 patch `export_presets.cfg` 打开 arm64-v8a + armeabi-v7a；导出用 `--install-android-build-template --export-debug`。
 
 > Godot 直接装在 runner 上（不再使用 godot-ci 容器），`godot` 命令由 action 加入 PATH；

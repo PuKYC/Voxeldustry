@@ -21,6 +21,8 @@ const PLAYER_PROTOTYPE := 1
 
 @export var camera_fov: float = 70.0
 @export var capture_mouse: bool = true
+## 自动化探针可固定默认设置；F6 手动运行仍使用玩家的设置。
+@export var load_persisted_ui_settings: bool = true
 
 var _client: Node = null
 var _camera: CameraRig = null
@@ -86,6 +88,7 @@ func _setup_ui() -> void:
 	_ui = UI_ROOT_SCENE.instantiate()
 	_ui.name = "UiRoot"
 	_ui.set("manager_path", ^"../BevyAppManager")
+	_ui.set("load_persisted_settings", load_persisted_ui_settings)
 	add_child(_ui)
 
 

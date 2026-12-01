@@ -3,7 +3,7 @@ title: Godot UI 方案
 type: 架构文档
 status: active
 created: 2026-10-21
-updated: 2026-11-19
+updated: 2026-11-24
 tags:
   - 项目架构
   - UI
@@ -14,7 +14,7 @@ source: "代码阅读 @ 本次 UI 适配；参数面板 ParamPanel 契约 @ 2026
 
 # Godot UI 方案
 
-一句话：**一套 UI 树 + platform / scheme / compact_level 三量分离 + 九个 HudSlot 区域层（铺满 SafeArea、互相叠放）+ 触控区域避让层 + HudWidget 契约（含 scheme_overrides），不做布局求解器。** 桌面、手机、平板、手柄共用同一棵树：platform 决定缩放目标 / 安全区 / 基础边距，scheme 决定显隐与重排，compact_level 决定隐藏哪些元素。输入侧分三层：物理输入 → Godot 绑定层（InputBindings，直连 / 按目标上下文解析）→ Rust 语义动作（attack / break_block / place_block / jump / interact / ...）。触屏动作簇是一个 HudWidget（ActionCluster，落 bottom_end），内部按弧线排按钮；键鼠 / 手柄不出按钮，只出键位提示，并在提交前按上下文重映射。Rust 只认语义动作与能力位（present / available），不认键位。
+桌面、手机、平板、手柄共用一套 UI 树。**Godot 游戏客户端是宿主**：它分开处理 `platform`（缩放与安全区）、`scheme`（输入呈现）、`compact_level`（精简级别），用 HudSlot、触控避让和局部排布保护核心操作。玩家选布局、改键、固定快捷动作并触发；玩法侧仍决定能力和执行状态。物理输入与触屏经过同一个 `BevyInput` 提交原有语义动作，Rust 不认键位。
 
 ## 目标与边界
 
@@ -23,29 +23,29 @@ source: "代码阅读 @ 本次 UI 适配；参数面板 ParamPanel 契约 @ 2026
 | 一套 UI 适配桌面 / 手机 / 平板 / 手柄 | 单 UI 树 + 输入方案位掩码显隐，不维护两套界面 |
 | 分辨率与刘海屏自适应 | HudSlot 区域层 + 断点 + 移动端目标逻辑宽度 + 安全区内缩 + 触控区域避让 |
 | 元素不写坐标 | HudWidget 只声明 tray / align / priority / schemes / compact_level，可按方案覆盖（scheme_overrides）与同组互斥（group_id） |
-| mod UI 免费获得适配 | `register_external(scene, meta)` 注册进同一套槽位 |
-| 触屏不新增输入链路 | 摇杆写 `Input.action_press`，视角走 `BevyInput.on_look_delta` |
-| 暂停与玩法输入互斥 | `UiState.menu_depth` 门控提交，后端暂停走 `pause_bevy()` |
+| 普通 Mod 不写设备分支 | 当前本机世界启用的包可提供 `ui.json`，由宿主生成状态条和动作；`register_external(scene, meta)` 仅给可信客户端场景 |
+| 触屏不新增后端输入链路 | 控件按来源写入 `BevyInput` 的虚拟输入区；物理、虚拟分源采集，再走同一个 `submit_input_frame()` |
+| 暂停与玩法输入互斥 | `UiState.menu_depth` 门控采集，后端暂停走 `pause_bevy()`；Mod 面板不暂停，只屏蔽物理玩法输入及旧 HUD 触控 |
 
 明确不做（本次边界）：
 
 - 不做布局求解器、约束系统、绝对坐标布局；复杂排列由容器嵌套解决。
 - 不做 desktop / mobile 两套场景或两套 HUD。
 - 不在 HudWidget 里判断分辨率、写坐标、算安全区。
-- 不在 Rust 侧识别触屏设备；触屏只是 InputMap 的动作来源之一。
+- 不在 Rust 侧识别触屏设备；Rust 只看到合并后的语义动作、移动轴和视角输入。
 
 ## 目录与文件
 
 | 路径 | 作用 | 状态 |
 | --- | --- | --- |
-| `godot-project/ui/ui_root.gd` / `ui_root.tscn` | UI 根（CanvasLayer）：9 个 HudSlot 区域层、安全区、缩放、断点、platform / scheme 检测与防抖、触控区域避让层、菜单 / 暂停、期 3 设置接线、F3 调试层 | 已实现 |
+| `godot-project/ui/ui_root.gd` / `ui_root.tscn` | UI 根（CanvasLayer）：9 个 SafeArea HudSlot、视口中心、缩放与输入方案、避让、暂停 / Mod 面板、F3 调试层 | 已实现 |
 | `godot-project/ui/hud_slot.gd` | 自绘区域层容器：最小尺寸只取 reserve、主轴对齐 / 自动换行、inset 避让、边缘预留带 | 本轮新增 |
 | `godot-project/ui/touch_regions.gd` | 触控区域登记表：摇杆 / 动作簇 / 视角区的矩形与槽位 inset 汇总 | 本轮新增 |
 | `godot-project/ui/ui_state.gd` | UI 全局静态状态，无 Autoload；期 3 设置字段 + `load_settings` / `save_settings`（user://ui_settings.cfg） | 已实现 |
 | `godot-project/ui/hud_widget.gd` | HudWidget 契约基类（Control）；`scheme_overrides` 按方案覆盖 tray / align / priority / min_size | 已实现 |
 | `godot-project/ui/hud_registry.gd` | 槽位注册表 + priority 排序（不再依赖 BoxContainer）+ `relocate()` + 同组互斥 + mod 注册校验 | 已实现 |
 | `godot-project/ui/input/input_bindings.gd` | 输入绑定层（纯 static）：槽位 → 语义动作、上下文解析、预设、键位提示、KBM 提交前重映射 | 本轮新增 |
-| `godot-project/ui/input/action_cluster.gd` | 触屏动作簇（HudWidget，`bottom_end`）：主按钮 + 弧形副按钮、物理尺寸、透明度、左手镜像、避让登记 | 本轮新增 |
+| `godot-project/ui/input/action_cluster.gd` | 触屏动作簇：矩形命中区不相交，核心优先、可选 Mod 固定项溢出回面板，支持大小 / 透明度 / 左手镜像 | 已实现 |
 | `godot-project/ui/input/action_button_host.gd` | 动作簇宿主：读语义通道表 / 能力位 / INTERACTION 目标，刷新动作簇与键鼠提示，统一释放 | 本轮新增 |
 | `godot-project/ui/input/button_specs.gd` | 旧通道 → 按钮映射表，已废弃（保留空壳避免旧脚本解析失败） | 已废弃 |
 | `godot-project/ui/widgets/action_button.gd` | 自绘动作按钮（`Control`，由 ActionCluster 管理），按触摸 index 产生按下 / 释放 | 本轮重写 |
@@ -56,7 +56,9 @@ source: "代码阅读 @ 本次 UI 适配；参数面板 ParamPanel 契约 @ 2026
 | `godot-project/ui/widgets/pause_button.gd` / `.tscn` | 触屏暂停按钮（仅 TOUCH 方案显示，落 TOP / END 槽位） | 已实现 |
 | `godot-project/ui/touch/touch_controls.gd` / `.tscn` | 触屏控件层：虚拟摇杆 + 视角区 + 浮动摇杆区；左手镜像、避让登记 | 已实现 |
 | `godot-project/ui/touch/touch_joystick.gd` | 单指虚拟摇杆，写 `move_*` 动作强度；推到边缘自动 `sprint` | 已实现 |
-| `godot-project/ui/screens/pause_menu.gd` / `.tscn` | 暂停菜单：继续、客户端设置和退出；不修改世界配置 | 已实现 |
+| `godot-project/ui/screens/pause_menu.gd` / `.tscn` | 暂停菜单：安全区内可滚动内容和固定继续 / 返回，不修改世界配置 | 已实现 |
+| `godot-project/ui/mod/` | `ModUiCatalog` 校验声明，`ModUiHost` 管理当前世界，`ModUiBadge` / `ModUiDrawer` 生成紧凑 HUD 与滚动面板 | 已实现 |
+| `godot-project/ui/widgets/touch_scroll_container.gd` | 暂停与 Mod 面板共用触摸滚动；竖向拖动取消子按钮点按 | 已实现 |
 | `godot-project/ui/screens/readonly_diff_panel.gd` | 只读差异面板（纯代码构建）：mod / 插件 / 动作 / 参数四区，空差异显示「装配完全一致」；`continue_requested` / `close_requested` | 本轮新增 |
 | `godot-project/ui/screens/param_panel.gd` | 通用 mod 参数面板（纯代码构建）：按 group 分节，Bool / Int / Fixed / Enum 控件，`visible_if` 联动，World 参数「建档后不可改」标记；`load_schema` / `collect_values` / `reset_defaults` / `set_value` / `close_requested`；`apply_button()` 由建档面板改文案后复用 | 本轮新增 |
 | `godot-project/bevy_client/camera/camera_rig.gd` | 相机：`camera_rig` 组、`set_ui_blocked()`、触屏 / 菜单不捕获鼠标 | 已实现 |
@@ -79,7 +81,9 @@ source: "代码阅读 @ 本次 UI 适配；参数面板 ParamPanel 契约 @ 2026
 ```text
 UiRoot (CanvasLayer, layer=10, PROCESS_MODE_ALWAYS)
 └ UiTree (Control, 全屏, MOUSE_FILTER_IGNORE, 内置 Theme)
-  └ SafeArea (MarginContainer)          ← 安全区 + 边距只在这里加
+  ├ ViewportCenter (HudSlot, CENTER)   ← 准星跟随完整视口，不跟安全区移动
+  ├ TouchControls / PauseMenu / ReadOnlyDiffPanel / ModDrawer / 调试层
+  └ SafeArea (MarginContainer)          ← HUD 安全区 + 基础边距
     ├ TopBegin (HudSlot, TOP/BEGIN)     ┐
     ├ TopCenter (HudSlot, TOP/CENTER)   │ 9 个区域层全部铺满 SafeArea，
     ├ TopEnd (HudSlot, TOP/END)         │ 互相叠放、各自只对一个边缘负责。
@@ -91,15 +95,15 @@ UiRoot (CanvasLayer, layer=10, PROCESS_MODE_ALWAYS)
     └ BottomEnd (HudSlot, BOTTOM/END)   ┘
 ```
 
-布局规则从「托盘行 + 竖列」改成「9 个独立叠放的区域层」：
+主体是「9 个独立叠放的安全区域层」，另外给准星一个全视口 `viewport_center` 槽：
 
 | 问题（旧布局） | 新布局 |
 | --- | --- |
 | 槽位是 HBox / VBox，最小尺寸 = 子元素之和；元素一多就把 MidTray 撑出屏幕 | HudSlot 最小尺寸只取 reserve；子元素再多也只在自己的内容区里换行 / 夹取，不改变槽位尺寸 |
-| 子元素少 / 隐藏时槽位塌成 0，上下托盘高度变化推动中间区域，准星漂移 | 每个槽位都铺满 SafeArea，彼此不共享高度；mid_center 恒等于安全区中心 |
+| 子元素少 / 隐藏时槽位塌成 0，上下托盘高度变化推动中间区域，准星漂移 | 九个槽都铺满 SafeArea，不共享高度；`mid_center` 居中于安全区，准星独立居中于完整视口 |
 | 元素增减导致其它元素位移 | 跨槽位完全独立；同槽位内的重排只影响该槽位 |
 
-九个槽位全部 `MOUSE_FILTER_IGNORE`，不拦输入，真正可交互的控件自己打开鼠标过滤。
+各槽位用 `MOUSE_FILTER_IGNORE`，不拦输入，真正可交互的控件自己打开鼠标过滤。
 
 ### HudSlot 行为
 
@@ -107,12 +111,12 @@ UiRoot (CanvasLayer, layer=10, PROCESS_MODE_ALWAYS)
 - 主轴对齐 `align`：BEGIN 从头排、END 贴端、CENTER 整体居中；换行 / 换列朝远离该边缘的方向展开。
 - `inset: Vector4` 给槽位划避让区；`reserve: Vector2` 是边缘预留带（bottom_center 的 72 就是快捷栏占位，现在没有元素也保留）。
 - 隐藏的子元素不占位、不参与排布（可见性变化会触发 deferred 重排）。
-- 子元素请求尺寸取 `get_combined_minimum_size()` 并夹到内容区；若引擎最小尺寸拒绝缩小，记录 `debug_warnings`，只把分配 footprint 夹进内容区，保证后续元素不被它推出去。调试层与测试都按 footprint 判定越界 / 重叠。
+- 子元素请求尺寸取 `get_combined_minimum_size()` 并夹到内容区；若引擎最小尺寸拒绝缩小，记录 `debug_warnings`，只把分配 footprint 夹进内容区。布局测试检查 footprint，F3 显示实际元素矩形；不替任意自定义控件保证实际尺寸。
 - 槽位直接设置子元素 `position/size`，因此子元素必须保持默认 anchors。
 
 ### 避让层（TouchRegionRegistry）
 
-触控区域不在 SafeArea 里，必须向区域层登记自己占用的矩形：
+摇杆与视角层在 SafeArea 之外，动作簇在槽位里；它们向区域层登记占用矩形：
 
 ```text
 VirtualJoystick / JoystickZone ─┐
@@ -123,7 +127,7 @@ LookArea（只登记不避让）──────┘        └→ TouchRegionR
 
 - `reserves` 形如 `{"bottom_begin": Vector4(left, top, right, bottom)}`，单位是设计单位；同一槽位每边取 max。
 - 摇杆：右手登记 `bottom_begin` 左避让（宽度 + 边距），左手登记 `bottom_end` 右避让；浮动摇杆未激活时释放登记。
-- 动作簇：登记自身矩形（`reserves` 为空，仅用于重叠诊断；簇自身就在槽位里，不能再给自己避让）。
+- 动作簇：登记自身矩形，给 `bottom_center` 的对应侧留出空间，不给自己所在的槽位避让。
 - 视角区：只登记矩形不避让——HUD 在它上层且按钮先吃触摸。
 - 平板触屏额外把底部槽位往里收（`TABLET_EXTRA_EDGE`），让动作簇离边缘更远。
 
@@ -133,10 +137,10 @@ LookArea（只登记不避让）──────┘        └→ TouchRegionR
 
 | 枚举 | 取值 |
 | --- | --- |
-| `Tray` | `TOP` / `BOTTOM` / `LEFT` / `RIGHT` / `CENTER` |
+| `Tray` | `TOP` / `BOTTOM` / `LEFT` / `RIGHT` / `CENTER` / `VIEWPORT_CENTER` |
 | `Align` | `BEGIN` / `CENTER` / `END` |
 
-注册表据此落到 9 个槽位 key：
+注册表据此落到以下槽位：
 
 | Tray | Align | 槽位 key |
 | --- | --- | --- |
@@ -145,6 +149,7 @@ LookArea（只登记不避让）──────┘        └→ TouchRegionR
 | LEFT | 忽略 | `mid_begin` |
 | RIGHT | 忽略 | `mid_end` |
 | CENTER | 忽略 | `mid_center` |
+| VIEWPORT_CENTER | 忽略 | `viewport_center`（仅需和相机视口对齐的控件使用） |
 
 LEFT / RIGHT 的 Align 不改变落点，只影响同槽内的排序。
 
@@ -216,14 +221,14 @@ LEFT / RIGHT 的 Align 不改变落点，只影响同槽内的排序。
 只在移动端内缩（Android edge-to-edge 下必须做，否则刘海、挖孔、手势条会盖住 HUD）：
 
 1. `DisplayServer.get_display_safe_area()` 拿到物理像素安全矩形，`DisplayServer.window_get_size()` 拿窗口物理尺寸。
-2. `px_per_unit = win_size.x / UiState.logical_width`，把像素换算回设计单位。
+2. 视口逻辑尺寸逐轴除以窗口物理尺寸，得到把安全区像素换回设计单位的比例。
 3. 四边内缩 `insets = (left, top, right, bottom)`，各夹到 `>= 0`，写 `UiState.safe_insets`。
-4. 应用方式只有一处：`SafeArea` 这个 `MarginContainer` 的四边 margin = 基础边距 + 对应 inset。
+4. HUD 的 `SafeArea` 四边 margin = 基础边距 + 对应 inset；暂停和 Mod 面板拿同一份 inset，独立约束滚动框与固定退出按钮。准星不套 inset。
 5. 触屏控件挂在 `SafeArea` 之外（贴屏幕物理边缘），所以它的 layout 自己读 `UiState.safe_insets` 避让：摇杆避开左 / 下 insets（视角区是拖拽区、不承载按钮）。触控区域再通过 `update_touch_region()` 向避让层登记矩形，给 `bottom_begin` / `bottom_end` 设置 inset；动作簇作为 HudWidget 进 `bottom_end`，安全区由 `SafeArea` 统一处理。安全区更新后 UiRoot 调 `touch_controls.refresh_layout()` 重排一次；移动端 insets 要延迟一帧才准，所以重排不能省。
 
 基础边距看 `platform`：非 `DESKTOP`（手机 / 平板）`TOUCH_PAD = 16`，`DESKTOP` `EDGE_PAD = 24`（设计单位）。桌面恒 `safe_insets = 0`。
 
-三个量互相独立：缩放决定 1 个设计单位等于多少像素，安全区决定容器往内缩多少，断点决定哪些元素该藏。**唯一叠加点**是 `SafeArea` 的 margin（含 inset），HUD 元素自身永远从容器边缘开始排。
+缩放定义设计单位大小，安全区定义可交互范围，断点决定哪些元素精简。HUD 元素从槽位开始排，不逐个计算刘海边距。
 
 ## HudWidget 契约
 
@@ -380,31 +385,21 @@ scheme_overrides = {
 
 ## 触屏输入映射
 
-触屏不新增 Rust 输入链路：摇杆 / 动作簇把触摸翻译成已有的语义动作，视角走 `BevyInput.on_look_delta`，Rust 侧仍是同一条 held / pressed / released + move + look 链路。
+触屏不造第二套后端输入。物理键鼠 / 手柄仍用 InputMap，虚拟摇杆、动作按钮和 Mod 面板则以控件为来源在 `BevyInput` 登记。
 
 ```text
-InputEventScreenTouch / ScreenDrag
-  → 触屏控件层（ui/touch/）
-     ├ 摇杆：Input.action_press("move_*", strength) / release；推到边缘自动 sprint
-     └ 视角区：ScreenDrag.relative → BevyInput.on_look_delta()
-  → 动作簇（ActionCluster + ActionButton）
-     绑定层解析出的语义动作 → Input.action_press / action_release
-  → BevyInput.collect_and_submit()：held / pressed / released + get_vector + look_delta
-  → submit_input_frame() → InputStaging → 量化 / 能力过滤 / 事件派生（Rust 不变）
+物理 InputMap ──────────────────────────┐
+触屏 / 面板 ActionButton ─┐              │
+虚拟摇杆 move_* / sprint ─┴─ 按来源记录 ──┴→ BevyInput.collect_and_submit()
+触屏视角与鼠标 Δ ─────────────────────────→ look_delta
+ → 同一 submit_input_frame() → InputStaging → 量化 / 能力过滤 / 事件派生
 ```
 
-| 触摸控件 | Godot 落点 | Rust 落点 |
-| --- | --- | --- |
-| 虚拟摇杆 | `move_forward/back/left/right` 动作强度；边缘额外 `sprint` | `get_vector` 合成移动轴 → `quantize_axis`；sprint 走通道位 |
-| 视角区 | `ScreenDrag.relative × look_sensitivity` → `on_look_delta` | 与鼠标同一个 `look_delta` → `quantize_look`，不占动作位 |
-| 动作簇 | 绑定层解析出的 `attack / break_block / place_block / jump / interact / glide / flight_toggle` | 进 held / pressed / released，与键盘手柄一致 |
+- 物理输入仍走按目标重映射；触屏按钮已是语义动作，不再重映射。移动方向取各来源强度最大值合成轴，单个控件释放不清空物理键和其它虚拟控件。
+- `emulate_mouse_from_touch=false`；各控件用 `ScreenTouch` / `ScreenDrag` 的 `index` 跟踪所属触点。浮动摇杆视觉中心可夹在屏内，但输入零点始终是实际按下位置；边沿贴近屏幕时不会因视觉偏移而反向满速。
+- 隐藏、切换预设、不可用、失焦或卸载时释放对应虚拟动作。打开暂停 / Mod 面板时丢弃过渡边沿；跨转场仍被按住的物理动作先回到中立才重入。
+- 动作按钮的矩形先消费触摸，不在按钮区的滑动才交给下层视角区域。摇杆、动作簇与视角区按布局登记避让。
 
-关键约定：
-
-- `emulate_mouse_from_touch=false`；采集层忽略 `DEVICE_ID_EMULATION` 的合成鼠标事件。
-- 多指按 `event.index` 路由：摇杆只跟第一根手指，视角区用 index 集合，ActionButton 每个按钮跟一根手指；动作簇在 HUD 上层（触摸控件层被 `move_child(..., 0)` 压到最底），按钮先吃触摸，其余滑动才落到视角区。
-- 隐藏 / 切走触屏方案 / 打开菜单 / 失焦 / 退出场景树时统一释放：触屏层复位摇杆与视角手势，`ActionButtonHost.release_all()` 释放按钮动作。
-- 摇杆 / 动作簇 / 视角区在布局变化时向 `UiRoot.update_touch_region()` 登记矩形（见「避让层」）。
 
 ## 输入绑定层与动作簇
 
@@ -450,34 +445,30 @@ Rust 只认语义动作与能力，不知道键位；绑定解析在提交前完
 
 键鼠 / 手柄提示（`ActionHints`）由 `InputBindings.hint_text()` 从 InputMap 真实绑定生成（例：`[LMB] Attack  [RMB] Place  [Space] Jump`），触屏返回空串、整行隐藏。
 
-### ActionCluster：触屏右下角动作簇
+### ActionCluster：触屏动作簇
 
-`ActionCluster` 是**一个** `HudWidget`（`widget_id=action_cluster`、`tray=BOTTOM`、`align=END`、`priority=10`、`schemes=TOUCH`），内部管理 `ActionButton` 子控件（按钮不再单独注册进 HudRegistry）。
+整个簇是一个 `HudWidget`（`widget_id=action_cluster`、`tray=BOTTOM`、`align=END`、`priority=10`、`schemes=TOUCH`）。左手模式镜像到 `bottom_begin`、摇杆换到对侧。核心列表内优先保持主按钮，候选位置只有边界与已放按钮的边，按实际矩形拒绝相交。
 
-- **位置**：只落右下角；右上角只有暂停按钮；右侧中部留空给拇指滑动视角。
-- **主按钮最大**：主按钮（primary / 左手时的首个锚点）约 10 mm，其余约 9 mm，跳跃 9.5 mm；由 `DisplayServer.screen_get_dpi()` 换算 → 设计单位（除以 `content_scale_factor`），并乘期 3 的按钮大小设置。平板 ×1.1。
-- **弧形**：主按钮钉在簇的右下角（左手为左下角），其余按钮按 `[180°, 215°, 250°, 285°, 320°]` 极坐标绕主按钮展开。因为簇在 `bottom_end` 是 END / BOTTOM 对齐，簇向右下固定：Interact 等动态按钮出现时簇向左 / 上长大，**主按钮位置不跳**。
-- **常驻上限 3–4 个**：context 3 个（主 / 副 / 跳）+ 条件 Interact；split 4 个。glide / flight 只在能力 present 时占位；其余不出现。
-- **触摸优先级**：按钮 `mouse_filter=STOP`，吃掉落在自己矩形内的触摸；其余滑动走下层视角区。
-- **透明度**：空闲 alpha = 期 3 的按钮透明度（默认 0.75），按下变亮。
-- **左手模式**：`align=BEGIN` + 内部水平镜像；摇杆镜像到右下，视角区镜像到左侧。
-- **避让**：按自身 global rect 调 `update_touch_region("action_cluster", ...)`（reserves 为空），供调试层做重叠告警；动态显隐 / resized 时更新。
+- 尺寸由物理尺寸估算（主约 10 mm、副约 9 mm、跳约 9.5 mm）、用户倍率与平台倍率给出。空间不足先缩小，最小 44 设计单位；矮屏在避开上侧核心控件后可给核心按钮多一行。超出当前屏幕容纳能力时按核心角色顺序保留。
+- 可选 Mod 固定项只占常规区域剩余空位，不推移核心按钮，不挤它们的尺寸；放不下时仍可在 Mod 面板使用。
+- 预设换掉的角色清空动作、释放并隐藏，禁用但仍 present 的角色保留位置。簇的实际矩形也为 `bottom_center` 预留避让。
+- `InputBindings.resolve_touch()` 把命中动作和 Rust 通道的 `mode` 一起交给 `ActionButton`。核心 `button` 保持原按下 / 抬手（支持既有持续玩法），`hold` 按住保持、取消释放，`toggle` 点按发一次脉冲，不锁输入、不自行翻转玩法状态。`CONTEXT` / `SPLIT` 是玩家选择的布局，不是动作触发模式。
 
-`ActionButton` 是自绘 `Control`：按下 `Input.action_press(action)`、抬起 `action_release`，toggle 模式点按后 0.1s 自动释放；不可用 / 隐藏 / 失焦 / 退出树都会立即 release（防粘键）。一个按钮只跟一根手指。
+### 客户端设置（落盘）
 
-### 期 3 设置（落盘）
-
-`UiState` 新增 5 个字段并持久化到 `user://ui_settings.cfg`（`ConfigFile`，section `ui`，`SETTINGS_VERSION=1`）：
+设置存于 `user://ui_settings.cfg`（`ConfigFile`，`[ui]`，版本 1）；旧文件没有 `user_scale` 时仍按 1.0 读。
 
 | 设置 | 字段 | 取值 | 生效点 |
 | --- | --- | --- | --- |
-| 操作布局 | `action_layout` | CONTEXT / SPLIT | 绑定层重解析 → 动作簇按钮数量 / 文案 |
-| 按钮大小 | `button_scale` | 0.8–1.3 | 动作簇按钮边长 |
+| UI 缩放 | `user_scale` | 0.8–1.3 | 用户倍率乘设备基础倍率；滑条不显示合成值 |
+| 操作布局 | `action_layout` | CONTEXT / SPLIT | 槽位重新解析、角色显隐 |
+| 按钮大小 | `button_scale` | 0.8–1.3 | 动作簇目标边长 |
 | 按钮透明度 | `button_opacity` | 0.35–1.0 | ActionButton 空闲 alpha |
-| 左手模式 | `left_handed` | bool | 动作簇镜像 / 摇杆与视角区镜像 |
-| 摇杆模式 | `joystick_mode` | FIXED / FLOATING | 固定摇杆 vs 左半屏按下处浮起 |
+| 左手模式 | `left_handed` | bool | 动作簇 / 摇杆 / 视角区镜像 |
+| 摇杆模式 | `joystick_mode` | FIXED / FLOATING | 固定摇杆或手指按下处浮起 |
 
-暂停菜单 Settings 区新增对应控件（运行期创建，插在 Back 前），交互只发信号；`UiRoot` 统一写 `UiState` + `save_settings()`，再调 `action_host.refresh_settings()` / `touch_controls.refresh_settings()` 立即生效。`UiRoot.load_persisted_settings` 仅供测试关闭读取。
+暂停菜单只发信号；`UiRoot` 写 `UiState`、落盘并立即应用。`UiRoot.load_persisted_settings` 仅供测试和预览关闭读取。
+
 
 ### 快捷栏预留（本期不实现）
 
@@ -551,53 +542,14 @@ Rust 只认语义动作与能力，不知道键位；绑定解析在提交前完
 
 ## 暂停与输入互斥
 
-入口：
+Esc / 手柄 `ui_cancel` / Android 系统返回共用 `UiRoot._handle_menu_back()`：先关 Mod 面板或只读差异，再从 Settings / Debug 回暂停主页，最后恢复游戏。触屏可点 `PauseButton` 进入，也保留 `open_pause_menu()` / `close_pause_menu()`。
 
-| 入口 | 实现 |
-| --- | --- |
-| `ui_cancel`（默认含 Esc，手柄返回键视 InputMap 配置） | `UiRoot._unhandled_input` 里 toggle，并 `set_input_as_handled()` |
-| Android 返回键 | `NOTIFICATION_WM_GO_BACK_REQUEST` 同样 toggle |
-| **触屏暂停按钮**（`PauseButton`，仅 TOUCH 方案） | 点击 → `UiRoot.open_pause_menu()`；手机没有 Esc，这是屏幕内入口 |
-| 公开 API | `open_pause_menu()` / `close_pause_menu()` / `toggle_pause_menu()` |
+暂停面板是一层遮罩和一块受视口安全区约束的面板（`PROCESS_MODE_ALWAYS`，最大宽 544 设计单位）。内容可用触屏、鼠标滚轮或随键盘 / 手柄焦点滚动；**继续或返回固定在滚动区外**。竖向拖过按钮会取消点按，滑条上的滚轮只滚动内容、不顺便改倍率。Settings / Debug 打开时焦点落在 Back，返回后回到相应入口。
 
-打开菜单（`open_pause_menu`）：
+暂停时 `UiState.menu_depth = 1`，不采集玩法输入；后端 `pause_bevy()` 让 runner 停 tick 并挂起输入暂存。相机释放捕获，触屏和核心 HUD 隐藏。恢复前清掉转场输入，避免把暂停期间的点击留给玩法；键鼠仍需点击窗口再捕获。
 
-1. `UiState.set_menu_open(true)`，`menu_depth = 1`。
-2. 隐藏触屏控件（避免菜单上还能拖摇杆）。
-3. `manager.pause_bevy()`（Rust 扩展方法），经 `BevyControlMsg::Pause` 让 runner 停 tick 并挂起输入暂存区；只有 manager 存在时才写 `UiState.backend_paused = true`（P0：纯 UI 预览 / headless 没有后端，不能显示一个没发出去的暂停）。
-4. `camera_rig` 组里的相机 `set_ui_blocked(true)`：释放鼠标捕获，不再吃视角输入。
-5. `registry.refresh_menu()`，所有 HudWidget 按 `UiState.is_menu_open()` 隐藏。
-6. 显示暂停菜单，发 `menu_changed(true)`。
+暂停主页还可进入 Mods（仅有有效声明时）；进入时恢复后端，因为 Mod 面板里的动作需要正常执行。暂停及 Mods 都不修改世界参数；Save & Return 由真实世界场景负责，Quit 仍无二次确认。
 
-关闭时按相反顺序恢复：`menu_depth = 0`、隐藏菜单、`resume_bevy()`、相机恢复（触屏方案下仍为 blocked）、HUD 刷新、触屏控件按方案恢复。
-
-暂停面板（`ui/screens/pause_menu.gd` / `.tscn`）是全屏半透明遮罩 + 居中面板（480 宽，`PROCESS_MODE_ALWAYS`）：
-
-| 元素 | 行为 |
-| --- | --- |
-| Resume | 发 `resume_requested`，UiRoot 转成 `close_pause_menu()` |
-| Settings | 展开 SettingsPanel，焦点移到 UI 缩放滑条 |
-| UI SCALE | `TouchSlider`（`HSlider` + 触摸处理）0.8–1.3、步长 0.05，`ui_scale_changed` → `UiRoot.set_ui_scale()`，实时改 `content_scale_factor` |
-| 期 3 设置 | 操作布局（Context/Split）、按钮大小（0.8–1.3）、按钮透明度（0.35–1.0）、左手模式、摇杆模式；运行期创建在 Back 之前，只发信号，由 UiRoot 写 `UiState` + `save_settings()` 并立即生效 |
-| Back | 收起 Settings，焦点回到 Settings 按钮 |
-| Quit | 直接 `get_tree().quit()`，**无二次确认** |
-| Hint | 键鼠 / 手柄 “Esc to resume”，触屏 “Tap Resume”（打开菜单时按方案刷新） |
-| Debug（仅 debug 构建） | 展开 Debug 区：`Debug Overlay: ON/OFF` 开关调试层、`Force TOUCH: ON/OFF` 强制输入方案、Back 返回 |
-
-`open()` 时焦点落在 Resume，`close()` 时释放焦点，键盘 / 手柄可以直接操作菜单。Esc 只在 UiRoot 处理，菜单自己不再消费 `ui_cancel`。
-
-玩法输入互斥有两道闸：
-
-| 闸 | 位置 | 行为 |
-| --- | --- | --- |
-| 提交闸 | `BevyClient._process` | 只有 `UiState.accepts_gameplay_input()`（`menu_depth == 0`）才 `collect_and_submit()`；菜单期间**完全不提交**，resume 后从零开始 |
-| 相机闸 | `CameraRig.set_ui_blocked()` | 菜单 / 触屏方案下不捕获鼠标、不消费视角 |
-
-菜单期间不提交而不是“提交空帧”，是为了避免暂停时长把边沿事件（`just_pressed`）攒到恢复瞬间误触发。
-
-`CameraRig` 的对应改动：进 `camera_rig` 组；`set_ui_blocked(true)` 时把 `client.look_requires_mouse_capture = false` 并释放自己捕获的鼠标，解除时按当前模式重新应用（触屏方案仍然不捕获）；`_unhandled_input` 不再消费 `ui_cancel`，触屏方案直接返回，键鼠只有点击窗口才重新捕获。这样可避免“Esc 打开菜单后鼠标仍被相机吃掉”和“触屏上光标还要求先点一下窗口”这两类问题。
-
-`UiState` 里另有 `mouse_look_allowed()`（菜单未开且非触屏方案），供后续需要直接判断键鼠视角的代码使用。
 
 ## 移动端入口（P6）
 
@@ -622,16 +574,16 @@ Rust 只认语义动作与能力，不知道键位；绑定解析在提交前完
 
 | 元素 | 槽位 | 尺寸 | 显示条件 / 数据源 |
 | --- | --- | --- | --- |
-| `Crosshair` | `tray=CENTER, align=CENTER` | 24×24 | `input_look_changed` → `input_context.has_look()`；`_draw()` 画四条短臂，默认隐藏 |
+| `Crosshair` | `tray=VIEWPORT_CENTER` | 24×24 | `input_look_changed` → `input_context.has_look()`；绘制中心锚定视口中心，单边刘海不改变瞄准方向 |
 | `HealthBar` | 默认 `tray=BOTTOM, align=BEGIN, priority=20`；TOUCH 覆盖为 `TOP/BEGIN` | 260×30 | `listen_component(HEALTH)` + `controlled_entity_changed`；读 `current` / `max` 填 ProgressBar 与数值 Label |
 | `ActionHints` | `tray=BOTTOM, align=BEGIN, priority=10`，`schemes=KBM|GAMEPAD` | 文本行 | 由 `ActionButtonHost` 创建；`InputBindings.hint_text()` 从 InputMap 生成键位提示，空串隐藏 |
-| `ActionCluster` | `tray=BOTTOM, align=END, priority=10`，`schemes=TOUCH` | 动态 | 由 `ActionButtonHost` 创建；语义动作解析 + 弧形按钮 + 避让登记 |
+| `ActionCluster` | `tray=BOTTOM, align=END, priority=10`，`schemes=TOUCH` | 动态 | 语义动作解析、互不重叠的按钮矩形、可选项溢出、避让登记 |
 | `InteractPrompt` | `tray=BOTTOM, align=CENTER` | 180×40 | `listen_component(INTERACTION)`；`enabled` 且 `action != 0` 才显示；键位提示按方案生成（键鼠 `[E] Interact`（`OS.get_keycode_string(physical_keycode)`）/ 触屏 `Tap`） |
 | `PauseButton` | `tray=TOP, align=END, priority=50`，`schemes=TOUCH` | 72×72 | 无数据源；自绘暂停图标，触摸 / 鼠标按下 → `open_pause_menu()`；键鼠方案不显示 |
 
 共同约定：
 
-- 全部继承 `HudWidget`，不写坐标、不判断分辨率；只读元素 `mouse_filter = IGNORE`，`PauseButton` 是唯一可交互的内置元素（`STOP`，且只在 TOUCH 方案出现）。
+- HUD 元素继承 `HudWidget`；只读元素 `mouse_filter = IGNORE`，PauseButton、触屏动作和 Mods 入口各自处理自己的命中。
 - 全部信号驱动，不轮询；没有 client（纯 UI 预览 / headless 冒烟）时保持隐藏。
 - 文案一律英文：`Interact`、`100 / 100`。原因是没有 CJK 字体资源，中文会显示方块（见风险）。
 
@@ -639,37 +591,36 @@ Rust 只认语义动作与能力，不知道键位；绑定解析在提交前完
 
 边界：提示固定绑定 `interact` 动作，**不按载荷里的 ActionId 反查动作名**（`INTERACTION` 载荷的 `action` 仍只用于 `action != 0` 的显示条件）；一个动作绑定多个键鼠事件时只取第一个，不做「E / Left Mouse」全量展示；触屏统一 `Tap`，不区分长按 / 点按；改键后提示跟随 InputMap（这是想要的行为）。
 
-## mod UI 注册路径
+## 普通 Mod UI：`ui.json`（V1）
 
-```text
-mod 提供 PackedScene（根节点继承 HudWidget）
-  → UiRoot.register_external(scene, meta)
-  → HudRegistry.register_external()
-      ├ scene.instantiate()
-      ├ 根节点不是 HudWidget → 告警 + queue_free，返回 null
-      ├ meta 覆盖 id / tray / align / priority / schemes / compact_level / mouse_filter / scheme_overrides
-      ├ register(widget)：重复 id 拒绝（未知 tray 落 mid_center）
-      ├ 注册后量 get_combined_minimum_size() 与每个方案的 min_size
-      └ 任一方案超过 640×480 → unregister + 返回 null
-  → 进入对应槽位，自动获得方案 / 紧凑 / 菜单 / 安全区 / 缩放适配
-```
+在 `mod.json` 同级放可选 `ui.json`，不新增清单字段。文件是 ≤ 64 KiB 的 UTF-8 普通文件（不跟随文件软链接），只从当前本机世界实际装配的目录包读取。建档使用显式选择，读档使用保存的包身份：已安装不代表启用。GDExtension 在后端 Started 后暴露 `{id, descriptor, actions}`，`BevyClient.mod_ui_snapshot()` 加上当局动作表和表现字段表；停止时清空。正在游玩时改文件不热加载。
 
-meta 字段：
+结构见[示例包](../examples/mod-ui/jetpack_ui/README.md)：
 
-| key | 类型 | 说明 |
+| 字段 | 声明 | 宿主行为 |
 | --- | --- | --- |
-| `id` | String | 槽内唯一 id，缺省用节点名 |
-| `tray` | int | `HudWidget.Tray`；未知值落 `mid_center` |
-| `align` | int | `HudWidget.Align` |
-| `priority` | int | 槽内排序 |
-| `schemes` | int | 位掩码 |
-| `compact_level` | int | 紧凑隐藏等级 |
-| `mouse_filter` | int | `Control.MouseFilter` |
-| `scheme_overrides` | Dictionary | 按方案覆盖 tray / align / priority / min_size，规则同 HudWidget |
+| `version` | 数字 `1` | 缺失或未知版本忽略整份侧车 |
+| `status[]` | `{label, group, field, max}`；`max` 为正整数 | 同一 Mod `presentation` 的可见 CUSTOM 字段、当前受控实体的整数值。缺失显示 `—`，不当作 0 |
+| `actions[]` | `{action, label?, mode?, state?}`；`state` 只用于 `toggle`，为 `{group, field}` | 动作必须由同一包声明且已实际注册，不能引用核心或其它 Mod 的动作。标签省略从动作名取；状态从该 Mod 的可见布尔字段读 |
 
-尺寸上限 640×480 是“防挤爆”保护，不是布局能力上限：超限直接拒绝并告警，避免 mod 把自己注册成整屏遮罩。检查对**每个方案**声明的 `min_size` 都生效（`all_min_sizes()`），只在 TOUCH 下超限的 mod 元素也会被拒。
+每包每类读前 8 行，全局最多 24 个状态项和 48 个动作项；先按包 ID，包内按声明顺序。标签上限 48 字符。坏 JSON / 不支持的版本跳过整份声明，坏行逐条跳过并按包告警，不阻止其它行渲染或世界启动；`server_only` 字段不能引用。V1 不接收 Scene、脚本、物理按键、坐标、可写字段或新参数 schema。
 
-**未做**：真正的 mod UI 加载器。目前只有注册入口与内置 `BUILTIN_WIDGET_PATHS`；`ModManifest` → 场景路径 → `register_external` 的发现 / 排序 / 卸载链路还没接（见 [[08-静态数据与Mod体系]] 的 Mod 阶梯）。
+### 谁决定、怎么触发
+
+| 触发方式 | 普通 Mod 的宿主控件 |
+| --- | --- |
+| `button`（缺省） | 一次点按发送一次按下 + 释放边沿，不模拟连发 |
+| `hold` | 按住期间保持，抬手 / 不可用 / 关闭 / 卸载时释放，不等长按阈值 |
+| `toggle` | 一次点按发送一次切换请求；仅在同步的只读状态为 `true` 时高亮，不乐观地翻转 |
+
+- **玩法侧**决定动作效果、`INPUTCAPS.present/available` 和真实开关状态。只声明 UI 不产生能力、数据或玩法；缺少状态时不猜测是否开启。`axis2d` 是核心移动通道，不是 Mod 动作按钮选项。
+- **Godot 宿主**决定如何显示。宽裕时 HUD 预览最多两条状态，空间收紧降到一条或仅入口；再窄仍可从暂停主页打开。F4、手柄上方按钮（Xbox Y）或屏幕 Mods 入口打开安全区内的滚动面板，Back 固定。面板不暂停世界，只屏蔽物理玩法与旧触控；可用触碰、鼠标或聚焦后用 Enter / 手柄确认触发同一个控件。手柄下方按钮确认、右方按钮返回。
+- **玩家**选择 Context / Split，或将一个动作固定到当局触屏 HUD；只在核心控件排完还有空间时出现，超出仍在面板中，不改玩法语义。实体键位沿用 InputMap，首版没有新增局内改键页。世界切换移除状态、动作、固定项和已按住的虚拟输入。
+
+### 可信客户端场景入口
+
+`UiRoot.register_external(scene, meta)` 仍可供可信客户端内置场景使用，**普通包不经过此入口**。根节点须为 `HudWidget`，注册表拒绝重复 id 以及任一 scheme 最小尺寸超过 640×480 的控件。`meta` 可覆盖 `id / tray / align / priority / schemes / compact_level / mouse_filter / scheme_overrides`；这是布局接口，不是沙箱。
+
 
 ## 调试层（F3）
 
@@ -692,38 +643,37 @@ meta 字段：
 
 | 脚本 | 覆盖 |
 | --- | --- |
-| `tools/ui_check.sh` | 生成类名缓存 + `.godot/extension_list.cfg`，依次跑下面 4 个脚本，任一失败非零退出；`--gameplay` 追加真实场景探针 |
-| `test/ui_smoke_test.gd` | 9 个 HudSlot 槽位 / 准星居中 / 隐藏元素不位移 / 内置 HUD / 方案与紧凑 / 菜单 / mod 路径 / 触屏控件 / 期 3 设置接线 / 动作簇与绑定层（context 3 按钮、target 切换、Interact 条件出现、split 4 按钮、置灰不位移、左手） |
-| `test/ui_layout_test.gd` | SubViewport 844×390 / 1280×800 / 1920×1080：footprint 不越界、mid_center 居中、换行换列、reserve 72、inset 避让、隐藏不变、TouchRegionRegistry |
-| `test/input_bindings_test.gd` | 绑定层 context / split 解析、target 切换、interact 显隐、stun 置灰、动作簇弧形 / 锚点稳定 / 左手镜像、ActionButton 多点触控与释放、键位提示 |
-| `test/ui_settings_test.gd` | 单位换算、落盘恢复、坏文件回默认、暂停菜单 5 类设置控件与信号、左手镜像、浮动摇杆、血条角色映射、sprint 边沿 |
+| `tools/ui_check.sh` | 使用独立用户数据目录，生成类名与扩展列表缓存并跑下列默认检查；`--mod-ui`、`--gameplay` 或 `--world` 可分别追加对应集成探针（需先构建扩展） |
+| `test/ui_smoke_test.gd` / `test/ui_layout_test.gd` | UI 装配、HUD、方案切换；844×390 / 1280×800 / 1920×1080 的槽位 footprint、换行、reserve 和 inset |
+| `test/input_bindings_test.gd` | Context / Split 解析、按通道模式触发、不留旧按钮、实际触摸矩形互不相交、超宽矮视口 / 镜像 / 固定项不挤占核心 |
+| `test/ui_settings_test.gd` | 六项设置恢复、窄屏最大缩放下 Back 可达、触摸滚动不误触、焦点导航、浮动摇杆触点与底座分离 |
+| `test/virtual_gameplay_input_test.gd` | 键鼠与虚拟来源独立、短按边沿、长按释放、按下后转场的清理、开关的一次触发 |
+| [mod_ui_test.gd](../../godot-project/test/mod_ui_test.gd) | Mod 声明 / 状态、输入、窄屏与安全区；经 Godot 视口同时触发摇杆、视角拖动和固定的 Mod Hold，逐指取消不串扰；按住时卸载 Mod 只释放一次，迟到的抬手不重放 |
+| `test/world_launcher_check.gd` | 建档 / 读档入口、参数 schema、列表及错误处理（不启动后端） |
+| `test/mod_ui_world_probe.gd`（`--mod-ui`） | 真实 Bevy 本机建档 / 读档与 BevyClient → UiRoot：仅选中包的声明显示，停止清空，坏 UI 不拦读档 |
+| [ui_gameplay_probe.gd](../../godot-project/test/ui_gameplay_probe.gd)（`--gameplay`） | 启动真实玩法场景，等待 Bevy 下发动作能力；触摸 Pause / Resume 与键盘 Esc 都等待 Bevy 确认。验证暂停时清空按住的摇杆、恢复后只有新触点生效，以及触屏与键鼠的相机捕获策略 |
 
-当前结果（2026-10-23，Godot 4.7.2 headless，aarch64）：
+在仓库根目录运行（Godot 4.7.2 不在 PATH 时，用 `GODOT_BIN` 指向可执行文件）：
 
-```text
-[ui_smoke] checks=146 failures=0            UI_SMOKE PASS
-[ui_layout] checks=41 failures=0            UI_LAYOUT PASS
-[input_bindings] checks=114 failures=0      INPUT_BINDINGS PASS
-[ui_settings] checks=122 failures=0         UI_SETTINGS PASS
+```bash
+bash ./build.sh                   # 首次运行或扩展变更后构建 GDExtension
+bash tools/ui_check.sh --gameplay # 默认 UI 回归 + 真实玩法场景
+bash tools/ui_check.sh --mod-ui   # 默认 UI 回归 + 真实存档 Mod UI 生命周期
 ```
 
-布局验收口径（与方案 §9 对齐）：
+桌面手测：在 Godot 编辑器打开 [gameplay_test.tscn](../../godot-project/test/gameplay_test.tscn)，按 F6。先用 WASD 和鼠标确认移动 / 视角，再用 Esc 暂停；可在 Debug → Force TOUCH 切换到触屏 HUD，点 Resume 预览布局。桌面不是多指输入验收环境。
 
-- 没有元素 footprint 超出屏幕 / 安全区（多视口 headless + SubViewport）。
-- 准星中心 == 安全区中心（误差 < 0.01）。
-- 隐藏任一元素后，其它槽位元素位置不变（同槽位内按可见元素重排，见「HudSlot 行为」）。
-- 动作簇 / 摇杆 / 暂停按钮 / 快捷栏预留带互不重叠。
-- 真机复测仍是必须项：headless 的 DPI / 安全区 / 触摸分发都是 stub。
+布局验收口径：分别检查 HUD 实际点击区域与分配空间；不对称安全区不得移动准星；Pause 与 Mod 面板在最大缩放下仍可返回。headless 注入触摸事件验证的是 Godot 内的路由，不能代替 Android 的 DPI、安全区、系统手势与返回验证。
 
-人工矩阵（每条都要过一遍）：
+人工矩阵（Android 使用 debug APK 进入本地世界）：
 
 | 环境 | 期望 |
 | --- | --- |
 | 1280×720 / 1920×1080 键鼠 | 断点正常，HUD 贴边不越界，键位提示可见、动作簇不可见 |
 | 手机横屏（逻辑宽 ~900） | compact_level=1，触屏动作簇右下、摇杆左下、暂停右上、准星居中 |
 | 平板（逻辑宽 ~1280，触屏） | 断点 0，动作簇离边缘更远、按钮略大 |
-| Android 刘海 / 手势条 | HUD 不压安全区（**未真机验证**） |
-| Android 真机多指 | 按钮 + 摇杆 + 视角三指同按各自独立；系统取消触摸（`canceled=true`）释放动作（**未真机验证**） |
+| Android 刘海 / 手势条 | 打开 Pause → Debug → Debug Overlay，恢复游戏后检查 HUD 不压刘海和手势条，且暂停 / 返回可用（**未真机验证**） |
+| Android 真机多指 | 按住摇杆、拖动视角并按住一个可用动作按钮；松一指不影响其余两指。再试三指按住时由系统打断（如拉出通知栏），回到游戏后不继续移动、转向或执行旧动作，新触点仍有效（**未真机验证**） |
 | 左手模式 / 浮动摇杆 / 按钮大小 / 透明度 | 切换后立即生效，重启保持（**手感未真机验证**） |
 
 ## 不做什么
@@ -745,13 +695,13 @@ meta 字段：
 | 无 CJK 字体资源 | 中文文案显示方块，UI 只能用英文 | 引入字体并挂 Theme 后再本地化；未做 |
 | 真机安全区 / DPI 未验证 | headless 的 `safe_insets` / `screen_get_dpi` 是 stub，物理尺寸用回退 160 dpi | 真机回归；`physical_units` 已有下限与回退 |
 | 真机触摸 / 多指未验证 | 摇杆、动作簇、暂停按钮、浮动摇杆只在 headless 用构造事件断言 | 真机回归 |
-| 动作簇弧形手感未调 | 角度 / 半径 / 9–10 mm 都是初值 | 真机调参 |
+| 动作簇尺寸 / 排布手感未调 | 毫米估算、触控区域和间距仍需不同尺寸手机与平板验证 | 真机调参 |
 | 同槽位隐藏元素会重排 | 隐藏子元素不占位，同槽位其余元素会前移（跨槽位不受影响） | 若产品要求严格不位移，可改为「隐藏也占位」；当前按「跨槽位不变」验收 |
 | 单元素超尺寸被夹 | Godot 的 `size` 会被最小尺寸钳住，只能夹分配 footprint | `debug_warnings` 记录；跨槽位不受影响 |
 | 破坏 / 放置已接最小闭环 | `gameplay::block_edit` 消费 `ResolvedInput` 的 break/place 边沿，每 tick 写 `InteractionHint.target`；CONTEXT 预设下主按钮已能按 target 切 Break | 真机验证按钮显隐 / 置灰与手感；粗 LOD 不跟随编辑（见 [[11-当前状态与风险]]） |
 | 移动端 renderer 未定 | 仍是 Forward Plus | 与 UI 解耦，待性能测试 |
-| mod UI 加载器未做 | 只有 `register_external` API | 随 Mod M6 |
-| 手柄只做到方案检测 | 局内 HUD 无焦点链；动作提示可用但未做手柄图标 | 后续 |
+| Mod UI V1 仅本机目录包和公开同步字段 | 无联机远程分发，也不生成玩法能力或自动化安装卸载工具 | 独立于世界参数和 Mod 校验；普通包不加载客户端代码 |
+| 手柄 | Mod 面板支持 Y 入口与手柄菜单导航；局内 HUD 没有完整焦点链和手柄图标 | 真机 / 实体手柄复测 |
 | 暂停菜单 Quit 无确认 | 误触直接退出 | 后续 |
 | 方案状态是单值覆盖 | 多设备同时输入仍是最近事件获胜（P5 已防抖） | 后续 |
 

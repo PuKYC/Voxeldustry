@@ -1,55 +1,33 @@
 class_name ActionCluster
 extends HudWidget
-## 触屏动作簇：一个 HudWidget 落 bottom_end 槽位，内部弧形排布若干 ActionButton。
-##
-## 为什么是一个簇而不是每通道一个 HudWidget：
-## - 动作按钮数量随能力动态变化（interact / glide / flight 时有时无），每个按钮单独
-##   进托盘会让主按钮随邻居增减而位移；簇把按钮收进自己的局部坐标，主按钮钉在簇的
-##   右下角（右手）/ 左下角（左手），簇右/下边又被 bottom_end 槽位钉住，所以主按钮
-##   在屏幕上的位置不跳。
-## - 簇只占一个 HUD 槽位 / 一个注册项，托盘与避让逻辑都简单。
-##
-## 布局：主按钮钉在簇的右下（左手：左下）角；其余按钮绕主按钮按极坐标角度
-## [180,215,250,285,320] 度、半径≈(main+sub)/2*1.05 排布；簇最小尺寸由所有可见
-## 按钮的包围盒 + PADDING 计算。
-##
-## UiRoot 有 update_touch_region() 时，簇在 resized / visibility_changed 时登记
-## （隐藏时释放）自己的全局矩形，让 HUD 槽位避让触控区域。
+## 触屏动作簇：只占一个 HUD 槽，主按钮钉在右下（左手为左下）。
+## 核心优先排布；Mod 快捷按钮只占剩余空间。
 
 const WIDGET_ID := &"action_cluster"
-## 簇内边距（设计单位）。
 const PADDING := 12.0
-## 弧形角度的「规格值」（Godot 屏幕坐标：0 = 右、90 = 下、180 = 左、270 = 上）。
-## 有效角度会把 [180,320] 映射到锚点远离屏幕角的那 90° 扇区（右手：左 -> 上），
-## 保证按钮永远在锚点内侧，主按钮才能钉死在簇的角上而不被其它按钮挤动。
-const ARC_ANGLES := [180.0, 215.0, 250.0, 285.0, 320.0]
-## 规格角度的起止（用于线性映射到可用扇区）。
-const ARC_SPEC_START := 180.0
-const ARC_SPEC_END := 320.0
-## 可用扇区宽度（度）：右手 180°(左) -> 270°(上)；左手镜像成 0°(右) -> 90°(上)。
-const ARC_USABLE_SWEEP := 90.0
-## 弧半径系数：radius = (anchor_size + size) / 2 * ARC_RADIUS_FACTOR。
-const ARC_RADIUS_FACTOR := 1.05
-## 相邻按钮之间的最小空隙（设计单位）；排布保证任意两个按钮边缘间距 >= 此值。
 const BUTTON_GAP := 8.0
-## 放不下时半径最多放大到的倍数。
-const ARC_MAX_RADIUS_SCALE := 2.0
-## 主按钮 role（CONTEXT 布局）；SPLIT 布局没有 primary，退化为第一个可见按钮。
 const ANCHOR_ROLE := "primary"
 const TOUCH_REGION_NAME := &"action_cluster"
+## 即使视口很大，也只占一侧拇指区域。
+const MAX_FOOTPRINT := Vector2(640.0, 480.0)
+## 允许核心在矮屏再占一行，但不盖住同侧 72 单位高的暂停 / Mod 入口。
+const TOP_HUD_CLEARANCE := 92.0
+const CORE_TWO_ROW_HEIGHT := ActionButton.MIN_SIZE * 2.0 + BUTTON_GAP + PADDING * 2.0
+const CORE_SCALES := [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.0]
 
-## role -> 最新解析结果（resolve_touch 的一条）。
-var _entries: Array = []
-## 稳定 role 顺序（apply_slots 的输入顺序）。
-var _order: Array = []
-## role -> ActionButton（创建后复用，隐藏不销毁）。
-var _buttons: Dictionary = {}
-## role -> Rect2（簇本地坐标，测试 / 调试用，只含可见按钮）。
+var _entries: Dictionary[String, Dictionary] = {}
+var _order: Array[String] = []
+var _buttons: Dictionary[String, ActionButton] = {}
 var _rects: Dictionary = {}
 var _button_scale := 1.0
 var _opacity := 0.75
 var _left_handed := false
 var _updating := false
+var _sink: Object = null
+var _last_fit_size := Vector2(-1.0, -1.0)
+var _last_core_fit_size := Vector2(-1.0, -1.0)
+var _registered_rect := Rect2()
+var _registered_left := false
 
 
 func _init() -> void:
@@ -59,70 +37,84 @@ func _init() -> void:
 	priority = 10
 	schemes = UiState.Scheme.TOUCH
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
-	custom_minimum_size = Vector2.ZERO
 
 
 func _ready() -> void:
-	if not visibility_changed.is_connected(_on_visibility_changed):
-		visibility_changed.connect(_on_visibility_changed)
+	visibility_changed.connect(_on_visibility_changed)
+	set_notify_transform(true)
 	refresh_layout()
 
 
-# ───────────────────────── 对外 API ─────────────────────────
-
-## 应用解析后的槽位（InputBindings.resolve_touch 的产物）。按 role 创建 / 复用按钮，
-## 更新 label / action / available / visible；只给可见按钮排位置，不可见的 hide + release。
+## 按 role 创建/复用按钮；已退出预设的核心角色清空并隐藏，Mod 角色删除。
 func apply_slots(entries: Array) -> void:
-	_entries = entries.duplicate(true)
+	var previous := _entries
+	_entries = {}
 	_order.clear()
-	for raw in _entries:
-		if not (raw is Dictionary):
+	for raw in entries:
+		if not raw is Dictionary:
 			continue
-		var role := String((raw as Dictionary).get("role", ""))
-		if role.is_empty():
-			continue
-		_order.append(role)
 		var entry: Dictionary = raw
-		var visible := bool(entry.get("visible", false))
-		var available := bool(entry.get("available", false))
-		var button := _ensure_button(role)
-		if button == null:
+		var role := String(entry.get("role", ""))
+		if role.is_empty() or _entries.has(role):
 			continue
-		button.set_action(String(entry.get("action", "")))
-		button.set_label(String(entry.get("label", "")))
-		button.set_opacity(_opacity)
-		button.set_available(available)
-		button.set_channel_state(visible, available)
-		button.visible = visible
-		if not visible:
-			button.release()
+		_entries[role] = entry.duplicate()
+		_order.append(role)
+		_configure_button(_ensure_button(role), entry)
+	for role in _buttons.keys():
+		if _entries.has(role):
+			continue
+		var old_entry: Dictionary = previous.get(role, {})
+		_reset_button(role, bool(old_entry.get("optional", false)))
 	refresh_layout()
 
 
-## 当前可见按钮（稳定 role 顺序）。
+func _configure_button(button: ActionButton, entry: Dictionary) -> void:
+	button.set_action(String(entry.get("action", "")))
+	button.set_mode(String(entry.get("mode", "button")))
+	button.set_label(String(entry.get("label", "")))
+	button.set_available(bool(entry.get("available", false)))
+	if entry.has("active"):
+		button.set_active(bool(entry["active"]))
+
+
+func _reset_button(role: String, remove: bool) -> void:
+	var button := _buttons[role]
+	button.set_channel_state(false, false)
+	button.set_action("")
+	button.set_active(false)
+	if remove:
+		_buttons.erase(role)
+		remove_child(button)
+		button.queue_free()
+
+
+func set_virtual_input(sink: Object) -> void:
+	if _sink == sink:
+		return
+	_sink = sink
+	for button in _buttons.values():
+		button.set_virtual_input(sink)
+
+
+## 当前成功排布的按钮（稳定 role 顺序）。
 func buttons() -> Array:
 	var out: Array = []
 	for role in _order:
-		var button: ActionButton = _buttons.get(role)
-		if button != null and is_instance_valid(button) and button.visible:
-			out.append(button)
+		if _rects.has(role):
+			out.append(_buttons[role])
 	return out
 
 
-## 按 role 取按钮（含隐藏的，测试 / 调试用）；没有返回 null。
+## 按 role 取按钮（含隐藏的，测试 / 调试用）。
 func button_for(role: String) -> ActionButton:
-	var button: Variant = _buttons.get(role)
-	if button is ActionButton and is_instance_valid(button):
-		return button
-	return null
+	return _buttons.get(role) as ActionButton
 
 
-## role -> Rect2（簇本地坐标，只含可见按钮）。
+## role -> Control 的实际 Rect2（仅已排布的按钮，簇本地坐标）。
 func slot_rects() -> Dictionary:
 	return _rects.duplicate()
 
 
-## 按钮缩放（像素尺寸由 InputBindings.ui_button_units 统一换算，这里只触发重排）。
 func set_button_scale(value: float) -> void:
 	_button_scale = maxf(0.05, value)
 	refresh_layout()
@@ -134,22 +126,19 @@ func button_scale() -> float:
 
 func set_opacity(value: float) -> void:
 	_opacity = clampf(value, 0.05, 1.0)
-	for role in _buttons:
-		var button: ActionButton = _buttons.get(role)
-		if button != null and is_instance_valid(button):
-			button.set_opacity(_opacity)
+	for button in _buttons.values():
+		button.set_opacity(_opacity)
 
 
 func opacity() -> float:
 	return _opacity
 
 
-## 左手模式：簇改落 bottom_begin 槽位并水平镜像（主按钮到左下角）。
+## 左手模式改落 bottom_begin，水平镜像按钮位置。
 func set_left_handed(value: bool) -> void:
-	var changed := _left_handed != value
-	_left_handed = value
-	align = HudWidget.Align.BEGIN if value else HudWidget.Align.END
-	if changed:
+	if _left_handed != value:
+		_left_handed = value
+		align = HudWidget.Align.BEGIN if value else HudWidget.Align.END
 		_relocate_in_root()
 	refresh_layout()
 
@@ -158,206 +147,191 @@ func left_handed() -> bool:
 	return _left_handed
 
 
-## 从 UiState 重新读取按钮缩放 / 透明度 / 左手模式（设置变化时由宿主调用）。
 func refresh_settings() -> void:
 	_button_scale = InputBindings.ui_button_scale()
-	_opacity = InputBindings.ui_button_opacity()
-	var handed := InputBindings.ui_left_handed()
-	var changed := _left_handed != handed
-	_left_handed = handed
-	align = HudWidget.Align.BEGIN if handed else HudWidget.Align.END
-	if changed:
-		_relocate_in_root()
-	refresh_layout()
+	set_opacity(InputBindings.ui_button_opacity())
+	set_left_handed(InputBindings.ui_left_handed())
 
 
-## 释放所有按钮（菜单 / 方案切走 / 失焦 / 退出时调用）。
 func release_all() -> void:
-	for role in _buttons:
-		var button: ActionButton = _buttons.get(role)
-		if button != null and is_instance_valid(button):
-			button.release()
+	for button in _buttons.values():
+		button.release()
 
 
-# ───────────────────────── 布局 ─────────────────────────
-
-## 按当前可见按钮重算尺寸 / 位置。主按钮钉在簇右下（左手左下）角。
 func refresh_layout() -> void:
-	if _updating:
+	if not is_inside_tree() or _updating:
 		return
 	_updating = true
-	# 1) 每个可见按钮的目标边长。
-	var sizes: Dictionary = {}
+	_last_fit_size = _fit_size()
+	_last_core_fit_size = _fit_size(true)
+	# 计算使用从主按钮的外侧/底部向内/向上的坐标，最后统一镜像和平移。
+	var bounds := (_last_fit_size - Vector2.ONE * PADDING * 2.0).floor()
+	var core: Array[String] = []
+	var optional: Array[String] = []
 	for role in _order:
-		var entry := _entry_for(role)
-		if entry.is_empty() or not bool(entry.get("visible", false)):
-			continue
-		var button := _ensure_button(role)
-		if button == null:
-			continue
-		var px := InputBindings.ui_button_units(String(entry.get("size_role", "sub")))
-		button.apply_size(px)
-		button.set_opacity(_opacity)
-		sizes[role] = px
-	# 2) 可见 role 列表（保持稳定顺序）。
-	var visible_roles: Array = []
-	for role in _order:
-		if sizes.has(role):
-			visible_roles.append(role)
-	_rects.clear()
-	if visible_roles.is_empty():
-		custom_minimum_size = Vector2.ZERO
-		size = Vector2.ZERO
-		_updating = false
-		_sync_touch_region()
-		_notify_parent_layout()
-		return
-	# 3) 锚点（主按钮）钉在局部原点居中；其余按钮按极坐标展开。
-	var anchor_role: String = _anchor_role(visible_roles)
-	var anchor_size: float = sizes[anchor_role]
-	var anchor_half := anchor_size * 0.5
-	var rects: Dictionary = {}
-	rects[anchor_role] = Rect2(-anchor_half, -anchor_half, anchor_size, anchor_size)
-	var others: Array = []
-	for role in visible_roles:
-		if role != anchor_role:
-			others.append({"role": role, "size": float(sizes[role])})
-	var centers := _arc_centers(anchor_size, others)
-	for role in centers:
-		var btn_size: float = sizes[role]
-		var center: Vector2 = centers[role]
-		if _left_handed:
-			center.x = -center.x
-		rects[role] = Rect2(center - Vector2(btn_size, btn_size) * 0.5, Vector2(btn_size, btn_size))
-	# 4) 包围盒 + 内边距 = 簇最小尺寸。
-	var bbox: Rect2 = rects[anchor_role]
-	for role in rects:
-		bbox = bbox.merge(rects[role])
-	var cluster_size := Vector2(ceilf(bbox.size.x + PADDING * 2.0), ceilf(bbox.size.y + PADDING * 2.0))
-	# 5) 平移：右手把锚点右下角钉在簇右下角（左手：左下角钉在簇左下角）。
-	var anchor_rect: Rect2 = rects[anchor_role]
-	var shift := Vector2.ZERO
-	if _left_handed:
-		shift.x = PADDING - anchor_rect.position.x
-	else:
-		shift.x = cluster_size.x - PADDING - anchor_rect.end.x
-	shift.y = cluster_size.y - PADDING - anchor_rect.end.y
-	for role in rects:
-		var rect: Rect2 = rects[role]
-		rect.position += shift
-		_rects[role] = rect
-		var button: ActionButton = _buttons.get(role)
-		if button != null and is_instance_valid(button):
-			button.position = rect.position
-			button.size = rect.size
-	custom_minimum_size = cluster_size
-	size = cluster_size
+		var entry := _entries[role]
+		if bool(entry.get("visible", false)):
+			var group := optional if bool(entry.get("optional", false)) else core
+			group.append(role)
+	if core.has(ANCHOR_ROLE):
+		core.erase(ANCHOR_ROLE)
+		core.push_front(ANCHOR_ROLE)
+	var packed := _pack_core(core, bounds)
+	if packed.size() < core.size() and _last_core_fit_size.y > _last_fit_size.y:
+		var taller := _pack_core(core, (_last_core_fit_size - Vector2.ONE * PADDING * 2.0).floor())
+		if taller.size() > packed.size():
+			packed = taller
+	if packed.size() == core.size():
+		_pack_optional(packed, optional, bounds)
+	_apply_packing(packed)
 	_updating = false
 	_sync_touch_region()
-	_notify_parent_layout()
+	var slot := get_parent() as HudSlot
+	if slot != null:
+		slot.mark_dirty()
 
 
-## 弧形排布（防重叠）：按顺序沿弧放置，每个按钮取「与上一个（或主按钮）中心距 >=
-## 半径之和 + BUTTON_GAP」的最小角度；扇区（180°~270°）放不下就整体放大半径重试。
-## 返回 role -> 中心点（以主按钮中心为原点，右手坐标；左手由调用方镜像 x）。
-func _arc_centers(anchor_size: float, others: Array) -> Dictionary:
-	var result: Dictionary = {}
-	if others.is_empty():
-		return result
-	var scale := 1.0
-	while scale <= ARC_MAX_RADIUS_SCALE + 0.001:
-		result = {}
-		var ok := true
-		var prev_center := Vector2.ZERO
-		var prev_size := anchor_size
-		var angle := ARC_SPEC_START
-		for i in others.size():
-			var item: Dictionary = others[i]
-			var btn_size: float = item["size"]
-			var radius := ((anchor_size + btn_size) * 0.5 + BUTTON_GAP) * scale
-			var need := (btn_size + prev_size) * 0.5 + BUTTON_GAP
-			var center := Vector2.ZERO
-			var found := false
-			var a := angle
-			while a <= ARC_SPEC_START + ARC_USABLE_SWEEP + 0.001:
-				var r := deg_to_rad(a)
-				center = Vector2(cos(r), sin(r)) * radius
-				if i == 0 or center.distance_to(prev_center) >= need:
-					found = true
-					angle = a
-					break
-				a += 0.5
-			if not found:
-				ok = false
+func _fit_size(extend_core: bool = false) -> Vector2:
+	var parent := get_parent() as Control
+	var viewport_size := get_viewport_rect().size
+	var limit := viewport_size
+	if parent is HudSlot:
+		limit = (parent as HudSlot).content_rect().size
+		# UiRoot 槽位铺满安全区；摇杆占对侧，暂停键在上侧。
+		if is_instance_valid(ui_root) and ui_root.has_method("update_touch_region"):
+			var thumb_zone := parent.size * 0.5
+			if extend_core:
+				thumb_zone.y = maxf(thumb_zone.y, minf(CORE_TWO_ROW_HEIGHT, parent.size.y - TOP_HUD_CLEARANCE))
+			limit = limit.min(thumb_zone)
+	elif parent != null:
+		limit = parent.size
+	return limit.min(viewport_size).min(MAX_FOOTPRINT)
+
+
+## 最多 CORE_SCALES 次，优先所有核心按钮；极窄时保留最长的角色前缀。
+func _pack_core(roles: Array[String], bounds: Vector2) -> Dictionary:
+	var best: Dictionary = {}
+	for factor: float in CORE_SCALES:
+		var packed: Dictionary = {}
+		for role in roles:
+			var rect := _find_space(packed, _desired_side(role, factor), bounds)
+			if not rect.has_area():
 				break
-			result[String(item["role"])] = center
-			prev_center = center
-			prev_size = btn_size
-		if ok:
-			return result
-		scale += 0.1
-	# 兜底：放不下时按最大半径均分扇区（仍尽量分开）。
-	result = {}
-	var count := others.size()
-	for i in count:
-		var item: Dictionary = others[i]
-		var btn_size: float = item["size"]
-		var radius := ((anchor_size + btn_size) * 0.5 + BUTTON_GAP) * ARC_MAX_RADIUS_SCALE
-		var t := 0.0 if count == 1 else float(i) / float(count - 1)
-		var r := deg_to_rad(ARC_SPEC_START + t * ARC_USABLE_SWEEP)
-		result[String(item["role"])] = Vector2(cos(r), sin(r)) * radius
-	return result
+			packed[role] = rect
+		if packed.size() == roles.size():
+			return packed
+		if packed.size() > best.size():
+			best = packed
+	return best
 
 
-## 规格角度 -> 可用扇区内的有效角度（右手：左 -> 上；左手再做水平镜像）。
-func _arc_angle(index: int) -> float:
-	var spec: float = ARC_ANGLES[index % ARC_ANGLES.size()]
-	var t := clampf((spec - ARC_SPEC_START) / (ARC_SPEC_END - ARC_SPEC_START), 0.0, 1.0)
-	return ARC_SPEC_START + t * ARC_USABLE_SWEEP
+## 放不下的可选按钮不改变核心的位置或尺寸；面板仍提供这些动作。
+func _pack_optional(packed: Dictionary, roles: Array[String], bounds: Vector2) -> void:
+	for role in roles:
+		var side := _desired_side(role, 1.0)
+		var rect := _find_space(packed, side, bounds)
+		if not rect.has_area() and side > ActionButton.MIN_SIZE:
+			rect = _find_space(packed, ActionButton.MIN_SIZE, bounds)
+		if not rect.has_area():
+			break
+		packed[role] = rect
 
 
-func _anchor_role(visible_roles: Array) -> String:
-	for role in visible_roles:
-		if String(role) == ANCHOR_ROLE:
-			return ANCHOR_ROLE
-	return String(visible_roles[0])
+func _desired_side(role: String, factor: float) -> float:
+	var size_role := String(_entries[role].get("size_role", "sub"))
+	var ratio := _button_scale / InputBindings.ui_button_scale()
+	return ceilf(maxf(ActionButton.MIN_SIZE, InputBindings.ui_button_units(size_role) * ratio * factor))
 
 
-func _entry_for(role: String) -> Dictionary:
-	for raw in _entries:
-		if raw is Dictionary and String((raw as Dictionary).get("role", "")) == role:
-			return raw
-	return {}
+## 候选点是边界和已放按钮的边缘，不扫描像素。只接受真实矩形及间距，选最近的空位。
+func _find_space(occupied: Dictionary, side: float, bounds: Vector2) -> Rect2:
+	if side > bounds.x or side > bounds.y:
+		return Rect2()
+	var xs: Array[float] = [0.0]
+	var ys: Array[float] = [0.0]
+	var barriers: Array[Rect2] = []
+	for rect: Rect2 in occupied.values():
+		barriers.append(rect.grow(BUTTON_GAP))
+		var x := rect.end.x + BUTTON_GAP
+		var y := rect.end.y + BUTTON_GAP
+		if x + side <= bounds.x and not xs.has(x):
+			xs.append(x)
+		if y + side <= bounds.y and not ys.has(y):
+			ys.append(y)
+	var best := Rect2()
+	var best_score := INF
+	for y in ys:
+		for x in xs:
+			var item := Rect2(x, y, side, side)
+			var score := item.position.length_squared()
+			if score < best_score and _is_clear(item, barriers):
+				best = item
+				best_score = score
+	return best
+
+
+func _is_clear(item: Rect2, barriers: Array[Rect2]) -> bool:
+	for barrier in barriers:
+		if item.intersects(barrier):
+			return false
+	return true
+
+
+func _apply_packing(packed: Dictionary) -> void:
+	var footprint := Vector2.ZERO
+	for rect: Rect2 in packed.values():
+		footprint = footprint.max(rect.end)
+	if not packed.is_empty():
+		footprint += Vector2.ONE * PADDING * 2.0
+	custom_minimum_size = footprint
+	size = footprint
+	_rects.clear()
+	for role in _order:
+		var button := _buttons[role]
+		var placed := packed.has(role)
+		if placed:
+			var rect: Rect2 = packed[role]
+			button.apply_size(rect.size.x)
+			button.position = Vector2(
+				PADDING + rect.position.x if _left_handed else footprint.x - PADDING - rect.end.x,
+				footprint.y - PADDING - rect.end.y)
+			_rects[role] = button.get_rect()
+		button.set_channel_state(placed, bool(_entries[role].get("available", false)))
 
 
 func _ensure_button(role: String) -> ActionButton:
-	var existing: Variant = _buttons.get(role)
-	if existing is ActionButton and is_instance_valid(existing):
-		return existing
+	if _buttons.has(role):
+		return _buttons[role]
 	var button := ActionButton.new()
-	button.name = "btn_" + role
+	button.name = ("btn_" + role).validate_node_name()
 	button.widget_id = StringName("btn_" + role)
+	button.set_virtual_input(_sink)
+	button.set_opacity(_opacity)
+	button.hide()
 	add_child(button)
 	_buttons[role] = button
 	return button
 
 
-# ───────────────────────── UiRoot 接线 ─────────────────────────
+## HudSlot 的 inset 可以变而节点尺寸不变；只在可用尺寸改变时重排。
+func _process(_delta: float) -> void:
+	if _entries.is_empty() or not is_visible_in_tree():
+		return
+	if _fit_size() != _last_fit_size or _fit_size(true) != _last_core_fit_size:
+		refresh_layout()
+
 
 func _on_attach() -> void:
-	if not visibility_changed.is_connected(_on_visibility_changed):
-		visibility_changed.connect(_on_visibility_changed)
 	refresh_settings()
 
 
 func _on_detach() -> void:
 	release_all()
 	_release_touch_region()
-	ui_root = null
 
 
-func _on_scheme_changed(_current: int) -> void:
-	if not UiState.has_scheme(UiState.Scheme.TOUCH):
+func _on_scheme_changed(current: int) -> void:
+	if (current & UiState.Scheme.TOUCH) == 0:
 		release_all()
 	refresh_settings()
 
@@ -369,10 +343,9 @@ func _on_visibility_changed() -> void:
 
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_RESIZED:
-		if not _updating:
+	if what == NOTIFICATION_TRANSFORM_CHANGED or what == NOTIFICATION_RESIZED:
+		if is_inside_tree() and not _updating:
 			_sync_touch_region()
-			_notify_parent_layout()
 	elif what == NOTIFICATION_WM_WINDOW_FOCUS_OUT:
 		release_all()
 
@@ -383,42 +356,39 @@ func _exit_tree() -> void:
 
 
 func _relocate_in_root() -> void:
-	if ui_root == null or not is_instance_valid(ui_root):
+	if not is_instance_valid(ui_root):
 		return
 	var registry: Variant = ui_root.get("registry")
 	if registry != null and registry.has_method("relocate"):
 		registry.relocate(self, UiState.scheme)
 
 
-func _notify_parent_layout() -> void:
-	update_minimum_size()
-	var parent := get_parent()
-	if parent != null and parent.has_method("mark_dirty"):
-		parent.mark_dirty()
-
-
 func _sync_touch_region() -> void:
-	if ui_root == null or not is_instance_valid(ui_root):
+	if not is_instance_valid(ui_root) or not ui_root.has_method("update_touch_region"):
 		return
-	if not ui_root.has_method("update_touch_region"):
-		return
-	var visible_now := is_visible_in_tree() and size.x > 0.5 and size.y > 0.5
-	if not visible_now:
+	if not is_visible_in_tree() or _rects.is_empty():
 		_release_touch_region()
 		return
 	var rect := get_global_rect()
-	var view_w := get_viewport_rect().size.x
-	# 簇占住屏幕一侧：让中间槽位（快捷栏等）从簇旁边让开，不再压在按钮下面。
+	if rect == _registered_rect and _left_handed == _registered_left:
+		return
+	_registered_rect = rect
+	_registered_left = _left_handed
 	var reserves := {}
+	# 簇占屏幕一侧，让底部中间槽位（快捷栏等）避开簇。
 	if _left_handed:
 		reserves["bottom_center"] = Vector4(rect.end.x + PADDING, 0.0, 0.0, 0.0)
 	else:
-		reserves["bottom_center"] = Vector4(0.0, 0.0, maxf(0.0, view_w - rect.position.x) + PADDING, 0.0)
+		var right := maxf(0.0, get_viewport_rect().end.x - rect.position.x) + PADDING
+		reserves["bottom_center"] = Vector4(0.0, 0.0, right, 0.0)
 	ui_root.update_touch_region(TOUCH_REGION_NAME, rect, reserves)
 
 
 func _release_touch_region() -> void:
-	if ui_root == null or not is_instance_valid(ui_root):
+	if not _registered_rect.has_area():
+		return
+	_registered_rect = Rect2()
+	if not is_instance_valid(ui_root):
 		return
 	if ui_root.has_method("release_touch_region"):
 		ui_root.release_touch_region(TOUCH_REGION_NAME)

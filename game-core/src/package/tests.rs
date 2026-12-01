@@ -58,6 +58,54 @@ fn package_with(dir: &Path, manifest_text: &str, data: &[(&str, &str)]) {
     }
 }
 
+#[test]
+fn ui_sidecar_is_optional_bounded_utf8_text() {
+    use super::ui::{read_descriptor, MAX_UI_DESCRIPTOR_BYTES, UI_DESCRIPTOR_FILE};
+
+    let dir = TempDir::new("ui");
+    package_with(dir.path(), &manifest(""), &[]);
+    let path = dir.path().join(UI_DESCRIPTOR_FILE);
+    let baseline = load_package(dir.path()).unwrap();
+    assert_eq!(read_descriptor(dir.path()).unwrap(), None);
+    let text = "\u{feff}  {\"label\":\"浮标\"}\n";
+    write_file(&path, text);
+    assert_eq!(read_descriptor(dir.path()).unwrap().as_deref(), Some(text));
+
+    let max = MAX_UI_DESCRIPTOR_BYTES as usize;
+    for (bytes, accepted) in [
+        (vec![b' '; max], true),
+        (vec![b' '; max + 1], false),
+        (vec![0xff], false),
+        (b"{}\0unexpected suffix".to_vec(), false),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(read_descriptor(dir.path()).is_ok(), accepted);
+        assert_eq!(
+            load_package(dir.path()).unwrap(),
+            baseline,
+            "sidecar cannot change the assembled package"
+        );
+    }
+}
+
+#[test]
+fn ui_sidecar_rejects_non_regular_file() {
+    let dir = TempDir::new("ui_dir");
+    std::fs::create_dir(dir.path().join(ui::UI_DESCRIPTOR_FILE)).unwrap();
+    assert!(ui::read_descriptor(dir.path()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn ui_sidecar_rejects_symlinks_even_inside_the_package() {
+    let dir = TempDir::new("ui_symlink");
+    let target = dir.path().join("target.json");
+    let link = dir.path().join(ui::UI_DESCRIPTOR_FILE);
+    write_file(&target, "{}");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(ui::read_descriptor(dir.path()).is_err());
+}
+
 fn valid_patch() -> &'static str {
     r#"{
         // JSONC 注释也允许

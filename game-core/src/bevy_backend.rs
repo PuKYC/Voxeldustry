@@ -18,7 +18,7 @@ use game_engine::residency::MemorySoftLimitHandle;
 use crate::app::CoreGame;
 use crate::dev::demo::DemoPlugin;
 use crate::mods::{default_core_mods, CoreMods};
-use crate::package::LoadedPackage;
+use crate::package::{collect_active_mod_ui, ActiveModUi, LoadedPackage};
 use crate::spec::{ClientBridge, CoreSpec};
 use crate::static_data::ObjectTablesHandle;
 use crate::voxel::terrain::{TerrainConfig, TerrainMode, VoxelLodHandle, VoxelLodRuntime};
@@ -141,6 +141,8 @@ pub struct BevyBackendConfig {
     /// 启动时按顺序转成 native mod 追加到 [Self::mods] 之后，参与同一套
     /// 拓扑排序 / 冲突校验 / 动作与表现表解析。默认空。
     pub packages: Vec<LoadedPackage>,
+    /// Optional local UI snapshot sink. Consume only after this runner reports Started.
+    pub active_mod_ui_tx: Option<Sender<Vec<ActiveModUi>>>,
     /// 只读打开：不推进玩法、不写盘（见 [crate::input::ReadOnlySession]）。
     ///
     /// true 时装配前插入 [ReadOnlySession]，默认插件选择换成
@@ -180,6 +182,7 @@ impl Default for BevyBackendConfig {
             param_overrides: BTreeMap::new(),
             plugins: None,
             packages: Vec::new(),
+            active_mod_ui_tx: None,
             read_only: false,
             world_load_rejection: None,
         }
@@ -209,6 +212,7 @@ struct CoreGameModule {
     param_overrides: BTreeMap<String, i64>,
     plugins: Option<Vec<String>>,
     packages: Vec<LoadedPackage>,
+    active_mod_ui_tx: Option<Sender<Vec<ActiveModUi>>>,
     read_only: bool,
     world_load_rejection: Option<WorldLoadRejectionHandle>,
 }
@@ -496,6 +500,10 @@ impl GameModule<CoreSpec> for CoreGameModule {
         } else if self.enable_demo {
             app.add_plugins(DemoPlugin);
         }
+        if let Some(tx) = &self.active_mod_ui_tx {
+            // Only stage here. The first app update still has to accept/initialize the world.
+            let _ = tx.try_send(collect_active_mod_ui(&packages));
+        }
     }
 }
 
@@ -529,6 +537,7 @@ pub fn run_bevy_backend(
             param_overrides: config.param_overrides,
             plugins: config.plugins,
             packages: config.packages,
+            active_mod_ui_tx: config.active_mod_ui_tx,
             read_only: config.read_only,
             world_load_rejection: config.world_load_rejection,
         },
@@ -565,6 +574,7 @@ mod tests {
             param_overrides: BTreeMap::new(),
             plugins: None,
             packages: Vec::new(),
+            active_mod_ui_tx: None,
             read_only: false,
             world_load_rejection: None,
         }
@@ -714,6 +724,121 @@ mod tests {
             assert_eq!(bytes, std::fs::read(path.join("world.meta")).unwrap());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn active_mod_ui_uses_the_created_and_frozen_package_subset() {
+        let root = std::env::temp_dir().join(format!(
+            "active-mod-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fishing = ui_test_package(&root, "fishing");
+        let extra = ui_test_package(&root, "unselected");
+        let sidecar = fishing.source.join("ui.json");
+        let path = root.join("world");
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let mut create = module(TerrainMode::Streaming, Some(path.clone()));
+        create.slot_mode = WorldSlotMode::Create;
+        create.active_mod_ui_tx = Some(tx);
+        create.plugins = Some(
+            REQUIRED_WORLD_PLUGINS
+                .iter()
+                .map(|id| id.to_string())
+                .collect(),
+        );
+        create.packages = vec![fishing.clone()];
+        let mut app = assembly_app();
+        create.build(&mut app);
+        assert!(app.world().get_resource::<ModuleBuildFailure>().is_none());
+        let expected = ActiveModUi {
+            id: "fishing".into(),
+            descriptor: "{\"label\":\"fishing\"}".into(),
+            actions: vec!["fishing_first".into(), "fishing_second".into()],
+        };
+        assert_eq!(
+            rx.try_recv().unwrap().as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        app.finish();
+        app.cleanup();
+        app.update();
+        drop(app);
+
+        let mut open = module(TerrainMode::Streaming, Some(path));
+        open.slot_mode = WorldSlotMode::Open;
+        open.packages = vec![extra, fishing];
+        let malformed_json = r#"{"label":}"#;
+        for (bytes, descriptor) in [
+            (
+                Some(expected.descriptor.as_bytes()),
+                Some(expected.descriptor.as_str()),
+            ),
+            (Some(malformed_json.as_bytes()), Some(malformed_json)),
+            (Some(&[0xff]), None),
+            (None, None),
+        ] {
+            if let Some(bytes) = bytes {
+                std::fs::write(&sidecar, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&sidecar).unwrap();
+            }
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            open.active_mod_ui_tx = Some(tx);
+            let mut app = assembly_app();
+            open.build(&mut app);
+            assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+            let expected_rows: Vec<_> = descriptor
+                .map(|descriptor| ActiveModUi {
+                    descriptor: descriptor.into(),
+                    ..expected.clone()
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(rx.try_recv().unwrap(), expected_rows);
+            app.finish();
+            app.cleanup();
+            app.update();
+            assert!(app.should_exit().is_none());
+            assert!(
+                app.world()
+                    .resource::<crate::world::streaming::WorldLoadReport>()
+                    .loaded_from_save,
+                "must restore the saved world regardless of the sidecar"
+            );
+            let actions = app.world().resource::<ResolvedActions>();
+            assert!(actions.lookup("fishing_first").is_some());
+            assert!(actions.lookup("unselected_first").is_none());
+        }
+
+        // Restore a valid descriptor so an empty channel proves the assembly was rejected.
+        std::fs::write(&sidecar, &expected.descriptor).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        open.active_mod_ui_tx = Some(tx);
+        open.packages[1].manifest.version += 1;
+        let mut app = assembly_app();
+        open.build(&mut app);
+        assert_eq!(
+            app.world().resource::<ModuleBuildFailure>().code,
+            "save.mod_version_mismatch"
+        );
+        assert!(rx.try_recv().is_err(), "rejected package must not stage UI");
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn ui_test_package(root: &std::path::Path, id: &str) -> LoadedPackage {
+        let source = root.join(id);
+        std::fs::create_dir_all(&source).unwrap();
+        let manifest = format!(
+            r#"{{"id":"{id}","version":1,"engine_api":1,"actions":["{id}_second","{id}_first"]}}"#
+        );
+        std::fs::write(source.join(crate::package::PACKAGE_MANIFEST_FILE), manifest).unwrap();
+        std::fs::write(source.join("ui.json"), format!(r#"{{"label":"{id}"}}"#)).unwrap();
+        crate::package::load_package(&source).unwrap()
     }
 
     /// 静态表句柄复用：Godot 在起线程前持有 ObjectTablesHandle，

@@ -352,6 +352,7 @@ Godot FFI（`godot-client-ext/src/bevy_runtime_node.rs`，`BevyAppManager`）：
 <mods 根>/
   bobber/
     mod.json
+    ui.json  # 可选；本机 Godot 客户端的数据显示声明
     data/blocks.jsonc
     data/items.jsonc
     scripts/bobber.lua
@@ -383,6 +384,8 @@ Godot FFI（`godot-client-ext/src/bevy_runtime_node.rs`，`BevyAppManager`）：
 Godot 侧流程：`BevyAppManager.scan_mod_packages(root)` 读目录并解析，返回 `{ ok, count, packages, errors }`（每个包带 `id`、`version`、`source`、`actions`、`params`、`presentation`、`data_files`、`scripts`）（`ok=false` 时 `errors` 为 `{ path, code, message }`）；成功结果留在节点上，之后**任一** `start_bevy_*` 都把它带进 `BevyBackendConfig.packages`。`bevy_client.gd` 的 `mod_dir` 非空时在 `_start_backend` 前自动扫描，失败则取消本次启动（不装半套）。
 
 包不参与存档身份：`world.meta` 冻结的是 mod `id/version` 与解析后的插件序列，**不含**包文件哈希。改了包内容却没升 `version`，旧档仍会放行；发布者必须靠 `version` 表达内容变更。运行期漂移由下面的校验和发现；安装期验证与包哈希见下节「导入验证（verify_mod）」。
+
+`ui.json` 不是 `mod.json` 的字段。它只在本机世界装配有效包时另读，文件无效不会拦启动或读档，也不参与 `package_hash` / 世界参数 / 装配身份。它引用现有 Mod 动作与非 `server_only` 的同步字段；不能用来创建输入能力、执行客户端脚本或直接写玩法状态。格式、控件与触发方式见 [[10-Godot-UI方案]] 和[示例](../examples/mod-ui/jetpack_ui/README.md)。
 
 
 ### 导入验证（verify_mod）

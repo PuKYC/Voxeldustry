@@ -25,6 +25,7 @@ use godot::prelude::*;
 use game_core::diagnostics::{MemoryPressure, ResidencyStats, StreamingDiagnostics};
 use game_core::input::control::InputSourceId;
 use game_core::input::raw::RawInputFrame;
+use game_core::package::ActiveModUi;
 use game_core::presentation::event::{PresentationEvent, TimedPresentationEvent};
 use game_core::presentation::packed;
 use game_core::presentation::payload::{ExtField, ExtValue, ModFieldVis, SyncPayload};
@@ -77,6 +78,22 @@ pub fn mod_payload_table_to_variant() -> Array<VarDictionary> {
             fields.push(&spec);
         }
         row.set("fields", &fields);
+        out.push(&row);
+    }
+    out
+}
+
+/// Active disclosures consist only of package ids, descriptor text, and action names.
+pub fn active_mod_ui_to_variant(rows: &[ActiveModUi]) -> Array<VarDictionary> {
+    let mut out = Array::new();
+    for ui in rows {
+        let mut row = VarDictionary::new();
+        row.set("id", ui.id.as_str());
+        // Preserve the Unicode text verbatim (the UTF-8 decoder may strip a BOM).
+        let text: Vec<char> = ui.descriptor.chars().collect();
+        row.set("descriptor", &GString::from(text.as_slice()));
+        let actions: Vec<_> = ui.actions.iter().map(GString::from).collect();
+        row.set("actions", &PackedStringArray::from(actions.as_slice()));
         out.push(&row);
     }
     out

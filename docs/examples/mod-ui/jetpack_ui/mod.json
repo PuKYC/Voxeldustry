@@ -1,0 +1,15 @@
+{
+  "id": "demo_jetpack",
+  "version": 1,
+  "engine_api": 1,
+  "actions": ["demo_jetpack_toggle"],
+  "presentation": [
+    {
+      "name": "jetpack",
+      "fields": [
+        {"key": 1, "name": "fuel"},
+        {"key": 2, "name": "enabled"}
+      ]
+    }
+  ]
+}

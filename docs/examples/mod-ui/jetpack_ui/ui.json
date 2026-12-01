@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "status": [
+    {"label": "Fuel", "group": "jetpack", "field": "fuel", "max": 100}
+  ],
+  "actions": [
+    {
+      "label": "Jetpack",
+      "action": "demo_jetpack_toggle",
+      "mode": "toggle",
+      "state": {"group": "jetpack", "field": "enabled"}
+    }
+  ]
+}

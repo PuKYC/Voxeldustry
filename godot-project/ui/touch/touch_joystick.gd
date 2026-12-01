@@ -13,7 +13,7 @@ extends Control
 ## 归一化方向（x 向右为正，y 向下为正；已应用死区与重映射，长度 0..1）。
 signal vector_changed(direction: Vector2)
 
-const MOVE_ACTIONS := ["move_forward", "move_back", "move_left", "move_right"]
+const MOVE_ACTIONS := ["move_forward", "move_back", "move_left", "move_right", "sprint"]
 ## 摇杆推到边缘自动施加的冲刺动作（能力由 Rust 侧通道提供；InputMap 没有时安全跳过）。
 const SPRINT_ACTION := "sprint"
 ## 推到边缘的阈值：direction 长度 >= 该值视为“跑”。
@@ -27,13 +27,23 @@ const SPRINT_THRESHOLD := 0.95
 @export var knob_ratio: float = 0.42
 
 var _touch_index: int = -1
+var _touch_origin := Vector2.ZERO
 var _knob_offset: Vector2 = Vector2.ZERO
 var _active: bool = false
+var _sink: Object = null
+var _fallback_held := {}
 
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_STOP
 	queue_redraw()
+
+
+## 实际游戏写入 BevyInput；独立预览仍可使用 InputMap。
+func set_virtual_input(sink: Object) -> void:
+	if _sink != sink:
+		_release_actions()
+		_sink = sink
 
 
 func _gui_input(event: InputEvent) -> void:
@@ -45,7 +55,7 @@ func _gui_input(event: InputEvent) -> void:
 				return
 			_touch_index = touch.index
 			_active = true
-			_update_from_position(touch.position)
+			_update_from_offset(touch.position - size * 0.5)
 			accept_event()
 		elif touch.index == _touch_index:
 			reset()
@@ -54,30 +64,29 @@ func _gui_input(event: InputEvent) -> void:
 		var drag := event as InputEventScreenDrag
 		if drag.index != _touch_index:
 			return
-		_update_from_position(drag.position)
+		_update_from_offset(drag.position - size * 0.5)
 		accept_event()
 
 
-## 外部（浮动摇杆区）把一根手指交给摇杆：local_position 是摇杆本地坐标。
+## 浮动摇杆的零点是手指实际落点，不是夹在屏幕内的绘制中心。
 func begin_touch(index: int, local_position: Vector2) -> void:
 	if _touch_index != -1:
 		return
 	_touch_index = index
+	_touch_origin = local_position
 	_active = true
-	_update_from_position(local_position)
-	queue_redraw()
+	_update_from_offset(Vector2.ZERO)
 
 
 ## 外部（浮动摇杆区）转发拖动：index 不匹配时忽略。
 func move_touch(index: int, local_position: Vector2) -> void:
-	if index != _touch_index:
-		return
-	_update_from_position(local_position)
+	if _active and index == _touch_index:
+		_update_from_offset(local_position - _touch_origin)
 
 
 ## 外部（浮动摇杆区）结束手指：index 不匹配返回 false。
 func end_touch(index: int) -> bool:
-	if index != _touch_index:
+	if not _active or index != _touch_index:
 		return false
 	reset()
 	return true
@@ -86,6 +95,7 @@ func end_touch(index: int) -> bool:
 ## 归零并释放全部动作（隐藏 / 菜单 / 失焦 / 退出时调用）。
 func reset() -> void:
 	_touch_index = -1
+	_touch_origin = Vector2.ZERO
 	_active = false
 	_knob_offset = Vector2.ZERO
 	_release_actions()
@@ -113,6 +123,10 @@ func _notification(what: int) -> void:
 		reset()
 
 
+func _exit_tree() -> void:
+	_release_actions()
+
+
 func _draw() -> void:
 	var center := size * 0.5
 	var base := _base_radius()
@@ -138,14 +152,10 @@ func _travel_radius() -> float:
 	return maxf(1.0, base - knob_radius)
 
 
-func _update_from_position(local_position: Vector2) -> void:
-	var center := size * 0.5
+func _update_from_offset(offset: Vector2) -> void:
 	var travel := _travel_radius()
-	var offset := local_position - center
-	if offset.length() > travel:
-		offset = offset.normalized() * travel
-	_knob_offset = offset
-	_apply_direction(_shape_direction(offset / travel))
+	_knob_offset = offset.limit_length(travel)
+	_apply_direction(_shape_direction(_knob_offset / travel))
 	queue_redraw()
 
 
@@ -169,17 +179,16 @@ func _apply_direction(output: Vector2) -> void:
 
 
 func _press_axis(action: String, strength: float) -> void:
-	if not InputMap.has_action(action):
-		return
-	if strength > 0.001:
-		Input.action_press(action, strength)
-	else:
-		Input.action_release(action)
+	if is_instance_valid(_sink):
+		_sink.set_virtual_action(get_instance_id(), action, strength)
+	elif InputMap.has_action(action):
+		if strength > 0.001:
+			Input.action_press(action, strength)
+			_fallback_held[action] = true
+		elif _fallback_held.erase(action):
+			Input.action_release(action)
 
 
 func _release_actions() -> void:
-	var actions: Array = MOVE_ACTIONS.duplicate()
-	actions.append(SPRINT_ACTION)
-	for action: String in actions:
-		if InputMap.has_action(action):
-			Input.action_release(action)
+	for action: String in MOVE_ACTIONS:
+		_press_axis(action, 0.0)

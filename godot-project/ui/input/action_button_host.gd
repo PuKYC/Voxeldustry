@@ -22,6 +22,8 @@ var _registry: HudRegistry = null
 var _client = null
 var _input_context = null
 var _channels: Array = []
+var _external_slots: Array = []
+var _layout := -1
 ## key -> [present, available]；与 _channels 同步维护。
 var _channel_states: Dictionary = {}
 ## 交互上下文：{"target_kind": int, "interact_enabled": bool}。
@@ -79,6 +81,30 @@ func apply_channels(rows: Array) -> void:
 				available = bool(_input_context.is_channel_available(key))
 		_channel_states[key] = [present, available]
 	_refresh()
+
+
+## Set the pinned Mod shortcut entries in caller priority order. Each role must be
+## unique and namespaced (e.g. mod:pack:action); overflow remains in the Mod panel.
+func set_external_slots(entries: Array) -> void:
+	var slots: Array = []
+	var seen := {}
+	for raw in entries:
+		if not raw is Dictionary:
+			continue
+		var entry: Dictionary = raw
+		var role := String(entry.get("role", ""))
+		var separator := role.find(":")
+		if separator <= 0 or separator == role.length() - 1 or seen.has(role):
+			continue
+		if String(entry.get("action", "")).is_empty():
+			continue
+		var slot := entry.duplicate()
+		slot["optional"] = true
+		seen[role] = true
+		slots.append(slot)
+	if _external_slots != slots:
+		_external_slots = slots
+		_refresh()
 
 
 ## 测试 / 外部注入：单通道状态变化（真实链路走 channel_changed 信号）。
@@ -140,6 +166,8 @@ func destroy() -> void:
 	_cluster = null
 	_hints = null
 	_channels.clear()
+	_external_slots.clear()
+	_layout = -1
 	_channel_states.clear()
 	_context = {
 		"target_kind": InputBindings.TARGET_NONE,
@@ -205,7 +233,12 @@ func _refresh() -> void:
 	if _cluster == null:
 		return
 	var layout := InputBindings.ui_layout()
+	if _layout != layout:
+		# Even shared roles should wait for a fresh contact after changing presets.
+		release_all()
+		_layout = layout
 	var entries := InputBindings.resolve_touch(layout, _channels, _channel_states, _context)
+	entries.append_array(_external_slots)
 	_cluster.apply_slots(entries)
 	if _hints != null:
 		_hints.set_hint(InputBindings.hint_text(UiState.scheme, _channels, _channel_states, _context))
@@ -230,10 +263,17 @@ func _resolve_client():
 func _bind_client() -> void:
 	var client = _resolve_client()
 	var context: Variant = null
+	var sink: Object = null
 	if client != null:
 		context = client.get("input_context")
+		var input: Variant = client.get("input")
+		if input is Object and input.has_method("set_virtual_action") and input.has_method("pulse_virtual_action"):
+			sink = input
+	if _cluster != null:
+		_cluster.set_virtual_input(sink)
 	if client == _client and context == _input_context:
 		return
+	release_all()
 	_disconnect_input_context()
 	_client = client
 	if context == null or not context.has_signal("channel_changed"):

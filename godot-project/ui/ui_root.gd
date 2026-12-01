@@ -11,7 +11,7 @@ extends CanvasLayer
 ##         bottom_begin / bottom_center / bottom_end
 ##
 ## 槽位最小尺寸只取 reserve（占位），不取子元素之和：任何数量的元素都不会
-## 把布局撑出屏幕，元素增减不会推动其它槽位（因此 mid_center 的准星恒居中）。
+## 把布局撑出屏幕，元素增减不会推动其它槽位。准星另挂在视口中心，不受安全区影响。
 ## 触控区域（摇杆 / 动作簇 / 视角区）通过 update_touch_region() 登记矩形，
 ## 区域层据此给对应槽位设置 inset（避让层），HUD 元素不再盖住摇杆或按钮。
 
@@ -63,6 +63,7 @@ const DEBUG_OVERLAY_SCRIPT := preload("res://ui/debug/hud_debug_overlay.gd")
 var client: Node = null
 var registry := HudRegistry.new()
 var action_host: ActionButtonHost = null
+var mod_ui: ModUiHost
 var pause_menu: Control = null
 var readonly_diff_panel: Control = null
 var touch_controls: Control = null
@@ -74,7 +75,6 @@ var _slots: Dictionary[String, Control] = {}
 ## 触控区域 → 槽位 inset 的登记表（摇杆 / 动作簇 / 视角区共用）。
 var _touch_regions := TouchRegionRegistry.new()
 var _manager: Node = null
-var _user_scale := 1.0
 var _base_factor := 1.0
 var _applying_scale := false
 var _metrics_pending := false
@@ -102,8 +102,9 @@ func _ready() -> void:
 	_connect_readonly_diff()
 	_register_builtin_widgets()
 	_setup_action_buttons()
+	_setup_mod_ui()
 	_connect_viewport()
-	_set_camera_blocked(UiState.is_menu_open() or UiState.has_scheme(UiState.Scheme.TOUCH))
+	_sync_play_overlay()
 	_initialized = true
 	_schedule_metrics()
 
@@ -145,7 +146,14 @@ func _build_layout() -> void:
 		var slot: Variant = built[key]
 		if slot is Control:
 			_slots[key] = slot as Control
-	registry.setup(self, _slots)
+	var aim := CenterContainer.new()
+	aim.name = "AimCenter"
+	aim.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(aim)
+	aim.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var registry_slots := _slots.duplicate()
+	registry_slots["aim_center"] = aim
+	registry.setup(self, registry_slots)
 
 
 func _build_theme() -> Theme:
@@ -297,6 +305,31 @@ func _setup_action_buttons() -> void:
 			client.input_capabilities_changed.connect(_on_input_capabilities_changed)
 
 
+func _setup_mod_ui() -> void:
+	if client == null or not client.has_signal("mod_ui_changed") or not client.has_method("mod_ui_snapshot"):
+		return
+	mod_ui = ModUiHost.new()
+	mod_ui.name = "ModUiHost"
+	add_child(mod_ui)
+	mod_ui.open_changed.connect(_on_mod_drawer_changed)
+	if pause_menu != null:
+		mod_ui.availability_changed.connect(pause_menu.set_mods_available)
+		pause_menu.mods_requested.connect(_open_mods_from_pause)
+	mod_ui.setup(self, _root, registry, action_host, _slots["top_end"] as HudSlot, client)
+
+
+func _open_mods_from_pause() -> void:
+	if mod_ui.has_entries() and UiState.is_menu_open():
+		close_pause_menu()
+		mod_ui.open()
+
+
+func _on_mod_drawer_changed(open: bool) -> void:
+	if open and action_host != null:
+		action_host.release_all()
+	_sync_play_overlay()
+
+
 func _on_input_capabilities_changed(_present: int, _available: int) -> void:
 	if action_host != null:
 		action_host.refresh()
@@ -352,7 +385,7 @@ func _update_platform() -> void:
 func _apply_scale() -> void:
 	_update_platform()
 	_base_factor = _compute_base_scale()
-	var factor := _base_factor * _user_scale
+	var factor := _base_factor * UiState.user_scale
 	factor = clampf(factor, 0.5, 8.0)
 	var win := get_window()
 	if win == null:
@@ -396,23 +429,29 @@ func _mobile_target_width() -> float:
 	return PHONE_TARGET_WIDTH
 
 
+func _display_safe_insets() -> Vector4:
+	if not _is_mobile():
+		return Vector4.ZERO
+	var win_size := Vector2(DisplayServer.window_get_size())
+	if win_size.x <= 0.0 or win_size.y <= 0.0:
+		win_size = Vector2(get_window().size)
+	var safe := Rect2(DisplayServer.get_display_safe_area()).intersection(Rect2(Vector2.ZERO, win_size))
+	# 后端没有有效安全区时（例如 headless），按无内缩处理。
+	if not safe.has_area():
+		return Vector4.ZERO
+	var units_per_px := get_viewport().get_visible_rect().size / win_size
+	var begin := safe.position * units_per_px
+	var end := (win_size - safe.end) * units_per_px
+	return Vector4(begin.x, begin.y, end.x, end.y)
+
+
 func _update_safe_area() -> void:
-	var insets := Vector4.ZERO
-	if _is_mobile() and _safe != null:
-		var safe := DisplayServer.get_display_safe_area()
-		var win_size := Vector2(DisplayServer.window_get_size())
-		if win_size.x <= 0.0 or win_size.y <= 0.0:
-			win_size = Vector2(get_window().size)
-		var logical_width := maxf(UiState.logical_width, 1.0)
-		var px_per_unit := win_size.x / logical_width
-		if win_size.x > 0.0 and win_size.y > 0.0 and px_per_unit > 0.0:
-			insets = Vector4(
-				maxf(0.0, float(safe.position.x)),
-				maxf(0.0, float(safe.position.y)),
-				maxf(0.0, win_size.x - float(safe.end.x)),
-				maxf(0.0, win_size.y - float(safe.end.y))
-			) / px_per_unit
+	var insets := _display_safe_insets()
 	UiState.safe_insets = insets
+	if pause_menu != null:
+		pause_menu.set_safe_insets(insets)
+	if mod_ui != null:
+		mod_ui.refresh_insets()
 	if _safe == null:
 		return
 	# 边距看平台不看方案：平板接键盘时界面不该因为 scheme 抖动而跳变。
@@ -457,7 +496,6 @@ func _refresh_metrics() -> void:
 	var size := viewport.get_visible_rect().size
 	if size.x < 1.0 or size.y < 1.0:
 		size = Vector2(BASE_WIDTH, BASE_HEIGHT)
-	var width_changed := not is_equal_approx(size.x, UiState.logical_width)
 	UiState.logical_width = size.x
 	UiState.logical_height = size.y
 
@@ -470,8 +508,8 @@ func _refresh_metrics() -> void:
 		UiState.compact_level = level
 		registry.refresh_compact(level)
 		compact_changed.emit(level)
-	if width_changed:
-		_update_safe_area()
+	# 高度、旋转或缩放都可能改变内缩，即使逻辑宽度不变。
+	_update_safe_area()
 
 
 # ───────────────────────── 输入方案 ─────────────────────────
@@ -515,11 +553,9 @@ func _set_scheme(next: int, from_input: bool = false) -> void:
 	_last_scheme_switch_ms = Time.get_ticks_msec()
 	_apply_scale()
 	_update_safe_area()
-	if touch_controls != null:
-		touch_controls.visible = UiState.has_scheme(UiState.Scheme.TOUCH)
-	_set_camera_blocked(UiState.is_menu_open() or UiState.has_scheme(UiState.Scheme.TOUCH))
 	registry.refresh_scheme(next)
 	scheme_changed.emit(next)
+	_sync_play_overlay()
 	_schedule_metrics()
 
 
@@ -528,12 +564,10 @@ func _set_scheme(next: int, from_input: bool = false) -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if event.is_action_pressed("ui_cancel"):
 		get_viewport().set_input_as_handled()
-		if readonly_diff_panel != null and readonly_diff_panel.visible:
-			close_readonly_diff()
-		elif UiState.is_menu_open():
-			close_pause_menu()
-		else:
-			open_pause_menu()
+		_handle_menu_back()
+		return
+	if mod_ui != null and _is_mods_shortcut(event) and mod_ui.toggle():
+		get_viewport().set_input_as_handled()
 		return
 	if event is InputEventKey:
 		var key_event := event as InputEventKey
@@ -542,44 +576,60 @@ func _unhandled_input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 
 
+func _is_mods_shortcut(event: InputEvent) -> bool:
+	if not event.is_pressed() or event.is_echo():
+		return false
+	if event is InputEventKey:
+		return event.physical_keycode == KEY_F4 or (event.physical_keycode == 0 and event.keycode == KEY_F4)
+	return event is InputEventJoypadButton and event.button_index == JOY_BUTTON_Y
+
+
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
-		if UiState.is_menu_open():
-			close_pause_menu()
-		else:
-			open_pause_menu()
+		_handle_menu_back()
+
+
+## Esc / 手柄取消 / Android 返回共用同一层级，先返回上页再恢复游戏。
+func _handle_menu_back() -> void:
+	if mod_ui != null and mod_ui.is_open():
+		mod_ui.close()
+		return
+	if readonly_diff_panel != null and readonly_diff_panel.visible:
+		close_readonly_diff()
+	elif not UiState.is_menu_open():
+		open_pause_menu()
+	elif pause_menu == null or not pause_menu.handle_back():
+		close_pause_menu()
 
 
 func open_pause_menu() -> void:
 	if UiState.is_menu_open():
 		return
 	UiState.set_menu_open(true)
+	if mod_ui != null:
+		mod_ui.close()
+	_discard_gameplay_input()
 	if readonly_diff_panel != null:
 		readonly_diff_panel.visible = false
 	if not UiState.has_scheme(UiState.Scheme.TOUCH):
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-	if touch_controls != null:
-		touch_controls.visible = false
 	_set_backend_paused(true)
-	_set_camera_blocked(true)
 	registry.refresh_menu()
 	if pause_menu != null:
 		pause_menu.visible = true
 		if pause_menu.has_method("set_debug_overlay_state"):
 			pause_menu.set_debug_overlay_state(_debug_visible)
-		if pause_menu.has_method("set_scale_value"):
-			pause_menu.set_scale_value(UiState.ui_scale)
-		if pause_menu.has_method("refresh_settings_controls"):
-			pause_menu.refresh_settings_controls()
 		if pause_menu.has_method("open"):
 			pause_menu.open()
 	menu_changed.emit(true)
+	_sync_play_overlay()
 
 
 func close_pause_menu() -> void:
 	if not UiState.is_menu_open():
 		return
 	UiState.set_menu_open(false)
+	_discard_gameplay_input()
 	if readonly_diff_panel != null:
 		readonly_diff_panel.visible = false
 	if pause_menu != null:
@@ -587,11 +637,18 @@ func close_pause_menu() -> void:
 			pause_menu.close()
 		pause_menu.visible = false
 	_set_backend_paused(false)
-	_set_camera_blocked(UiState.has_scheme(UiState.Scheme.TOUCH))
 	registry.refresh_menu()
-	if touch_controls != null:
-		touch_controls.visible = UiState.has_scheme(UiState.Scheme.TOUCH)
 	menu_changed.emit(false)
+	_sync_play_overlay()
+
+
+# 进出菜单可能发生在同一渲染帧，不能只依赖 BevyClient 的逐帧检查。
+func _discard_gameplay_input() -> void:
+	if not is_instance_valid(client):
+		return
+	var input: Variant = client.get("input")
+	if is_instance_valid(input) and input.has_method("discard_gameplay_input"):
+		input.discard_gameplay_input()
 
 
 func toggle_pause_menu() -> void:
@@ -653,6 +710,14 @@ func _get_manager() -> Node:
 	return _manager
 
 
+func _sync_play_overlay() -> void:
+	var obstructed := UiState.is_menu_open() or (is_instance_valid(mod_ui) and mod_ui.is_open())
+	var touch := UiState.has_scheme(UiState.Scheme.TOUCH)
+	if touch_controls != null:
+		touch_controls.visible = touch and not obstructed
+	_set_camera_blocked(touch or obstructed)
+
+
 func _set_camera_blocked(blocked: bool) -> void:
 	if not is_inside_tree():
 		return
@@ -662,13 +727,20 @@ func _set_camera_blocked(blocked: bool) -> void:
 
 
 func set_ui_scale(value: float) -> void:
-	_user_scale = clampf(value, 0.8, 1.3)
+	if not is_finite(value):
+		return
+	UiState.user_scale = clampf(value, UiState.USER_SCALE_MIN, UiState.USER_SCALE_MAX)
+	if pause_menu != null:
+		pause_menu.set_scale_value(UiState.user_scale)
 	_apply_scale()
 	_schedule_metrics()
 
 
 func _on_ui_scale_changed(value: float) -> void:
+	var previous := UiState.user_scale
 	set_ui_scale(value)
+	if not is_equal_approx(previous, UiState.user_scale):
+		UiState.save_settings()
 
 
 # ───────────────────────── 期 3 设置（操作布局 / 按钮 / 触屏） ─────────────────────────

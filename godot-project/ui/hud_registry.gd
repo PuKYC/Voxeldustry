@@ -230,6 +230,8 @@ func _slot_for(tray: int, align: int) -> Control:
 			return _slots.get("mid_begin", null)
 		HudWidget.Tray.RIGHT:
 			return _slots.get("mid_end", null)
+		HudWidget.Tray.VIEWPORT_CENTER:
+			return _slots.get("aim_center", null)
 		_:
 			return _slots.get("mid_center", null)
 
