@@ -116,6 +116,10 @@ pub(crate) struct GroupDiffWorld<'a> {
     pub(crate) volume: &'a VoxVolume,
     /// 世界生成器（粗 LOD 直接按 LOD 生成时用）。
     pub(crate) generator: &'a WorldGenerator,
+    /// 玩家编辑过的块（粗 LOD 叠加用；无编辑时为空）。
+    pub(crate) edited: &'a super::edited::EditedChunks,
+    /// 编辑发生后必须重建的组（成员集合没变也要重建）。
+    pub(crate) forced: &'a BTreeSet<GroupKey>,
     /// 体素边长（米，f32），用于组原点的 Transform。
     pub(crate) voxel_size_f32: f32,
 }
@@ -139,6 +143,8 @@ struct GroupDiffCtx<'a, 'b, 'w, 's> {
     commands: &'a mut Commands<'w, 's>,
     volume: &'a VoxVolume,
     generator: &'a WorldGenerator,
+    edited: &'a super::edited::EditedChunks,
+    forced: &'a BTreeSet<GroupKey>,
     voxel_size_f32: f32,
     partition: &'a TerrainPartition,
     caches: &'a mut TerrainCaches<'b>,
@@ -167,6 +173,8 @@ pub(crate) fn apply_group_diff(
         commands,
         volume: world.volume,
         generator: world.generator,
+        edited: world.edited,
+        forced: world.forced,
         voxel_size_f32: world.voxel_size_f32,
         partition,
         caches,
@@ -205,7 +213,7 @@ fn rebuild_group(
         .0
         .get(&key)
         .is_some_and(|old| &old.blocks == desired_blocks && old.neighbours == neighbours);
-    if unchanged {
+    if unchanged && !ctx.forced.contains(&key) {
         return;
     }
     // 旧实体换新（stable id 重分配），旧 id 先注销。
@@ -223,6 +231,7 @@ fn rebuild_group(
         ctx.volume,
         ctx.generator,
         ctx.partition,
+        ctx.edited,
         key,
         desired_blocks,
         ctx.caches,
@@ -275,6 +284,7 @@ fn extract_group_chunks(
     volume: &VoxVolume,
     generator: &WorldGenerator,
     partition: &TerrainPartition,
+    edited: &super::edited::EditedChunks,
     key: GroupKey,
     blocks: &BTreeSet<ChunkKey>,
     caches: &mut TerrainCaches<'_>,
@@ -285,7 +295,9 @@ fn extract_group_chunks(
             origin: *origin,
             lod: key.lod,
         };
-        if let Some((raw, mask)) = extract_block_raw(block, volume, generator, partition, caches) {
+        if let Some((raw, mask)) =
+            extract_block_raw(block, volume, generator, partition, edited, caches)
+        {
             chunks.insert(*origin, (raw, mask));
         }
     }

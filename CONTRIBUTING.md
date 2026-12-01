@@ -6,12 +6,12 @@
 
 ```bash
 cargo fmt --all
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --exclude godot-client-ext
 ```
 
 - `cargo fmt --all`：仓库没有 `rustfmt.toml`，用默认风格，提交前必须已格式化。
-- `cargo clippy --workspace --all-targets`：**不新增 warning**。CI 的 lint job 目前是 `continue-on-error`（非阻塞），但门禁迟早会转成阻塞，别把新 warning 留给下一个人。
+- `cargo clippy --workspace --all-targets -- -D warnings`：CI 的 lint job 会在出现 warning 时阻止合并。
 - `cargo test --workspace --exclude godot-client-ext`：纯 Rust 单元测试与集成测试。`godot-client-ext` 是 GDExtension 桥接 crate，验证它需要 Godot 4.7.2 环境，本地有 Godot 时再单独跑。
 
 改到 `godot-project/` 或 GDScript 时，另外跑：

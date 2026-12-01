@@ -32,7 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bevy::prelude::{Entity, Resource, World};
+use bevy::prelude::{warn, Entity, Resource, World};
 use game_engine::body_key::BodyKey;
 use game_engine::identity::{StableEntityId, StableIdAllocator};
 use game_engine::input::ResolvedActions;
@@ -293,6 +293,12 @@ pub fn capture_world(
 /// 崩溃一致性（§5）：region 先落、meta 后落，所以磁盘上永远不会出现「meta 指向
 /// 不存在的 region」；最坏情况是孤儿 region 文件，可被下次写入覆盖。
 ///
+/// **写失败回滚**：任意一个 region 写失败（磁盘满 / 权限 / IO 错误）或 meta 写失败，
+/// 本次已覆盖的 region 都会按写前内容写回，meta 保持旧版本——磁盘停在「完整的旧
+/// 存档」，不会出现一半旧一半新。进程在写入中途崩溃仍是残留窗口：region 先落、
+/// meta 后落，崩溃后可能留下新版本 region + 旧 meta；读档侧的生成器版本校验会
+/// 拒绝这种混合档，而不是把旧地形静默重新生成。
+///
 /// **region 键的口径**：`regions` 的键是 §1 的 region 键（逐轴 `div_euclid(4)`），
 /// 而 `store::write_region` 的第三个参数吃的是**块键**——它自己再 `region_of` 一次
 /// 得到文件名。所以这里传该 region 里最小的块键（`region_of(块键) == 键`，文件名
@@ -308,36 +314,121 @@ pub fn capture_world(
 /// 的 `save_now_system`），否则在途的「读旧 region -> 整文件覆盖」写会与本函数
 /// 竞争：后台那条写可能在 SaveNow 之后落地，用旧内容盖掉这里刚写下的块。
 pub fn write_capture(paths: &SavePaths, capture: &WorldCapture) -> Result<(), SaveError> {
+    // 第一遍：把所有旧 region 读进内存。它既是「合并写」的原料，也是失败回滚的
+    // 目标。任何一个读失败都发生在动笔之前，磁盘一个字节都没改。
+    let mut prior: Vec<(BodyKey, ChunkKey, Option<RegionFile>)> =
+        Vec::with_capacity(capture.regions.len());
     for ((body, region_key), file) in &capture.regions {
-        let Some(anchor) = file.chunks.keys().next().copied() else {
-            return Err(SaveError::semantic(
-                format!("write_capture.region[{body:?},{region_key:?}]"),
-                SaveErrorKind::InvalidCombination {
-                    what: "empty RegionFile in WorldCapture (采集不会产生空 region)",
-                },
-            ));
-        };
-        debug_assert_eq!(
-            region_of(anchor),
-            *region_key,
-            "WorldCapture 的 region 键必须是其块键的 region_of"
-        );
-        // capture 里的块优先；磁盘上已有、但本次没采集到的块原样保留。读失败
-        // （含 .corrupt 备份语义）直接上抛，不能退化成整文件覆盖。
-        match read_region(paths, *body, anchor)? {
-            Some(existing) => {
-                let mut merged = file.clone();
-                for (chunk_key, record) in existing.chunks {
-                    merged.chunks.entry(chunk_key).or_insert(record);
+        let anchor = region_anchor_of(*body, *region_key, file)?;
+        prior.push((*body, *region_key, read_region(paths, *body, anchor)?));
+    }
+
+    // 第二遍：按序写 region，最后写 meta。任一步失败都把已覆盖的 region 写回旧
+    // 内容，让磁盘停在「完整的旧存档」而不是新旧混合。
+    let mut written = 0usize;
+    let result = (|| -> Result<(), SaveError> {
+        for ((body, region_key), file) in &capture.regions {
+            let anchor = region_anchor_of(*body, *region_key, file)?;
+            match &prior[written].2 {
+                Some(existing) => {
+                    // capture 里的块优先；磁盘上已有、但本次没采集到的块原样保留。
+                    let mut merged = file.clone();
+                    for (chunk_key, record) in &existing.chunks {
+                        merged
+                            .chunks
+                            .entry(*chunk_key)
+                            .or_insert_with(|| record.clone());
+                    }
+                    write_region(paths, *body, anchor, &merged)?;
                 }
-                write_region(paths, *body, anchor, &merged)?;
+                None => {
+                    write_region(paths, *body, anchor, file)?;
+                }
             }
-            None => {
-                write_region(paths, *body, anchor, file)?;
+            written += 1;
+        }
+        write_world_meta(paths, &capture.meta)?;
+        Ok(())
+    })();
+
+    if let Err(err) = &result {
+        let failed = written.min(prior.len());
+        rollback_regions(paths, &prior[..failed]);
+        warn!(
+            error = %err,
+            rolled_back = failed,
+            "存档写入失败：已把本次覆盖的 region 写回旧内容，world.meta 未改动"
+        );
+    }
+    result
+}
+
+/// 校验并取出一个 region 文件的锚点块键（§1：region 键 == 其块键的 region_of）。
+fn region_anchor_of(
+    body: BodyKey,
+    region_key: ChunkKey,
+    file: &RegionFile,
+) -> Result<ChunkKey, SaveError> {
+    let Some(anchor) = file.chunks.keys().next().copied() else {
+        return Err(SaveError::semantic(
+            format!("write_capture.region[{body:?},{region_key:?}]"),
+            SaveErrorKind::InvalidCombination {
+                what: "empty RegionFile in WorldCapture (采集不会产生空 region)",
+            },
+        ));
+    };
+    debug_assert_eq!(
+        region_of(anchor),
+        region_key,
+        "WorldCapture 的 region 键必须是其块键的 region_of"
+    );
+    Ok(anchor)
+}
+
+/// 把本次已写入的 region 按写入前的状态恢复（尽力而为，逐条 warn）。
+///
+/// 恢复顺序与写入相反：后写的先还原。旧内容存在就整文件写回（仍走原子写与
+/// 恢复文件粘性规则）；旧内容不存在就删掉本次新建的文件。
+fn rollback_regions(paths: &SavePaths, written: &[(BodyKey, ChunkKey, Option<RegionFile>)]) {
+    for (body, anchor, previous) in written.iter().rev() {
+        let outcome = match previous {
+            Some(file) => write_region(paths, *body, *anchor, file).map(|_| ()),
+            None => remove_region_files(paths, *body, *anchor),
+        };
+        if let Err(err) = outcome {
+            warn!(
+                error = %err,
+                body = ?body,
+                anchor = ?anchor,
+                "回滚 region 失败：磁盘上可能保留本次写入的内容（world.meta 仍是旧版本）"
+            );
+        }
+    }
+}
+
+/// 删除一个本次新建的 region 文件（主文件与恢复文件都删）。
+fn remove_region_files(
+    paths: &SavePaths,
+    body: BodyKey,
+    anchor: ChunkKey,
+) -> Result<(), SaveError> {
+    let main = paths.region(body, anchor);
+    for file in [main.clone(), paths.recovered(&main)] {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(SaveError::semantic(
+                    file.display().to_string(),
+                    SaveErrorKind::Io {
+                        stage: "remove",
+                        kind: err.kind(),
+                        raw: err.raw_os_error(),
+                    },
+                ));
             }
         }
     }
-    write_world_meta(paths, &capture.meta)?;
     Ok(())
 }
 
@@ -941,6 +1032,106 @@ mod tests {
                 .chunks
                 .get(&chunk_a),
             "没有旧文件时内容应完全来自 capture"
+        );
+    }
+
+    /// 把某个 region 的 `.tmp` 占成目录：create_tmp 的 create_new 撞 EEXIST 后
+    /// remove_file 撞 EISDIR，write_atomic 必在改名之前失败，且目标文件保持原样。
+    fn block_region_tmp(paths: &SavePaths, body: BodyKey, chunk: ChunkKey) {
+        let mut tmp = paths.region(body, chunk).into_os_string();
+        tmp.push(".tmp");
+        std::fs::create_dir_all(PathBuf::from(tmp)).expect("占位 .tmp 目录");
+    }
+
+    fn unblock_region_tmp(paths: &SavePaths, body: BodyKey, chunk: ChunkKey) {
+        let mut tmp = paths.region(body, chunk).into_os_string();
+        tmp.push(".tmp");
+        std::fs::remove_dir_all(PathBuf::from(tmp)).expect("移除占位 .tmp 目录");
+    }
+
+    #[test]
+    fn write_capture_rolls_back_every_region_written_before_the_failure() {
+        let chunk_a = ChunkKey::new(0, 0, 0); // region (0,0,0)，先写
+        let chunk_b = ChunkKey::new(4, 0, 0); // region (1,0,0)，注入失败
+        let mut world = test_world(0x5A5A);
+        let (_, body_key) = spawn_island_with_chunks(
+            &mut world,
+            Vec3F::ZERO,
+            true,
+            BiomeId(1),
+            &[chunk_a, chunk_b],
+        );
+        let first = capture_world(&mut world, 1, 1).expect("采集成功");
+        let dir = TempDir::new("rollback_regions");
+        let paths = SavePaths::new(dir.path());
+        write_capture(&paths, &first).expect("首次落盘");
+
+        let old_a = std::fs::read(paths.region(body_key, chunk_a)).expect("旧 region A");
+        let old_b = std::fs::read(paths.region(body_key, chunk_b)).expect("旧 region B");
+        let old_meta = std::fs::read(paths.world_meta()).expect("旧 world.meta");
+
+        // 第二份快照和第一份内容不同（世界 tick 前进），否则回滚断言无从区分。
+        let second = capture_world(&mut world, 9, 1).expect("采集成功");
+
+        // 一、已存在的 region：先写的 A 被覆盖后，B 失败必须把 A 写回旧内容。
+        block_region_tmp(&paths, body_key, chunk_b);
+        let err = write_capture(&paths, &second).expect_err("B 的 tmp 被占住时必须报错");
+        assert_eq!(
+            err.kind().code(),
+            "save.io",
+            "写失败要保留可诊断的 IO 错误码：{err}"
+        );
+        assert_eq!(
+            std::fs::read(paths.region(body_key, chunk_a)).expect("读 A"),
+            old_a,
+            "失败后 A 必须是写前的内容（完整旧存档）"
+        );
+        assert_eq!(
+            std::fs::read(paths.region(body_key, chunk_b)).expect("读 B"),
+            old_b,
+            "失败点自己的目标文件必须保持原样"
+        );
+        assert_eq!(
+            std::fs::read(paths.world_meta()).expect("读 meta"),
+            old_meta,
+            "region 失败时 world.meta 必须保持旧版本"
+        );
+
+        // 二、本次新建的 region：先写的 A 被删掉，不能让半份新档留在磁盘上。
+        unblock_region_tmp(&paths, body_key, chunk_b);
+        std::fs::remove_file(paths.region(body_key, chunk_a)).expect("删掉 A 模拟磁盘缺 region");
+        block_region_tmp(&paths, body_key, chunk_b);
+        write_capture(&paths, &second).expect_err("B 仍被占住时必须报错");
+        assert!(
+            !paths.region(body_key, chunk_a).exists(),
+            "回滚必须删掉本次新建的 region 文件"
+        );
+        assert_eq!(
+            std::fs::read(paths.region(body_key, chunk_b)).expect("读 B"),
+            old_b,
+            "失败点自己的目标文件仍须保持原样"
+        );
+        assert_eq!(
+            std::fs::read(paths.world_meta()).expect("读 meta"),
+            old_meta,
+            "新建 region 回滚时 world.meta 仍必须是旧版本"
+        );
+
+        // 三、故障排除后同一份快照能完整落地：回滚不会把存档卡死。
+        unblock_region_tmp(&paths, body_key, chunk_b);
+        write_capture(&paths, &second).expect("故障排除后必须能重新落盘");
+        assert_eq!(
+            read_world_meta(&paths).expect("读 meta"),
+            Some(second.meta.clone()),
+            "重放成功后 meta 必须换成新版本"
+        );
+        assert!(paths.region(body_key, chunk_a).is_file());
+        assert!(paths.region(body_key, chunk_b).is_file());
+        assert!(
+            read_region(&paths, body_key, chunk_a)
+                .expect("读 A")
+                .is_some(),
+            "重放成功后新 region 必须存在"
         );
     }
 

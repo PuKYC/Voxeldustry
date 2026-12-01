@@ -32,8 +32,10 @@
 //!    Some，则由 Godot 经 FFI set_voxel_observer 覆写（config 同理）；
 //! 2. stream_terrain_lod（Update）用 lod_blocks_for_observer 算出期望分区，
 //!    归并成期望 [GroupKey] 集合，与 [TerrainGroups] + 成员快照做组级 diff；
-//! 3. 新增 / 成员块集合变化的组才重建（组内逐块 extract_block_raw），消失的组
-//!    despawn，**未变化的组完全不动**；统计从成员快照重算，不漂移。
+//! 3. 新增 / 成员块集合变化、或覆盖块被编辑的组才重建（组内逐块
+//!    extract_block_raw），消失的组 despawn，**未变化的组完全不动**；统计从成员
+//!    快照重算，不漂移。粗 LOD 块树由 [edited::EditedChunks] 叠加编辑，未编辑
+//!    的粗格保留生成器原有高度与材质。
 //!
 //! 体素表现改走 RawVoxelGroups 分组载荷（每块仍携带 skirt_mask）；本模块只改变
 //! 「哪些块、什么 LOD、怎么分组」，不改 crates/voxel 或 game-engine。
@@ -43,6 +45,7 @@
 //! - [blocks]：[TerrainBlock] / [TerrainPartition] / [GroupKey] 与原点、掩码等纯计算；
 //! - [generation]：世界生成器与块树生成（[generation::WorldGenerator]）；
 //! - generated、cache：按 LOD 的块树缓存与失效 / 卸载；
+//! - edited：把玩家编辑叠加到粗 LOD 块树上（未编辑块仍走纯生成）；
 //! - extract：单块的 raw halo 提取；
 //! - group_diff：组级 diff 与增量重建；
 //! - resources：Terrain* 资源、LOD 句柄与块缓存借用包；
@@ -50,6 +53,7 @@
 
 pub mod blocks;
 mod cache;
+mod edited;
 mod extract;
 pub mod generated;
 pub mod generation;

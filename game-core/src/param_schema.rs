@@ -385,6 +385,8 @@ fn validate_package_entry(entry: &ParamSchemaEntry) -> Result<(), ParamError> {
 
 #[cfg(test)]
 mod tests {
+    mod boundary_tests;
+
     use super::*;
     use std::path::PathBuf;
 

@@ -11,18 +11,24 @@ use game_engine::residency::ChunkAnchor;
 use game_engine::save::{
     export_chunk, read_region, write_world_meta, AttachTag, BodyKind as SaveBodyKind, BodyRecord,
     EntityRecord, OpaqueComponents, Persist, PersistComponent, PersistRegistry, SaveConfig,
-    SavePaths, SaveStore, StableTypeId, WorldMeta,
+    SavePaths, SavePlugin, SaveStore, StableTypeId, WorldMeta,
 };
 use game_engine::streaming::{ChunkRecord, ChunkStore, StoreLookup};
 use game_engine::voxel::{
-    chunk_content_hash, chunk_key, MaxDepth, VoxOpsBulkWrite, VoxOpsRead, CHUNK_DEPTH,
+    body_voxel, chunk_content_hash, chunk_key, chunk_voxels_per_axis, set_voxel_for, MaxDepth,
+    VoxOpsBulkWrite, VoxOpsRead, CHUNK_DEPTH,
 };
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::static_data::voxel::DEFAULT_VOXEL_SIZE;
+use crate::bevy_backend::WorldSlotMode;
+use crate::static_data::voxel::{
+    AIR_BLOCK, DEFAULT_VOXEL_SIZE, DIRT_BLOCK, GRASS_BLOCK, STONE_BLOCK,
+};
+use crate::voxel::terrain::{TerrainMode, TerrainPlugin};
 use crate::voxel::{ChunkSink, ProposalSpec, WorldFeature};
-use crate::world::IslandRegistry;
+use crate::world::streaming::WorldLoadReport;
+use crate::world::{IslandRegistry, SaveRoot, StreamingWorldPlugin, WorldPlugin, WorldSaveConfig};
 
 /// 测试世界种子：与 `WorldSeed` 资源、`generated_bytes` 保持一致。
 const SEED: u64 = 0x00C0_FFEE;
@@ -375,6 +381,167 @@ fn read_back(harness: &Harness, root: &Path, key: ChunkKey) -> Option<ChunkRecor
     let paths = SavePaths::new(root);
     let region = read_region(&paths, harness.body, key).expect("读回 region 失败");
     region.and_then(|region| region.chunks.get(&key).cloned())
+}
+
+/// 走真实的新建/开档 Startup，但用固定 tick 和手动 flush 隔离观察者与自动存档。
+fn start_saved_streaming_world(root: &Path, mode: WorldSlotMode) -> Harness {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        StableIdPlugin,
+        WorldPlugin,
+        crate::voxel::GameVoxelPlugin,
+    ));
+    app.insert_resource(TerrainConfig {
+        seed: SEED,
+        radius_blocks: 0,
+        max_lod: 0,
+        ..TerrainConfig::default()
+    });
+    app.insert_resource(TerrainMode::Streaming)
+        .insert_resource(mode)
+        .insert_resource(SaveRoot(root.to_path_buf()))
+        .insert_resource(WorldSaveConfig::default())
+        .add_plugins((
+            TerrainPlugin,
+            SavePlugin {
+                config: SaveConfig {
+                    root: root.to_path_buf(),
+                    // 只使用测试轮询的等待上限，不受模拟 tick 的读超时影响。
+                    read_timeout_ticks: u64::MAX,
+                    flush_interval_ticks: u64::MAX,
+                    ..SaveConfig::default()
+                },
+            },
+            StreamingWorldPlugin,
+        ));
+    app.finish();
+    app.cleanup();
+    let (entity, id) = {
+        let world = app.world_mut();
+        world.run_schedule(Startup);
+        let mut query = world.query_filtered::<Entity, With<VoxVolume>>();
+        let mut bodies = query.iter(world);
+        let entity = bodies.next().expect("启动后必须有地形 body");
+        assert!(bodies.next().is_none(), "只应有一个地形 body");
+        let id = *world
+            .get::<StableEntityId>(entity)
+            .expect("body 必须有稳定 ID");
+        (entity, id)
+    };
+    Harness {
+        app,
+        entity,
+        body: BodyKey::new(id),
+    }
+}
+
+fn voxel_at(harness: &Harness, key: ChunkKey, [x, y, z]: [i32; 3]) -> u8 {
+    let interner = harness.app.world().resource::<VoxelInterner>();
+    harness
+        .volume()
+        .get_chunk(&key)
+        .expect("读体素时区块必须已驻留")
+        .get(interner.inner(), IVec3::new(x, y, z))
+        .unwrap_or(AIR_BLOCK)
+}
+
+fn edit_voxel(harness: &mut Harness, voxel: [i32; 3], value: u8) {
+    let (entity, body) = (harness.entity, harness.body);
+    let changed =
+        harness
+            .app
+            .world_mut()
+            .resource_scope::<VoxelInterner, _>(|world, mut interner| {
+                world.resource_scope::<VoxelDirtySet, _>(|world, mut dirty| {
+                    let mut volume = world
+                        .get_mut::<VoxVolume>(entity)
+                        .expect("body 必须带体素容器");
+                    set_voxel_for(
+                        &mut volume,
+                        &mut interner,
+                        &mut dirty,
+                        Some(body),
+                        voxel,
+                        value,
+                    )
+                })
+            });
+    assert_eq!(
+        changed,
+        Ok(true),
+        "编辑 {body:?} 的 {voxel:?} 必须实际改变一格",
+    );
+}
+
+fn persist_and_unload_edited_chunks(harness: &mut Harness, root: &Path, keys: &[ChunkKey]) {
+    let snapshots: Vec<_> = keys
+        .iter()
+        .map(|&key| {
+            let interner = harness.app.world().resource::<VoxelInterner>();
+            let expected = export_chunk(harness.volume(), key, interner.inner())
+                .expect("待卸载的编辑块必须能导出");
+            (key, expected, read_back(harness, root, key))
+        })
+        .collect();
+    for &key in keys {
+        harness.demote(key);
+    }
+    harness.tick();
+    assert!(harness.will_unload().is_empty(), "确认落盘前不能发卸载消息");
+    assert_eq!(harness.stats().pending_unloads, keys.len());
+
+    let world = harness.app.world();
+    let pending = world.resource::<PendingUnloads>();
+    let store = world.resource::<SaveStore>();
+    let versions: Vec<_> = snapshots
+        .iter()
+        .map(|(key, _, previous)| {
+            assert!(
+                harness.volume().contains_chunk(key),
+                "确认前不能释放 {key:?}"
+            );
+            let version = pending.0[&(harness.body, *key)]
+                .version
+                .expect("卸载须向真实 SaveStore 提交写入");
+            assert!(!store.is_committed(harness.body, *key, version));
+            assert_eq!(
+                &read_back(harness, root, *key),
+                previous,
+                "确认前磁盘内容不变"
+            );
+            version
+        })
+        .collect();
+    flush_store(harness);
+    for ((key, expected, _), version) in snapshots.into_iter().zip(versions) {
+        assert!(
+            store.is_committed(harness.body, key, version),
+            "必须收到 {key:?} 写盘确认"
+        );
+        let record = read_back(harness, root, key).expect("写盘确认后 region 必须有这块");
+        assert_eq!(
+            record.content.as_deref(),
+            Some(expected.as_slice()),
+            "{key:?}"
+        );
+    }
+
+    harness.tick();
+    let unloaded = harness.will_unload();
+    assert_eq!(unloaded.len(), keys.len());
+    for &key in keys {
+        assert!(
+            !harness.volume().contains_chunk(&key),
+            "确认后必须释放 {key:?}"
+        );
+        assert!(unloaded.contains(&ChunkWillUnload {
+            body: harness.body,
+            key,
+            from: Residency::Data,
+            to: Residency::None,
+        }));
+    }
 }
 
 #[test]
@@ -960,6 +1127,101 @@ fn unload_persists_chunk_content_to_store() {
         harness.app.world().resource::<SaveStore>().stats().buffered,
         0
     );
+}
+
+#[test]
+fn boundary_voxel_edits_survive_unload_reload_and_world_reopen() {
+    let dir = TempDir::new("boundary-voxel-edits");
+    let root = dir.path().join("world");
+    let mut harness = start_saved_streaming_world(&root, WorldSlotMode::Create);
+    assert!(SavePaths::new(root.as_path()).world_meta().is_file());
+    let body = harness.body;
+
+    // 默认地形在 y < 0 的这两块是深层石头。共享面横跨 body 坐标 x=-1 与 x=0。
+    let left = chunk_key(-1, -1, 0);
+    let right = chunk_key(0, -1, 0);
+    let keys = [left, right];
+    let edge = chunk_voxels_per_axis() - 1;
+    let left_cell = [edge, 7, 11];
+    let right_cell = [0, 7, 11];
+    let left_edit = body_voxel(left, left_cell);
+    let right_edit = body_voxel(right, right_cell);
+    let values = |harness: &Harness| {
+        [
+            voxel_at(harness, left, left_cell),
+            voxel_at(harness, right, right_cell),
+            voxel_at(harness, left, [edge, 7, 12]),
+            voxel_at(harness, right, [0, 7, 12]),
+        ]
+    };
+    let hashes = |harness: &Harness| [harness.content_hash(&left), harness.content_hash(&right)];
+    let assert_restored = |harness: &Harness| {
+        let world = harness.app.world();
+        let report = world.resource::<WorldLoadReport>();
+        assert!(
+            report.loaded_from_save,
+            "新会话必须从原目录开档，不能重新生成"
+        );
+        assert_eq!(
+            (report.bodies, report.chunks, report.stale_chunks),
+            (1, 2, 0)
+        );
+        assert_eq!(harness.body, body);
+        assert_eq!(world.resource::<WorldSeed>().0, SEED);
+        assert_eq!(harness.volume().chunk_count(), keys.len());
+    };
+
+    for key in keys {
+        harness.upgrade(key);
+        resolve_with_store(&mut harness, key);
+    }
+    assert_eq!(values(&harness), [STONE_BLOCK; 4]);
+    let baseline = hashes(&harness);
+    let generated = harness.stats().generated;
+    assert_eq!(harness.stats().loaded_from_store, 0);
+
+    // 先腾空左格再放置泥土，破坏紧邻的右格；两边各有一格未编辑对照。
+    edit_voxel(&mut harness, left_edit, AIR_BLOCK);
+    assert_eq!(voxel_at(&harness, left, left_cell), AIR_BLOCK);
+    edit_voxel(&mut harness, left_edit, DIRT_BLOCK);
+    edit_voxel(&mut harness, right_edit, AIR_BLOCK);
+    let edited_values = [DIRT_BLOCK, AIR_BLOCK, STONE_BLOCK, STONE_BLOCK];
+    assert_eq!(values(&harness), edited_values);
+    let edited_hashes = hashes(&harness);
+    assert_ne!(edited_hashes[0], baseline[0]);
+    assert_ne!(edited_hashes[1], baseline[1]);
+    persist_and_unload_edited_chunks(&mut harness, &root, &keys);
+
+    for key in keys {
+        harness.upgrade(key);
+        resolve_with_store(&mut harness, key);
+    }
+    assert_eq!(harness.stats().loaded_from_store, 2);
+    assert_eq!(harness.stats().generated, generated);
+    assert_eq!(values(&harness), edited_values, "同会话回读");
+    assert_eq!(hashes(&harness), edited_hashes, "同会话回读");
+    drop(harness);
+
+    // 不加载旧缓存、不重放编辑、不主动请求块：只用原目录走新 App 的 Startup。
+    let mut reopened = start_saved_streaming_world(&root, WorldSlotMode::Open);
+    assert_restored(&reopened);
+    assert_eq!(values(&reopened), edited_values, "新会话开档");
+    assert_eq!(hashes(&reopened), edited_hashes, "新会话开档");
+
+    // 再编辑之前被挖掉的右格；只卸载右块，左块的编辑也必须留在原档。
+    edit_voxel(&mut reopened, right_edit, GRASS_BLOCK);
+    let second_values = [DIRT_BLOCK, GRASS_BLOCK, STONE_BLOCK, STONE_BLOCK];
+    assert_eq!(values(&reopened), second_values);
+    let second_hashes = hashes(&reopened);
+    assert_eq!(second_hashes[0], edited_hashes[0]);
+    assert_ne!(second_hashes[1], edited_hashes[1]);
+    persist_and_unload_edited_chunks(&mut reopened, &root, &[right]);
+    drop(reopened);
+
+    let reopened_again = start_saved_streaming_world(&root, WorldSlotMode::Open);
+    assert_restored(&reopened_again);
+    assert_eq!(values(&reopened_again), second_values, "再编辑后重新开档");
+    assert_eq!(hashes(&reopened_again), second_hashes, "再编辑后重新开档");
 }
 
 #[test]

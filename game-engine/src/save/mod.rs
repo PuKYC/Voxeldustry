@@ -220,6 +220,8 @@ pub enum SaveErrorKind {
         saved: u32,
         current: u32,
     },
+    /// 存档中的已保存地形由不同版本的生成器写出，不能静默替换。
+    GeneratorVersionMismatch { saved: u32, current: u32 },
     /// 动作表某条记录（name / action / channel_bit）与存档冻结的表不一致。
     ActionTableMismatch { name: String },
     /// 动作表条数与存档不一致。
@@ -266,6 +268,7 @@ impl SaveErrorKind {
             Self::MissingMod { .. } => "save.missing_mod",
             Self::UnexpectedMod { .. } => "save.unexpected_mod",
             Self::ModVersionMismatch { .. } => "save.mod_version_mismatch",
+            Self::GeneratorVersionMismatch { .. } => "save.generator_version_mismatch",
             Self::ActionTableMismatch { .. } => "save.action_table_mismatch",
             Self::ActionCountMismatch { .. } => "save.action_count_mismatch",
             Self::MissingPlugin { .. } => "save.missing_plugin",
@@ -275,12 +278,10 @@ impl SaveErrorKind {
         }
     }
 
-    /// 这是不是「世界身份不一致」导致的拒绝（mod / 插件 / 动作表 / 参数 / 版本）。
+    /// 这是不是必须拒绝读档、不能降级建新世界的不兼容错误。
     ///
-    /// 为 `true` 时**不能降级建新世界**：档本身是好的，只是与当前装配不符，
-    /// 建新世界再自动存档会直接把玩家的档覆盖掉。为 `false`（损坏 / 截断 /
-    /// 多字节 / 坏魔数 / IO / 摘要 / 版本号不认识）时保持原有降级路径 ——
-    /// 这类档玩家只能靠删档恢复，当成身份不符只会让他永远进不去。
+    /// 装配、格式或生成器版本不兼容时，建新世界再自动存档可能覆盖仍可用的原档。
+    /// 损坏、截断、坏魔数、IO 或摘要错误不属于这类兼容性检查。
     #[must_use]
     pub fn is_world_rejection(&self) -> bool {
         matches!(
@@ -288,6 +289,7 @@ impl SaveErrorKind {
             Self::MissingMod { .. }
                 | Self::UnexpectedMod { .. }
                 | Self::ModVersionMismatch { .. }
+                | Self::GeneratorVersionMismatch { .. }
                 | Self::ActionTableMismatch { .. }
                 | Self::ActionCountMismatch { .. }
                 | Self::MissingPlugin { .. }
@@ -360,6 +362,12 @@ impl fmt::Display for SaveErrorKind {
             }
             Self::ModVersionMismatch { id, saved, current } => {
                 write!(f, "mod \"{id}\" 版本不一致：存档 {saved}，当前 {current}")
+            }
+            Self::GeneratorVersionMismatch { saved, current } => {
+                write!(
+                    f,
+                    "地形生成器版本不一致：存档 {saved}，当前 {current}；为保护已保存的地形，请使用与存档匹配的版本打开"
+                )
             }
             Self::ActionTableMismatch { name } => {
                 write!(f, "动作 \"{name}\" 的动作表记录与存档不一致")
@@ -476,6 +484,10 @@ mod tests {
                 saved: 1,
                 current: 2,
             },
+            SaveErrorKind::GeneratorVersionMismatch {
+                saved: 1,
+                current: 2,
+            },
             SaveErrorKind::ActionTableMismatch {
                 name: "jump".to_string(),
             },
@@ -526,6 +538,10 @@ mod tests {
             },
             SaveErrorKind::ModVersionMismatch {
                 id: "m".to_string(),
+                saved: 1,
+                current: 2,
+            },
+            SaveErrorKind::GeneratorVersionMismatch {
                 saved: 1,
                 current: 2,
             },

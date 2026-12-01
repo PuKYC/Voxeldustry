@@ -51,7 +51,14 @@ fn prime_block_tree(
     if lod.lod() == 0 {
         wrapped.get_or_wrap(&source.volume.chunks, source.interner.inner_mut(), block);
     } else {
-        generated.get_or_generate(source.interner.inner_mut(), source.generator, block);
+        let edited = source.edited;
+        generated.get_or_generate_with(
+            source.interner.inner_mut(),
+            source.generator,
+            block,
+            edited,
+            source.volume,
+        );
     }
 }
 
@@ -60,6 +67,8 @@ struct BlockSource<'a> {
     interner: &'a mut VoxelInterner,
     generator: &'a WorldGenerator,
     volume: &'a VoxVolume,
+    /// 玩家编辑过的块（粗 LOD 叠加用）。
+    edited: &'a super::edited::EditedChunks,
 }
 
 /// 已预热的邻块树引用：LOD0 读 [WrappedBlockCache]，LOD>0 读 [GeneratedBlockCache]。
@@ -190,7 +199,14 @@ fn extract_own_raw<'a>(
     neighbourhood: Neighbourhood<'a>,
 ) -> Vec<u8> {
     let tree = if lod_generated {
-        generated.get_or_generate(source.interner.inner_mut(), source.generator, mesh_block)
+        let edited = source.edited;
+        generated.get_or_generate_with(
+            source.interner.inner_mut(),
+            source.generator,
+            mesh_block,
+            edited,
+            source.volume,
+        )
     } else {
         wrapped.get_or_wrap(
             &source.volume.chunks,
@@ -224,6 +240,7 @@ pub(crate) fn extract_block_raw(
     volume: &VoxVolume,
     generator: &WorldGenerator,
     partition: &TerrainPartition,
+    edited: &super::edited::EditedChunks,
     caches: &mut TerrainCaches<'_>,
 ) -> Option<(Vec<u8>, u8)> {
     let TerrainCaches {
@@ -245,6 +262,7 @@ pub(crate) fn extract_block_raw(
         interner,
         generator,
         volume,
+        edited,
     };
     prime_neighbourhood(
         &mut source,

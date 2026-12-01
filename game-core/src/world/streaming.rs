@@ -1051,47 +1051,74 @@ mod tests {
     }
 
     #[test]
-    fn streaming_boot_with_bumped_version_starts_empty() {
+    fn streaming_boot_with_bumped_version_rejects_and_keeps_original_save() {
         let dir = TempDir::new("boot_version_bump");
-        let saved_body = boot_and_save_one_chunk(dir.path());
+        let _saved_body = boot_and_save_one_chunk(dir.path());
+        let files_before = save_tree(dir.path());
 
         let mut app = terrain_app_with_root(Some(TerrainMode::Streaming), true, Some(dir.path()));
-        // 必须在第一次 update（即 Startup）之前生效：读档在 bootstrap 系统里
-        // 用这个资源决定是否安装块内容。
+        // 必须在第一次 update（即 Startup）之前生效：bootstrap 用它决定接受还是拒绝整份存档。
         app.insert_resource(VoxelStreamConfig {
             generator_version: 2,
             ..VoxelStreamConfig::default()
         });
         app.update();
 
-        // 旧版本的块内容被丢弃，但记录/实体还在，所以仍只有一个地形体。
-        let volume = only_volume(&mut app);
+        let world = app.world_mut();
+        // 版本不符 -> 整份拒绝：不建空世界冒充，也不把旧内容装进卷。
+        let mut query = world.query_filtered::<Entity, With<VoxVolume>>();
         assert_eq!(
-            volume.chunk_count(),
+            query.iter(world).count(),
             0,
-            "版本不匹配的旧内容不能在启动时被安装"
+            "拒绝读档后不能启动一个空地形世界"
+        );
+        drop(query);
+
+        let rejection = world.resource::<WorldLoadRejection>().clone();
+        assert_eq!(
+            rejection.code, "save.generator_version_mismatch",
+            "客户端要能按错误码区分「版本不符」和「损坏降级」"
+        );
+        assert!(
+            rejection.path.contains("chunk"),
+            "拒绝路径要指出是已保存地形的版本不符：{}",
+            rejection.path
+        );
+        assert!(
+            world.contains_resource::<SaveBlocked>(),
+            "拒绝后必须禁止落盘，否则空世界会覆盖原档"
         );
 
-        {
-            let world = app.world_mut();
-            let mut query = world.query_filtered::<Entity, With<VoxVolume>>();
-            let entities: Vec<Entity> = query.iter(world).collect();
-            assert_eq!(entities.len(), 1, "世界里仍应恰有一个地形体素实体");
-            assert_eq!(
-                world.get::<StableEntityId>(entities[0]).copied(),
-                Some(saved_body),
-                "实体记录必须保留（丢的是内容不是记录）"
-            );
-            assert_eq!(
-                world.resource::<IslandRegistry>().len(),
-                1,
-                "岛屿注册表仍只有存档里的地形这一个岛"
-            );
+        // 原档保护：一个字节都不许改，一个新文件都不许出现。
+        assert_eq!(
+            save_tree(dir.path()),
+            files_before,
+            "拒绝读档不能改写或新增任何存档文件"
+        );
+        if app.world().contains_resource::<SaveStore>() {
+            app.world_mut()
+                .resource_mut::<SaveStore>()
+                .shutdown_worker();
         }
+    }
 
-        app.world_mut()
-            .resource_mut::<SaveStore>()
-            .shutdown_worker();
+    /// 存档目录下全部普通文件（相对路径升序 + 字节）：用于断言「原档被完整保留」。
+    fn save_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).expect("读存档目录") {
+                let path = entry.expect("读目录项").path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let relative = path.strip_prefix(root).expect("在存档根下").to_path_buf();
+                    out.push((relative, std::fs::read(&path).expect("读文件")));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     #[test]

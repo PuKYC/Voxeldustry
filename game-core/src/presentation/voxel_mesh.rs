@@ -141,9 +141,9 @@ pub fn rect_scale_meters(voxel_size_m: f32, lod: u8) -> f32 {
 /// - 当编辑范围贴到 chunk 边界时，halo 受影响的 6 面 / 12 棱 / 8 角邻块
 ///   （最多 26 个），否则接缝 AO 会保留旧值。
 ///
-/// LOD 限制：只刷新 `lod == 0` 的分组。粗 LOD 块由 terrain 的
-/// `GeneratedBlockCache` 按 LOD 直接生成，不读 `VoxVolume` 的编辑；玩家在
-/// 触及距离内始终处于 LOD0，因此本闭环不做粗块回写（见 docs 的 LOD 风险）。
+/// LOD 划分：本系统只刷新 `lod == 0` 的分组（近景网格与碰撞）。粗 LOD 分组由
+/// terrain 的 `stream_terrain_lod` 依据 `VoxelDirtySet` 强制重建，并由
+/// `EditedChunks` 把编辑叠加到按 LOD 生成的块树上。
 pub struct VoxelMeshRefreshPlugin;
 
 impl Plugin for VoxelMeshRefreshPlugin {

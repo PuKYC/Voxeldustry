@@ -5,6 +5,7 @@
 #   tools/ui_check.sh               # 静态 UI 检查（秒级）
 #   tools/ui_check.sh --gameplay    # 追加场景游玩探针（需已构建扩展）
 #   tools/ui_check.sh --mod-ui      # 追加真实世界 Mod UI 生命周期探针（需已构建扩展）
+#   tools/ui_check.sh --streaming   # 追加流式世界 / 存档探针（需优化版扩展）
 #   tools/ui_check.sh --world       # 追加建档 / 读档探针（需已构建扩展，约 10 分钟）
 #   GODOT_BIN=/path/to/godot tools/ui_check.sh
 #
@@ -17,6 +18,7 @@
 #      - ui_settings_test.gd     UiState 设置落盘 / 左手 / 浮动摇杆 / 暂停菜单设置区
 #      - virtual_gameplay_input_test.gd  物理与虚拟输入来源 / 边沿 / 转场
 #      - mod_ui_test.gd          数据声明 / 宿主动作 / 窄屏面板
+#      - presentation_access_test.gd   接收端授权 / 撤权 / 重进和合并后清理
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,6 +62,7 @@ run_test input_bindings_test.gd
 run_test ui_settings_test.gd
 run_test virtual_gameplay_input_test.gd
 run_test mod_ui_test.gd
+run_test presentation_access_test.gd
 run_test world_launcher_check.gd
 
 # 可选：真实场景集成探针（需要 godot-project/bin/debug 下已构建 GDExtension，会启动 Bevy 后端）。
@@ -68,6 +71,12 @@ if [ "${1:-}" = "--gameplay" ]; then
 fi
 if [ "${1:-}" = "--mod-ui" ]; then
     run_test mod_ui_world_probe.gd
+fi
+
+# 流式探针的时限需要优化版扩展；编辑器可执行文件仍从 debug 槽位加载。
+if [ "${1:-}" = "--streaming" ]; then
+    echo "[ui_check] ==== streaming_check.tscn ===="
+    "$GODOT_BIN" --headless --path "$PROJECT_DIR" res://test/streaming_check.tscn
 fi
 
 # 可选：按存档建档 / 读档探针（同上需要已构建扩展；每次后端启动 40-60s，约 10 分钟）。

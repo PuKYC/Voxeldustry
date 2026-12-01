@@ -137,6 +137,8 @@ pub(crate) struct TerrainStreamState {
     pub(crate) last_observer: [f32; 3],
     /// 上次推进时夹到合法域后的 LOD 配置。
     pub(crate) last_config: Option<VoxelLodConfig>,
+    /// 上次推进时驻留的编辑块集合（编辑变化也算输入变化）。
+    pub(crate) last_edited: BTreeSet<ChunkKey>,
 }
 
 /// 一次块提取 / 组重建需要**可变借用**的四份块缓存。

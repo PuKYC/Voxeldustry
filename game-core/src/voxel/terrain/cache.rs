@@ -20,9 +20,9 @@ use super::resources::{TerrainGeneratedBlocks, TerrainNeighborBlocks};
 /// `TerrainGeneratedBlocks::own`、`TerrainGeneratedBlocks::neighbors`。
 /// 编辑与组重建复用本函数，避免只清 wrapper 的旧口径。
 ///
-/// 注意：粗 LOD 的 `GeneratedBlockCache` 重生成仍只由 `(origin, lod)` 决定、
-/// 不读 `VoxVolume`（阶段 3 / doc 12 §9 的债），所以“失效”只保证缓存不陈旧，
-/// 不代表粗 LOD 内容会跟随编辑。
+/// 注意：粗 LOD 的 `GeneratedBlockCache` 生成叠加
+/// [super::edited::EditedChunks] 的编辑覆盖；编辑块所在粗块必须经本函数失效，
+/// 否则会返回叠加前的旧树。
 pub(crate) fn invalidate_chunk_caches(
     interner: &mut VoxelInterner,
     key: ChunkKey,

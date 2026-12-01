@@ -15,7 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use game_engine::voxel::{lod_block_origin, ChunkKey, Lod, MeshBlock, VoxInterner, VoxTree};
+use game_engine::voxel::{
+    lod_block_origin, ChunkKey, Lod, MeshBlock, VoxInterner, VoxTree, VoxVolume,
+};
 
 use crate::voxel::lod::MAX_LOD;
 use crate::voxel::terrain::generation::WorldGenerator;
@@ -57,6 +59,26 @@ impl GeneratedBlockCache {
             Entry::Vacant(entry) => {
                 let tree = generator.generate_block_at_lod(interner, block.origin, block.lod.lod());
                 entry.insert(tree)
+            }
+        }
+    }
+
+    /// 与 [`Self::get_or_generate`] 相同，但生成时叠加编辑覆盖（[super::edited::EditedChunks]）。
+    ///
+    /// 没有编辑的粗块仍返回生成器的纯结果，因此未编辑区域与旧行为逐位相同。
+    pub(crate) fn get_or_generate_with(
+        &mut self,
+        interner: &mut VoxInterner<u8>,
+        generator: &WorldGenerator,
+        block: MeshBlock,
+        edited: &super::edited::EditedChunks,
+        volume: &VoxVolume,
+    ) -> &VoxTree<u8> {
+        use std::collections::btree_map::Entry;
+        match self.blocks.entry((block.origin, block.lod)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(edited.generate(interner, generator, volume, block))
             }
         }
     }

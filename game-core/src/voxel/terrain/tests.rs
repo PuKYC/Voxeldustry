@@ -4,23 +4,24 @@ use bevy::prelude::*;
 use game_engine::identity::{StableEntityId, StableEntityIndex, StableIdAllocator, StableIdPlugin};
 use game_engine::math::Vec3F;
 use game_engine::presentation::voxel::{
-    raw_halo_has_solid_interior, WrappedBlockCache, RAW_VOXELS,
+    raw_halo_has_solid_interior, raw_halo_index, WrappedBlockCache, RAW_VOXELS,
 };
 use game_engine::presentation::PresentedTransform;
 use game_engine::spatial::Size;
 use game_engine::voxel::{
-    chunk_content_hash, chunk_key, count_body_nodes, lod_block_origin, release_body, ChunkKey, Lod,
-    MaxDepth, MeshBlock, VoxOpsBulkWrite, VoxOpsRead, VoxOpsWrite, VoxTree, VoxVolume,
-    VoxelInterner, CHUNK_DEPTH,
+    chunk_content_hash, chunk_key, count_body_nodes, get_at_depth, lod_block_origin, release_body,
+    ChunkKey, Lod, MaxDepth, MeshBlock, TraversalDepth, VoxInterner, VoxOpsBulkWrite, VoxOpsRead,
+    VoxOpsWrite, VoxTree, VoxVolume, VoxelDirtySet, VoxelInterner, CHUNK_DEPTH,
 };
 
 use crate::presentation::voxel_mesh::VoxChunkGroupRaw;
-use crate::static_data::voxel::DEFAULT_VOXEL_SIZE;
+use crate::static_data::voxel::{AIR_BLOCK, DEFAULT_VOXEL_SIZE, STONE_BLOCK};
 use crate::voxel::lod::{VoxelLodConfig, MAX_LOD};
-use crate::voxel::terrain::generation::WorldGenerator;
+use crate::voxel::terrain::generation::{WorldGenerator, CHUNK_SIZE};
 use crate::world::{IslandId, IslandRegistry};
 
 use super::cache::invalidate_chunk_caches;
+use super::edited::EditedChunks;
 use super::extract::extract_block_raw;
 use super::group_diff::group_neighbour_signature;
 use super::resources::{TerrainCaches, TerrainGroupMembers, TerrainStreamState};
@@ -295,8 +296,15 @@ fn extract_block_raw_reports_cross_lod_skirt_mask() {
         generated: &mut generated,
         neighbors: &mut neighbors,
     };
-    let (raw, mask) = extract_block_raw(block, &volume, &generator, &partition, &mut caches)
-        .expect("实心块必须产出 raw halo");
+    let (raw, mask) = extract_block_raw(
+        block,
+        &volume,
+        &generator,
+        &partition,
+        &EditedChunks::default(),
+        &mut caches,
+    )
+    .expect("实心块必须产出 raw halo");
 
     assert_eq!(raw.len(), RAW_VOXELS);
     assert!(raw_halo_has_solid_interior(&raw));
@@ -304,6 +312,199 @@ fn extract_block_raw_reports_cross_lod_skirt_mask() {
         mask, expected,
         "extract_block_raw 的掩码必须与纯函数报告一致"
     );
+}
+
+/// 造一份真实地形 + 单格编辑：返回 (interner, volume, generator, 被编辑块, 编辑点)。
+fn edited_column_scene() -> (VoxelInterner, VoxVolume, WorldGenerator, ChunkKey, IVec3) {
+    let mut interner = VoxelInterner::new(4 * 1024 * 1024);
+    let generator = WorldGenerator::from_seed(0x0BAD_F00D);
+    let world_y = generator.column_surface(5, 5) + 3;
+    let key = chunk_key(0, world_y.div_euclid(CHUNK_SIZE), 0);
+    let local = IVec3::new(5, world_y.rem_euclid(CHUNK_SIZE), 5);
+    let mut tree = generator.generate_chunk(interner.inner_mut(), key);
+    assert_eq!(
+        tree.get(interner.inner(), local).unwrap_or(AIR_BLOCK),
+        AIR_BLOCK,
+        "编辑点必须选在地表以上的空气里"
+    );
+    tree.set(interner.inner_mut(), local, STONE_BLOCK);
+    let mut volume = VoxVolume::new(DEFAULT_VOXEL_SIZE);
+    volume.insert_chunk(key, tree);
+    (interner, volume, generator, key, local)
+}
+
+/// 编辑点落到覆盖它的 LOD1 粗格时：纯生成仍是空气，叠加后必须是编辑值；
+/// 同一次叠加不得改动没有被编辑覆盖的粗块（逐字节等于纯生成）。
+#[test]
+fn coarse_generation_overlays_edits_and_keeps_untouched_blocks_pure() {
+    let (mut interner, volume, generator, key, local) = edited_column_scene();
+    let lod = Lod::new(1);
+    let origin = lod_block_origin(key, lod);
+    let block = MeshBlock::new(origin, lod);
+    let cell = IVec3::new(
+        (key.x - origin.x) * (CHUNK_SIZE / 2) + local.x / 2,
+        (key.y - origin.y) * (CHUNK_SIZE / 2) + local.y / 2,
+        (key.z - origin.z) * (CHUNK_SIZE / 2) + local.z / 2,
+    );
+
+    // 粗树按网格视角（深度 CHUNK_DEPTH 的 32³ 粗格）采样，而非按根 max_depth。
+    let coarse_at = |interner: &VoxInterner<u8>, tree: &VoxTree<u8>, cell: IVec3| {
+        get_at_depth(
+            interner,
+            tree.get_root_id(),
+            &cell,
+            &TraversalDepth::new(0, CHUNK_DEPTH),
+        )
+    };
+    let pure = EditedChunks::default().generate(interner.inner_mut(), &generator, &volume, block);
+    let edited =
+        EditedChunks::new([key]).generate(interner.inner_mut(), &generator, &volume, block);
+    assert_eq!(
+        coarse_at(interner.inner(), &pure, cell),
+        None,
+        "未编辑时该粗格必须还是空气"
+    );
+    assert_eq!(
+        coarse_at(interner.inner(), &edited, cell),
+        Some(STONE_BLOCK),
+        "编辑过的粗格必须跟随玩家编辑"
+    );
+
+    // 未覆盖编辑的相邻粗块：叠加前后内容哈希必须完全相同。
+    let other = MeshBlock::new(ChunkKey::new(origin.x + 2, origin.y, origin.z), lod);
+    let pure_other =
+        EditedChunks::default().generate(interner.inner_mut(), &generator, &volume, other);
+    let edited_other =
+        EditedChunks::new([key]).generate(interner.inner_mut(), &generator, &volume, other);
+    assert_eq!(
+        chunk_content_hash(interner.inner(), &pure_other),
+        chunk_content_hash(interner.inner(), &edited_other),
+        "没有被编辑覆盖的粗块必须保持纯生成内容"
+    );
+}
+
+/// 端到端：extract_block_raw 走粗 LOD 时，原始 halo 必须带上编辑后的粗格值。
+#[test]
+fn coarse_extract_raw_carries_edited_cells() {
+    let (mut interner, volume, generator, key, local) = edited_column_scene();
+    let origin = lod_block_origin(key, Lod::new(1));
+    let block = TerrainBlock { origin, lod: 1 };
+    let partition = TerrainPartition::new(&[block]);
+    let rel = IVec3::new(
+        key.x * CHUNK_SIZE + local.x - origin.x * CHUNK_SIZE,
+        key.y * CHUNK_SIZE + local.y - origin.y * CHUNK_SIZE,
+        key.z * CHUNK_SIZE + local.z - origin.z * CHUNK_SIZE,
+    ) / 2;
+    let index = raw_halo_index(rel.x as usize + 1, rel.y as usize + 1, rel.z as usize + 1);
+
+    let mut wrapped = WrappedBlockCache::default();
+    let mut generated = TerrainGeneratedBlocks::default();
+    let mut neighbors = TerrainNeighborBlocks::default();
+    let mut edited_caches = TerrainCaches {
+        interner: &mut interner,
+        wrapped: &mut wrapped,
+        generated: &mut generated,
+        neighbors: &mut neighbors,
+    };
+    let (edited_raw, _) = extract_block_raw(
+        block,
+        &volume,
+        &generator,
+        &partition,
+        &EditedChunks::new([key]),
+        &mut edited_caches,
+    )
+    .expect("粗块含地形必须产出 raw halo");
+    assert_eq!(
+        edited_raw[index], STONE_BLOCK,
+        "编辑过的粗格必须出现在 LOD1 halo 里"
+    );
+
+    let mut wrapped = WrappedBlockCache::default();
+    let mut generated = TerrainGeneratedBlocks::default();
+    let mut neighbors = TerrainNeighborBlocks::default();
+    let mut pure_caches = TerrainCaches {
+        interner: &mut interner,
+        wrapped: &mut wrapped,
+        generated: &mut generated,
+        neighbors: &mut neighbors,
+    };
+    let (pure_raw, _) = extract_block_raw(
+        block,
+        &volume,
+        &generator,
+        &partition,
+        &EditedChunks::default(),
+        &mut pure_caches,
+    )
+    .expect("粗块含地形必须产出 raw halo");
+    assert_eq!(pure_raw[index], AIR_BLOCK, "未叠加编辑时该粗格必须还是空气");
+}
+
+/// 编辑发生后，即使观察者 / 配置完全没变，覆盖该块的粗组也必须重建。
+#[test]
+fn stream_terrain_lod_rebuilds_coarse_group_after_edit() {
+    let mut app = streaming_app(2, 1);
+    set_stream_config(
+        &mut app,
+        VoxelLodConfig {
+            max_lod: 1,
+            thresholds_m: [1.0, 2.0, 3.0],
+        },
+    );
+    set_stream_observer(&mut app, [10_000.0, 0.0, 0.0]);
+    app.update();
+
+    let key = chunk_key(0, 0, 0);
+    let group = group_key(lod_block_origin(key, Lod::new(1)), 1);
+    let before = app
+        .world()
+        .resource::<TerrainGroups>()
+        .get(group)
+        .expect("远端必须已经有覆盖 (0,0,0) 的 LOD1 组");
+    let before_chunks = app
+        .world()
+        .get_entity(before)
+        .expect("旧组实体必须存在")
+        .get::<VoxChunkGroupRaw>()
+        .expect("旧组实体必须带 raw 载荷")
+        .chunks
+        .clone();
+
+    app.world_mut()
+        .resource_mut::<VoxelDirtySet>()
+        .mark_dirty(key);
+    app.world_mut()
+        .resource_scope::<VoxelInterner, _>(|world, mut interner| {
+            let mut query = world.query::<&mut VoxVolume>();
+            for mut volume in query.iter_mut(world) {
+                if let Some(tree) = volume.get_chunk_mut(&key) {
+                    // 整块挖空：编辑必须跨粗格量级才可能在 LOD1 上体现出来。
+                    tree.clear(interner.inner_mut());
+                }
+            }
+        });
+    app.update();
+
+    assert!(
+        app.world().get_entity(before).is_err(),
+        "被编辑覆盖的粗组旧实体必须 despawn"
+    );
+    let after = app
+        .world()
+        .resource::<TerrainGroups>()
+        .get(group)
+        .expect("重算后组键必须还在");
+    assert_ne!(after, before, "必须重新分配实体（重建而不是原地复用）");
+    let after_chunks = app
+        .world()
+        .get_entity(after)
+        .expect("新组实体必须存在")
+        .get::<VoxChunkGroupRaw>()
+        .expect("新组实体必须带 raw 载荷")
+        .chunks
+        .clone();
+    assert_ne!(before_chunks, after_chunks, "重建后的粗块内容必须反映编辑");
 }
 
 /// 确定性快照：组键 + 组内逐块 (原点, halo, mask)，均按键升序。

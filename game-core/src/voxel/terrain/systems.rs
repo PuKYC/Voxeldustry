@@ -1,11 +1,15 @@
 //! terrain 的 bevy 系统：启动生成、地形体挂载与运行期 LOD 重划分。
 
+use std::collections::BTreeSet;
+
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use game_engine::identity::{StableEntityId, StableEntityIndex, StableIdAllocator};
 use game_engine::math::Vec3F;
 use game_engine::presentation::voxel::WrappedBlockCache;
-use game_engine::voxel::{VoxVolume, VoxelInterner};
+use game_engine::voxel::{
+    lod_block_origin, ChunkKey, Lod, VoxVolume, VoxelDirtySet, VoxelInterner,
+};
 
 use crate::static_data::voxel::{BiomeId, DEFAULT_VOXEL_SIZE};
 use crate::voxel::body::attach_island_entity;
@@ -14,8 +18,10 @@ use crate::voxel::terrain::generation::WorldGenerator;
 use crate::world::WorldSeed;
 
 use super::blocks::{
-    chunk_keys_to_generate, lod_blocks, lod_blocks_for_observer, TerrainBlock, TerrainPartition,
+    chunk_keys_to_generate, group_key, lod_blocks, lod_blocks_for_observer, GroupKey, TerrainBlock,
+    TerrainPartition,
 };
+use super::edited::EditedChunks;
 use super::group_diff::{apply_group_diff, GroupDiffState, GroupDiffWorld};
 use super::plugin::TerrainConfig;
 use super::resources::{
@@ -148,6 +154,8 @@ fn apply_startup_diff(
     let mut world = GroupDiffWorld {
         volume,
         generator,
+        edited: &EditedChunks::default(),
+        forced: &BTreeSet::new(),
         voxel_size_f32,
     };
     let mut state = GroupDiffState {
@@ -227,14 +235,20 @@ pub(crate) fn stream_terrain_lod(
     mut lod: LodInputParams,
     mut caches: TerrainCacheParams,
     mut group: TerrainGroupParams,
+    dirty: Option<Res<VoxelDirtySet>>,
     volume_query: Query<&VoxVolume>,
 ) {
-    // ── 1. 解析 FFI 覆写 / 夹取配置；输入没变则本 tick 不动 ──
-    let Some((effective, observer_position)) = resolve_lod_inputs(&mut lod) else {
-        return;
-    };
     let Some(volume) = volume_query.iter().next() else {
         // 体素容器尚未生成：不推进状态，下一 tick 重试。
+        return;
+    };
+    // 编辑过的块（只保留还驻留在容器里的）：粗 LOD 必须跟随，否则挖掉的地形
+    // 在远景会被生成器画回来。
+    let edited_keys = edited_keys(dirty.as_deref(), volume);
+
+    // ── 1. 解析 FFI 覆写 / 夹取配置；输入没变且没有编辑则本 tick 不动 ──
+    let edits_changed = edited_keys != lod.stream.last_edited;
+    let Some((effective, observer_position)) = resolve_lod_inputs(&mut lod, edits_changed) else {
         return;
     };
     lod.stream.last_config = Some(effective);
@@ -258,15 +272,57 @@ pub(crate) fn stream_terrain_lod(
     let partition = TerrainPartition::new(&desired);
 
     // ── 3. 组级 diff + 重建（BTreeMap 键升序 = 确定性分配顺序）──
+    let edited = EditedChunks::new(edited_keys.iter().copied());
+    let forced = forced_groups(&edited_keys);
+    let content = StreamDiffContent {
+        volume,
+        config: &config,
+        edited: &edited,
+        forced: &forced,
+    };
     apply_stream_diff(
         &mut commands,
         &mut caches,
         &mut group,
-        volume,
-        &config,
+        content,
         &desired,
         &partition,
     );
+    lod.stream.last_edited = edited_keys;
+}
+
+/// 收集还驻留在容器里的编辑块（不含 body 归属：粗 LOD 只关心空间位置）。
+fn edited_keys(dirty: Option<&VoxelDirtySet>, volume: &VoxVolume) -> BTreeSet<ChunkKey> {
+    dirty
+        .map(|dirty| {
+            dirty
+                .edited_keys()
+                .into_iter()
+                .map(|(_, key)| key)
+                .filter(|key| volume.contains_chunk(key))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 编辑发生后必须重建的粗组（lod >= 1；lod 0 由 presentation 的网格路径负责）。
+fn forced_groups(edited: &BTreeSet<ChunkKey>) -> BTreeSet<GroupKey> {
+    let mut forced = BTreeSet::new();
+    for key in edited {
+        for level in 1..=MAX_LOD {
+            let lod = Lod::new(level);
+            forced.insert(group_key(lod_block_origin(*key, lod), level));
+        }
+    }
+    forced
+}
+
+/// 一次流式重划分的只读内容输入：体素容器、生成配置与编辑叠加。
+struct StreamDiffContent<'a> {
+    volume: &'a VoxVolume,
+    config: &'a TerrainConfig,
+    edited: &'a EditedChunks,
+    forced: &'a BTreeSet<GroupKey>,
 }
 
 /// 流式重划分的组级 diff：构造生成器 / 缓存借用包 / 只读输入 / 可变状态并跑 diff。
@@ -274,12 +330,11 @@ fn apply_stream_diff(
     commands: &mut Commands,
     caches: &mut TerrainCacheParams,
     group: &mut TerrainGroupParams,
-    volume: &VoxVolume,
-    config: &TerrainConfig,
+    content: StreamDiffContent<'_>,
     desired: &[TerrainBlock],
     partition: &TerrainPartition,
 ) {
-    let generator = WorldGenerator::new(WorldSeed(config.seed), config.biome);
+    let generator = WorldGenerator::new(WorldSeed(content.config.seed), content.config.biome);
     let voxel_size_f32 = DEFAULT_VOXEL_SIZE.to_num::<f32>();
     let mut cache_bundle = TerrainCaches {
         interner: &mut caches.interner,
@@ -288,8 +343,10 @@ fn apply_stream_diff(
         neighbors: &mut caches.neighbors,
     };
     let mut world = GroupDiffWorld {
-        volume,
+        volume: content.volume,
         generator: &generator,
+        edited: content.edited,
+        forced: content.forced,
         voxel_size_f32,
     };
     let mut state = GroupDiffState {
@@ -313,7 +370,10 @@ fn apply_stream_diff(
 ///
 /// 返回 Some((生效配置, 观察者位置)) 表示输入变化、需要重划分；None 表示
 /// 观察者与配置都没变，本 tick 直接跳过（不推进 [TerrainStreamState]）。
-fn resolve_lod_inputs(lod: &mut LodInputParams<'_>) -> Option<(VoxelLodConfig, [f32; 3])> {
+fn resolve_lod_inputs(
+    lod: &mut LodInputParams<'_>,
+    edits_changed: bool,
+) -> Option<(VoxelLodConfig, [f32; 3])> {
     if let Some(handle) = lod.lod_handle.as_deref() {
         if let Ok(runtime) = handle.0.lock() {
             if let Some(position) = runtime.observer {
@@ -333,8 +393,11 @@ fn resolve_lod_inputs(lod: &mut LodInputParams<'_>) -> Option<(VoxelLodConfig, [
     }
     let observer_position = lod.observer.position;
 
-    // ── 2. early-out：观察者与配置都没变则不动 ──
-    if lod.stream.last_config == Some(effective) && lod.stream.last_observer == observer_position {
+    // ── 2. early-out：观察者与配置都没变、也没有新编辑则不动 ──
+    if !edits_changed
+        && lod.stream.last_config == Some(effective)
+        && lod.stream.last_observer == observer_position
+    {
         return None;
     }
     Some((effective, observer_position))

@@ -153,10 +153,9 @@ impl WorldGenerator {
     /// 键是 `(origin, lod)` 的纯函数：不依赖生成顺序，也不读其它块
     /// （L3 确定性约束）。
     ///
-    /// **已知债务（阶段 3 / doc 12 §9）**：本函数**不读 `VoxVolume`**，所以粗
-    /// LOD 只由 `(origin, lod)` 决定，**不反映玩家编辑**。
-    /// `invalidate_stale_terrain_caches` 清缓存只能避免“返回旧树”，重生成仍是
-    /// 生成器原始内容；让粗 LOD 跟随编辑需要 edit-aware 下采样，属阶段 3。
+    /// 本函数只产出**未编辑**的粗块。玩家编辑由
+    /// [super::edited::EditedChunks] 在生成结果上按确定规则覆盖：它只改中心
+    /// 采样列确实变过的粗格，未编辑块仍走这条纯生成路径。
     #[must_use]
     pub fn generate_block_at_lod(
         &self,
@@ -261,6 +260,27 @@ impl WorldGenerator {
     /// 世界体素坐标 (x, z) 的地表高度：第一层空气的 Y。
     pub fn column_surface(&self, x: i32, z: i32) -> i32 {
         column_height(self.seed.0, self.shape(), x as i64, z as i64)
+    }
+
+    /// 某一垂直列在原始（未编辑）地形下的材质函数：`y -> 方块 id`。
+    ///
+    /// 与 [WorldGenerator::generate_chunk] 的逐体素分层逐字相同，供粗 LOD 判定
+    /// 「这一格是否被玩家改过」时对照原始值。
+    pub fn column_materials(&self, x: i32, z: i32) -> impl Fn(i32) -> u8 {
+        let surface = column_height(self.seed.0, self.shape(), x as i64, z as i64);
+        let palette = column_palette(self.shape());
+        move |y| {
+            let depth = surface - 1 - y;
+            if depth < 0 {
+                AIR_BLOCK
+            } else if depth == 0 {
+                palette.surface
+            } else if depth < SUBSURFACE_DEPTH {
+                palette.subsurface
+            } else {
+                palette.stone
+            }
+        }
     }
 }
 

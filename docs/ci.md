@@ -6,12 +6,12 @@
 
 | 工作流 | 触发 | 内容 |
 | --- | --- | --- |
-| `.github/workflows/ci.yml` | 每次 push（任意分支）、PR | Rust **debug** 构建 + 测试；Godot **debug** 导出 |
+| [ci.yml](<../.github/workflows/ci.yml>) | 每次 push（任意分支）、PR、每日 03:17 UTC（默认分支） | Rust 测试及 Godot **debug** 构建、导出；相关 PR 或夜间运行流式存档探针 |
 | `.github/workflows/release.yml` | 推送 `v*` tag，或手动 `workflow_dispatch` | Rust **release** 构建 + Godot **release** 导出，汇总为 GitHub Release |
 | `.github/workflows/generate-android-keystore.yml` | 手动 `workflow_dispatch` | 一次性生成 Android release keystore，并（可选）自动写入 Secrets |
 | `.github/workflows/perf.yml` | 改动 `crates/**`、`game-core/**`、`game-engine/**` 的 PR / push 到 `main`，或手动触发 | 性能门禁：criterion 墙钟 A/B + gungraun 指令数 |
 
-runner 镜像并不统一：`lint`、`perf`、`test` 的 Linux leg、`gdext` 的 Android leg、`release` 的 Linux arm64 / Windows / Android leg 用 `ubuntu-24.04`；`gdext` 的 Linux 两腿、`godot` 导出 job 与 `release` 的 Linux x86_64 leg 用 `ubuntu-22.04`；`test` 另有 `windows-2022` 与 `macos-14`。Godot 由 `chickensoft-games/setup-godot` 安装到 runner。
+runner 镜像并不统一：`lint`、`perf`、`test` 的 Linux leg、`gdext` 的 Android leg、`release` 的 Linux arm64 / Windows / Android leg 用 `ubuntu-24.04`；`gdext` 的 Linux 两腿、`godot` 导出 job 与 `release` 的 Linux x86_64 leg 用 `ubuntu-22.04`；`test` 另有 `windows-2022` 与 `macos-latest`。Godot 由 `chickensoft-games/setup-godot` 安装到 runner。
 
 ## 2. 版本固定
 
@@ -53,13 +53,14 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 
 ## 4. CI（.github/workflows/ci.yml）
 
-四个 job：
+六个 job（`lint`、`test`、`gdext`、`godot`、`streaming_gate`、`streaming`）：
 
-- `lint`（`ubuntu-24.04`）：安装 Rust `1.95` + rustfmt/clippy，跑 `cargo fmt --all --check` 与
-  `cargo clippy --workspace --all-targets -- -D warnings`。**整步 `continue-on-error: true`（非阻塞）**，
-  稳定后去掉即可。
-- `test`（矩阵：`linux-x86_64`/`ubuntu-24.04`、`windows-x86_64`/`windows-2022`、`macos-arm64`/`macos-14`）：
-  每个平台 `cargo test --workspace`。
+- `lint`（`ubuntu-24.04`，阻塞）：安装 Rust `1.95` + rustfmt/clippy，跑 `cargo fmt --all --check` 与
+  `cargo clippy --workspace --all-targets -- -D warnings`。
+- `test`（矩阵：`linux-x86_64`/`ubuntu-24.04`、`windows-x86_64`/`windows-2022`、`macos-arm64`/`macos-latest`）：
+  每个平台保留 `cargo test --workspace --exclude godot-client-ext`。仅 Linux x86_64 同一项内追加：
+  - `cargo test --locked -p game-core --all-features --lib --tests`（单元与集成测试，不跑基准）；
+  - `cargo check --locked -p game-core --no-default-features`（无默认 feature 的编译检查）。
 - `gdext`（矩阵）：
   - `linux-x86_64`、`linux-arm64`：`ubuntu-22.04`，前者 `cargo`，后者 `cross`；
   - `android`：`ubuntu-24.04`，`cargo-ndk` 依次编 `aarch64-linux-android` + `armv7-linux-androideabi`，
@@ -76,7 +77,14 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 | `android-apk` | `Android arm64` | `build/android/game.apk`（export_format 0） |
 | `android-aab` | `Android arm64` | `build/android/game.aab`（export_format 1） |
 
-`linux-x86_64` 腿在导出前阻塞执行 `bash tools/ui_check.sh --mod-ui`：独立用户数据目录内验证 HUD、窄屏菜单、输入、世界启动器以及已选 Mod 侧车的建档 / 读档与停止清理。不是 Android 真机验证。
+`linux-x86_64` 腿在导出前阻塞执行 `bash tools/ui_check.sh --mod-ui`：独立用户数据目录内验证 HUD、窄屏菜单、输入、世界启动器、[Godot 表现接收端的授权切换](<../godot-project/test/presentation_access_test.gd>)，以及已选 Mod 侧车的建档 / 读档与停止清理。
+
+**流式存档门禁**是独立 job `streaming`（不挂在 debug 导出链路上）：
+
+- 先由 `streaming_gate` 决定是否运行：夜间在默认分支必跑；PR 比较合并提交与其第一父提交，改动 `crates/`、`game-core/`、`game-engine/`、`godot-client-ext/`、`godot-project/`，或 Cargo、工具链、构建脚本、UI 检查脚本、本工作流等路径时运行。普通 push 或仅文档 PR 不运行。
+- 准入结果用非矩阵 job 的输出传递：矩阵 job 的各 leg 共用同一个 output 键，下游可能读到空值。
+- `streaming` job 自建 release 扩展（流式场景有阶段时限，debug 库会超时），把它放进编辑器实际读取的 `bin/debug` 槽位，再阻塞执行 `bash tools/ui_check.sh --streaming`（单步上限 10 分钟）。优化库只在探针 job 内使用，不混入 debug 导出产物。
+- [流式场景](<../godot-project/test/streaming_check.tscn>) 使用独立用户数据目录，覆盖流式加载、编辑后卸载回读和重启读档等流程。`--world` 仍是独立的建档 / 读档槽位探针，不由此门禁执行。这些 headless 检查不替代真机 GPU、触屏或真实网络验证。
 
 Android 腿还要：装 ADB、JDK 17、Android SDK（`platform-tools`、`platforms;android-35`、`build-tools;35.0.1`、`cmake;3.10.2.4988404`、`ndk;28.1.13356709`）、建 debug keystore、写 `editor_settings-4.7.tres` 的 SDK 路径、临时 patch `export_presets.cfg` 打开 arm64-v8a + armeabi-v7a；导出用 `--install-android-build-template --export-debug`。
 
@@ -191,14 +199,27 @@ python3 .github/scripts/configure_android_keystore.py
 
 > 本地复现需先自行安装 Godot 4.7.2 与对应导出模板；keystore 路径用仓库内的绝对路径即可。
 
+Linux 附加检查（流式示例以 x86_64 为例，Godot 项目已导入）：
+
+```bash
+cargo test --locked -p game-core --all-features --lib --tests
+cargo check --locked -p game-core --no-default-features
+
+bash ./build.sh --release --target x86_64-unknown-linux-gnu
+mkdir -p godot-project/bin/debug
+# 此步覆盖本地 debug 槽位；需要恢复时重新执行 bash ./build.sh。
+cp godot-project/bin/release/libgodot_client_ext_linux_x86_64.so \
+   godot-project/bin/debug/libgodot_client_ext_linux_x86_64.so
+bash tools/ui_check.sh --streaming
+```
+
 ## 8. 已知注意事项 / 待办
 
 - **Android 已跑稳**：发布矩阵里两个 Android leg 已改成 `experimental: false`（强门禁），失败会阻断发布。
 - **Windows 用 MinGW（`x86_64-pc-windows-gnu`）交叉编译**。若遇到加载兼容性问题，可改为
   `runs-on: windows-latest` + `x86_64-pc-windows-msvc`（`build.sh` 已支持该 triple）。
 - **macOS 暂未纳入发布矩阵**；`.gdextension` 里保留了 macos 条目，导出预设暂缺。
-- `setup-rust-toolchain@v1` 默认 `RUSTFLAGS=-D warnings`；本仓库尚未清完 warning，因此显式设为 `rustflags: ""`，warning 门禁只保留在非阻塞的 clippy 步骤。
-- `cargo clippy` 目前 `continue-on-error`，待代码全绿后去掉。
+- `setup-rust-toolchain@v1` 默认 `RUSTFLAGS=-D warnings`；CI 显式设为 `rustflags: ""`，由阻塞的 clippy 步骤显式拒绝 warning。
 - Godot 版本升级时，同步修改各 workflow 的 `GODOT_VERSION` 与 `project.godot` 的 `config/features`。
 - Android 导出不再依赖 godot-ci 镜像，改为 runner 上的 `actions/setup-java`（temurin 17）+ `android-actions/setup-android`（显式安装 android-35 / build-tools 35.0.1 / NDK 28.1.13356709）+ 自建 debug keystore。
   Godot 升级时这三个版本要跟着 `platform/android/java/app/config.gradle` 一起改。
@@ -263,7 +284,7 @@ cargo bench -p game-core --bench terrain_inst -- --baseline=ci
 cargo bench -p game-engine --features voxel,physics --bench voxel_collider_inst -- --baseline=ci
 ```
 
-> instructions job 目前带 `continue-on-error: true`（和 clippy 一样，先观察几次）。
+> instructions job 目前带 `continue-on-error: true`，先观察几次。
 > 第一次在 CI 上跑通、数字稳定后，把 `.github/workflows/perf.yml` 里那一行删掉即可。
 
 ### 本地复现

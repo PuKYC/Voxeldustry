@@ -59,11 +59,7 @@ pub struct LoadStats {
     pub bodies: usize,
     /// 读到的 ChunkRecord 数（含 content = None 的记录）。
     pub chunks: usize,
-    /// 因 generator_version 不匹配而**丢弃内容**、但保留实体记录的块数。
-    ///
-    /// 这些块没有装进 [VoxVolume]，但记录与实体保留；下次被请求时由生成
-    /// 路径重新生成，而不是把旧地形当成新地形。content = None 的块本来就要
-    /// 生成，不算 stale。
+    /// 兼容旧诊断接口；现在含不兼容地形的存档会被拒绝，成功读档时恒为 0。
     pub stale_chunks: usize,
     /// 应用成功的 EntityRecord 数。
     pub entities: usize,
@@ -124,9 +120,8 @@ impl WorldLoadRejectionHandle {
 /// 读档模式。
 ///
 /// - [Normal]：完整校验，身份不符（mod / 插件 / 动作表 / 参数 / 版本）拒绝读档；
-/// - [ReadOnly]：只做**结构**校验（键、ID、region 归属、负载可解码……），跳过身份
-///   校验，并允许世界参数应用失败。用于「打开旧世界看一眼」：装配本来就和存档不同，
-///   按身份拒绝会让只读入口永远打不开。
+/// - [ReadOnly]：跳过装配身份校验，并允许世界参数应用失败。仍校验存档结构和
+///   已保存地形的生成器版本；只读查看也不能用重新生成的地形冒充原档。
 ///
 /// 只读模式**不**改变磁盘：写侧由 `SavePaths::read_only` 与只读闸门保证。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,17 +243,13 @@ pub enum ParamDiff {
 /// 等价于 [load_world_with_mode] 的 [LoadMode::Normal]。
 ///
 /// 返回 Ok(None) 表示磁盘上没有 world.meta（新世界，调用方走生成器），
-/// 此时 world 一点都不会被改动。其余错误都表示存档损坏或世界缺资源，
-/// 且阶段一（只读校验）的错误保证 world 未被改动。
+/// 此时 world 一点都不会被改动。阶段一（只读校验）的错误保证 world 未被改动。
 ///
-/// # 生成器版本过滤
+/// # 生成器版本兼容性
 ///
-/// [ChunkRecord](game_engine::streaming::ChunkRecord) 的 content 只对写入它的
-/// 生成器版本有效。版本不等的块在**装载阶段**只丢弃内容（计入
-/// [LoadStats::stale_chunks]），**保留记录里的实体**：实体是玩家造的东西，
-/// 与地形版本无关。body 照建，内容留空，下次请求时走生成路径重新生成——
-/// 不会把旧地形当成新地形，也不会因为版本不同就把块永久判死。
-/// content = None 的块本来就要生成，不算 stale。
+/// [ChunkRecord](game_engine::streaming::ChunkRecord) 若含已保存的地形且版本不符，
+/// 在阶段一拒绝整份存档，避免重新生成覆盖玩家地形。没有地形内容的块不受此限制，
+/// 其实体仍会恢复，地形留给当前生成器。
 pub fn load_world(
     world: &mut World,
     paths: &SavePaths,
@@ -301,7 +292,7 @@ pub fn load_world_with_mode(
         world.insert_resource(diff);
     }
     let body_entities = spawn_plan_bodies(world, &plan)?;
-    let stale_chunks = install_plan_chunks(world, &plan, &body_entities, generator_version)?;
+    install_plan_chunks(world, &plan, &body_entities)?;
     let entities = apply_plan_entities(world, &plan)?;
 
     world
@@ -314,7 +305,7 @@ pub fn load_world_with_mode(
         stats: LoadStats {
             bodies: plan.bodies.len(),
             chunks: plan.chunk_count,
-            stale_chunks,
+            stale_chunks: 0,
             entities,
             orphan_regions: plan.orphan_regions,
         },
@@ -407,10 +398,10 @@ fn build_plan(
 
     validate_next_stable_id(&meta, &seen_entities)?;
 
-    // 块内容与实体负载也要在阶段一解码：否则 stage 2 装到一半才发现坏数据，
-    // 世界已经被改。旧版本的内容不会被安装，所以也不在此解码：它本来就要丢弃，
-    // 没有理由让一段无法解码的旧内容把整份存档判成坏档。
-    validate_contents(&bodies, content_budget(world), generator_version)?;
+    // 先检查所有地形版本，避免把不兼容降级成可重建的负载错误。
+    validate_generator_versions(&bodies, generator_version)?;
+    // 块内容与实体负载也要在阶段一解码，不能等世界已被改动才发现坏数据。
+    validate_contents(&bodies, content_budget(world))?;
     validate_entities(world, &bodies)?;
     let orphan_regions = count_orphan_regions(paths, &meta)?;
 
@@ -1019,14 +1010,32 @@ fn region_anchor(body: BodyKey, region: ChunkKey) -> Result<ChunkKey, SaveError>
     Ok(anchor)
 }
 
-/// 阶段一：用临时 interner / volume 解码每一块内容，解完立刻释放，不占整世界内存。
-///
-/// 版本不匹配的块跳过解码：它们的 content 不会被安装，只保留记录与实体。
-fn validate_contents(
+/// 阶段一：不论加载模式，拒绝用新生成的地形替换版本不兼容的已保存地形。
+fn validate_generator_versions(
     bodies: &[BodyPlan],
-    budget: usize,
     generator_version: u32,
 ) -> Result<(), SaveError> {
+    for body in bodies {
+        for file in &body.regions {
+            for (&key, chunk) in &file.chunks {
+                if chunk.content.is_some() && chunk.generator_version != generator_version {
+                    return Err(chunk_error(
+                        body.key,
+                        key,
+                        SaveErrorKind::GeneratorVersionMismatch {
+                            saved: chunk.generator_version,
+                            current: generator_version,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 阶段一：用临时 interner / volume 解码每一块内容，解完立刻释放，不占整世界内存。
+fn validate_contents(bodies: &[BodyPlan], budget: usize) -> Result<(), SaveError> {
     let mut interner = VoxelInterner::new(budget.max(1));
     let mut volume = VoxVolume::new(FixedPoint::from_bits(1));
 
@@ -1036,9 +1045,6 @@ fn validate_contents(
                 let Some(bytes) = chunk.content.as_deref() else {
                     continue;
                 };
-                if chunk.generator_version != generator_version {
-                    continue;
-                }
                 let old = install_chunk(&mut volume, *key, bytes, interner.inner_mut())?;
                 if let Some(old) = old {
                     dec_ref_recursive(interner.inner_mut(), &old.get_root_id());
@@ -1180,15 +1186,12 @@ fn spawn_body(world: &mut World, key: BodyKey, record: &BodyRecord) -> Result<En
 
 /// 阶段二：按 region / 块键升序装块；content = None 的块不装，留给生成器。
 ///
-/// 返回因生成器版本不匹配而丢弃内容的块数（[LoadStats::stale_chunks]）。
-/// 版本过滤只在装载阶段做，不在 resolve 阶段硬拒绝：记录仍留在存档里，
-/// 下次请求走正常的生成路径，旧块因此能自我修复。
+/// 所有已保存地形的生成器版本已在阶段一验证。
 fn install_plan_chunks(
     world: &mut World,
     plan: &Plan,
     body_entities: &BTreeMap<BodyKey, Entity>,
-    generator_version: u32,
-) -> Result<usize, SaveError> {
+) -> Result<(), SaveError> {
     // 读档装回的内容 != 生成器输出，必须记成已编辑；否则下一次卸载会把它删成
     // 墓碑，玩家改过的地形就丢了。资源缺失只在函数入口 warn 一次。
     let has_dirty = world.get_resource::<VoxelDirtySet>().is_some();
@@ -1196,7 +1199,6 @@ fn install_plan_chunks(
         warn!("load: 缺少 VoxelDirtySet 资源，读档装回的区块不会被标记为已编辑");
     }
     world.resource_scope::<VoxelInterner, _>(|world, mut interner| {
-        let mut stale = 0usize;
         for body in &plan.bodies {
             let entity = body_entities.get(&body.key).copied().ok_or_else(|| {
                 body_error(
@@ -1213,12 +1215,6 @@ fn install_plan_chunks(
                     let Some(bytes) = chunk.content.as_deref() else {
                         continue;
                     };
-                    // 版本不等的旧内容不能装：否则生成器改版后旧地形会被当成新地形。
-                    // 只丢内容、不丢记录与实体（实体是玩家造的东西）。
-                    if chunk.generator_version != generator_version {
-                        stale += 1;
-                        continue;
-                    }
                     {
                         let mut entity_mut = world.entity_mut(entity);
                         let mut volume = entity_mut.get_mut::<VoxVolume>().ok_or_else(|| {
@@ -1244,7 +1240,7 @@ fn install_plan_chunks(
                 }
             }
         }
-        Ok::<usize, SaveError>(stale)
+        Ok(())
     })
 }
 

@@ -4,9 +4,12 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  schedule:
+    # UTC，避开整点。夜间检查默认分支上的流式存档。
+    - cron: "17 3 * * *"
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -85,6 +88,52 @@ jobs:
       - name: Test
         run: cargo test --workspace --exclude godot-client-ext
 
+      - name: Test game-core with all features
+        if: matrix.name == 'linux-x86_64'
+        run: cargo test --locked -p game-core --all-features --lib --tests
+
+      - name: Check game-core without default features
+        if: matrix.name == 'linux-x86_64'
+        run: cargo check --locked -p game-core --no-default-features
+
+  # ---------------------------------------------------------------------------
+  # 流式存档探针的准入：夜间默认分支必跑；PR 只在与运行时代码 / 构建相关时跑。
+  # 单独成 job 而不是 gdext 的矩阵输出：矩阵各 leg 写的是同一个 output 键，
+  # 下游可能读到空值（本仓库只在 Linux x86_64 leg 跑探针）。
+  # ---------------------------------------------------------------------------
+  streaming_gate:
+    name: Streaming probe gate
+    runs-on: ubuntu-22.04
+    outputs:
+      enabled: ${{ steps.select.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+
+      - name: Select world streaming probe
+        id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            # PR 默认检出合并提交；与第一父提交（目标分支）比较实际合并的改动。
+            base="$(git rev-parse --verify HEAD^1)"
+            if git diff --quiet "$base" HEAD -- \
+              Cargo.toml Cargo.lock .cargo/ rust-toolchain rust-toolchain.toml build.sh \
+              crates/ game-core/ game-engine/ godot-client-ext/ godot-project/ \
+              tools/ui_check.sh .github/workflows/ci.yml; then
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            else
+              status=$?
+              [[ "$status" == 1 ]] || exit "$status"
+            fi
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
   # ---------------------------------------------------------------------------
   # GDExtension：平台矩阵，每个平台并行构建 native 库。
   # artifact 命名统一为 gdext-debug-<name>，godot job 用 pattern 一次性拉取。
@@ -92,6 +141,7 @@ jobs:
   gdext:
     name: GDExtension debug (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
+    needs: streaming_gate
     strategy:
       fail-fast: false
       matrix:
@@ -451,3 +501,54 @@ jobs:
           name: ${{ matrix.artifact }}
           path: build/
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 流式世界 / 存档探针：独立 job，自带优化构建，不与 debug 导出产物混在一起。
+  # 编辑器固定从 bin/debug 槽位加载扩展，所以把优化库放进该槽位再跑探针。
+  # ---------------------------------------------------------------------------
+  streaming:
+    name: World streaming and save check
+    needs: streaming_gate
+    if: needs.streaming_gate.outputs.enabled == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          rustflags: ""
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized GDExtension
+        timeout-minutes: 20
+        run: bash ./build.sh --release --target x86_64-unknown-linux-gnu
+
+      - name: Setup Godot
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: false
+          include-templates: false
+
+      - name: Import project
+        timeout-minutes: 10
+        run: |
+          set +e
+          timeout 480 godot --headless --path godot-project --verbose --import
+          echo "import exit=$? (ignored)"
+          exit 0
+
+      - name: Put optimized library in the editor slot
+        run: |
+          set -euo pipefail
+          lib=libgodot_client_ext_linux_x86_64.so
+          mkdir -p godot-project/bin/debug
+          cp "godot-project/bin/release/$lib" "godot-project/bin/debug/$lib"
+
+      - name: Streaming and save probe (headless)
+        timeout-minutes: 10
+        run: bash tools/ui_check.sh --streaming

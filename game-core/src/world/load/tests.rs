@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bevy::prelude::Component;
+use bevy::prelude::{Component, Entity, With};
 use serde::{Deserialize, Serialize};
 
 use game_engine::identity::{StableEntityId, StableEntityIndex};
@@ -394,8 +394,9 @@ fn content_none_chunks_are_not_installed() {
 }
 
 #[test]
-fn load_drops_content_when_generator_version_differs() {
-    // 存档是版本 1 的生成器写的；用版本 2 读，旧地形必须被丢弃。
+fn load_rejects_world_when_generator_version_differs() {
+    // 存档是版本 1 的生成器写的；用版本 2 读必须整份拒绝：
+    // 旧地形不能被装进卷，也不能被静默重新生成后覆盖原档。
     let mut source = test_world(7);
     let (_, body_key) = spawn_island_with_chunks(
         &mut source,
@@ -409,27 +410,88 @@ fn load_drops_content_when_generator_version_differs() {
     let paths = SavePaths::new(dir.path());
     write_capture(&paths, &capture).expect("落盘成功");
 
+    let chunk = ChunkKey::new(0, 0, 0);
+    let meta_before = std::fs::read(paths.world_meta()).expect("读 world.meta");
+    let region_path = paths.region(body_key, chunk);
+    let region_before = std::fs::read(&region_path).expect("读 region");
+    let files_before = sorted_file_list(dir.path());
+
     let mut loaded = test_world(1);
-    let result = load_world(&mut loaded, &paths, 2)
-        .expect("版本不匹配不是错误")
-        .expect("world.meta 存在");
-
-    // 记录还在（chunks 照计），只是内容被丢；实体阶段照常恢复。
-    assert_eq!(result.stats.chunks, 1);
-    assert_eq!(result.stats.stale_chunks, 1);
-
-    let loaded_body = loaded
-        .resource::<StableEntityIndex>()
-        .entity(body_key.stable_id())
-        .expect("body 实体必须保留");
+    let error =
+        load_world(&mut loaded, &paths, 2).expect_err("版本不匹配必须拒绝整份存档，不能静默重生成");
     assert_eq!(
-        loaded
-            .get::<VoxVolume>(loaded_body)
-            .expect("body 必须有 VoxVolume")
-            .chunk_count(),
-        0,
-        "旧版本内容不能被装进卷"
+        error.kind().code(),
+        "save.generator_version_mismatch",
+        "错误码要能被启动流程识别成「保留原档」"
     );
+    assert!(error.kind().is_world_rejection());
+    match error.kind() {
+        SaveErrorKind::GeneratorVersionMismatch { saved, current } => {
+            assert_eq!((*saved, *current), (1, 2));
+        }
+        other => panic!("期望 GeneratorVersionMismatch，得到 {other:?}"),
+    }
+
+    // 阶段一拒绝：世界没有被改动（没有 body、没有块）。
+    let mut query = loaded.query_filtered::<Entity, With<VoxVolume>>();
+    assert_eq!(query.iter(&loaded).count(), 0, "拒绝后世界必须保持空壳");
+    drop(query);
+
+    // 原档一个字节都不许改：不写新 region、不写 .recovered、不备份 .corrupt。
+    assert_eq!(
+        std::fs::read(paths.world_meta()).expect("读 world.meta"),
+        meta_before,
+        "拒绝读档不能改写 world.meta"
+    );
+    assert_eq!(
+        std::fs::read(&region_path).expect("读 region"),
+        region_before,
+        "拒绝读档不能改写原 region"
+    );
+    assert_eq!(
+        sorted_file_list(dir.path()),
+        files_before,
+        "拒绝读档不能新增任何文件"
+    );
+    assert!(
+        !paths.recovered(&region_path).exists() && !paths.corrupt(&region_path).exists(),
+        "版本不符不是损坏，不应产生 .recovered / .corrupt"
+    );
+
+    // 只读入口同样拒绝：只读查看也不能用重新生成的地形冒充原档。
+    let mut read_only_world = test_world(1);
+    let read_only = SavePaths::read_only(dir.path());
+    let error = load_world_with_mode(&mut read_only_world, &read_only, 2, LoadMode::ReadOnly)
+        .expect_err("只读模式也必须拒绝版本不符的已保存地形");
+    assert_eq!(error.kind().code(), "save.generator_version_mismatch");
+    assert_eq!(
+        sorted_file_list(dir.path()),
+        files_before,
+        "只读拒绝不能写任何文件"
+    );
+}
+
+/// 存档目录下的全部普通文件（相对路径升序 + 字节），用于断言「原档未被改写」。
+fn sorted_file_list(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).expect("读存档目录") {
+            let entry = entry.expect("读目录项");
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("路径必须位于存档根目录下")
+                    .to_path_buf();
+                out.push((relative, std::fs::read(&path).expect("读文件")));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 #[test]
