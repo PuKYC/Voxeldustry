@@ -2,8 +2,12 @@ extends VBoxContainer
 ## 建档草稿只保存在面板内。打开现有世界只传存档路径，不传插件或参数。
 
 signal launch_accepted
+signal page_changed
 
 const PARAM_PANEL := preload("res://ui/screens/param_panel.gd")
+const INLINE_CHOICE := preload("res://ui/widgets/inline_choice.gd")
+const TOUCH_LINE_EDIT := preload("res://ui/widgets/touch_line_edit.gd")
+const ROW_HEIGHT := 52.0
 const SLOT_ROOT := "user://worlds"
 const MOD_ROOT := "user://mods"
 
@@ -13,43 +17,70 @@ var fixed_hz := 60.0
 var runner_hz := 60.0
 var slot_root := SLOT_ROOT
 var mod_root := MOD_ROOT
-var _slots := OptionButton.new()
+var _slots := INLINE_CHOICE.new()
+var _slot_paths := PackedStringArray()
 var _home := VBoxContainer.new()
 var _draft := VBoxContainer.new()
-var _name_input := LineEdit.new()
+var _columns := BoxContainer.new()
+var _name_input := TOUCH_LINE_EDIT.new()
 var _options := VBoxContainer.new()
+var _empty_packages := Label.new()
+var _new := Button.new()
 var _panel := PARAM_PANEL.new()
 var _error := Label.new()
 var _load := Button.new()
 var _checks: Dictionary = {}
 var _draft_values: Dictionary = {}
 var _busy := false
+@onready var _scroll := get_parent() as TouchScrollContainer
 
 
 func _ready() -> void:
 	add_theme_constant_override("separation", 12)
 	var heading := Label.new()
 	heading.text = "Voxeldustry · 世界"
+	heading.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	heading.add_theme_font_size_override("font_size", 32)
 	add_child(heading)
 	add_child(_home)
+	_home.add_theme_constant_override("separation", 8)
+	_slots.set_placeholder("暂无存档")
 	_home.add_child(_slots)
-	_load.text = "加载所选存档"
-	_load.pressed.connect(_load_selected)
+	_configure_button(_load, "加载所选存档", _load_selected)
 	_home.add_child(_load)
-	var new_button := Button.new()
-	new_button.text = "新建世界…"
-	new_button.pressed.connect(_begin_create)
-	_home.add_child(new_button)
+	_configure_button(_new, "新建世界", _begin_create)
+	_home.add_child(_new)
 	add_child(_draft)
-	_draft.add_child(_name_input)
-	_name_input.placeholder_text = "新存档名称"
+	_draft.add_theme_constant_override("separation", 12)
+	_name_input.placeholder_text = "世界名称"
 	_name_input.max_length = 64
+	_name_input.custom_minimum_size.y = ROW_HEIGHT
+	_draft.add_child(_name_input)
+	# Keep both panes in a single touch scroll area at either width.
+	_columns.vertical = true
+	_columns.add_theme_constant_override("separation", 20)
+	_draft.add_child(_columns)
+	var packages := VBoxContainer.new()
+	packages.size_flags_horizontal = SIZE_EXPAND_FILL
+	packages.add_theme_constant_override("separation", 8)
+	_columns.add_child(packages)
+	var title := Label.new()
+	title.text = "游戏玩法插件（可选）"
+	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	title.add_theme_font_size_override("font_size", 24)
+	packages.add_child(title)
+	_empty_packages.text = "未安装玩法插件。仍可创建基础世界。"
+	_empty_packages.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	packages.add_child(_empty_packages)
 	var hint := Label.new()
-	hint.text = "选择插件和世界参数。创建后配置将随此存档固定。"
-	_draft.add_child(hint)
-	_draft.add_child(_options)
-	_draft.add_child(_panel)
+	hint.text = "不选插件即可创建基础世界。所选玩法插件和参数将随存档固定。"
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	packages.add_child(hint)
+	packages.add_child(_options)
+	_panel.size_flags_horizontal = SIZE_EXPAND_FILL
+	_panel.size_flags_stretch_ratio = 1.2
+	_columns.add_child(_panel)
+	_panel.place_actions_in(_draft)
 	_panel.apply_button().text = "确认创建"
 	_panel.close_button().text = "取消"
 	_panel.apply_requested.connect(_create_selected)
@@ -57,31 +88,57 @@ func _ready() -> void:
 	_error.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_error.add_theme_color_override("font_color", Color.SALMON)
 	add_child(_error)
+	# Leave the last action clear of the scroll clip at fractional menu scales.
+	var bottom_space := Control.new()
+	bottom_space.custom_minimum_size.y = 8.0
+	bottom_space.mouse_filter = MOUSE_FILTER_IGNORE
+	add_child(bottom_space)
 	_cancel()
+
+
+func is_creating() -> bool:
+	return _draft.visible
+
+
+func set_wide_layout(wide: bool) -> void:
+	_columns.vertical = not wide
+
+
+func _configure_button(button: Button, text: String, action: Callable) -> void:
+	button.text = text
+	button.mouse_filter = MOUSE_FILTER_PASS
+	button.custom_minimum_size.y = ROW_HEIGHT
+	button.pressed.connect(action)
 
 
 func _cancel() -> void:
 	if _busy:
 		return
+	var was_creating := is_creating()
+	var return_focus := _draft.is_visible_in_tree() and get_viewport().gui_get_focus_owner() != null
 	_draft.hide()
 	_home.show()
-	_error.text = ""
+	_set_error("")
 	_name_input.clear()
-	for child in _options.get_children():
-		_options.remove_child(child)
-		child.queue_free()
+	for check: CheckBox in _checks.values():
+		_options.remove_child(check)
+		check.queue_free()
 	_checks.clear()
 	_draft_values.clear()
 	_panel.load_schema({"ok": true, "schema": []})
 	_slots.clear()
+	_slot_paths.clear()
 	_add_slots(slot_root, "")
 	# 旧入口接受自定义路径，只读枚举常见位置，不搬迁、不改写旧存档。
 	if slot_root == SLOT_ROOT:
 		_add_slots("user://saves", "saves/")
 		_add_slots("user://", "")
-	_load.disabled = _slots.item_count == 0
-	if _load.disabled:
-		_slots.text = "暂无存档，请新建世界"
+	_load.disabled = _slot_paths.is_empty()
+	if return_focus:
+		_new.grab_focus()
+	_reset_scroll()
+	if was_creating:
+		page_changed.emit()
 
 
 func _add_slots(directory: String, prefix: String) -> void:
@@ -91,13 +148,13 @@ func _add_slots(directory: String, prefix: String) -> void:
 		var path := directory.path_join(folder)
 		if FileAccess.file_exists(path.path_join("world.meta")):
 			_slots.add_item(prefix + folder)
-			_slots.set_item_metadata(_slots.item_count - 1, path)
+			_slot_paths.append(path)
 
 
 func _api(method: StringName) -> bool:
 	if manager != null and manager.has_method(method):
 		return true
-	_error.text = "游戏扩展缺少 %s，请检查扩展版本。" % method
+	_set_error("游戏扩展缺少 %s，请检查扩展版本。" % method)
 	return false
 
 
@@ -118,37 +175,49 @@ func _accepted(result: Variant) -> bool:
 				messages.append("%s: %s" % [item.get("code", ""), item.get("message", "")])
 			else:
 				messages.append(str(item))
-	_error.text = "操作失败：" + ("；".join(messages) if not messages.is_empty() else "扩展没有返回有效结果。")
+	_set_error("操作失败：" + ("；".join(messages) if not messages.is_empty() else "扩展没有返回有效结果。"))
 	return false
 
 
 func _begin_create() -> void:
 	if _busy or not _home.visible:
 		return
-	_error.text = ""
+	_set_error("")
 	if not _api(&"get_world_plugin_options") or not _api(&"get_world_param_schema") or not _scan():
 		return
 	var catalog: Variant = manager.call("get_world_plugin_options")
-	if not catalog is Array or catalog.is_empty():
-		_error.text = "无法读取可用插件。"
+	if not catalog is Array:
+		_set_error("无法读取可用的玩法插件。")
 		return
-	for entry: Dictionary in catalog:
-		var id := String(entry["id"])
+	for entry in catalog:
+		if not entry is Dictionary or entry.get("kind") != "package":
+			continue
+		var id := String(entry.get("id", ""))
+		if not id.begins_with("package:") or id == "package:" or _checks.has(id):
+			continue
 		var check := CheckBox.new()
-		var required := bool(entry.get("required", false))
-		check.text = String(entry.get("label", id)) + ("（必需）" if required else "")
-		var deps := PackedStringArray(entry.get("requires", []))
+		check.text = String(entry.get("label", id.trim_prefix("package:")))
+		var deps := PackedStringArray()
+		for dep: String in entry.get("requires", []):
+			deps.append(dep.trim_prefix("package:"))
 		if not deps.is_empty():
 			check.text += " · 依赖：" + ", ".join(deps)
-		check.disabled = required
-		check.button_pressed = required or bool(entry.get("selected_by_default", false))
+		check.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		check.mouse_filter = MOUSE_FILTER_PASS
+		check.custom_minimum_size.y = ROW_HEIGHT
 		_options.add_child(check)
 		_checks[id] = check
 		check.toggled.connect(_refresh_schema)
+	_empty_packages.visible = _checks.is_empty()
+	_options.visible = not _checks.is_empty()
 	_home.hide()
 	_draft.show()
-	_name_input.grab_focus()
 	_refresh_schema()
+	_reset_scroll()
+	page_changed.emit()
+	# Mobile users can scroll the options before opening the keyboard on purpose.
+	if not OS.has_feature("mobile"):
+		_name_input.grab_focus()
 
 
 func _selection() -> PackedStringArray:
@@ -162,11 +231,17 @@ func _selection() -> PackedStringArray:
 func _refresh_schema(_toggled := false) -> void:
 	# 选项组合暂时无效时仍保留本次草稿；提交时只取当前有效行。
 	_draft_values.merge(_panel.collect_values(), true)
-	var schema: Dictionary = manager.call("get_world_param_schema", _selection())
+	var selection := _selection()
+	var schema: Dictionary = manager.call("get_world_param_schema", selection)
 	if schema.get("ok", false):
 		schema = schema.duplicate()
 		schema["schema"] = schema.get("schema", []).filter(func(e): return e.get("scope") == "world")
-	_panel.load_schema(schema)
+	var empty_message := "勾选玩法插件后，可在这里调整世界参数。"
+	if _checks.is_empty():
+		empty_message = "基础世界没有可调参数。"
+	elif not selection.is_empty():
+		empty_message = "所选玩法插件没有可调参数。"
+	_panel.load_schema(schema, empty_message)
 	for key in _panel.collect_values():
 		if _draft_values.has(key):
 			_panel.set_value(key, _draft_values[key])
@@ -177,14 +252,14 @@ func _create_selected() -> void:
 		return
 	var slot := _name_input.text.strip_edges()
 	if slot.is_empty() or not slot.is_valid_filename() or slot.begins_with(".") or slot.ends_with("."):
-		_error.text = "请输入有效的存档名称（不能包含路径）。"
+		_set_error("请输入有效的世界名称（不能包含路径）。")
 		return
 	var path := ProjectSettings.globalize_path(slot_root.path_join(slot))
 	if DirAccess.dir_exists_absolute(path) or FileAccess.file_exists(path):
-		_error.text = "名称已被使用；不会覆盖已有存档。"
+		_set_error("名称已被使用；不会覆盖已有存档。")
 		return
 	if DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(slot_root)) != OK:
-		_error.text = "无法创建存档父目录。"
+		_set_error("无法创建存档父目录。")
 		return
 	_busy = true
 	var result: Variant = manager.call("create_bevy_world", fixed_hz, runner_hz, path, _selection(), _panel.collect_values())
@@ -194,7 +269,7 @@ func _create_selected() -> void:
 func _load_selected() -> void:
 	if _busy or not _home.visible or _slots.selected < 0 or not _api(&"load_bevy_world") or not _scan():
 		return
-	var path := ProjectSettings.globalize_path(String(_slots.get_item_metadata(_slots.selected)))
+	var path := ProjectSettings.globalize_path(_slot_paths[_slots.selected])
 	_busy = true
 	_finish_launch(manager.call("load_bevy_world", fixed_hz, runner_hz, path))
 
@@ -206,7 +281,25 @@ func _finish_launch(result: Variant) -> void:
 	launch_accepted.emit()
 
 
-func _unhandled_key_input(event: InputEvent) -> void:
+func _set_error(message: String) -> void:
+	_error.text = message
+	_error.visible = not message.is_empty()
+	if _error.visible and _scroll != null:
+		_scroll.ensure_control_visible.call_deferred(_error)
+
+
+func _reset_scroll() -> void:
+	if _scroll != null:
+		_scroll.reset_touch_scroll()
+		_scroll.scroll_vertical = 0
+
+
+func _unhandled_input(event: InputEvent) -> void:
 	if is_visible_in_tree() and _draft.visible and event.is_action_pressed("ui_cancel"):
 		_cancel()
 		get_viewport().set_input_as_handled()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_GO_BACK_REQUEST and _draft.is_visible_in_tree():
+		_cancel()

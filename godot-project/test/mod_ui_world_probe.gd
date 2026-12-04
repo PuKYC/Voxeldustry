@@ -100,19 +100,11 @@ func _exercise() -> void:
 	_expect_mod_ui_hidden("installed only")
 
 	var opt_in := "package:" + PACKAGE_ID
-	var default_selection := PackedStringArray()
-	var offered := false
-	for option: Dictionary in _manager.get_world_plugin_options():
-		var id: String = option.id
-		if id == opt_in:
-			offered = true
-			_check(not option.required and not option.selected_by_default, "example is opt-in")
-		elif option.required or option.selected_by_default:
-			default_selection.append(id)
-	if not _check(offered, "launcher offers the scanned package"):
+	var options: Array = _manager.get_world_plugin_options()
+	if not _check(options.size() == 1 and options[0].get("id") == opt_in
+			and options[0].get("kind") == "package", "launcher only offers the scanned package"):
 		return
-	var with_jetpack := default_selection.duplicate()
-	with_jetpack.append(opt_in)
+	var with_jetpack := PackedStringArray([opt_in])
 	var selected_slot := _base.path_join("selected")
 	if not await _start_slot(selected_slot, with_jetpack, false):
 		return
@@ -130,7 +122,7 @@ func _exercise() -> void:
 	_expect_client_snapshot(snapshot, 1, "selected after rescan")
 	if not await _stop_slot("selected", 2):
 		return
-	if not await _exercise_unselected(default_selection):
+	if not await _exercise_unselected(PackedStringArray()):
 		return
 	await _exercise_reopen(selected_slot)
 

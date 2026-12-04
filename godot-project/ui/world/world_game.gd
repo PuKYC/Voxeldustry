@@ -8,10 +8,11 @@ var _failure_dialog: AcceptDialog
 
 
 func _ready() -> void:
-	%Launcher.manager = $BevyAppManager
-	%Launcher.fixed_hz = $BevyClient.fixed_hz
-	%Launcher.runner_hz = $BevyClient.runner_hz
-	%Launcher.launch_accepted.connect(_on_launch_accepted)
+	var launcher = $Menu/Backdrop.launcher
+	launcher.manager = $BevyAppManager
+	launcher.fixed_hz = $BevyClient.fixed_hz
+	launcher.runner_hz = $BevyClient.runner_hz
+	launcher.launch_accepted.connect(_on_launch_accepted)
 	$BevyClient.bevy_error.connect(_on_error)
 	$BevyClient.bevy_stopped.connect(_on_stopped)
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE

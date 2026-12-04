@@ -333,10 +333,12 @@ Godot FFI（`godot-client-ext/src/bevy_runtime_node.rs`，`BevyAppManager`）：
 | 方法 | 行为与返回 |
 | --- | --- |
 | `get_param_schema()` | 用 `default_core_mods()` + 节点上 `scan_mod_packages` 的结果采集，返回 `{ ok, schema, errors }`。成功时 schema 每项：`key` / `mod_id` / `local_key` / `scope`（`"world"` / `"debug"`）/ `kind`（`"bool"` / `"int"` / `"fixed"` / `"enum"`）/ `default` / `min` / `max` / `step` / `scale`（不适用为 `-1`）/ `values`（`PackedStringArray`，非 enum 为空数组）/ `group` / `visible_if`（空字典或 `{ key, equals }`，`key` 为 local key）。失败时 `ok=false`、`schema=[]`，`errors` 每项 `{ code, message }` |
-| `get_world_plugin_options()` | 列出内置插件与已扫描的目录包，标明依赖、必选和默认选择。 |
-| `get_world_param_schema(selection)` | 只返回本次选择涉及的 World 参数；Debug 参数不属于建档表单。 |
-| `create_bevy_world(fixed_hz, runner_hz, save_dir, plugins, params)` | 校验本次草稿后请求建档；未选中的目录包不参与。 |
-| `load_bevy_world(fixed_hz, runner_hz, save_dir)` | 请求按槽位读取配置，不接受外部插件或参数覆盖。 |
+| `get_world_plugin_options()` | 只列出已扫描的目录式玩法包：`id = package:<id>`、`label` 为包 ID、`kind = "package"`，`requires` 列出扫描结果中存在的硬依赖包。没有必选或默认勾选字段，不列出引擎内部插件。 |
+| `get_world_param_schema(selection)` | 只返回所选包与默认内置 mod 的 World 参数；Debug 参数不属于建档表单。 |
+| `create_bevy_world(fixed_hz, runner_hz, save_dir, selection, params)` | `selection` 只接受 `package:<id>`，未选中的目录包不参与；校验草稿后以默认引擎 profile 请求建档。 |
+| `load_bevy_world(fixed_hz, runner_hz, save_dir)` | 只选存档槽位，从 `world.meta` 恢复冻结的插件序列、包清单与 World 参数；不接受外部选择或覆盖。 |
+
+玩家建档时，启动器从 `user://mods` 扫描已有的目录包，不捆绑、下载或安装玩法包。包默认均不勾选；目录缺失、为空或玩家不选包时，都可以用默认引擎 profile 创建基础世界。这与 Rust 装配 API 的 `BevyBackendConfig.plugins = Some(vec![])`（显式不选可选引擎插件，不回退到默认 profile）不同；`start_bevy_streaming_with_plugins` 是对应的开发入口，不是玩家的建档菜单。
 
 建档和读档接口的 `ok` 表示请求被接受，不代表已完成。后台错误通过 `bev_error` 返回。节点不保存供下次启动使用的参数覆盖。
 
@@ -381,9 +383,9 @@ Godot FFI（`godot-client-ext/src/bevy_runtime_node.rs`，`BevyAppManager`）：
 
 装配链与编译期 mod 完全共用：`Mods::push(package.to_mod())` → 拓扑排序 / 冲突 / `ResolvedActions` / `ResolvedModPayloads` 全部照旧，因此包声明的动作与表现子种类自动获得通道位与 `sub_kind`。包**不加载 native 可执行代码**；`scripts` 里的 Lua 由 BMS 解释执行，同一份源码跨平台，不参与 ABI。
 
-Godot 侧流程：`BevyAppManager.scan_mod_packages(root)` 读目录并解析，返回 `{ ok, count, packages, errors }`（每个包带 `id`、`version`、`source`、`actions`、`params`、`presentation`、`data_files`、`scripts`）（`ok=false` 时 `errors` 为 `{ path, code, message }`）；成功结果留在节点上，之后**任一** `start_bevy_*` 都把它带进 `BevyBackendConfig.packages`。`bevy_client.gd` 的 `mod_dir` 非空时在 `_start_backend` 前自动扫描，失败则取消本次启动（不装半套）。
+Godot 侧流程：`BevyAppManager.scan_mod_packages(root)` 读目录并解析，返回 `{ ok, count, packages, errors }`（每个包带 `id`、`version`、`source`、`actions`、`params`、`presentation`、`data_files`、`scripts`）（`ok=false` 时 `errors` 为 `{ path, code, message }`）。扫描成功后，目录包留在节点上：开发用的 `start_bevy_*` 仍将扫描结果传给 `BevyBackendConfig.packages`；玩家建档只传所选包，读档以扫描结果为候选，按存档清单取用。`bevy_client.gd` 的 `mod_dir` 非空时在 `_start_backend` 前自动扫描，失败则取消本次启动（不装半套）。
 
-包不参与存档身份：`world.meta` 冻结的是 mod `id/version` 与解析后的插件序列，**不含**包文件哈希。改了包内容却没升 `version`，旧档仍会放行；发布者必须靠 `version` 表达内容变更。运行期漂移由下面的校验和发现；安装期验证与包哈希见下节「导入验证（verify_mod）」。
+包文件哈希不参与存档身份：`world.meta` 冻结的是 mod `id/version` 与解析后的插件序列，**不含**包文件哈希。改了包内容却没升 `version`，旧档仍会放行；发布者必须靠 `version` 表达内容变更。运行期漂移由下面的校验和发现；安装期验证与包哈希见下节「导入验证（verify_mod）」。
 
 `ui.json` 不是 `mod.json` 的字段。它只在本机世界装配有效包时另读，文件无效不会拦启动或读档，也不参与 `package_hash` / 世界参数 / 装配身份。它引用现有 Mod 动作与非 `server_only` 的同步字段；不能用来创建输入能力、执行客户端脚本或直接写玩法状态。格式、控件与触发方式见 [[10-Godot-UI方案]] 和[示例](../examples/mod-ui/jetpack_ui/README.md)。
 

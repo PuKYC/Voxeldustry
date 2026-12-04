@@ -43,10 +43,7 @@ use game_core::voxel::terrain::{
     nearest_block_distance_m, TerrainConfig, TerrainMode, VoxelLodRuntime,
 };
 use game_core::voxel::VoxelLodConfig;
-use game_core::world::{
-    profile::{resolve_plugins, PLUGIN_REGISTRY},
-    WorldLoadRejectionHandle,
-};
+use game_core::world::WorldLoadRejectionHandle;
 
 use crate::presentation_bridge;
 
@@ -542,27 +539,15 @@ impl BevyAppManager {
         schema_result(param_entries(&self.packages, false))
     }
 
-    /// 创建面板的纯查询。目录包使用 package:<id>，不与 profile id 混淆。
+    /// 创建面板只列出已安装的玩法包（package:<id>），不暴露底层 profile。
     #[func]
     fn get_world_plugin_options(&self) -> Array<VarDictionary> {
         let mut options = Array::new();
-        for entry in PLUGIN_REGISTRY {
-            let mut item = VarDictionary::new();
-            item.set("id", entry.id);
-            item.set("label", entry.id);
-            item.set("kind", "profile");
-            item.set("selected_by_default", entry.default_on);
-            item.set("required", REQUIRED_WORLD_PLUGINS.contains(&entry.id));
-            item.set("requires", &strings_to_packed(entry.requires));
-            options.push(&item);
-        }
         for package in &self.packages {
             let mut item = VarDictionary::new();
             item.set("id", format!("package:{}", package.id()));
             item.set("label", package.id());
             item.set("kind", "package");
-            item.set("selected_by_default", false);
-            item.set("required", false);
             let deps: Vec<_> = package
                 .manifest
                 .load_after
@@ -581,8 +566,8 @@ impl BevyAppManager {
     fn get_world_param_schema(&self, selection: PackedStringArray) -> VarDictionary {
         let ids = presentation_bridge::packed_strings_to_vec(&selection);
         schema_result(
-            world_selection(&ids, &self.packages)
-                .and_then(|(_, packages)| param_entries(&packages, true)),
+            selected_world_packages(&ids, &self.packages)
+                .and_then(|packages| param_entries(&packages, true)),
         )
     }
 
@@ -593,14 +578,14 @@ impl BevyAppManager {
         fixed_hz: f64,
         runner_hz: f64,
         save_dir: GString,
-        plugins: PackedStringArray,
+        selection: PackedStringArray,
         params: VarDictionary,
     ) -> VarDictionary {
         let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
             return failed_request(("save.invalid_path", "建档目录不能为空".into()));
         };
-        let ids = presentation_bridge::packed_strings_to_vec(&plugins);
-        let (plugins, packages) = match world_selection(&ids, &self.packages) {
+        let ids = presentation_bridge::packed_strings_to_vec(&selection);
+        let packages = match selected_world_packages(&ids, &self.packages) {
             Ok(v) => v,
             Err(e) => return failed_request(e),
         };
@@ -615,8 +600,8 @@ impl BevyAppManager {
         if let Err(e) = validate_param_overrides(&entries, &overrides) {
             return failed_request((param_error_code(&e), e.to_string()));
         }
+        // 新世界沿用游戏的默认 profile；玩家只决定启用哪些玩法包。
         self.start_configured_backend(BevyBackendConfig {
-            plugins: Some(plugins),
             packages,
             param_overrides: overrides,
             ..slot_config(fixed_hz, runner_hz, dir, WorldSlotMode::Create)
@@ -1282,35 +1267,29 @@ impl BevyAppManager {
 
 type RequestError = (&'static str, String);
 
-fn world_selection(
+fn selected_world_packages(
     ids: &[String],
     installed: &[LoadedPackage],
-) -> Result<(Vec<String>, Vec<LoadedPackage>), RequestError> {
-    let mut profile = Vec::new();
-    let mut packages = Vec::new();
+) -> Result<Vec<LoadedPackage>, RequestError> {
+    let mut packages = Vec::with_capacity(ids.len());
     let mut seen = std::collections::BTreeSet::new();
     for id in ids {
         if !seen.insert(id.as_str()) {
             return Err(("profile.duplicate_plugin", format!("插件被重复选择：{id}")));
         }
-        if let Some(name) = id.strip_prefix("package:") {
-            let pkg = installed
-                .iter()
-                .find(|p| p.id() == name)
-                .ok_or_else(|| ("mod.package.missing", format!("找不到已选目录包 {name}")))?;
-            packages.push(pkg.clone())
-        } else {
-            profile.push(id.clone())
-        }
+        let name = id.strip_prefix("package:").ok_or_else(|| {
+            (
+                "profile.unknown_plugin",
+                format!("建档只能选择已安装的玩法包：{id}"),
+            )
+        })?;
+        let pkg = installed
+            .iter()
+            .find(|p| p.id() == name)
+            .ok_or_else(|| ("mod.package.missing", format!("找不到已选目录包 {name}")))?;
+        packages.push(pkg.clone());
     }
-    let refs: Vec<_> = profile.iter().map(String::as_str).collect();
-    let resolved = resolve_plugins(&refs).map_err(|e| (e.code(), e.to_string()))?;
-    for &id in REQUIRED_WORLD_PLUGINS {
-        if !resolved.iter().any(|entry| entry.id == id) {
-            return Err(("profile.required_plugin", format!("流式存档必须启用 {id}")));
-        }
-    }
-    Ok((profile, packages))
+    Ok(packages)
 }
 
 fn slot_config(
@@ -1724,27 +1703,18 @@ mod tests {
     }
 
     #[test]
-    fn world_selection_rejects_missing_packages_and_unknown_profiles() {
-        let default_ids: Vec<_> = PLUGIN_REGISTRY
-            .iter()
-            .filter(|p| p.default_on)
-            .map(|p| p.id.to_owned())
-            .collect();
-        let (_, packages) = world_selection(&default_ids, &[]).unwrap();
-        assert!(packages.is_empty());
+    fn world_selection_accepts_empty_and_rejects_internal_ids_and_missing_packages() {
+        assert!(selected_world_packages(&[], &[]).unwrap().is_empty());
         for (id, expected) in [
             ("package:absent", "mod.package.missing"),
+            ("prediction", "profile.unknown_plugin"),
             ("absent", "profile.unknown_plugin"),
-            (&default_ids[0], "profile.duplicate_plugin"),
         ] {
-            let mut ids = default_ids.clone();
-            ids.push(id.to_owned());
-            assert_eq!(world_selection(&ids, &[]).unwrap_err().0, expected);
+            assert_eq!(
+                selected_world_packages(&[id.to_owned()], &[]).unwrap_err().0,
+                expected
+            );
         }
-        assert_eq!(
-            world_selection(&[], &[]).unwrap_err().0,
-            "profile.required_plugin"
-        );
     }
 
     #[test]
@@ -1785,21 +1755,20 @@ mod tests {
             },
         };
         let installed = [pkg];
-        let mut ids: Vec<_> = PLUGIN_REGISTRY
-            .iter()
-            .filter(|p| p.default_on)
-            .map(|p| p.id.to_owned())
-            .collect();
-        let (_, none) = world_selection(&ids, &installed).unwrap();
+        let none = selected_world_packages(&[], &installed).unwrap();
         assert!(!param_entries(&none, true)
             .unwrap()
             .iter()
             .any(|e| e.mod_id == "example"));
-        ids.push("package:example".to_owned());
-        let (_, selected) = world_selection(&ids, &installed).unwrap();
+        let id = "package:example".to_owned();
+        let selected = selected_world_packages(std::slice::from_ref(&id), &installed).unwrap();
         let entries = param_entries(&selected, true).unwrap();
         assert!(entries.iter().any(|e| e.key == "example.public"));
         assert!(!entries.iter().any(|e| e.key == "example.debug"));
+        assert_eq!(
+            selected_world_packages(&[id.clone(), id], &installed).unwrap_err().0,
+            "profile.duplicate_plugin"
+        );
     }
 
     /// GDScript 没有 Option：空字符串是「不要存档」的唯一表示，

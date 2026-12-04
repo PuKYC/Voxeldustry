@@ -14,6 +14,8 @@ config/name="game-project"
 run/main_scene="res://ui/world/world_game.tscn"
 config/features=PackedStringArray("4.7", "Forward Plus")
 config/icon="res://icon.svg"
+; Android Back is handled by the launcher and the in-game HUD.
+config/quit_on_go_back=false
 
 [display]
 

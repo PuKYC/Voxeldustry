@@ -1,5 +1,5 @@
 extends SceneTree
-## ParamPanel 的静态自检脚本（本机没有 godot / gdlint，未实际运行）。
+## ParamPanel 的 headless 自检脚本。
 ##
 ## 用假 schema 构造面板，覆盖：控件数量与类型、collect_values、set_value、
 ## reset_defaults、visible_if 隐藏（含跨 mod 同名 local key）、失败 schema 禁用
@@ -76,7 +76,7 @@ func _initialize() -> void:
 	_check(rows["test:alpha.enable"]["control"] is CheckButton, "bool -> CheckButton")
 	_check(rows["test:alpha.count"]["control"] is SpinBox, "int -> SpinBox")
 	_check(rows["test:alpha.ratio"]["control"] is HSlider, "fixed -> HSlider")
-	_check(rows["test:alpha.mode"]["control"] is OptionButton, "enum -> OptionButton")
+	_check(rows["test:alpha.mode"]["control"].get_script() == PARAM_PANEL.INLINE_CHOICE, "enum -> 触屏行内列表")
 	_check(
 		is_equal_approx(float(rows["test:alpha.ratio"]["value_label"].text), 0.5),
 		"fixed 默认值应显示 0.5（实际 %s）" % rows["test:alpha.ratio"]["value_label"].text

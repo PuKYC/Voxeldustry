@@ -1,13 +1,12 @@
 extends SceneTree
 ## 真实扩展的建档 / 读档集成探针。
 ##
-## 覆盖：两个存档各自保存不同的插件组合与世界参数，交替打开时互不串味；参数越界
-## 时读档拒绝；重复建档被拒绝且不改写原存档；缺包时拒绝读取且不动原档；非世界
-## 参数在请求阶段就被拒绝。
+## 建档只列出可选玩法包，不暴露引擎 profile；参数 schema 只包含世界参数，
+## 未选的包不贡献参数。A 不选包，B 选包并冻结参数 7；交替读档只需要存档路径。
+## 同时验证参数越界 / 非法键、重复建档、收紧参数范围与缺包时的拒绝行为。
 ##
-## 内置 mod 目前没有声明任何参数，所以这里的真实参数来自一个临时目录包：探针在
-## 隔离的用户数据目录里写 \`mods/probe_knobs/mod.json\`，验证「勾选插件 → 填参数
-## → 落盘 → 按存档恢复」整条链路。
+## 探针在隔离的用户数据目录里写 mods/probe_knobs/mod.json，验证
+## 「勾选玩法包 → 填参数 → 落盘 → 按存档恢复」整条链路。
 ##
 ## 运行（隔离用户数据目录）：
 ##   D=$(mktemp -d); XDG_DATA_HOME=$D /path/to/godot --headless \
@@ -16,7 +15,10 @@ extends SceneTree
 
 const START_TIMEOUT_MS := 90000
 const PACKAGE_ID := "probe_knobs"
-const PACKAGE_KEY := "probe_knobs.speed"
+const PACKAGE_OPTION := "package:" + PACKAGE_ID
+const PACKAGE_KEY := PACKAGE_ID + ".speed"
+const PACKAGE_DEBUG_KEY := PACKAGE_ID + ".debug_flag"
+const FROZEN_SPEED := 7
 
 var manager: Node
 var _base := ""
@@ -59,54 +61,46 @@ func run() -> void:
 		_finish()
 		return
 
-	# A 用默认 profile；B 去掉一个可选插件（prediction 无人依赖），两份存档的
-	# 装配序列因此不同。读档若偷偷回落到「当前默认选择」，B 必然装配顺序不符。
+	# 隔离目录只安装了这个包；底层 profile 插件不是可选项。
+	var catalog: Array = manager.get_world_plugin_options()
+	_check(catalog.size() == 1, "建档目录只列出已扫描的测试包（实际 %s）" % [catalog])
+	for option: Dictionary in catalog:
+		_check(option.get("id") == PACKAGE_OPTION and option.get("kind") == "package",
+			"建档选项使用 package:<id> 且 kind 为 package（实际 %s）" % [option])
+
 	var selection_a := PackedStringArray()
-	var droppable := false
-	var has_package := false
-	for option in manager.get_world_plugin_options():
-		if option.required or option.selected_by_default:
-			selection_a.append(String(option.id))
-		if String(option.id) == "prediction" and not bool(option.required):
-			droppable = true
-		if String(option.id) == "package:" + PACKAGE_ID:
-			has_package = true
-	if not droppable or not selection_a.has("prediction"):
-		_fail("prediction 不是可选插件，无法构造两个不同 profile")
+	var selection_b := PackedStringArray([PACKAGE_OPTION])
+
+	# 1) 不选包时 schema 仍有效；只向选包的世界暴露该包的世界参数。
+	var schema_a: Dictionary = manager.get_world_param_schema(selection_a)
+	var schema_b: Dictionary = manager.get_world_param_schema(selection_b)
+	if not _expect_ok(schema_a, "基础世界 schema") or not _expect_ok(schema_b, "选包世界 schema"):
 		_finish()
 		return
-	_check(has_package, "可用插件列表里出现目录包")
-	selection_a.append("package:" + PACKAGE_ID)
-	var selection_b := selection_a.duplicate()
-	selection_b.remove_at(selection_b.find("prediction"))
-
-	var params_a := _world_params(selection_a)
-	var params_b := _world_params(selection_b)
-	params_b[PACKAGE_KEY] = 7
-
-	# 1) 世界参数必须真的来自所选包：勾上才出现，未勾选不贡献。
-	var entry: Variant = _find_entry(manager.get_world_param_schema(selection_a), PACKAGE_KEY)
-	_check(entry != null, "建档 schema 含包声明的世界参数")
+	_check(_find_entry(schema_a, PACKAGE_KEY) == null
+		and _find_entry(schema_a, PACKAGE_DEBUG_KEY) == null, "未选的包不贡献参数")
+	var entry: Variant = _find_entry(schema_b, PACKAGE_KEY)
+	_check(entry != null, "选包后的建档 schema 含包声明的世界参数")
 	if entry != null:
-		_check(int(entry.get("default", -1)) == 3 and int(entry.get("min", -1)) == 1
-			and int(entry.get("max", -1)) == 9, "包参数按声明暴露 min / max / default")
-	var without_package := selection_a.duplicate()
-	without_package.remove_at(without_package.find("package:" + PACKAGE_ID))
-	_check(_find_entry(manager.get_world_param_schema(without_package), PACKAGE_KEY) == null,
-		"未勾选的包不贡献世界参数")
+		_check(entry.get("scope") == "world" and int(entry.get("default", -1)) == 3
+			and int(entry.get("min", -1)) == 1 and int(entry.get("max", -1)) == 9,
+			"世界参数按声明暴露 min / max / default")
+	_check(_find_entry(manager.get_param_schema(), PACKAGE_DEBUG_KEY) != null,
+		"完整 schema 含测试包的调试参数")
+	_check(_find_entry(schema_b, PACKAGE_DEBUG_KEY) == null, "建档 schema 不暴露调试参数")
 
 	# 2) 越界的参数值在请求阶段就拒绝，不启动后端。
 	_started = false
 	_error_code = ""
 	var out_of_range: Dictionary = manager.create_bevy_world(
-		60, 60, base.path_join("OutOfRange"), selection_a, {PACKAGE_KEY: 99})
+		60, 60, base.path_join("OutOfRange"), selection_b, {PACKAGE_KEY: 99})
 	_check(not bool(out_of_range.get("ok", false)), "超范围的世界参数被拒绝")
 	_check(_first_error_code(out_of_range) == "param.out_of_range",
 		"超范围参数报 param.out_of_range（实际 %s）" % _first_error_code(out_of_range))
 	_check(not _started, "超范围参数没有启动后端")
 
-	# 3) 建档 A：基础 profile，参数取默认值；建档 B：少一个插件、参数 7。
-	var created: Dictionary = manager.create_bevy_world(60, 60, slot_a, selection_a, params_a)
+	# 3) A 不选包，自动使用基础 profile；B 只选测试包并冻结数值 7。
+	var created: Dictionary = manager.create_bevy_world(60, 60, slot_a, selection_a, {})
 	if not _expect_ok(created, "建档 A"):
 		_finish()
 		return
@@ -116,7 +110,7 @@ func run() -> void:
 		return
 	_stop()
 
-	created = manager.create_bevy_world(60, 60, slot_b, selection_b, params_b)
+	created = manager.create_bevy_world(60, 60, slot_b, selection_b, {PACKAGE_KEY: FROZEN_SPEED})
 	if not _expect_ok(created, "建档 B"):
 		_finish()
 		return
@@ -126,28 +120,19 @@ func run() -> void:
 		return
 	_stop()
 
-	var meta_a := _read_meta(slot_a)
-	var meta_b := _read_meta(slot_b)
-	_check(not meta_a.is_empty(), "建档后 A 写出 world.meta")
-	_check(not meta_b.is_empty(), "建档后 B 写出 world.meta")
-	_check(meta_a != meta_b, "A / B 的存档内容不同（插件组合与参数已落盘）")
+	_check(not _read_meta(slot_a).is_empty(), "建档后 A 写出 world.meta")
+	_check(not _read_meta(slot_b).is_empty(), "建档后 B 写出 world.meta")
 
-	# 4) 交替读档：先 B 后 A，两次都必须按各自存档装配。
+	# 4) 交替读档，只传存档路径；包选择与世界参数随各自存档恢复。
 	if not await _load(slot_b, "读档 B（首次）"):
 		_finish()
 		return
-	if not await _load(slot_a, "读档 A（另一份 profile）"):
+	if not await _load(slot_a, "读档 A（无玩法包）"):
 		_finish()
 		return
-	if not await _load(slot_b, "读档 B（再次）"):
-		_finish()
-		return
-	# 读档会正常保存退出（tick / body 变化），所以这里比对的是「两份存档仍各自
-	# 不同」，而不是字节不变：若读档把 A 的配置写进了 B，下一轮读档就会装配失败。
-	_check(_read_meta(slot_a) != _read_meta(slot_b), "三次读档后 A / B 的配置仍各自不同")
 
-	# 5) 参数确实随存档恢复：把包声明收紧到 1..5，B 里存的是 7，读档必须拒绝。
-	_write_package(package_dir.path_join("mod.json"), 5)
+	# 5) 冻结值 7：上限 6 时拒绝，放宽到 7 时恢复。包默认值仍是 3。
+	_write_package(package_dir.path_join("mod.json"), FROZEN_SPEED - 1)
 	_check(bool(manager.scan_mod_packages(mod_root).get("ok", false)), "重扫收紧后的包")
 	_started = false
 	_error_code = ""
@@ -159,9 +144,9 @@ func run() -> void:
 	if narrowed:
 		manager.stop_bevy()
 
-	_write_package(package_dir.path_join("mod.json"), 9)
-	_check(bool(manager.scan_mod_packages(mod_root).get("ok", false)), "恢复包声明")
-	if not await _load(slot_b, "读档 B（声明恢复后）"):
+	_write_package(package_dir.path_join("mod.json"), FROZEN_SPEED)
+	_check(bool(manager.scan_mod_packages(mod_root).get("ok", false)), "重扫允许冻结值的包")
+	if not await _load(slot_b, "读档 B（参数上限等于冻结值）"):
 		_finish()
 		return
 
@@ -169,7 +154,7 @@ func run() -> void:
 	_started = false
 	_error_code = ""
 	var before_duplicate := _read_meta(slot_a)
-	var duplicate: Dictionary = manager.create_bevy_world(60, 60, slot_a, selection_a, params_a)
+	var duplicate: Dictionary = manager.create_bevy_world(60, 60, slot_a, selection_a, {})
 	_check(bool(duplicate.get("ok", false)), "重复建档的请求被接受（错误由后端异步回报）")
 	var rejected := await _wait_error_or_start()
 	_check(not _started, "重复建档没有启动新世界")
@@ -179,20 +164,24 @@ func run() -> void:
 	if rejected:
 		manager.stop_bevy()
 
-	# 7) 非世界参数在请求阶段就拒绝，不启动后端。
+	# 7) 未知键和已选包的调试参数都不是建档可写的世界参数。
 	_started = false
 	_error_code = ""
-	var invalid: Dictionary = manager.create_bevy_world(
-		60, 60, base.path_join("C"), selection_a, {"bogus.key": 1})
-	_check(not bool(invalid.get("ok", false)), "非法参数键被拒绝")
-	_check(not Array(invalid.get("errors", [])).is_empty(), "非法参数键返回了错误码")
+	for key: String in ["bogus.key", PACKAGE_DEBUG_KEY]:
+		var invalid: Dictionary = manager.create_bevy_world(
+			60, 60, base.path_join("InvalidParams"), selection_b, {key: 1})
+		_check(not bool(invalid.get("ok", false)), "非法参数键被拒绝：%s" % key)
+		_check(_first_error_code(invalid) == "param.unknown_key",
+			"非法参数键 %s 报 param.unknown_key（实际 %s）" % [key, _first_error_code(invalid)])
 	_check(not _started, "非法参数没有启动后端")
 
 	# 8) 缺失包：拒绝读取，且不改写原档。放在最后，因为它会删掉测试包。
 	var before_missing := _read_meta(slot_b)
 	DirAccess.remove_absolute(package_dir.path_join("mod.json"))
 	DirAccess.remove_absolute(package_dir)
-	_check(bool(manager.scan_mod_packages(mod_root).get("ok", false)), "删除包后重扫为空")
+	_check(bool(manager.scan_mod_packages(mod_root).get("ok", false)), "删除包后重扫成功")
+	var empty_catalog: Array = manager.get_world_plugin_options()
+	_check(empty_catalog.is_empty(), "没有安装玩法包时建档目录为空")
 	_started = false
 	_error_code = ""
 	manager.load_bevy_world(60, 60, slot_b)
@@ -203,6 +192,7 @@ func run() -> void:
 	if missing:
 		manager.stop_bevy()
 	_check(_read_meta(slot_b) == before_missing, "缺包没有改写 B 的 world.meta")
+	await _load(slot_a, "读档 A（删除未启用的包后仍可读取）")
 
 	_finish()
 
@@ -220,26 +210,19 @@ func _on_error(code: String, message: String) -> void:
 	_error_message = message
 
 
-## 最小目录包：一个 World 作用域的 int 参数，用于验证参数全链路。
+## 最小目录包：世界参数用于落盘，调试参数用于验证建档过滤。
 func _write_package(path: String, max_value: int) -> void:
 	var text := ('{"id":"%s","version":1,"engine_api":1,"params":[' +
 		'{"key":"speed","type":{"kind":"int","min":1,"max":%d,"step":1},' +
-		'"default":3,"scope":"world","group":"probe"}]}') % [PACKAGE_ID, max_value]
+		'"default":3,"scope":"world","group":"probe"},' +
+		'{"key":"debug_flag","type":{"kind":"bool"},"default":0,"scope":"debug"}]}') % [
+		PACKAGE_ID, max_value]
 	var file := FileAccess.open(path, FileAccess.WRITE)
 	if file == null:
 		_fail("无法写入测试包清单 %s" % path)
 		return
 	file.store_string(text)
 	file.close()
-
-
-func _world_params(selection: PackedStringArray) -> Dictionary:
-	var schema: Dictionary = manager.get_world_param_schema(selection)
-	_check(bool(schema.get("ok", false)), "参数 schema 可用：%s" % [schema.get("errors", [])])
-	var params := {}
-	for entry in schema.get("schema", []):
-		params[entry.key] = entry.default
-	return params
 
 
 func _find_entry(schema: Dictionary, key: String) -> Variant:
