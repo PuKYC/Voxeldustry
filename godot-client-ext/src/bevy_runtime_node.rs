@@ -1711,7 +1711,9 @@ mod tests {
             ("absent", "profile.unknown_plugin"),
         ] {
             assert_eq!(
-                selected_world_packages(&[id.to_owned()], &[]).unwrap_err().0,
+                selected_world_packages(&[id.to_owned()], &[])
+                    .unwrap_err()
+                    .0,
                 expected
             );
         }
@@ -1766,7 +1768,9 @@ mod tests {
         assert!(entries.iter().any(|e| e.key == "example.public"));
         assert!(!entries.iter().any(|e| e.key == "example.debug"));
         assert_eq!(
-            selected_world_packages(&[id.clone(), id], &installed).unwrap_err().0,
+            selected_world_packages(&[id.clone(), id], &installed)
+                .unwrap_err()
+                .0,
             "profile.duplicate_plugin"
         );
     }

@@ -83,7 +83,7 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 
 - 先由 `streaming_gate` 决定是否运行：夜间在默认分支必跑；PR 比较合并提交与其第一父提交，改动 `crates/`、`game-core/`、`game-engine/`、`godot-client-ext/`、`godot-project/`，或 Cargo、工具链、构建脚本、UI 检查脚本、本工作流等路径时运行。普通 push 或仅文档 PR 不运行。
 - 准入结果用非矩阵 job 的输出传递：矩阵 job 的各 leg 共用同一个 output 键，下游可能读到空值。
-- `streaming` job 自建 release 扩展（流式场景有阶段时限，debug 库会超时），把它放进编辑器实际读取的 `bin/debug` 槽位，再阻塞执行 `bash tools/ui_check.sh --streaming`（单步上限 10 分钟）。优化库只在探针 job 内使用，不混入 debug 导出产物。
+- `streaming` job 自建 release 扩展（流式场景有阶段时限，debug 库会超时），在导入项目前把它放进编辑器实际读取的 `bin/debug` 槽位，再阻塞执行 `bash tools/ui_check.sh --streaming`（单步上限 10 分钟）。优化库只在探针 job 内使用，不混入 debug 导出产物。
 - [流式场景](<../godot-project/test/streaming_check.tscn>) 使用独立用户数据目录，覆盖流式加载、编辑后卸载回读和重启读档等流程。`--world` 仍是独立的建档 / 读档槽位探针，不由此门禁执行。这些 headless 检查不替代真机 GPU、触屏或真实网络验证。
 
 Android 腿还要：装 ADB、JDK 17、Android SDK（`platform-tools`、`platforms;android-35`、`build-tools;35.0.1`、`cmake;3.10.2.4988404`、`ndk;28.1.13356709`）、建 debug keystore、写 `editor_settings-4.7.tres` 的 SDK 路径、临时 patch `export_presets.cfg` 打开 arm64-v8a + armeabi-v7a；导出用 `--install-android-build-template --export-debug`。

@@ -329,53 +329,7 @@ func _run() -> void:
 	await process_frame
 	_check(panel.visible and not drawer.visible, "P4：同组恢复互补方案后回到各自激活")
 
-	# P5：混合设备防抖 —— 冷却期内输入事件不夺回方案，摇杆漂移 / 鼠标微动不算换设备。
-	ui.set("scheme_switch_cooldown", 0.5)
-	ui.set("_last_scheme_switch_ms", 0)
-	ui.call("_set_scheme", UiState.Scheme.KBM)
-	ui.set("_last_scheme_switch_ms", 0)
-	var joy_event := InputEventJoypadButton.new()
-	joy_event.button_index = JOY_BUTTON_A
-	joy_event.pressed = true
-	ui.call("_input", joy_event)
-	await process_frame
-	_check(UiState.scheme == UiState.Scheme.GAMEPAD, "P5：手柄按键切到 GAMEPAD")
-	var key_event := InputEventKey.new()
-	key_event.physical_keycode = KEY_E
-	key_event.pressed = true
-	ui.call("_input", key_event)
-	await process_frame
-	_check(UiState.scheme == UiState.Scheme.GAMEPAD, "P5：冷却期内键鼠事件不夺回方案")
-	ui.set("scheme_switch_cooldown", 0.0)
-	ui.call("_input", key_event)
-	await process_frame
-	_check(UiState.scheme == UiState.Scheme.KBM, "P5：冷却结束后键鼠事件接管")
-	var drift := InputEventJoypadMotion.new()
-	drift.axis = JOY_AXIS_LEFT_X
-	drift.axis_value = 0.05
-	ui.set("_last_scheme_switch_ms", 0)
-	ui.call("_input", drift)
-	await process_frame
-	_check(UiState.scheme == UiState.Scheme.KBM, "P5：摇杆漂移（低于阈值）不切方案")
-	var push := InputEventJoypadMotion.new()
-	push.axis = JOY_AXIS_LEFT_X
-	push.axis_value = 0.9
-	ui.set("_last_scheme_switch_ms", 0)
-	ui.call("_input", push)
-	await process_frame
-	_check(UiState.scheme == UiState.Scheme.GAMEPAD, "P5：超过阈值的手柄摇杆切到 GAMEPAD")
-	var micro := InputEventMouseMotion.new()
-	micro.relative = Vector2(0.5, 0.0)
-	ui.call("_input", micro)
-	await process_frame
-	_check(UiState.scheme == UiState.Scheme.GAMEPAD, "P5：鼠标微动（低于阈值）不切方案")
-	var sweep := InputEventMouseMotion.new()
-	sweep.relative = Vector2(24.0, 0.0)
-	ui.call("_input", sweep)
-	await process_frame
-	_check(UiState.scheme == UiState.Scheme.KBM, "P5：正常鼠标位移切回 KBM")
-	ui.set("scheme_switch_cooldown", 0.5)
-	ui.set("_last_scheme_switch_ms", 0)
+	_check_input_scheme_debounce(ui)
 
 	# P3：输入绑定层 → 动作簇。语义动作 attack / break_block / place_block，
 	# context（精简）与 split（分开）两种预设，context 下主按钮按目标类型解析。
@@ -801,6 +755,54 @@ func _run() -> void:
 	UiState.save_settings()
 
 	_finish()
+
+
+func _check_input_scheme_debounce(ui: CanvasLayer) -> void:
+	var previous_cooldown: float = ui.get("scheme_switch_cooldown")
+	var cooldown := 0.5
+	var cooldown_ms := int(cooldown * 1000.0)
+	ui.set("scheme_switch_cooldown", cooldown)
+	ui.call("_set_scheme", UiState.Scheme.KBM)
+
+	var joy_event := InputEventJoypadButton.new()
+	joy_event.button_index = JOY_BUTTON_A
+	joy_event.pressed = true
+	var key_event := InputEventKey.new()
+	key_event.physical_keycode = KEY_E
+	key_event.pressed = true
+	# 模拟上次切换已过冷却期，不能假定引擎已运行满 500 ms。
+	ui.set("_last_scheme_switch_ms", Time.get_ticks_msec() - cooldown_ms)
+	ui.call("_input", joy_event)
+	var scheme_after_joy := UiState.scheme
+	# 方案同步变化：不等下一帧，立即检查反向输入是否被冷却挡住。
+	ui.call("_input", key_event)
+	_check(scheme_after_joy == UiState.Scheme.GAMEPAD, "P5：手柄按键切到 GAMEPAD")
+	_check(UiState.scheme == UiState.Scheme.GAMEPAD, "P5：冷却期内键鼠事件不夺回方案")
+	ui.set("_last_scheme_switch_ms", Time.get_ticks_msec() - cooldown_ms)
+	ui.call("_input", key_event)
+	_check(UiState.scheme == UiState.Scheme.KBM, "P5：冷却结束后键鼠事件接管")
+
+	# 单独检查轴值和位移阈值，不让冷却盖住判断结果。
+	ui.set("scheme_switch_cooldown", 0.0)
+	var drift := InputEventJoypadMotion.new()
+	drift.axis = JOY_AXIS_LEFT_X
+	drift.axis_value = 0.05
+	ui.call("_input", drift)
+	_check(UiState.scheme == UiState.Scheme.KBM, "P5：摇杆漂移（低于阈值）不切方案")
+	var push := InputEventJoypadMotion.new()
+	push.axis = JOY_AXIS_LEFT_X
+	push.axis_value = 0.9
+	ui.call("_input", push)
+	_check(UiState.scheme == UiState.Scheme.GAMEPAD, "P5：超过阈值的手柄摇杆切到 GAMEPAD")
+	var micro := InputEventMouseMotion.new()
+	micro.relative = Vector2(0.5, 0.0)
+	ui.call("_input", micro)
+	_check(UiState.scheme == UiState.Scheme.GAMEPAD, "P5：鼠标微动（低于阈值）不切方案")
+	var sweep := InputEventMouseMotion.new()
+	sweep.relative = Vector2(24.0, 0.0)
+	ui.call("_input", sweep)
+	_check(UiState.scheme == UiState.Scheme.KBM, "P5：正常鼠标位移切回 KBM")
+	ui.set("scheme_switch_cooldown", previous_cooldown)
 
 
 ## P0 测试替身：只记录 listen / unlisten，不真正派发载荷。

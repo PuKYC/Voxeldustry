@@ -534,6 +534,13 @@ jobs:
           use-dotnet: false
           include-templates: false
 
+      - name: Put optimized library in the editor slot
+        run: |
+          set -euo pipefail
+          lib=libgodot_client_ext_linux_x86_64.so
+          mkdir -p godot-project/bin/debug
+          cp "godot-project/bin/release/$lib" "godot-project/bin/debug/$lib"
+
       - name: Import project
         timeout-minutes: 10
         run: |
@@ -541,13 +548,6 @@ jobs:
           timeout 480 godot --headless --path godot-project --verbose --import
           echo "import exit=$? (ignored)"
           exit 0
-
-      - name: Put optimized library in the editor slot
-        run: |
-          set -euo pipefail
-          lib=libgodot_client_ext_linux_x86_64.so
-          mkdir -p godot-project/bin/debug
-          cp "godot-project/bin/release/$lib" "godot-project/bin/debug/$lib"
 
       - name: Streaming and save probe (headless)
         timeout-minutes: 10
