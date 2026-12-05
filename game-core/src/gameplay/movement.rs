@@ -1,9 +1,13 @@
 use bevy::prelude::*;
 
-use game_engine::strategy::{MovementModel, MovementStrategy};
+use game_engine::{
+    residency::BodyRef,
+    strategy::{MovementModel, MovementStrategy},
+};
 
 use crate::input::control::LocalPlayer;
 use crate::spec::CoreSpec;
+use crate::world::actor::{ActorFootprint, ActorMotionGate};
 
 #[cfg(feature = "net")]
 type GenericBody = (Without<LocalPlayer>, Without<crate::net::NetworkPlayer>);
@@ -54,6 +58,18 @@ impl MovementModel for LinearMovementModel {
     }
 }
 
+type MovingEntities<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        &'static Velocity,
+        Option<&'static ActorFootprint>,
+        Option<&'static BodyRef>,
+    ),
+    GenericBody,
+>;
+
 /// 系统：移动（先跑）。位移模型从策略槽读取，mod 可整体替换。
 ///
 /// 逻辑位置直接写在 Bevy 的 `Transform` 上；空间/AOI 读 `GlobalTransform`。
@@ -61,14 +77,19 @@ impl MovementModel for LinearMovementModel {
 /// 本地可控实体（`LocalPlayer`）的位移由其输入控制器独占，通用速度积分器跳过。
 pub fn movement_system(
     time: Res<Time<Fixed>>,
-    mut query: Query<(&mut Transform, &Velocity), GenericBody>,
+    mut query: MovingEntities,
     strategy: Res<MovementStrategy<CoreSpec>>,
+    mut gate: ActorMotionGate,
 ) {
     // 运行期逻辑步长的唯一真值是 `Time<Fixed>`（由 EngineConfig.fixed_hz 注入）。
     // 用 `timestep()` 而非 `delta_secs()`：直接跑 schedule 的测试里也稳定。
     let dt = time.timestep().as_secs_f32();
-    for (mut transform, velocity) in query.iter_mut() {
-        transform.translation = strategy.integrate(transform.translation, velocity.linear, dt);
+    for (mut transform, velocity, footprint, body) in &mut query {
+        let from = transform.translation;
+        let to = strategy.integrate(from, velocity.linear, dt);
+        if gate.allows(footprint, body, from, to) {
+            transform.translation = to;
+        }
     }
 }
 

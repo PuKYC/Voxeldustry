@@ -1152,6 +1152,13 @@ fn spawn_body(world: &mut World, key: BodyKey, record: &BodyRecord) -> Result<En
                     volume,
                 ))
                 .id();
+            #[cfg(feature = "physics")]
+            if anchored {
+                use game_engine::voxel::{RigidBody, VoxelCollider};
+                world
+                    .entity_mut(entity)
+                    .insert((RigidBody::Static, VoxelCollider));
+            }
             let drift = Vec3F::new(
                 FixedPoint::from_bits(record.drift[0]),
                 FixedPoint::from_bits(record.drift[1]),

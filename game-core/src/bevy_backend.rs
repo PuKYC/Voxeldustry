@@ -339,12 +339,11 @@ impl GameModule<CoreSpec> for CoreGameModule {
         if self.read_only {
             app.insert_resource(crate::input::ReadOnlySession);
         }
-        // dev 观察者入口（流式 + voxel_viewer，即 start_bevy_streaming）没有输入
-        // 位移系统：玩家出生后只会受重力，驻留锚点固定在出生点，世界流式永远
-        // 不卸载块。这条件装配一条「相机 / 观察者驱动玩家」的 dev 通道，让 Godot
-        // 侧推 set_voxel_observer 就能驱动驻留。真实玩法入口（demo / gameplay_test）
-        // 有自己的控制器，不能开：否则相机一推玩家就被瞬移。
-        if self.terrain_mode == TerrainMode::Streaming
+        // 仅 dev 流式入口允许相机请求远端地形并在就绪后移动测试玩家。
+        // 正式存档和只读视图的相机不控制任何玩家。
+        if self.slot_mode == WorldSlotMode::Auto
+            && !self.read_only
+            && self.terrain_mode == TerrainMode::Streaming
             && self.voxel_viewer
             && !self.enable_demo
             && !self.gameplay_test
@@ -485,8 +484,7 @@ impl GameModule<CoreSpec> for CoreGameModule {
             app.add_plugins(crate::dev::perf::VoxelPerfPlugin::new(config));
         }
         if self.voxel_viewer {
-            // 体素 demo：地形已由 TerrainPlugin 生成，这里只补一个落在地表上的
-            // 玩家 + 相机，让方块编辑系统有射线来源。
+            // 体素视图负责请求玩家出生；只读时只创建观察视图。
             #[cfg(feature = "physics")]
             app.add_plugins(crate::dev::voxel_viewer::VoxelViewerPlugin);
         } else if self.gameplay_test {
@@ -724,6 +722,184 @@ mod tests {
             assert_eq!(bytes, std::fs::read(path.join("world.meta")).unwrap());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "physics")]
+    mod actor_slot {
+        use super::*;
+        use bevy::time::TimeUpdateStrategy;
+        use game_engine::{
+            body_key::BodyKey,
+            identity::StableEntityId,
+            voxel::{
+                chunk_voxels_per_axis, ChunkKey, MaxDepth, VoxOpsWrite, VoxTree, VoxVolume,
+                VoxelBox, VoxelDirtySet, VoxelInterner, CHUNK_DEPTH,
+            },
+        };
+
+        use crate::{
+            input::control::LocalPlayer,
+            static_data::voxel::{DEFAULT_VOXEL_SIZE, STONE_BLOCK},
+            voxel::{terrain::generation::WorldGenerator, PendingUnloads},
+            world::{SaveNow, WorldSaveStatus, WorldSeed},
+        };
+
+        fn boot_slot(path: &std::path::Path, mode: WorldSlotMode, viewer: bool) -> App {
+            let mut slot = module(TerrainMode::Streaming, Some(path.to_owned()));
+            slot.slot_mode = mode;
+            slot.voxel_viewer = viewer;
+            let mut app = assembly_app();
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+            slot.build(&mut app);
+            app.finish();
+            app.cleanup();
+            app.update();
+            app
+        }
+
+        fn step(app: &mut App) {
+            let mut time = app.world_mut().resource_mut::<Time<Fixed>>();
+            let dt = time.timestep();
+            time.accumulate_overstep(dt);
+            app.update();
+        }
+
+        fn write_edited_floor(app: &mut App) -> f32 {
+            let world = app.world_mut();
+            let config = *world.resource::<TerrainConfig>();
+            let seed = *world.resource::<WorldSeed>();
+            let generated = WorldGenerator::new(seed, config.biome).column_surface(0, 0);
+            let axis = chunk_voxels_per_axis();
+            let chunk_y = generated.div_euclid(axis);
+            let local_y = axis / 2 - 1;
+            assert_ne!(generated, chunk_y * axis + local_y + 1);
+            let (root, id) = world
+                .query_filtered::<(Entity, &StableEntityId), With<VoxVolume>>()
+                .single(world)
+                .map(|(root, id)| (root, *id))
+                .unwrap();
+            for x in [-1, 0] {
+                for z in [-1, 0] {
+                    let key = ChunkKey::new(x, chunk_y, z);
+                    let mut tree = VoxTree::new(MaxDepth::new(CHUNK_DEPTH));
+                    for world_x in -2_i32..=2 {
+                        for world_z in -2_i32..=2 {
+                            if world_x.div_euclid(axis) == x && world_z.div_euclid(axis) == z {
+                                tree.set(
+                                    world.resource_mut::<VoxelInterner>().inner_mut(),
+                                    IVec3::new(
+                                        world_x.rem_euclid(axis),
+                                        local_y,
+                                        world_z.rem_euclid(axis),
+                                    ),
+                                    STONE_BLOCK,
+                                );
+                            }
+                        }
+                    }
+                    world
+                        .get_mut::<VoxVolume>(root)
+                        .unwrap()
+                        .insert_chunk(key, tree);
+                    world.resource_mut::<VoxelDirtySet>().mark_edited_for(
+                        Some(BodyKey::from(id)),
+                        key,
+                        VoxelBox::FULL,
+                    );
+                }
+            }
+            // Tick 0 命中自动存档，所以只断言本次 SaveNow 恰好落盘一次。
+            let before = world.resource::<WorldSaveStatus>().saves;
+            world.write_message(SaveNow);
+            step(app);
+            assert_eq!(app.world().resource::<WorldSaveStatus>().saves, before + 1);
+            (chunk_y * axis + local_y + 1) as f32 * DEFAULT_VOXEL_SIZE.to_num::<f32>()
+        }
+
+        fn player_height(app: &mut App) -> Option<f32> {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&Transform, With<LocalPlayer>>()
+                .single(world)
+                .ok()
+                .map(|t| t.translation.y)
+        }
+
+        #[test]
+        fn reopened_slot_waits_and_stands_on_the_saved_floor() {
+            let root = std::env::temp_dir().join(format!(
+                "actor-slot-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let surface = write_edited_floor(&mut boot_slot(&root, WorldSlotMode::Create, false));
+            let mut open = boot_slot(&root, WorldSlotMode::Open, true);
+            assert!(
+                open.world()
+                    .resource::<crate::world::streaming::WorldLoadReport>()
+                    .loaded_from_save
+            );
+            assert_eq!(player_height(&mut open), None);
+            step(&mut open);
+            assert_eq!(
+                player_height(&mut open),
+                None,
+                "loaded voxels alone cannot admit a player"
+            );
+            let mut admitted = None;
+            for i in 0..50 {
+                step(&mut open);
+                if player_height(&mut open).is_some() {
+                    admitted = Some(i);
+                    break;
+                }
+            }
+            assert!(
+                admitted.is_some(),
+                "ready saved terrain must admit the player"
+            );
+            // 落地要几步：等脚下这一停稳（连续两次高度几乎不动）再开始盯。
+            let mut previous = f32::NAN;
+            let mut still = 0;
+            for _ in 0..50 {
+                step(&mut open);
+                let y = player_height(&mut open).expect("actor stays spawned once admitted");
+                still = if (y - previous).abs() < 0.001 {
+                    still + 1
+                } else {
+                    0
+                };
+                previous = y;
+                if still == 2 {
+                    break;
+                }
+            }
+            assert_eq!(still, 2, "player never settled on the saved floor");
+            // 区块卸载会重建相邻碰撞体，但不允许把玩家折进地里：
+            // 这里曾经因为暂停刚体而丢掉接触，下沉 11cm 再被推回来。
+            let mut unloaded = false;
+            let mut clean = 0;
+            for i in 0..120 {
+                step(&mut open);
+                let y = player_height(&mut open).expect("actor stays spawned once admitted");
+                assert!(
+                    (y - surface).abs() < 0.02,
+                    "step {i}: feet at {y}, saved floor at {surface}"
+                );
+                unloaded |= !open.world().resource::<PendingUnloads>().0.is_empty();
+                clean = if unloaded { clean + 1 } else { 0 };
+                if clean == 10 {
+                    break;
+                }
+            }
+            assert!(unloaded, "window must cover a chunk unload");
+            assert_eq!(clean, 10, "player fell through during streaming");
+            drop(open);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

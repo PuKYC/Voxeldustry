@@ -142,25 +142,29 @@ pub(crate) type LocalMotionFilter = (With<LocalPlayer>, Without<crate::net::Netw
 #[cfg(not(feature = "net"))]
 pub(crate) type LocalMotionFilter = With<LocalPlayer>;
 
+type ControlledActors<'w, 's, F> = Query<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        &'static mut Velocity,
+        &'static ResolvedInput,
+        Option<&'static Facing>,
+        Option<&'static crate::world::actor::ActorFootprint>,
+        Option<&'static game_engine::residency::BodyRef>,
+    ),
+    F,
+>;
+
 /// Both roles consume filtered input after facing has advanced, once per fixed step.
 pub(crate) fn move_controlled_player<F: bevy::ecs::query::QueryFilter>(
     time: Res<Time<Fixed>>,
-    // 直接读写真实速度组件（与 record_local_history 读的是同一份状态），
-    // 回滚重演因此不会丢动量。
-    // `Facing` 由 ensure_facing 补挂；缺失时按 yaw=0 处理（朝 -Z）。
-    mut query: Query<
-        (
-            &mut Transform,
-            &mut Velocity,
-            &ResolvedInput,
-            Option<&Facing>,
-        ),
-        F,
-    >,
+    mut query: ControlledActors<F>,
+    mut gate: crate::world::actor::ActorMotionGate,
 ) {
     let dt = time.timestep().as_secs_f32();
 
-    for (mut transform, mut velocity, input, facing) in &mut query {
+    for (mut transform, mut velocity, input, facing, footprint, body) in &mut query {
         // 移动相对朝向：facing_system（Decision）已先于本系统（Motion）更新 yaw。
         let (translation, new_velocity) = apply_input(
             transform.translation,
@@ -171,8 +175,12 @@ pub(crate) fn move_controlled_player<F: bevy::ecs::query::QueryFilter>(
             ACCEL,
             dt,
         );
-        transform.translation = translation;
-        velocity.linear = new_velocity;
+        if gate.allows(footprint, body, transform.translation, translation) {
+            transform.translation = translation;
+            velocity.linear = new_velocity;
+        } else {
+            velocity.linear = Vec3::ZERO;
+        }
     }
 }
 

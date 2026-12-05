@@ -43,10 +43,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ::voxel::store::{ChunkKey, VoxInterner, VoxOpsRead};
+use ::voxel::store::{BlockId, ChunkKey, VoxInterner, VoxOpsRead};
+use avian3d::collider_tree::ColliderTreeProxyKey;
 use avian3d::math::Vector;
 use avian3d::parry::shape::{SharedShape, Voxels};
-use avian3d::prelude::{Collider, PhysicsPlugins, PhysicsSchedulePlugin, RigidBody};
+use avian3d::prelude::{
+    Collider, ColliderDisabled, ColliderOf, PhysicsPlugins, PhysicsSchedule, PhysicsSchedulePlugin,
+    PhysicsStepSystems, RigidBody,
+};
 use bevy::prelude::*;
 
 use super::change::VoxelSet;
@@ -64,7 +68,7 @@ use crate::math::FixedPoint;
 /// 资源变化不会改动内容哈希（哈希只覆盖树结构 / 值），因此
 /// mark_volumes_on_solidity_change 会把所有 VoxVolume 标脏，让
 /// sync_voxel_collision_chunks 重新派生全部 chunk 碰撞体。
-#[derive(Resource, Clone, Debug)]
+#[derive(Resource, Clone, Debug, PartialEq, Eq)]
 pub struct VoxelSolidity {
     flags: [bool; 256],
 }
@@ -117,6 +121,82 @@ pub struct VoxelCollisionChunk {
     pub voxel_size_bits: i64,
 }
 
+/// 已派生碰撞的区块索引。空块显式记账，与缺失/待处理区别开。
+#[derive(Resource, Default)]
+pub struct VoxelCollisionReadiness {
+    chunks: BTreeMap<Entity, BTreeMap<ChunkKey, CollisionEntry>>,
+    awaiting_physics: BTreeSet<(Entity, ChunkKey)>,
+    solidity: Option<VoxelSolidity>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CollisionSource {
+    tree: BlockId,
+    neighbors: [Option<BlockId>; 6],
+    size: FixedPoint,
+}
+
+impl CollisionSource {
+    fn current(volume: &VoxVolume, key: ChunkKey) -> Option<Self> {
+        let tree = volume.get_chunk(&key)?.get_root_id();
+        let neighbors = neighbors6(key).map(|key| volume.get_chunk(&key).map(|v| v.get_root_id()));
+        Some(Self {
+            tree,
+            neighbors,
+            size: volume.voxel_size,
+        })
+    }
+}
+
+struct CollisionEntry {
+    source: CollisionSource,
+    collider: Option<Entity>,
+    acknowledged: bool,
+}
+
+impl VoxelCollisionReadiness {
+    /// 当前内容已被物理步接收时返回结果：`Some(None)` 代表确认无实心碰撞。
+    /// 数据升降档仍由调用方判断；这里不把物理意义的空块当成未装载的数据。
+    pub fn outcome(
+        &self,
+        root: Entity,
+        volume: &VoxVolume,
+        key: ChunkKey,
+        solidity: &VoxelSolidity,
+    ) -> Option<Option<Entity>> {
+        let entry = self.chunks.get(&root)?.get(&key)?;
+        (entry.acknowledged
+            && Some(entry.source) == CollisionSource::current(volume, key)
+            && self.solidity.as_ref() == Some(solidity))
+        .then_some(entry.collider)
+        .filter(|_| volume.voxel_size > FixedPoint::ZERO)
+    }
+
+    fn retain_loaded(&mut self, root: Entity, volume: &VoxVolume) {
+        if let Some(entries) = self.chunks.get_mut(&root) {
+            entries.retain(|key, _| volume.contains_chunk(key));
+        }
+    }
+
+    fn record(
+        &mut self,
+        root: Entity,
+        key: ChunkKey,
+        source: CollisionSource,
+        collider: Option<Entity>,
+    ) {
+        self.chunks.entry(root).or_default().insert(
+            key,
+            CollisionEntry {
+                source,
+                collider,
+                acknowledged: false,
+            },
+        );
+        self.awaiting_physics.insert((root, key));
+    }
+}
+
 /// 体素边长的 f32 表现出口（物理 / 渲染边界才转浮点）。
 #[inline]
 pub fn voxel_size_meters_f32(voxel_size: FixedPoint) -> f32 {
@@ -151,6 +231,9 @@ pub fn collect_chunk_solid_voxels_with_solidity(
     let Some(tree) = volume.get_chunk(&key) else {
         return out;
     };
+    if tree.get_root_id().is_empty() {
+        return out;
+    }
     for x in 0..c {
         for y in 0..c {
             for z in 0..c {
@@ -332,17 +415,21 @@ fn spawn_chunk_collider(
     chunk: VoxelCollisionChunk,
     local_offset: Vec3,
     collider: Collider,
-) {
+) -> Entity {
     if body.is_some() {
-        commands.spawn((
-            collider,
-            chunk,
-            Transform::from_translation(local_offset),
-            ChildOf(root),
-        ));
+        commands
+            .spawn((
+                collider,
+                chunk,
+                Transform::from_translation(local_offset),
+                ChildOf(root),
+            ))
+            .id()
     } else {
         let world = root_global.transform_point(local_offset);
-        commands.spawn((collider, chunk, Transform::from_translation(world)));
+        commands
+            .spawn((collider, chunk, Transform::from_translation(world)))
+            .id()
     }
 }
 
@@ -405,6 +492,7 @@ fn collect_existing(chunks: &ChunkQuery<'_, '_>) -> ChunksByBody {
 fn diff_by_hash(
     ctx: &RootContext<'_>,
     existing: &BTreeMap<ChunkKey, ChunkCell>,
+    empty: Option<&BTreeMap<ChunkKey, CollisionEntry>>,
     solidity_changed: bool,
 ) -> BTreeSet<ChunkKey> {
     let voxel_size_bits = ctx.volume.voxel_size.to_bits();
@@ -415,15 +503,30 @@ fn diff_by_hash(
             changed_keys.insert(*key);
             continue;
         }
-        let hash = chunk_content_hash(ctx.interner, tree);
-        match existing.get(key) {
-            Some((_, old_hash, old_bits)) if *old_hash == hash && *old_bits == voxel_size_bits => {}
-            _ => {
-                changed_keys.insert(*key);
+        let unchanged = match existing.get(key) {
+            Some((_, hash, bits)) => {
+                *bits == voxel_size_bits
+                    && *hash == chunk_content_hash(ctx.interner, tree)
+                    && empty
+                        .and_then(|entries| entries.get(key))
+                        .is_none_or(|entry| entry.source.tree == tree.get_root_id())
             }
+            None => empty
+                .and_then(|entries| entries.get(key))
+                .is_some_and(|entry| {
+                    entry.collider.is_none()
+                        && entry.source.tree == tree.get_root_id()
+                        && entry.source.size == ctx.volume.voxel_size
+                }),
+        };
+        if !unchanged {
+            changed_keys.insert(*key);
         }
     }
-    for (key, _cell) in existing.iter() {
+    for key in existing
+        .keys()
+        .chain(empty.into_iter().flat_map(|entries| entries.keys()))
+    {
         if ctx.volume.contains_chunk(key) {
             continue;
         }
@@ -557,101 +660,87 @@ fn combine_with_stored(
     }
 }
 
-/// 第 5a、5b 步：撤销已不在 volume 的旧 chunk，并落盘 affected。
-///
-/// 5a：旧 chunk 已不在 volume 时撤销实体。
-/// 5b：affected 逐 key 落盘 —— None 撤销；已有实体原地替换数据 / Collider / Transform；
-/// 没有实体则 spawn_chunk_collider（按 root 是否带 RigidBody 走 dual path）。
+/// 撤销已释放的碰撞体，并记录当前派生结果（包括确认无实心碰撞的块）。
 fn apply_to_entities(
     commands: &mut Commands,
     chunks: &mut ChunkQuery<'_, '_>,
     ctx: &RootContext<'_>,
     existing: &BTreeMap<ChunkKey, ChunkCell>,
     affected: AffectedChunks,
+    readiness: &mut VoxelCollisionReadiness,
 ) {
-    let chunk_axis = chunk_voxels_per_axis();
-    let voxel_size_bits = ctx.volume.voxel_size.to_bits();
-
-    // ── 5a. 旧 chunk 已不在 volume：撤销 ──
-    for (key, (entity, _hash, _bits)) in existing.iter() {
+    for (key, (entity, ..)) in existing {
         if !ctx.volume.contains_chunk(key) {
-            if let Ok(mut entity_commands) = commands.get_entity(*entity) {
-                entity_commands.try_despawn();
-            }
+            commands.entity(*entity).try_despawn();
         }
     }
-
-    // ── 5b. 落盘 affected ──
-    let size = voxel_size_meters_f32(ctx.volume.voxel_size);
+    readiness.retain_loaded(ctx.root, ctx.volume);
     for (key, voxels) in affected {
-        let old_entity = existing.get(&key).map(|(entity, _hash, _bits)| *entity);
-        let Some(voxels) = voxels else {
-            // 该 key 在 volume 中但内容为空：撤销已有实体。
-            if let Some(entity) = old_entity {
-                if let Ok(mut entity_commands) = commands.get_entity(entity) {
-                    entity_commands.try_despawn();
+        let old_entity = existing.get(&key).map(|(entity, ..)| *entity);
+        let collider = match voxels {
+            Some(shape) => Some(write_chunk_collider(
+                commands, chunks, ctx, key, shape, old_entity,
+            )),
+            None => {
+                if let Some(entity) = old_entity {
+                    commands.entity(entity).try_despawn();
                 }
+                None
             }
-            continue;
         };
-        let content_hash = ctx
+        if let Some(source) = CollisionSource::current(ctx.volume, key) {
+            readiness.record(ctx.root, key, source, collider);
+        }
+    }
+}
+
+fn write_chunk_collider(
+    commands: &mut Commands,
+    chunks: &mut ChunkQuery<'_, '_>,
+    ctx: &RootContext<'_>,
+    key: ChunkKey,
+    voxels: Voxels,
+    old_entity: Option<Entity>,
+) -> Entity {
+    let chunk = VoxelCollisionChunk {
+        body: ctx.root,
+        key,
+        content_hash: ctx
             .volume
             .get_chunk(&key)
-            .map(|tree| chunk_content_hash(ctx.interner, tree))
-            .unwrap_or(0);
-        let collider = Collider::from(SharedShape::new(voxels));
-        let local_offset = Vec3::new(
-            key.x as f32 * chunk_axis as f32 * size,
-            key.y as f32 * chunk_axis as f32 * size,
-            key.z as f32 * chunk_axis as f32 * size,
-        );
-        match old_entity {
-            Some(entity) => {
-                if let Ok((_entity, mut chunk, collider_slot, transform_slot)) =
-                    chunks.get_mut(entity)
-                {
-                    *chunk = VoxelCollisionChunk {
-                        body: ctx.root,
-                        key,
-                        content_hash,
-                        voxel_size_bits,
-                    };
-                    match collider_slot {
-                        // 编辑后整体替换：绝不在 shape_mut() 后再 set_scale。
-                        Some(mut slot) => *slot = collider,
-                        None => {
-                            commands.entity(entity).insert(collider);
-                        }
-                    }
-                    // voxel_size / root 位姿变化时同步块偏移（voxel_size_bits 变化
-                    // 也会让该 key 进入 affected）。
-                    if let Some(mut transform) = transform_slot {
-                        transform.translation = if ctx.body.is_some() {
-                            local_offset
-                        } else {
-                            ctx.root_global.transform_point(local_offset)
-                        };
-                    }
-                }
+            .map_or(0, |tree| chunk_content_hash(ctx.interner, tree)),
+        voxel_size_bits: ctx.volume.voxel_size.to_bits(),
+    };
+    let collider = Collider::from(SharedShape::new(voxels));
+    let span = chunk_voxels_per_axis() as f32 * voxel_size_meters_f32(ctx.volume.voxel_size);
+    let offset = Vec3::new(key.x as f32, key.y as f32, key.z as f32) * span;
+    if let Some(entity) = old_entity {
+        if let Ok((_, mut old_chunk, collider_slot, transform_slot)) = chunks.get_mut(entity) {
+            *old_chunk = chunk;
+            if let Some(mut slot) = collider_slot {
+                *slot = collider;
+            } else {
+                commands.entity(entity).insert(collider);
             }
-            None => {
-                spawn_chunk_collider(
-                    commands,
-                    ctx.root,
-                    ctx.root_global,
-                    ctx.body,
-                    VoxelCollisionChunk {
-                        body: ctx.root,
-                        key,
-                        content_hash,
-                        voxel_size_bits,
-                    },
-                    local_offset,
-                    collider,
-                );
+            if let Some(mut transform) = transform_slot {
+                transform.translation = if ctx.body.is_some() {
+                    offset
+                } else {
+                    ctx.root_global.transform_point(offset)
+                };
             }
+            return entity;
         }
     }
+    spawn_chunk_collider(
+        commands,
+        ctx.root,
+        ctx.root_global,
+        ctx.body,
+        chunk,
+        offset,
+        collider,
+    )
 }
 
 /// [`sync_voxel_collision_chunks`] 的查询：需要重建碰撞的 root 实体。
@@ -687,9 +776,13 @@ pub fn sync_voxel_collision_chunks(
     solidity: Res<VoxelSolidity>,
     roots: Query<CollisionRootData, CollisionRootFilter>,
     mut chunks: ChunkQuery,
+    mut readiness: ResMut<VoxelCollisionReadiness>,
 ) {
     let interner = interner.inner();
-    let solidity_changed = solidity.is_changed();
+    let solidity_changed = readiness.solidity.as_ref() != Some(&*solidity);
+    if solidity_changed {
+        readiness.solidity = Some(solidity.clone());
+    }
     let chunk_axis = chunk_voxels_per_axis();
     let by_body = collect_existing(&chunks);
     let no_chunks: BTreeMap<ChunkKey, ChunkCell> = BTreeMap::new();
@@ -704,11 +797,23 @@ pub fn sync_voxel_collision_chunks(
             solidity: &solidity,
         };
         let existing = by_body.get(&root).unwrap_or(&no_chunks);
-        let changed_keys = diff_by_hash(&ctx, existing, solidity_changed);
+        let changed_keys = diff_by_hash(
+            &ctx,
+            existing,
+            readiness.chunks.get(&root),
+            solidity_changed,
+        );
         let mut affected = expand_affected(&ctx, &changed_keys);
         combine_across_chunks(&mut affected, chunk_axis);
         combine_with_stored(&ctx, existing, &chunks, &mut affected, chunk_axis);
-        apply_to_entities(&mut commands, &mut chunks, &ctx, existing, affected);
+        apply_to_entities(
+            &mut commands,
+            &mut chunks,
+            &ctx,
+            existing,
+            affected,
+            &mut readiness,
+        );
     }
 }
 
@@ -722,8 +827,10 @@ pub fn cleanup_voxel_colliders(
     mut commands: Commands,
     mut removed: RemovedComponents<VoxelCollider>,
     chunks: Query<(Entity, &VoxelCollisionChunk)>,
+    mut readiness: ResMut<VoxelCollisionReadiness>,
 ) {
     for root in removed.read() {
+        readiness.chunks.remove(&root);
         for (entity, chunk) in &chunks {
             if chunk.body != root {
                 continue;
@@ -731,6 +838,42 @@ pub fn cleanup_voxel_colliders(
             if let Ok(mut entity_commands) = commands.get_entity(entity) {
                 entity_commands.try_despawn();
             }
+        }
+    }
+}
+
+type RegisteredChunkColliders<'w, 's> = Query<
+    'w,
+    's,
+    (&'static ColliderTreeProxyKey, Option<&'static ColliderOf>),
+    (With<Collider>, Without<ColliderDisabled>),
+>;
+
+// Avian 在实际物理步内更新 broad phase。这里只确认已经进入该步的派生结果，
+// 不能用 FixedUpdate 完成或 Collider 组件刚插入来代替。
+fn acknowledge_chunk_collisions(
+    mut readiness: ResMut<VoxelCollisionReadiness>,
+    colliders: RegisteredChunkColliders,
+    bodies: Query<(), With<RigidBody>>,
+) {
+    for (root, key) in std::mem::take(&mut readiness.awaiting_physics) {
+        let Some(entry) = readiness
+            .chunks
+            .get_mut(&root)
+            .and_then(|entries| entries.get_mut(&key))
+        else {
+            continue;
+        };
+        let registered = entry.collider.is_none_or(|entity| {
+            colliders.get(entity).is_ok_and(|(proxy, attached)| {
+                *proxy != ColliderTreeProxyKey::PLACEHOLDER
+                    && (bodies.get(root).is_err() || attached.is_some_and(|c| c.body == root))
+            })
+        });
+        if registered {
+            entry.acknowledged = true;
+        } else {
+            readiness.awaiting_physics.insert((root, key));
         }
     }
 }
@@ -775,6 +918,7 @@ impl Plugin for VoxelCollisionPlugin {
             app.add_plugins(PhysicsPlugins::default());
         }
         app.init_resource::<VoxelSolidity>()
+            .init_resource::<VoxelCollisionReadiness>()
             .configure_sets(
                 FixedUpdate,
                 (VoxelSet::Apply, VoxelSet::Collision, VoxelSet::Mesh).chain(),
@@ -788,6 +932,12 @@ impl Plugin for VoxelCollisionPlugin {
                     .chain()
                     .in_set(VoxelSet::Collision),
             );
+        if app.is_plugin_added::<PhysicsSchedulePlugin>() {
+            app.add_systems(
+                PhysicsSchedule,
+                acknowledge_chunk_collisions.in_set(PhysicsStepSystems::Last),
+            );
+        }
     }
 }
 
@@ -961,9 +1111,9 @@ mod tests {
         };
 
         // 哈希 / voxel_size 都没变 -> 没有 chunk 需要重建。
-        assert!(diff_by_hash(&ctx, &existing, false).is_empty());
+        assert!(diff_by_hash(&ctx, &existing, None, false).is_empty());
         // solidity 变化 -> 全部现有 chunk 都进 changed 集合。
-        let changed = diff_by_hash(&ctx, &existing, true);
+        let changed = diff_by_hash(&ctx, &existing, None, true);
         assert_eq!(changed.len(), 2);
         assert!(changed.contains(&ChunkKey::new(0, 0, 0)));
         assert!(changed.contains(&second));

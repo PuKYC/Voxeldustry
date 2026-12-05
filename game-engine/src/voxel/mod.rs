@@ -44,8 +44,9 @@ pub use aabb::{chunk_aabb, VoxelAabb};
 /// avian 物理类型再导出（physics feature）：game-core 无需直接依赖 avian3d。
 #[cfg(feature = "physics")]
 pub use avian3d::prelude::{
-    CoefficientCombine, Collider, ColliderOf, Friction, LinearVelocity, LockedAxes, Restitution,
-    RigidBody, ShapeCastConfig, SleepingDisabled, SpatialQuery, SpatialQueryFilter,
+    AngularVelocity, CoefficientCombine, Collider, ColliderDisabled, ColliderOf, Friction,
+    LinearVelocity, LockedAxes, PhysicsSystems, Position, Restitution, RigidBody,
+    RigidBodyDisabled, ShapeCastConfig, SleepingDisabled, SpatialQuery, SpatialQueryFilter,
 };
 pub use change::{
     apply_voxel_changes, set_voxel, set_voxel_for, VoxelChangeBuffer, VoxelEdit, VoxelSet,
@@ -55,7 +56,8 @@ pub use collision::{
     build_chunk_voxels, build_chunk_voxels_with_solidity, build_voxel_collider,
     cleanup_voxel_colliders, collect_chunk_solid_voxels, collect_chunk_solid_voxels_with_solidity,
     collect_solid_voxels, collect_surface_voxels, sync_voxel_collision_chunks,
-    voxel_size_meters_f32, VoxelCollider, VoxelCollisionChunk, VoxelCollisionPlugin, VoxelSolidity,
+    voxel_size_meters_f32, VoxelCollider, VoxelCollisionChunk, VoxelCollisionPlugin,
+    VoxelCollisionReadiness, VoxelSolidity,
 };
 pub use dirty::{DirtyChunk, VoxelBox, VoxelDirtySet};
 pub use hash::{

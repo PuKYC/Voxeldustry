@@ -6,6 +6,7 @@
 //!
 //! 数值表在 crate::static_data::voxel（WorldTables）；体素插件在 crate::voxel。
 
+pub mod actor;
 pub mod chunk;
 pub mod island;
 pub mod load;

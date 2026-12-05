@@ -89,13 +89,13 @@ use std::collections::BTreeSet;
 
 use bevy::prelude::*;
 use game_engine::backend::{BackendChannels, BevyLifecycleMsg, FromBevy};
-use game_engine::identity::StableEntityId;
 use game_engine::math::{FixedPoint, Vec3F};
 use game_engine::residency::{
     BodyRef, GameTickSet, LogicPos, Observer, ResidencyPlugin, ResidencySet,
 };
 use game_engine::save::{PersistPlugin, SaveConfig, SaveError, SavePaths, SavePlugin, SaveStore};
 
+#[cfg(feature = "physics")]
 use crate::gameplay::Velocity;
 use crate::input::control::LocalPlayer;
 use crate::input::ReadOnlySession;
@@ -108,6 +108,9 @@ use crate::voxel::{
     FeaturePlugin, TreeFeature, WorldFeature, WorldFeatureAppExt, WorldFeatureRegistry,
 };
 use crate::voxel::{GameVoxelPlugin, VoxVolume};
+use crate::world::actor::{grid_floor, ActorAdmissionPlugin};
+#[cfg(feature = "physics")]
+use crate::world::actor::{ActorAdmissionSet, ActorFootprint, ActorMotionGate};
 use crate::world::chunk::WorldChunkPlugin;
 use crate::world::load::{
     load_world_with_mode, LoadMode, WorldLoadRejection, WorldLoadRejectionHandle,
@@ -138,17 +141,18 @@ impl Default for StreamingPlayerConfig {
     }
 }
 
-/// 标记资源：让「LOD 观察者」位置驱动本地玩家的流式锚点。
-///
-/// 只由 dev 观察者入口（`TerrainMode::Streaming` + `voxel_viewer`，即
-/// `start_bevy_streaming`）插入。原因：`voxel_viewer` 只 spawn 玩家，不带任何
-/// 输入位移系统，玩家出生后只受重力；没有本系统时「移动相机」最多改 LOD 档位，
-/// 改不了驻留锚点，世界流式永远不会卸载块，也就无法从 Godot 侧验证升降档。
-///
-/// 真实玩法有自己的控制器写 `Transform`，不该被相机瞬移，所以本资源是显式
-/// opt-in，而不是流式模式的默认行为（见 [follow_observer_streaming_player]）。
+/// 开发入口：LOD 观察者可以先请求远端的块，等落点就绪再移动测试玩家。
+/// 正式存档没有这个开关，相机不能移动玩家。
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ObserverDrivenStreamingPlayer;
+
+#[derive(Resource, Default)]
+struct StreamingViewTarget(Option<Vec3>);
+
+/// A read-only view requests render chunks without creating a gameplay actor.
+#[cfg(feature = "physics")]
+#[derive(Component)]
+pub(crate) struct PassiveStreamingView;
 
 /// 启动引导的读档结果（诊断 / 测试用）。
 ///
@@ -230,34 +234,25 @@ impl Plugin for StreamingWorldPlugin {
                 .chain(),
         );
 
-        // 玩家观察者必须在 Anchor 之前补齐 LogicPos / BodyRef / Observer，
-        // 否则第一 tick 的 update_anchors 看不到这些组件，请求要滞后一 tick。
-        //
-        // follow 夹在 attach 与 sync 之间：先补身份，再把外部观察者位置写成
-        // Transform，最后让 sync 在同 tick 内把 LogicPos 跟上（否则驻留会晚一 tick
-        // 才看到新位置）。follow 只在 [ObserverDrivenStreamingPlayer] 存在时跑。
-        app.add_systems(
-            FixedUpdate,
-            (
-                attach_local_player_streaming,
-                follow_observer_streaming_player
-                    .run_if(resource_exists::<ObserverDrivenStreamingPlayer>),
-                sync_local_player_logic_pos,
-            )
-                .chain()
-                .in_set(GameTickSet::Residency)
-                .before(ResidencySet::Anchor),
-        );
-        // 物理侧的速度清零单独成系统（avian 的 LinearVelocity 只在 physics
-        // feature 下存在，不能塞进上面的元组）。与 follow 无关的顺序依赖：
-        // 它只写速度，不读 Transform。
+        app.add_plugins(ActorAdmissionPlugin)
+            .init_resource::<StreamingViewTarget>()
+            .add_systems(
+                FixedUpdate,
+                (
+                    sample_streaming_view_target,
+                    attach_local_player_streaming,
+                    sync_streaming_view_anchors,
+                )
+                    .chain()
+                    .in_set(GameTickSet::Residency)
+                    .before(ResidencySet::Anchor),
+            );
         #[cfg(feature = "physics")]
         app.add_systems(
             FixedUpdate,
-            freeze_observer_streaming_player_velocity
-                .run_if(resource_exists::<ObserverDrivenStreamingPlayer>)
-                .in_set(GameTickSet::Residency)
-                .before(ResidencySet::Anchor),
+            follow_observer_streaming_player
+                .in_set(ActorAdmissionSet)
+                .run_if(resource_exists::<ObserverDrivenStreamingPlayer>),
         );
 
         // 存档可选：SaveRoot 是装配方的显式选择；没有它就不碰磁盘。
@@ -455,10 +450,13 @@ fn bootstrap_streaming_world(world: &mut World) {
         *stats = TerrainStats::default();
     }
     let volume = VoxVolume::new(DEFAULT_VOXEL_SIZE);
-    // physics：与 terrain::build_terrain 的 spawn 形状一致（原 Streaming Startup
-    // 的空容器也挂 VoxelCollider），块内容到达后由体素/物理层按脏块更新。
+    // 地形根必须是静态刚体：派生的区块 Collider 作为它的子碰撞体参与求解。
     #[cfg(feature = "physics")]
-    world.spawn((volume, game_engine::voxel::VoxelCollider));
+    world.spawn((
+        volume,
+        game_engine::voxel::VoxelCollider,
+        game_engine::voxel::RigidBody::Static,
+    ));
     #[cfg(not(feature = "physics"))]
     world.spawn(volume);
 }
@@ -556,52 +554,48 @@ fn configure_tick_sets(app: &mut App) {
 /// 落点吸附到体素网格（0.45 m）：f32 的 28.8 实际是 28.799999，正好落在块边界
 /// （2 × 14.4 m）下方一点，不吸附会被 `chunk_of` 的向下取整算进前一块。f32 只出现
 /// 在这一步，块归属仍由 `chunk_of` 用定点整数计算。
-fn logic_pos_for_transform(pos: Vec3) -> LogicPos {
+pub(crate) fn logic_pos_for_transform(pos: Vec3) -> LogicPos {
     let inv = FixedPoint::from_num(1) / DEFAULT_VOXEL_SIZE;
     let snap = |v: f32| (FixedPoint::from_num(v) * inv).round() * DEFAULT_VOXEL_SIZE;
     LogicPos(Vec3F::new(snap(pos.x), snap(pos.y), snap(pos.z)))
 }
 
-/// 给本地玩家补上流式观察者身份（幂等）。
-///
-/// 只在「实体刚添加、`Transform` 变了、`BodyRef` 缺失或刚变、`Observer`
-/// 缺失」时进入；进入后仍逐个检查 Option，已经齐全的组件不会重复写。
-/// 地形体不唯一时每个玩家只 `warn!` 一次并跳过，避免把玩家锚到错误的体上。
-#[allow(clippy::type_complexity)]
+pub(crate) fn single_terrain_body(registry: &IslandRegistry) -> Option<BodyKey> {
+    if registry.len() != 1 {
+        return None;
+    }
+    registry.ids().next().map(BodyKey::from)
+}
+
+type MissingStreamingIdentity = Or<(
+    Added<LocalPlayer>,
+    Changed<BodyRef>,
+    Without<BodyRef>,
+    Without<Observer>,
+    Without<LogicPos>,
+)>;
+type LocalStreamingPlayers<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        Option<&'static BodyRef>,
+        Option<&'static Observer>,
+        Option<&'static LogicPos>,
+    ),
+    (With<LocalPlayer>, MissingStreamingIdentity),
+>;
+
+/// 补齐本地玩家的流式观察者身份。原点地形体不唯一时不自动选体。
 fn attach_local_player_streaming(
     mut commands: Commands,
     config: Res<StreamingPlayerConfig>,
     registry: Res<IslandRegistry>,
     mut warned: Local<BTreeSet<Entity>>,
-    players: Query<
-        (
-            Entity,
-            &Transform,
-            Option<&StableEntityId>,
-            Option<&BodyRef>,
-            Option<&Observer>,
-        ),
-        (
-            With<LocalPlayer>,
-            Or<(
-                Added<LocalPlayer>,
-                Changed<Transform>,
-                // BodyRef 被写成 INVALID 时也要能修回来；有效值不会再触发。
-                Changed<BodyRef>,
-                Without<BodyRef>,
-                Without<Observer>,
-            )>,
-        ),
-    >,
+    players: LocalStreamingPlayers,
 ) {
-    // 当前世界只有一个原点地形体；多于一个时无法判断玩家站在哪个体上，
-    // 宁可不动也不能瞎锚。
-    let terrain_body = if registry.len() == 1 {
-        registry.ids().next().map(BodyKey::from)
-    } else {
-        None
-    };
-    let Some(terrain_body) = terrain_body else {
+    let Some(terrain_body) = single_terrain_body(&registry) else {
         for (entity, ..) in &players {
             if warned.insert(entity) {
                 warn!(
@@ -613,7 +607,7 @@ fn attach_local_player_streaming(
         return;
     };
 
-    for (entity, transform, _stable_id, body_ref, observer) in &players {
+    for (entity, transform, body_ref, observer, logic) in &players {
         if observer.is_none() {
             commands.entity(entity).insert(Observer {
                 radius: config.render_radius_chunks,
@@ -622,52 +616,78 @@ fn attach_local_player_streaming(
         if body_ref.is_none_or(|body| !body.0.is_valid()) {
             commands.entity(entity).insert(BodyRef(terrain_body));
         }
-        // 新玩家第一个 tick 就要有正确位置，不能等 Changed<Transform>。
-        commands
-            .entity(entity)
-            .insert(logic_pos_for_transform(transform.translation));
+        if logic.is_none() {
+            commands
+                .entity(entity)
+                .insert(logic_pos_for_transform(transform.translation));
+        }
     }
 }
 
-/// 位姿刚变过的本地玩家：同步 `LogicPos` 的目标集合。
-type MovedLocalPlayerQuery<'w, 's> = Query<
+fn sample_streaming_view_target(
+    lod: Option<Res<VoxelLodHandle>>,
+    dev: Option<Res<ObserverDrivenStreamingPlayer>>,
+    read_only: Option<Res<ReadOnlySession>>,
+    mut target: ResMut<StreamingViewTarget>,
+) {
+    if dev.is_none() && read_only.is_none() {
+        return;
+    }
+    let span =
+        DEFAULT_VOXEL_SIZE.to_num::<f64>() * f64::from(game_engine::voxel::chunk_voxels_per_axis());
+    target.0 = lod
+        .as_deref()
+        .and_then(observer_position)
+        .map(Vec3::from_array)
+        .filter(|pos| grid_floor(pos.as_dvec3(), span).is_some());
+}
+
+#[cfg(feature = "physics")]
+type StreamingView = Or<(With<LocalPlayer>, With<PassiveStreamingView>)>;
+#[cfg(not(feature = "physics"))]
+type StreamingView = With<LocalPlayer>;
+
+fn sync_streaming_view_anchors(
+    target: Res<StreamingViewTarget>,
+    mut views: Query<(&Transform, &mut LogicPos), StreamingView>,
+) {
+    for (transform, mut logic) in &mut views {
+        let next = logic_pos_for_transform(target.0.unwrap_or(transform.translation));
+        if logic.0 != next.0 {
+            *logic = next;
+        }
+    }
+}
+
+#[cfg(feature = "physics")]
+type ObserverPlayers<'w, 's> = Query<
     'w,
     's,
-    (&'static Transform, &'static mut LogicPos),
-    (With<LocalPlayer>, Changed<Transform>),
+    (
+        &'static mut Transform,
+        &'static ActorFootprint,
+        &'static BodyRef,
+        &'static mut Velocity,
+        Option<&'static mut game_engine::voxel::LinearVelocity>,
+    ),
+    With<LocalPlayer>,
 >;
 
-/// 玩家 `Transform` 变化后同步 `LogicPos`（体素归属只读定点）。
-///
-/// 与 [attach_local_player_streaming] 分开：新玩家由 attach 负责第一份
-/// `LogicPos`，这里只跟随后续移动。
-fn sync_local_player_logic_pos(mut players: MovedLocalPlayerQuery) {
-    for (transform, mut logic) in &mut players {
-        logic.0 = logic_pos_for_transform(transform.translation).0;
-    }
-}
-
-/// 把 [VoxelLodHandle] 里的观察者位置写成玩家 `Transform`。
-///
-/// 只在 [ObserverDrivenStreamingPlayer] 存在时注册（显式 opt-in）。observer 为
-/// `None`（Godot 还没推过位置）时不动，避免把一个正常走动的玩家吸到原点。
-///
-/// 写 `Transform` 等价于瞬移：avian 的 `transform_to_position` 会把
-/// GlobalTransform 的变化写回 `Position`。同时清掉玩法速度，免得瞬移前后
-/// 的重力 / 碰撞速度累积成「起飞」。
+/// 开发用瞬移没有中间路径；只允许放到已就绪的落点，不影响正式玩家。
+#[cfg(feature = "physics")]
 fn follow_observer_streaming_player(
-    lod: Option<Res<VoxelLodHandle>>,
-    mut players: Query<(&mut Transform, Option<&mut Velocity>), With<LocalPlayer>>,
+    target: Res<StreamingViewTarget>,
+    mut gate: ActorMotionGate,
+    mut players: ObserverPlayers,
 ) {
-    // 锁只在这一步持有：Godot 主线程写 observer 时会短暂争用，不能跨系统持有。
-    let Some([x, y, z]) = lod.as_deref().and_then(observer_position) else {
-        return;
-    };
-    let target = Vec3::new(x, y, z);
-    for (mut transform, velocity) in &mut players {
-        transform.translation = target;
-        if let Some(mut velocity) = velocity {
+    let Some(target) = target.0 else { return };
+    for (mut transform, footprint, body, mut velocity, physics_velocity) in &mut players {
+        if gate.allows(Some(footprint), Some(body), target, target) {
+            transform.translation = target;
             velocity.linear = Vec3::ZERO;
+            if let Some(mut velocity) = physics_velocity {
+                *velocity = game_engine::voxel::LinearVelocity::ZERO;
+            }
         }
     }
 }
@@ -677,23 +697,6 @@ fn observer_position(handle: &VoxelLodHandle) -> Option<[f32; 3]> {
     match handle.0.lock() {
         Ok(runtime) => runtime.observer,
         Err(poisoned) => poisoned.into_inner().observer,
-    }
-}
-
-/// 物理侧：观察者驱动的玩家不参与重力 / 碰撞速度累积（只清速度，不碰位置）。
-///
-/// 只在 observer 真的推过位置时清速度：没被观察者钉住的玩家仍要走正常的
-/// 重力 / 碰撞（否则玩家会一直浮在出生点上方，连脚下的方块都够不到）。
-#[cfg(feature = "physics")]
-fn freeze_observer_streaming_player_velocity(
-    lod: Option<Res<VoxelLodHandle>>,
-    mut players: Query<&mut game_engine::voxel::LinearVelocity, With<LocalPlayer>>,
-) {
-    if lod.as_deref().and_then(observer_position).is_none() {
-        return;
-    }
-    for mut velocity in &mut players {
-        velocity.0 = Vec3::ZERO;
     }
 }
 

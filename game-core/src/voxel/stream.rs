@@ -1041,11 +1041,10 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
             .invalidate_covered(w.interner.inner_mut(), key);
     }
 
-    // 只是降渲染档（Render -> Data）：数据留在容器里，到此为止。
+    // Render -> Data 只撤表现。还在生成/读盘也要继续，更新最终目标即可。
     if to != Residency::None {
-        if w.wanted.0.remove(&pair).is_some() {
-            w.gen.cancel(pair);
-            let _ = w.gen.reset(pair);
+        if let Some(level) = w.wanted.0.get_mut(&pair) {
+            *level = to;
         }
         return;
     }
