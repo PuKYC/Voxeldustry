@@ -738,7 +738,8 @@ mod tests {
         };
 
         use crate::{
-            input::control::LocalPlayer,
+            dev::voxel_viewer::VOXEL_VIEWER_SOURCE,
+            input::{control::LocalPlayer, raw::RawInputFrame, staging::InputStaging, CoreActions},
             static_data::voxel::{DEFAULT_VOXEL_SIZE, STONE_BLOCK},
             voxel::{terrain::generation::WorldGenerator, PendingUnloads},
             world::{SaveNow, WorldSaveStatus, WorldSeed},
@@ -816,25 +817,33 @@ mod tests {
             (chunk_y * axis + local_y + 1) as f32 * DEFAULT_VOXEL_SIZE.to_num::<f32>()
         }
 
-        fn player_height(app: &mut App) -> Option<f32> {
+        fn player_position(app: &mut App) -> Option<Vec3> {
             let world = app.world_mut();
             world
                 .query_filtered::<&Transform, With<LocalPlayer>>()
                 .single(world)
                 .ok()
-                .map(|t| t.translation.y)
+                .map(|t| t.translation)
         }
 
-        #[test]
-        fn reopened_slot_waits_and_stands_on_the_saved_floor() {
-            let root = std::env::temp_dir().join(format!(
+        fn player_height(app: &mut App) -> Option<f32> {
+            player_position(app).map(|p| p.y)
+        }
+
+        fn slot_path() -> PathBuf {
+            std::env::temp_dir().join(format!(
                 "actor-slot-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_nanos()
-            ));
+            ))
+        }
+
+        #[test]
+        fn reopened_slot_waits_and_stands_on_the_saved_floor() {
+            let root = slot_path();
             let surface = write_edited_floor(&mut boot_slot(&root, WorldSlotMode::Create, false));
             let mut open = boot_slot(&root, WorldSlotMode::Open, true);
             assert!(
@@ -897,6 +906,64 @@ mod tests {
             }
             assert!(unloaded, "window must cover a chunk unload");
             assert_eq!(clean, 10, "player fell through during streaming");
+            drop(open);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        fn submit_player_input<const N: usize>(
+            app: &App,
+            pressed: [&str; N],
+            axis: (f32, f32),
+            look_yaw: f32,
+            seq: u64,
+        ) {
+            let (frame, unknown) = RawInputFrame::from_names::<CoreActions>(
+                pressed,
+                pressed,
+                [],
+                axis,
+                (look_yaw, 0.0),
+                seq,
+                0,
+            );
+            assert!(unknown.is_empty());
+            app.world()
+                .resource::<InputStaging>()
+                .submit(VOXEL_VIEWER_SOURCE, frame);
+        }
+
+        #[test]
+        fn reopened_slot_moves_with_input_and_jumps_off_the_saved_floor() {
+            let root = slot_path();
+            let surface = write_edited_floor(&mut boot_slot(&root, WorldSlotMode::Create, false));
+            let mut open = boot_slot(&root, WorldSlotMode::Open, true);
+            for _ in 0..60 {
+                step(&mut open);
+            }
+            let start = player_position(&mut open).expect("ready slot must spawn the player");
+            assert!((start.y - surface).abs() < 0.02);
+
+            // 模拟 Godot 一帧内按下前进并左转约 90°。应沿 -X 移动，而非世界 -Z。
+            submit_player_input(&open, ["move_forward"], (0.0, 1.0), -524.0, 1);
+            for _ in 0..8 {
+                step(&mut open);
+            }
+            let moved = player_position(&mut open).unwrap();
+            assert!(
+                moved.x < start.x - 0.5,
+                "player did not move forward: {start} -> {moved}"
+            );
+            assert!((moved.z - start.z).abs() < 0.03);
+            assert!((moved.y - surface).abs() < 0.02);
+
+            submit_player_input(&open, ["jump"], (0.0, 0.0), 0.0, 2);
+            for _ in 0..5 {
+                step(&mut open);
+            }
+            assert!(
+                player_height(&mut open).unwrap() > surface + 0.25,
+                "jump must lift the player off the saved floor"
+            );
             drop(open);
             std::fs::remove_dir_all(root).unwrap();
         }

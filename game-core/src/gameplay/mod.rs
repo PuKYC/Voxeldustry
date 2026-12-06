@@ -8,6 +8,8 @@ mod block_edit;
 mod camera;
 mod death;
 mod movement;
+#[cfg(feature = "physics")]
+pub(crate) mod physics_player;
 
 #[cfg(test)]
 pub use block_edit::BlockEditConfig;
