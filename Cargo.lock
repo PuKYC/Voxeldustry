@@ -73,6 +73,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "actor_runtime"
+version = "0.1.0"
+source = "git+https://github.com/PuKYC/ActorRuntime.git?branch=main#056f6bc2ecaf3daef5ad34aaabdc420c5fa7697e"
+dependencies = [
+ "bevy",
+ "fixedbitset",
+ "plusthree",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -339,9 +353,9 @@ checksum = "be5eb007b7cacc6c660343e96f650fedf4b5a77512399eb952ca6642cf8d13f7"
 
 [[package]]
 name = "bevy"
-version = "0.19.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bfadbebfc6599aa59289b754ac30023959854304f3d393da2cf62bb3cd5df8f"
+checksum = "950238d3049d81006a6fd6b898a34cfc01bb5462a7668795a54d640aed19fd0a"
 dependencies = [
  "bevy_internal",
 ]
@@ -2280,6 +2294,7 @@ dependencies = [
 name = "game-engine"
 version = "0.1.0"
 dependencies = [
+ "actor_runtime",
  "avian3d",
  "bevy",
  "bevy_replicon",
@@ -3629,6 +3644,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "plusthree"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "953da34dc851c8b47e0f05fefecfed5c245648ffef3b870f2325567790d3f6ed"
+dependencies = [
+ "once_cell",
+ "plusthree-core",
+ "plusthree-derive",
+ "plusthree-ir",
+ "plusthree-system",
+]
+
+[[package]]
+name = "plusthree-core"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f27391d8d5fd341b16cc7b19371f1f358c642852180e665592b43d9f7aa19fb"
+dependencies = [
+ "plusthree-ir",
+]
+
+[[package]]
+name = "plusthree-derive"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28952d8f59c07cf5cb8fd23597645a1cd9f8e6df656a85ba4783d6f934bc6bf2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "plusthree-ir"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a912bcdc5e7ce98a428f46661ea5b2a55a02f744ea41caf306629c54fa75d2a"
+
+[[package]]
+name = "plusthree-system"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88d9f6e49deffd6f65295e354ab2f0b1ca42ff0568a43042756b90df2b4ca893"
+dependencies = [
+ "plusthree-core",
+ "plusthree-ir",
+]
+
+[[package]]
 name = "polling"
 version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4140,6 +4204,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

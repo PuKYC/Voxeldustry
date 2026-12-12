@@ -8,6 +8,7 @@ edition = "2021"
 rust-version = "1.95"
 
 [workspace.dependencies]
+actor_runtime = { git = "https://github.com/PuKYC/ActorRuntime.git", branch = "main" }
 bevy = { version = "0.19", default-features = false }
 fixed = { version = "1.31", features = ["serde"] }
 rand_pcg = "0.10"

@@ -3,7 +3,7 @@ title: ECS 与调度
 type: 架构文档
 status: active
 created: 2026-10-19
-updated: 2026-10-19
+updated: 2026-12-12
 tags:
   - 项目架构
   - ECS
@@ -69,6 +69,27 @@ flowchart LR
 | `Cleanup` | 清理 |
 
 输入细链在 `FixedPreUpdate` 里另有四个集合：`InputSet::Collect`、`Availability`、`Apply`、`Events`，按序链式执行。
+
+## ActorRuntime 固定帧调度
+
+状态图结构、权限回退和重击示例见 [[13-Actor状态机]]。本节只说明系统在何时读写状态。
+
+**启用 `actor` 只开放 API，不会自动运行状态机。** 宿主需要装配 `EngineActorPlugin` 并提供只读的 `ActorRuntime` 资源，详见 [[01-分层与依赖#ActorRuntime 接入与更新]]。同一个 World 中的实例共享状态图，各自保存状态快照。业务层负责定义状态、注册回调，并将动作或移动意图转换为游戏逻辑。
+
+`game-engine/src/actor.rs` 把上游的五个 `ActorSet` 排在 `EngineSet::Decision` 之后、`EngineSet::Motion` 之前，不改变原有阶段的相对顺序。
+
+| FixedUpdate 阶段 | 业务系统如何配合 |
+| --- | --- |
+| `Decision` 或 `ActorSet::Collect` | 向目标实体发送 `CapabilityMessage`（权限变更）或 `ActorMessage`（事件）。 |
+| `ActorSet::UpdateCapabilities` → `ActorSet::Dispatch` | 上游收集并分发消息。每个实例先处理权限变更，再处理到期定时器，最后处理普通事件。 |
+| `ActorSet::ApplyEffects` | 从 `ActorEffects` 读取一次性通知和诊断。 |
+| `ActorSet::Simulate` → `EngineSet::Motion` | 从 `ActorInstance` 读取本 tick 最终意图。读取意图与实际执行位移是两件事。 |
+
+例如，决策阶段发送重击事件，位移阶段就能读取本 tick 已生效的动作。若在 `ApplyEffects` 或 `Simulate` 中再发消息，则下一 tick 才处理。
+
+- **消息排序**：同一 tick、同一目标、同一消息类型按 `(producer, sequence)` 升序处理。为每个生产者分配固定编号并自行维护序号；键冲突时整组拒绝，不取先到的一条。
+- **实例生命周期**：完成动作时回传启动该动作时的 `ActionInstanceId`。移除或替换运行时资源会隔离旧实例，重新插回资源不能恢复它们，需要重新调用 `spawn_actor`。
+- **持久化边界**：引擎插件只接入调度，不会自动保存或回滚 Actor 快照、定时器和待处理消息。不能仅凭固定帧排序就假定支持预测回放。
 
 ## 表现侧阶段
 

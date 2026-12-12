@@ -15,6 +15,8 @@
 //!
 //! 其余模块可在标记为 `#[non_exhaustive]` 后自由演进。
 
+#[cfg(feature = "actor")]
+pub mod actor;
 pub mod aoi;
 pub mod backend;
 pub mod body_key;

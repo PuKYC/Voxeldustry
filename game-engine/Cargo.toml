@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+actor_runtime = { workspace = true, optional = true }
 bevy = { workspace = true, features = ["std", "multi_threaded", "bevy_log"] }
 fixed = { workspace = true }
 rand_pcg = { workspace = true }
@@ -22,6 +23,8 @@ bevy = { workspace = true, features = ["android-game-activity"] }
 
 [features]
 default = []
+# Actor 状态机（上游要求 Rust 1.98）。
+actor = ["dep:actor_runtime"]
 # 网络适配（replicon）：默认关闭，保持 engine 依赖树干净。
 net = ["dep:bevy_replicon"]
 # 体素世界层；把 crates/voxel re-export 给 core。
