@@ -67,7 +67,7 @@ type MovingEntities<'w, 's> = Query<
         Option<&'static ActorFootprint>,
         Option<&'static BodyRef>,
     ),
-    GenericBody,
+    (GenericBody, super::WithoutPlayerCapsule),
 >;
 
 /// 系统：移动（先跑）。位移模型从策略槽读取，mod 可整体替换。
@@ -99,7 +99,7 @@ pub fn movement_system(
 /// 避免与输入模型对同一份 `Velocity` 重复积分。
 pub fn drag_system(
     time: Res<Time<Fixed>>,
-    mut query: Query<&mut Velocity, GenericBody>,
+    mut query: Query<&mut Velocity, (GenericBody, super::WithoutPlayerCapsule)>,
     strategy: Res<MovementStrategy<CoreSpec>>,
 ) {
     let dt = time.timestep().as_secs_f32();

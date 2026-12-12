@@ -11,6 +11,11 @@ mod movement;
 #[cfg(feature = "physics")]
 pub(crate) mod physics_player;
 
+#[cfg(feature = "physics")]
+pub(crate) type WithoutPlayerCapsule = Without<physics_player::PlayerCollider>;
+#[cfg(not(feature = "physics"))]
+pub(crate) type WithoutPlayerCapsule = ();
+
 #[cfg(test)]
 pub use block_edit::BlockEditConfig;
 pub use block_edit::BlockEditPlugin;

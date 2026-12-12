@@ -93,6 +93,9 @@ fn all_payload_kinds_have_round_trippable_labels() {
                 SyncPayload::Camera(crate::presentation::payload::PresentedCamera::default())
             }
             PayloadKind::InputCaps => SyncPayload::InputCaps(PresentedInputCaps::default()),
+            PayloadKind::VoxelTarget => {
+                SyncPayload::VoxelTarget(crate::presentation::payload::VoxelTarget::default())
+            }
             PayloadKind::Custom => {
                 SyncPayload::Custom(crate::presentation::payload::CustomPayload::default())
             }

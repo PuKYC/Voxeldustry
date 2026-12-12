@@ -11,7 +11,7 @@ use game_engine::presentation::packed::{
 use super::payload::{
     CustomPayload, ExtField, ExtValue, ExtensionPayload, InteractionHint, ModPayloadGroup,
     PayloadKind, PresentationState, PresentedHealth, PresentedInputCaps, PresentedPrototype,
-    PresentedVisibility, RawVoxelGroupPayload, RawVoxelPayload, SyncPayload,
+    PresentedVisibility, RawVoxelGroupPayload, RawVoxelPayload, SyncPayload, VoxelTarget,
 };
 use super::RenderTransformSample;
 use super::{PresentationCommand, PresentationFrame, PresentationSlot};
@@ -101,6 +101,10 @@ fn sample_frame() -> PresentationFrame {
         },
         PresentationCommand::Detach { id: c },
         PresentationCommand::Despawn { id: b },
+        PresentationCommand::Add {
+            id: a,
+            payload: sample_payload(PayloadKind::VoxelTarget),
+        },
         // 原型现在是普通 PROTOTYPE 载荷：i32 池占 1 槽，末命令用于校验池布局。
         PresentationCommand::Add {
             id: a,
@@ -587,6 +591,13 @@ fn sample_payload(kind: PayloadKind) -> SyncPayload {
             .expect("测试样本身份合法"),
         ),
         PayloadKind::Prototype => SyncPayload::Prototype(PresentedPrototype(9)),
+        PayloadKind::VoxelTarget => SyncPayload::VoxelTarget(VoxelTarget {
+            active: true,
+            origin: [-1.0, 2.0, 3.5],
+            edge_x: [0.0, 0.0, -0.5],
+            edge_y: [0.0, 0.75, 0.0],
+            edge_z: [0.25, 0.0, 0.0],
+        }),
         PayloadKind::RawVoxels => SyncPayload::RawVoxels(RawVoxelPayload::from_halo(
             1,
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9],

@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use super::{
     CustomPayload, ExtField, ExtValue, ExtensionPayload, InteractionHint, ModPayloadGroup,
     PresentationState, PresentedCamera, PresentedHealth, PresentedInputCaps, PresentedPrototype,
-    PresentedVisibility, RawVoxelGroupPayload, RawVoxelPayload, MAX_EXT_FIELDS, MAX_EXT_TAGS,
-    MAX_MOD_PAYLOAD_GROUPS,
+    PresentedVisibility, RawVoxelGroupPayload, RawVoxelPayload, VoxelTarget, MAX_EXT_FIELDS,
+    MAX_EXT_TAGS, MAX_MOD_PAYLOAD_GROUPS,
 };
 
 impl PackedPayload for PresentationState {
@@ -280,6 +280,48 @@ impl PackedPayload for InteractionHint {
             action: ActionId(i[io] as u32),
             enabled: i[io + 1] != 0,
             target: i[io + 2] as u8,
+        }
+    }
+}
+
+// 体素目标：active(u8) + 世界原点和边向量（12 个 f32 LE）。
+impl PackedPayload for VoxelTarget {
+    fn put_body(&self, out: &mut Vec<u8>) {
+        put_bool(out, self.active);
+        for vector in [self.origin, self.edge_x, self.edge_y, self.edge_z] {
+            for axis in vector {
+                put_f32(out, axis);
+            }
+        }
+    }
+
+    fn write_pools(&self, f: &mut Vec<f32>, i: &mut Vec<i64>) {
+        i.push(i64::from(self.active));
+        for vector in [self.origin, self.edge_x, self.edge_y, self.edge_z] {
+            f.extend_from_slice(&vector);
+        }
+    }
+
+    fn read_body(
+        r: &mut Reader<'_>,
+        f: &mut Vec<f32>,
+        i: &mut Vec<i64>,
+    ) -> Result<(), PackedError> {
+        i.push(i64::from(r.bool()?));
+        for _ in 0..12 {
+            f.push(r.f32()?);
+        }
+        Ok(())
+    }
+
+    fn from_pools(f: &[f32], i: &[i64], fo: usize, io: usize) -> Self {
+        let vector = |offset: usize| [f[fo + offset], f[fo + offset + 1], f[fo + offset + 2]];
+        Self {
+            active: i[io] != 0,
+            origin: vector(0),
+            edge_x: vector(3),
+            edge_y: vector(6),
+            edge_z: vector(9),
         }
     }
 }

@@ -149,6 +149,41 @@ fn valid_patch() -> &'static str {
 }
 
 #[test]
+fn repeated_package_conversion_reuses_only_unchanged_content() {
+    let dir = TempDir::new("reuse");
+    package_with(
+        dir.path(),
+        &manifest(r#","data":["patch.jsonc"]"#),
+        &[("patch.jsonc", valid_patch())],
+    );
+    let mut package = load_package(dir.path()).unwrap();
+    package.manifest.id = "unique_reuse_check".into();
+    let mut manifests = BTreeSet::new();
+    let mut patches = BTreeSet::new();
+    for i in 0..32 {
+        if i == 16 {
+            package.data[0].text.push(' ');
+        }
+        let module = package.to_mod::<DefaultSpec>();
+        manifests.insert(std::ptr::from_ref(module.manifest()));
+        patches.insert(module.layers[0].as_ptr());
+        assert_eq!(module.layers[0], package.data[0].text);
+    }
+    let saved = package.data.pop().unwrap();
+    assert!(package.to_mod::<DefaultSpec>().layers.is_empty());
+    package.data.push(saved);
+    assert_eq!(
+        package.to_mod::<DefaultSpec>().layers,
+        &[package.data[0].text.as_str()]
+    );
+    assert_eq!((manifests.len(), patches.len()), (1, 2));
+    package.manifest.actions[0] = "reel_in".into();
+    let changed = package.to_mod::<DefaultSpec>();
+    assert_eq!(changed.manifest().actions, &["reel_in"]);
+    assert!(!manifests.contains(&std::ptr::from_ref(changed.manifest())));
+}
+
+#[test]
 fn parses_package_and_joins_mod_pipeline() {
     let dir = TempDir::new("ok");
     let text = manifest(

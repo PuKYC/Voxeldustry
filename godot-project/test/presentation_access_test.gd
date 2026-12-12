@@ -1,8 +1,9 @@
 extends SceneTree
-## PACKED_STREAMS 接收端验收：管理节点只提供 SoA 夹具；桥、分发、解码、记录和血条都走生产代码。
+## PACKED_STREAMS 接收端验收：SoA 夹具驱动生产分发、解码、实体记录和显示。
 
 const CLIENT := preload("res://bevy_client/bevy_client.gd")
 const HEALTH_BAR := preload("res://ui/widgets/health_bar.tscn")
+const INTERACT_PROMPT := preload("res://ui/widgets/interact_prompt.tscn")
 const ENTITY_ID := 4101
 const PRIVATE_FIELD := 0x0101
 const PUBLIC_FIELD := 0x0102
@@ -46,6 +47,7 @@ func _run() -> void:
 		if reattached != null:
 			_test_coalesced_reattach(reattached)
 
+	_test_voxel_target(host)
 	_hud.detach()
 	host.free()
 	_client.free()
@@ -116,6 +118,55 @@ func _test_coalesced_reattach(prior: EntityData) -> void:
 	_expect_public("coalesced", current, 18)
 	_check(_client.codec.ext_field(current, PRIVATE_FIELD) == null, "coalesced: private EXT value absent")
 	_expect_health("coalesced", current)
+
+
+func _test_voxel_target(host: Node) -> void:
+	var rig := CameraRig.new()
+	rig.capture_mouse = false
+	root.add_child(rig)
+	rig.make_current()
+	rig.bind(_client)
+	var prompt := INTERACT_PROMPT.instantiate() as InteractPrompt
+	host.add_child(prompt)
+	prompt.attach(host)
+
+	var corners := [4.0, 5.0, -6.0, 0.0, 0.0, -0.5, 0.0, 0.75, 0.0, 0.3, 0.0, 0.0]
+	_consume([
+		_command(BevyEnums.Cmd.ADD, BevyEnums.Payload.CAMERA, [], [0.0, 0.0]),
+		_command(BevyEnums.Cmd.ADD, BevyEnums.Payload.INTERACTION, [10, 1, InputBindings.TARGET_BLOCK]),
+		_command(BevyEnums.Cmd.ADD, BevyEnums.Payload.VOXEL_TARGET, [1], corners),
+	])
+	rig.set_ui_blocked(true) # 触屏释放鼠标，但不会隐藏体素轮廓。
+	rig._process(0.0)
+	var outline := rig.get_node_or_null("VoxelTargetOutline") as VoxelTargetOutline
+	if _check(outline != null and outline.is_visible_in_tree(), "voxel: active outline on current camera"):
+		_check(outline.global_position.is_equal_approx(Vector3(4, 5, -6)), "voxel: world origin decoded")
+		var expected := Basis(Vector3(0, 0, -0.5), Vector3(0, 0.75, 0), Vector3(0.3, 0, 0))
+		_check(outline.global_basis.is_equal_approx(expected), "voxel: oriented edges decoded")
+		_check(outline.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size() == 24, "voxel: twelve edges")
+		rig.set_voxel_target_blocked(true)
+		_check(not outline.is_visible_in_tree(), "voxel: menu hides the outline immediately")
+		rig.set_voxel_target_blocked(false)
+		rig._process(0.0)
+		_check(outline.is_visible_in_tree(), "voxel: outline returns when menu closes")
+	var ctx := _client.input_context
+	_check(ctx.interaction_target() == InputBindings.TARGET_BLOCK and ctx.interaction_enabled(),
+		"voxel: block action context preserved")
+	_check(not prompt.is_visible_in_tree(), "voxel: block doesn't display the entity prompt")
+
+	_consume([
+		_command(BevyEnums.Cmd.UPDATE, BevyEnums.Payload.VOXEL_TARGET, [0], corners),
+		_command(BevyEnums.Cmd.UPDATE, BevyEnums.Payload.INTERACTION, [5, 1, InputBindings.TARGET_ENTITY]),
+	])
+	rig._process(0.0)
+	if outline != null:
+		_check(not outline.is_visible_in_tree(), "voxel: miss hides the outline")
+	_check(prompt.is_visible_in_tree(), "voxel: unrelated entity interaction still shows its prompt")
+	_consume([_command(BevyEnums.Cmd.REMOVE, BevyEnums.Payload.INTERACTION)])
+	_check(not prompt.is_visible_in_tree(), "voxel: removing entity interaction hides its prompt")
+	prompt.detach()
+	prompt.free()
+	rig.free()
 
 
 func _expect_public(stage: String, record: EntityData, field_value: int) -> void:

@@ -11,6 +11,7 @@ fn packet(tick: u32, ack: u32, x: f32) -> AuthoritativeSnapshot {
     AuthoritativeSnapshot {
         tick,
         input_tick: Some(ack),
+        motion: crate::net::AvatarMotion::Planar,
         state: Snapshot {
             translation: Vec3::X * x,
             velocity: Vec3::ZERO,

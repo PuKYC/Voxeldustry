@@ -715,15 +715,12 @@ func _sync_play_overlay() -> void:
 	var touch := UiState.has_scheme(UiState.Scheme.TOUCH)
 	if touch_controls != null:
 		touch_controls.visible = touch and not obstructed
-	_set_camera_blocked(touch or obstructed)
-
-
-func _set_camera_blocked(blocked: bool) -> void:
 	if not is_inside_tree():
 		return
-	var camera := get_tree().get_first_node_in_group("camera_rig")
-	if camera != null and camera.has_method("set_ui_blocked"):
-		camera.set_ui_blocked(blocked)
+	var camera := get_tree().get_first_node_in_group("camera_rig") as CameraRig
+	if camera != null:
+		camera.set_ui_blocked(touch or obstructed)
+		camera.set_voxel_target_blocked(obstructed)
 
 
 func set_ui_scale(value: float) -> void:

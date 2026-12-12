@@ -530,6 +530,17 @@ fn payload_to_dictionary(payload: &SyncPayload) -> VarDictionary {
             // INTERACTION_TARGET_* 常量）。
             out.set("target", i64::from(value.target));
         }
+        SyncPayload::VoxelTarget(value) => {
+            out.set("active", value.active);
+            for (key, [x, y, z]) in [
+                ("origin", value.origin),
+                ("edge_x", value.edge_x),
+                ("edge_y", value.edge_y),
+                ("edge_z", value.edge_z),
+            ] {
+                out.set(key, Vector3::new(x, y, z));
+            }
+        }
         SyncPayload::Extension(value) => {
             // 兼容通道：整袋字段 → Array[{ key, tag, value }]；tag 与 GPF1 线格式一致
             // （0=i32、1=bool、2=tags），value 分别装 int / bool / PackedInt32Array。

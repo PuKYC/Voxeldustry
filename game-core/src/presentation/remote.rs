@@ -253,6 +253,7 @@ mod tests {
         AuthoritativeSnapshot {
             tick,
             input_tick: None,
+            motion: crate::net::AvatarMotion::Planar,
             state: Snapshot {
                 translation: Vec3::X * x,
                 velocity: Vec3::ZERO,

@@ -13,7 +13,7 @@ const GROUND_SEARCH_VOXELS: i32 = 32;
 #[cfg(feature = "physics")]
 const SPAWN_GAP_VOXELS: f32 = 0.025;
 
-type SpawnActor = Box<dyn FnOnce(&mut World, Vec3) -> Entity + Send + Sync>;
+type SpawnActor = Box<dyn FnOnce(&mut World, Vec3) -> Option<Entity> + Send + Sync>;
 
 /// A spawn intent, not an actor. It requests data without registering a player, AI or rigid body.
 pub struct ActorSpawnRequest {
@@ -21,6 +21,7 @@ pub struct ActorSpawnRequest {
     footprint: ActorFootprint,
     position: Vec3,
     spawn: SpawnActor,
+    lifetime: Option<Entity>,
     #[cfg(feature = "physics")]
     grounded: bool,
 }
@@ -33,11 +34,23 @@ impl ActorSpawnRequest {
         position: Vec3,
         spawn: impl FnOnce(&mut World, Vec3) -> Entity + Send + Sync + 'static,
     ) -> Self {
+        Self::try_new(body, footprint, position, move |world, at| {
+            Some(spawn(world, at))
+        })
+    }
+
+    pub(crate) fn try_new(
+        body: BodyKey,
+        footprint: ActorFootprint,
+        position: Vec3,
+        spawn: impl FnOnce(&mut World, Vec3) -> Option<Entity> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             body,
             footprint,
             position,
             spawn: Box::new(spawn),
+            lifetime: None,
             #[cfg(feature = "physics")]
             grounded: false,
         }
@@ -48,6 +61,13 @@ impl ActorSpawnRequest {
     #[cfg(feature = "physics")]
     pub fn on_ground(mut self) -> Self {
         self.grounded = true;
+        self
+    }
+
+    /// Drop the intent if its lifetime entity is despawned before admission.
+    #[cfg(all(feature = "net", feature = "physics"))]
+    pub(crate) fn while_alive(mut self, lifetime: Entity) -> Self {
+        self.lifetime = Some(lifetime);
         self
     }
 
@@ -164,12 +184,16 @@ pub(super) fn spawn_ready_actors(
     mut commands: Commands,
     mut queue: ResMut<ActorSpawnQueue>,
     terrain: ActorTerrain,
+    lifetimes: Query<()>,
     #[cfg(feature = "physics")] interner: Res<VoxelInterner>,
 ) {
     if queue.0.is_empty() {
         return;
     }
     for request in std::mem::take(&mut queue.0) {
+        if request.lifetime.is_some_and(|e| !lifetimes.contains(e)) {
+            continue;
+        }
         let Some(position) = admitted_position(
             &request,
             &terrain,
@@ -180,7 +204,15 @@ pub(super) fn spawn_ready_actors(
             continue;
         };
         commands.queue(move |world: &mut World| {
-            let actor = (request.spawn)(world, position);
+            if request
+                .lifetime
+                .is_some_and(|e| world.get_entity(e).is_err())
+            {
+                return;
+            }
+            let Some(actor) = (request.spawn)(world, position) else {
+                return;
+            };
             let mut actor = world.entity_mut(actor);
             actor.insert((request.footprint, BodyRef(request.body)));
             if let Some(mut transform) = actor.get_mut::<Transform>() {

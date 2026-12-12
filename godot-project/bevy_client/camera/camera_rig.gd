@@ -30,6 +30,8 @@ var _entity: EntityData = null
 var _captured_by_rig := false
 ## UiRoot 置位：菜单打开 / 触屏方案时为 true，期间不捕获鼠标、不消费输入。
 var _ui_blocked := false
+var _voxel_target_blocked := false
+var _voxel_outline: VoxelTargetOutline
 
 
 func _init() -> void:
@@ -75,7 +77,15 @@ func set_ui_blocked(blocked: bool) -> void:
 	_apply_mode()
 
 
+## 只有遮挡玩法的菜单才隐藏体素轮廓；触屏不捕获鼠标，但仍能瞄准。
+func set_voxel_target_blocked(blocked: bool) -> void:
+	_voxel_target_blocked = blocked
+	if blocked and _voxel_outline != null:
+		_voxel_outline.hide()
+
+
 func _process(_dt: float) -> void:
+	_sync_voxel_outline()
 	if camera_mode != CameraMode.FOLLOW_BACKEND or _client == null or _entity == null:
 		return
 
@@ -88,6 +98,22 @@ func _process(_dt: float) -> void:
 		position = _client.codec.sample_position(
 			_entity, BevyEnums.Payload.TRANSFORM, _client.render_alpha
 		)
+
+
+func _sync_voxel_outline() -> void:
+	var target: Variant = null
+	if not _voxel_target_blocked and is_current() \
+			and camera_mode == CameraMode.FOLLOW_BACKEND and _client != null and _entity != null:
+		var player: EntityData = _client.input_context.controlled_entity()
+		if player != null:
+			target = player.get_component(BevyEnums.Payload.VOXEL_TARGET)
+	if _voxel_outline == null:
+		if not target is Dictionary or not bool(target.get("active", false)):
+			return
+		_voxel_outline = VoxelTargetOutline.new()
+		_voxel_outline.name = "VoxelTargetOutline"
+		add_child(_voxel_outline)
+	_voxel_outline.apply_target(target)
 
 
 func _unhandled_input(event: InputEvent) -> void:

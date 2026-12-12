@@ -1,17 +1,18 @@
-//! 本地物理玩家：胶囊装配与相对于视角的移动、起跳。
+//! 本地和服务端权威玩家共用的胶囊、移动与起跳。
 
 use bevy::prelude::*;
 use game_engine::voxel::{
-    CoefficientCombine, Collider, Friction, LinearVelocity, LockedAxes, Restitution, RigidBody,
-    ShapeCastConfig, SleepingDisabled, SpatialQuery, SpatialQueryFilter,
+    CoefficientCombine, Collider, Friction, LinearVelocity, LockedAxes, PhysicsSystems,
+    Restitution, RigidBody, ShapeCastConfig, SleepingDisabled, SpatialQuery, SpatialQueryFilter,
 };
 
 use super::{Facing, GameplaySet, Velocity};
-use crate::input::{capability::jump_mask, control::LocalPlayer, snapshot::ResolvedInput};
+use crate::input::{capability::jump_mask, snapshot::ResolvedInput};
+use crate::world::actor::ActorFootprint;
 
-pub(crate) const PLAYER_CAPSULE_RADIUS: f32 = 0.35;
+const PLAYER_CAPSULE_RADIUS: f32 = 0.35;
 const PLAYER_CAPSULE_LENGTH: f32 = 1.0;
-pub(crate) const PLAYER_CAPSULE_HEIGHT: f32 = PLAYER_CAPSULE_LENGTH + 2.0 * PLAYER_CAPSULE_RADIUS;
+const PLAYER_CAPSULE_HEIGHT: f32 = PLAYER_CAPSULE_LENGTH + 2.0 * PLAYER_CAPSULE_RADIUS;
 const CAPSULE_OFFSET: Vec3 = Vec3::new(0.0, PLAYER_CAPSULE_HEIGHT * 0.5, 0.0);
 
 const MOVE_SPEED: f32 = 6.5;
@@ -23,7 +24,16 @@ const GROUND_CAST_DISTANCE: f32 = 0.18;
 #[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct PlayerCollider(pub(crate) Entity);
 
-/// 给已有的本地玩家装上刚体和胶囊，保留 Transform 的脚底原点。
+/// 与胶囊尺寸一致的区块准入范围，原点在脚底。
+pub(crate) fn player_footprint() -> ActorFootprint {
+    let r = PLAYER_CAPSULE_RADIUS;
+    ActorFootprint::new(
+        Vec3::new(-r, 0.0, -r),
+        Vec3::new(r, PLAYER_CAPSULE_HEIGHT, r),
+    )
+}
+
+/// 给已有的玩家装上刚体和胶囊，保留 Transform 的脚底原点。
 pub(crate) fn attach_player_capsule(world: &mut World, player: Entity) {
     let collider = world
         .spawn((
@@ -45,15 +55,44 @@ pub(crate) fn attach_player_capsule(world: &mut World, player: Entity) {
     ));
 }
 
-/// 在朝向更新后、物理步之前，把本地输入转换成速度。
+/// Solver and chunk guard have committed the authoritative motion before this set runs.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PhysicsPlayerOutput;
+
 pub(crate) struct PhysicsPlayerPlugin;
+
+impl PhysicsPlayerPlugin {
+    pub(crate) fn install(app: &mut App) {
+        if !app.is_plugin_added::<Self>() {
+            app.add_plugins(Self);
+        }
+    }
+}
 
 impl Plugin for PhysicsPlayerPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             FixedUpdate,
             drive_physics_player.in_set(GameplaySet::Motion),
+        )
+        .configure_sets(
+            FixedPostUpdate,
+            PhysicsPlayerOutput.after(PhysicsSystems::Writeback),
+        )
+        .add_systems(
+            FixedPostUpdate,
+            sync_player_velocity.in_set(PhysicsPlayerOutput),
         );
+    }
+}
+
+fn sync_player_velocity(
+    mut players: Query<(&LinearVelocity, &mut Velocity), With<PlayerCollider>>,
+) {
+    for (linear, mut logical) in &mut players {
+        if logical.linear != linear.0 {
+            logical.linear = linear.0;
+        }
     }
 }
 
@@ -67,9 +106,7 @@ type PhysicsPlayers<'w, 's> = Query<
         &'static PlayerCollider,
         &'static Transform,
         &'static mut LinearVelocity,
-        &'static mut Velocity,
     ),
-    With<LocalPlayer>,
 >;
 
 fn drive_physics_player(
@@ -83,7 +120,7 @@ fn drive_physics_player(
         return;
     }
     let jump = jump_mask();
-    for (entity, input, facing, collider, transform, mut linear, mut logical) in &mut players {
+    for (entity, input, facing, collider, transform, mut linear) in &mut players {
         let yaw = facing.map_or(0.0, |facing| facing.yaw);
         let axis = Vec3::new(
             input.0.move_x.to_num(),
@@ -108,8 +145,6 @@ fn drive_physics_player(
         {
             linear.y = JUMP_SPEED;
         }
-        // 只提交速度；实际位移仍由 Avian 及区块准入检查决定。
-        logical.linear = linear.0;
     }
 }
 

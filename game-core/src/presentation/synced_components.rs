@@ -19,7 +19,7 @@ use crate::privacy::ExactHealth;
 use super::payload::{
     InteractionHint, PayloadKind, PresentationState, PresentedCamera, PresentedHealth,
     PresentedInputCaps, PresentedPrototype, RawVoxelGroupPayload, RawVoxelPayload, SyncPayload,
-    ToPresentation,
+    ToPresentation, VoxelTarget,
 };
 use super::voxel_mesh::{VoxChunkGroupRaw, VoxChunkRaw};
 use super::PresentationAppExt;
@@ -92,6 +92,9 @@ synced_components! {
     // 交互提示是**状态**：走 Add/Update/Remove，而不是会丢的事件队列。
     Interaction => InteractionHint,
         |c: &InteractionHint| *c;
+    // 体素轮廓独立于文本交互；未命中下发 inactive，不依赖组件移除。
+    VoxelTarget => VoxelTarget,
+        |c: &VoxelTarget| *c;
     // 血量（唯一的逻辑真值，也是隐私门控载体）：注册后仍受
     // `CoreRequiredPerception` 的组件级可见性约束，判断真值与网络路径
     // 共用 `memory_path_component_visible`。逻辑侧整数 -> 线格式 f32。

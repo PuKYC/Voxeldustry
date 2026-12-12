@@ -1,11 +1,17 @@
 //! Transport-independent Replicon protocol. Install Replicon and the normal core
 //! simulation first, then exactly one role plugin. Only Replicated entities opt in.
+#[cfg(feature = "physics")]
+mod player;
+#[cfg(feature = "physics")]
+pub use player::queue_streamed_player;
+
 use crate::{
     gameplay::GameplaySet,
     input::capability::*,
     prediction::{move_controlled_player, HISTORY_CAPACITY},
     privacy::*,
     static_data::prototype::{Prototype, PrototypeId},
+    world::actor::ActorSpawnQueue,
 };
 pub use crate::{
     gameplay::{Facing, Velocity},
@@ -30,11 +36,22 @@ use game_engine::{
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+/// Which part of the acknowledged motion can be replayed by an owning client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AvatarMotion {
+    /// Legacy terrain-free controller; both position and yaw can be replayed.
+    Planar,
+    /// The server commits position and velocity; the owner predicts only its look.
+    ServerOnly,
+}
+
+/// One committed pose and the client's input watermark at that boundary.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuthoritativeSnapshot {
     pub tick: u32,
     /// Last consumed input when this pose was sampled, not a live watermark.
     pub input_tick: Option<u32>,
+    pub motion: AvatarMotion,
     pub state: Snapshot,
 }
 
@@ -148,7 +165,7 @@ impl Plugin for CoreNetSharedPlugin {
         let step = app.world().resource::<Time<Fixed>>().timestep();
         app.world_mut()
             .resource_mut::<ProtocolHasher>()
-            .add_custom(("core-motion-step-v1", step.as_secs(), step.subsec_nanos()));
+            .add_custom(("core-motion-step-v2", step.as_secs(), step.subsec_nanos()));
         app.add_systems(First, move |mut fixed: ResMut<Time<Fixed>>| {
             if fixed.timestep() != step {
                 warn!("Restoring network fixed timestep to negotiated {step:?}");
@@ -180,6 +197,7 @@ impl Plugin for CoreNetServerAoiPlugin {
     }
 }
 
+/// Network authority; install the core world profile before this role.
 pub struct CoreNetServerPlugin;
 impl Plugin for CoreNetServerPlugin {
     fn build(&self, app: &mut App) {
@@ -196,9 +214,18 @@ impl Plugin for CoreNetServerPlugin {
             )
             .add_systems(
                 FixedUpdate,
-                move_controlled_player::<With<NetworkPlayer>>.in_set(GameplaySet::Motion),
-            )
-            .add_systems(FixedPostUpdate, capture);
+                move_controlled_player::<With<NetworkPlayer>>
+                    .in_set(GameplaySet::Motion)
+                    .run_if(not(resource_exists::<ActorSpawnQueue>)),
+            );
+        #[cfg(feature = "physics")]
+        if app.world().contains_resource::<ActorSpawnQueue>() {
+            player::install(app);
+        }
+        let capture = capture;
+        #[cfg(feature = "physics")]
+        let capture = capture.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
+        app.add_systems(FixedPostUpdate, capture);
     }
 }
 
@@ -336,10 +363,23 @@ fn capture(
     tick: Res<SimulationTick>,
     incoming: Res<Incoming>,
     players: Captured,
+    streaming: Option<Res<ActorSpawnQueue>>,
+    #[cfg(feature = "physics")] capsules: Query<
+        (),
+        With<crate::gameplay::physics_player::PlayerCollider>,
+    >,
 ) {
     for (entity, t, v, f, owner, previous, recipient, prior_ack) in &players {
+        let server_only = streaming.is_some() && owner.is_some();
+        #[cfg(feature = "physics")]
+        let server_only = server_only || capsules.contains(entity);
         let next = AuthoritativeSnapshot {
             tick: tick.0,
+            motion: if server_only {
+                AvatarMotion::ServerOnly
+            } else {
+                AvatarMotion::Planar
+            },
             input_tick: owner
                 .and_then(|o| incoming.0.get(&o.client))
                 .filter(|q| q.avatar == Some(entity))
@@ -350,31 +390,50 @@ fn capture(
                 yaw: f.map_or(0., |f| f.yaw),
             },
         };
-        let mut e = commands.entity(entity);
-        // A handoff changes the input timeline, even at exactly the same pose.
-        let handoff = owner.map(|o| o.client) != recipient.map(|r| r.0);
-        if handoff {
-            if let Some(owner) = owner {
-                e.insert(AckRecipient(owner.client));
-            } else {
-                e.remove::<AckRecipient>();
-            }
-        }
-        if let Some(pose) = previous.filter(|p| !handoff && p.state == next.state) {
-            if let Some(input_tick) = next.input_tick.filter(|ack| Some(*ack) != pose.input_tick) {
-                let ack = OwnerInputAck {
-                    pose_tick: pose.tick,
-                    input_tick,
-                };
-                if prior_ack != Some(&ack) {
-                    e.insert(ack);
-                }
-            }
+        publish_capture(
+            &mut commands.entity(entity),
+            next,
+            owner.map(|o| o.client),
+            previous,
+            recipient,
+            prior_ack,
+        );
+    }
+}
+
+fn publish_capture(
+    entity: &mut EntityCommands,
+    next: AuthoritativeSnapshot,
+    owner: Option<Entity>,
+    previous: Option<&AuthoritativeSnapshot>,
+    recipient: Option<&AckRecipient>,
+    prior_ack: Option<&OwnerInputAck>,
+) {
+    // Handing off the avatar changes the input timeline even if the pose stays put.
+    let handoff = owner != recipient.map(|r| r.0);
+    if handoff {
+        if let Some(owner) = owner {
+            entity.insert(AckRecipient(owner));
         } else {
-            e.insert(next);
-            if prior_ack.is_some() {
-                e.remove::<OwnerInputAck>();
-            }
+            entity.remove::<AckRecipient>();
+        }
+    }
+    let Some(pose) =
+        previous.filter(|p| !handoff && p.motion == next.motion && p.state == next.state)
+    else {
+        entity.insert(next);
+        if prior_ack.is_some() {
+            entity.remove::<OwnerInputAck>();
+        }
+        return;
+    };
+    if let Some(input_tick) = next.input_tick.filter(|ack| Some(*ack) != pose.input_tick) {
+        let ack = OwnerInputAck {
+            pose_tick: pose.tick,
+            input_tick,
+        };
+        if prior_ack != Some(&ack) {
+            entity.insert(ack);
         }
     }
 }
@@ -416,6 +475,21 @@ fn disconnect(
     }
 }
 
+/// Client-local marker derived only from an accepted authoritative motion mode.
+#[derive(Component)]
+pub(crate) struct ServerDrivenPlayer;
+
+pub(crate) fn set_owner_motion(owner: &mut EntityCommands, motion: AvatarMotion) {
+    match motion {
+        AvatarMotion::ServerOnly => {
+            owner.insert(ServerDrivenPlayer);
+        }
+        AvatarMotion::Planar => {
+            owner.remove::<ServerDrivenPlayer>();
+        }
+    }
+}
+
 #[derive(Component)]
 struct LocalBinding(InputSourceId);
 type Bindable<'w, 's> = Query<
@@ -441,7 +515,9 @@ fn bind_local(mut commands: Commands, local: Option<Res<LocalNetworkPlayer>>, pl
             let pose = RenderTransform::from_translation(s.translation).with_yaw(s.yaw);
             let mut presented = PresentedTransform::default();
             presented.set_sampled(pose, pose);
-            commands.entity(e).insert((
+            let mut owner = commands.entity(e);
+            set_owner_motion(&mut owner, snapshot.motion);
+            owner.insert((
                 LocalBinding(l.source),
                 LocalPlayer,
                 ControlledBy { source: l.source },
@@ -463,6 +539,7 @@ fn bind_local(mut commands: Commands, local: Option<Res<LocalNetworkPlayer>>, pl
         } else if binding.is_some() {
             commands.entity(e).remove::<(
                 LocalBinding,
+                ServerDrivenPlayer,
                 LocalPlayer,
                 ControlledBy,
                 InputSource,
@@ -524,6 +601,7 @@ mod tests {
         let snapshot = AuthoritativeSnapshot {
             tick: 100,
             input_tick: None,
+            motion: AvatarMotion::Planar,
             state: Snapshot {
                 translation: 5. * Vec3::X,
                 velocity: Vec3::X,

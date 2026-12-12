@@ -1,18 +1,22 @@
 //! Owner correction. Server tick orders packets; input_tick indexes *client* history.
 
 use bevy::{ecs::lifecycle::Discard, prelude::*};
-use game_engine::input::tick_delta;
+use game_engine::input::{tick_delta, PlayerInput};
 use game_engine::rollback::{RenderHistory, RenderPolicy, RollbackState, StateHistory};
 
 use super::{LocalMotionPlugin, Snapshot};
 use crate::gameplay::{Facing, Velocity};
 use crate::input::{control::LocalPlayer, snapshot::InputBuffer, SimulationTick};
-use crate::net::{AuthoritativeSnapshot, BindLocalPlayerSet, OwnerInputAck};
+use crate::net::{
+    set_owner_motion, AuthoritativeSnapshot, AvatarMotion, BindLocalPlayerSet, OwnerInputAck,
+};
+use crate::presentation::owner_visual;
 
 #[derive(Component, Clone, Copy)]
 struct AppliedAuthority {
     server_tick: u32,
     input_tick: Option<u32>,
+    motion: AvatarMotion,
     // When the server hasn't consumed any input, replay from the start of this possession,
     // not server tick zero (a player can join an already-running session).
     initial_base: u32,
@@ -40,6 +44,25 @@ fn rewrite(
 ) -> (Snapshot, Correction) {
     history.truncate_after(base_tick);
     history.insert(base_tick, baseline);
+    let (state, correction) = replay_inputs(inputs, base_tick, now, baseline, |tick, s, input| {
+        let next = s.step(&input, dt);
+        history.insert(tick, next);
+        next
+    });
+    if correction == Correction::Snapped {
+        *history = StateHistory::new(history.capacity());
+        history.insert(now, baseline);
+    }
+    (state, correction)
+}
+
+fn replay_inputs(
+    inputs: &InputBuffer,
+    base_tick: u32,
+    now: u32,
+    baseline: Snapshot,
+    mut step: impl FnMut(u32, Snapshot, PlayerInput) -> Snapshot,
+) -> (Snapshot, Correction) {
     let mut current = baseline;
     let mut verified = base_tick;
     for (tick, input) in inputs
@@ -49,16 +72,38 @@ fn rewrite(
         if verified.wrapping_add(1) != tick {
             break;
         }
-        current = current.step(&input, dt);
-        history.insert(tick, current);
+        current = step(tick, current, input);
         verified = tick;
     }
     if verified == now {
         (current, Correction::Replayed)
     } else {
-        *history = StateHistory::new(history.capacity());
-        history.insert(now, baseline);
         (baseline, Correction::Snapped)
+    }
+}
+
+mod authority;
+use authority::accept_authority;
+
+impl AppliedAuthority {
+    fn replay(
+        self,
+        inputs: &InputBuffer,
+        history: &mut StateHistory<Snapshot>,
+        baseline: Snapshot,
+        now: u32,
+        dt: f32,
+    ) -> (Snapshot, Correction) {
+        let base_tick = self.input_tick.unwrap_or(self.initial_base);
+        match self.motion {
+            AvatarMotion::Planar => rewrite(history, inputs, base_tick, now, baseline, dt),
+            AvatarMotion::ServerOnly => {
+                // The client has no reproducible solver/terrain state at this input boundary.
+                replay_inputs(inputs, base_tick, now, baseline, |_, state, input| {
+                    state.with_look(&input)
+                })
+            }
+        }
     }
 }
 
@@ -97,67 +142,43 @@ fn reconcile_owner(
         mut facing,
     ) in &mut owners
     {
-        // Pose and ack replicate independently. Never attach a watermark from a different
-        // sample, even if newer. The pose's own anchor remains usable while waiting.
-        let advance = advance.filter(|a| {
-            a.pose_tick == packet.tick
-                && tick_delta(now.0, a.input_tick) >= 0
-                && packet
-                    .input_tick
-                    .is_none_or(|t| tick_delta(a.input_tick, t) > 0)
-        });
-        let input_tick = advance.map(|a| a.input_tick).or(packet.input_tick);
-        if render.policy != RenderPolicy::Predicted
-            || last.is_some_and(|p| {
-                tick_delta(packet.tick, p.server_tick) < 0
-                    || (packet.tick == p.server_tick
-                        && advance.is_none_or(|a| {
-                            p.input_tick
-                                .is_some_and(|t| tick_delta(a.input_tick, t) <= 0)
-                        }))
-                    || p.input_tick.is_some_and(|previous| {
-                        input_tick.is_none_or(|ack| tick_delta(ack, previous) < 0)
-                    })
-            })
-            || input_tick.is_some_and(|ack| tick_delta(now.0, ack) < 0)
-            || !packet.state.translation.is_finite()
-            || !packet.state.velocity.is_finite()
-            || !packet.state.yaw.is_finite()
-        {
+        if render.policy != RenderPolicy::Predicted {
             continue;
         }
-        let initial_base = last.map_or_else(
-            || {
-                inputs
-                    .first_recorded_tick()
-                    .map_or(now.0, |tick| tick.wrapping_sub(1))
-            },
-            |p| p.initial_base,
-        );
-        let (state, correction) = rewrite(
-            &mut render.history,
+        let Some(sample) = accept_authority(packet, advance, last, inputs, now.0) else {
+            continue;
+        };
+        let mode_changed = last.is_some_and(|p| p.motion != sample.motion);
+        let (state, correction) = sample.replay(
             inputs,
-            input_tick.unwrap_or(initial_base),
-            now.0,
+            &mut render.history,
             packet.state,
+            now.0,
             fixed.timestep().as_secs_f32(),
         );
-        crate::presentation::owner_visual::correct(
-            &mut commands,
-            entity,
-            transform.translation,
-            facing.yaw,
-            state,
-            correction == Correction::Snapped,
-        );
+        let old_position = transform.translation;
+        if sample.motion == AvatarMotion::Planar {
+            owner_visual::correct(
+                &mut commands,
+                entity,
+                old_position,
+                facing.yaw,
+                state,
+                correction == Correction::Snapped,
+            );
+        } else if mode_changed || owner_visual::is_teleport(old_position, state.translation) {
+            render.history = StateHistory::new(render.history.capacity());
+            render.history.insert(now.0, state);
+            owner_visual::snap(&mut commands, entity, state);
+        }
         transform.translation = state.translation;
         velocity.linear = state.velocity;
-        facing.yaw = state.yaw; // pitch is a local view parameter, not a movement state.
-        commands.entity(entity).insert(AppliedAuthority {
-            server_tick: packet.tick,
-            input_tick,
-            initial_base,
-        });
+        facing.yaw = state.yaw; // Pitch stays local, including when position is server-only.
+        let mut owner = commands.entity(entity);
+        if last.is_none() || mode_changed {
+            set_owner_motion(&mut owner, sample.motion);
+        }
+        owner.insert(sample);
     }
 }
 

@@ -53,12 +53,13 @@ enum Payload {
 	## sub_kind 由 mod 清单在装配期分配（0 保留核心），用 get_mod_payload_table()
 	## 查表翻译字段 key；表不进存档。解码端按 MOD_GROUPS 解成 [{sub_kind, fields}]。
 	CUSTOM = 12,
+	VOXEL_TARGET = 13,
 }
 
 ## attach / detach / despawn 命令的 payload_kinds 哨兵（packed::PAYLOAD_NONE）。
 const PAYLOAD_NONE := 0xFF
 ## 枚举条目数（Rust PayloadKind::ALL.len()），不进 enum 以免破坏契约测试。
-const PAYLOAD_COUNT := 12
+const PAYLOAD_COUNT := 13
 
 ## extension 载荷字段 tag（与 game-core payload/packed.rs 对齐）。
 const EXT_TAG_I32 := 0
@@ -181,6 +182,11 @@ const PAYLOAD_SCHEMA := {
 	Payload.CUSTOM: {
 		"fields": ["groups"],
 		"wire": [Wire.MOD_GROUPS],
+		"view": View.NONE,
+	},
+	Payload.VOXEL_TARGET: {
+		"fields": ["active", "origin", "edge_x", "edge_y", "edge_z"],
+		"wire": [Wire.BOOL, Wire.VEC3, Wire.VEC3, Wire.VEC3, Wire.VEC3],
 		"view": View.NONE,
 	},
 }

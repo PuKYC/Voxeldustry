@@ -8,14 +8,14 @@ use game_engine::voxel::VoxVolume;
 
 use crate::dev::spawn_local_player;
 use crate::gameplay::physics_player::{
-    attach_player_capsule, PhysicsPlayerPlugin, PLAYER_CAPSULE_HEIGHT, PLAYER_CAPSULE_RADIUS,
+    attach_player_capsule, player_footprint, PhysicsPlayerPlugin,
 };
 use crate::gameplay::{spawn_camera_rig, Facing};
 use crate::input::control::InputSourceId;
 use crate::static_data::voxel::{DEFAULT_BIOME, DEFAULT_VOXEL_SIZE};
 use crate::voxel::terrain::generation::WorldGenerator;
 use crate::voxel::terrain::TerrainConfig;
-use crate::world::actor::{ActorFootprint, ActorSpawnQueue, ActorSpawnRequest};
+use crate::world::actor::{ActorSpawnQueue, ActorSpawnRequest};
 use crate::world::streaming::{
     logic_pos_for_transform, single_terrain_body, PassiveStreamingView, StreamingPlayerConfig,
 };
@@ -31,7 +31,7 @@ impl Plugin for VoxelViewerPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PostStartup, spawn_voxel_viewer);
         if !app.world().contains_resource::<ReadOnlySession>() {
-            app.add_plugins(PhysicsPlayerPlugin);
+            PhysicsPlayerPlugin::install(app);
         }
     }
 }
@@ -85,14 +85,9 @@ fn request_streaming_viewer(world: &mut World, config: TerrainConfig) {
         ));
         return;
     }
-    let r = PLAYER_CAPSULE_RADIUS;
-    let footprint = ActorFootprint::new(
-        Vec3::new(-r, 0.0, -r),
-        Vec3::new(r, PLAYER_CAPSULE_HEIGHT, r),
+    world.resource_mut::<ActorSpawnQueue>().push(
+        ActorSpawnRequest::new(body, player_footprint(), surface, spawn_viewer_at).on_ground(),
     );
-    world
-        .resource_mut::<ActorSpawnQueue>()
-        .push(ActorSpawnRequest::new(body, footprint, surface, spawn_viewer_at).on_ground());
 }
 
 fn spawn_viewer_at(world: &mut World, feet: Vec3) -> Entity {

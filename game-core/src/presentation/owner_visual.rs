@@ -3,7 +3,7 @@
 
 use bevy::{ecs::lifecycle::Discard, prelude::*};
 use game_engine::presentation::{PresentedTransform, RenderTransform};
-use game_engine::rollback::RenderSampleSystems;
+use game_engine::rollback::{RenderSampleSystems, RollbackState};
 
 use crate::{input::control::LocalPlayer, prediction::Snapshot};
 
@@ -25,6 +25,23 @@ struct VisualOffset {
 
 fn short_arc(angle: f32) -> f32 {
     angle.sin().atan2(angle.cos())
+}
+
+pub(crate) fn is_teleport(previous: Vec3, next: Vec3) -> bool {
+    previous.distance_squared(next) >= TELEPORT_DISTANCE * TELEPORT_DISTANCE
+}
+
+pub(crate) fn snap(commands: &mut Commands, entity: Entity, state: Snapshot) {
+    commands.queue(move |world: &mut World| {
+        let Ok(mut owner) = world.get_entity_mut(entity) else {
+            return;
+        };
+        owner.remove::<VisualOffset>();
+        if let Some(mut presented) = owner.get_mut::<PresentedTransform>() {
+            let pose = state.sample();
+            presented.set_sampled(pose, pose);
+        }
+    });
 }
 
 pub(crate) fn correct(

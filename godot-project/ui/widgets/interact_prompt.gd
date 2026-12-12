@@ -1,9 +1,9 @@
 class_name InteractPrompt
 extends HudWidget
-## 交互提示：当前有可用交互时显示英文文案（Label + 描边）。
+## 实体交互提示：当前有可用实体交互时显示英文文案（Label + 描边）。
 ##
-## 数据源：BevyEnums.Payload.INTERACTION（fields: action, enabled）。
-## enabled 且 action != 0 才显示。
+## 数据源：受控实体的 INTERACTION（action / enabled / target）。
+## 体素命中用世界空间的轮廓，不显示 Tap / Interact 文案。
 ## 限制：载荷目前只给 ActionId，没有动作显示名，所以不反查动作名
 ## （等 INTERACTION 契约扩展出显示名后再本地化；不为此改 Rust）。
 ## 无 client 时隐藏；全部信号驱动，不轮询、不写坐标。
@@ -26,25 +26,18 @@ func _on_attach() -> void:
 	_label = get_node_or_null("Prompt") as Label
 	_refresh_prompt()
 	_client = _resolve_client()
-	set_data_visible(false)
-	if _client == null:
-		return
-	if _client.has_method("listen_component"):
-		_client.listen_component(BevyEnums.Payload.INTERACTION, _on_interaction_changed)
-	if _client.has_signal("controlled_entity_changed"):
+	if _client != null and _client.has_signal(&"controlled_entity_changed"):
 		_client.connect(&"controlled_entity_changed", _on_controlled_entity_changed)
+	var ctx: Variant = _client.get("input_context") if _client != null else null
+	var e: EntityData = ctx.controlled_entity() if ctx != null and ctx.has_method("controlled_entity") else null
+	_on_controlled_entity_changed(e)
 
 
 func _on_detach() -> void:
-	if _client == null:
-		return
-	if _client.has_method("unlisten_component"):
-		_client.unlisten_component(BevyEnums.Payload.INTERACTION, _on_interaction_changed)
-	if _client.has_signal("controlled_entity_changed"):
-		if _client.is_connected(&"controlled_entity_changed", _on_controlled_entity_changed):
-			_client.disconnect(&"controlled_entity_changed", _on_controlled_entity_changed)
+	if _client != null and _client.is_connected(&"controlled_entity_changed", _on_controlled_entity_changed):
+		_client.disconnect(&"controlled_entity_changed", _on_controlled_entity_changed)
 	_client = null
-	_entity = null
+	_on_controlled_entity_changed(null)
 
 
 ## P3b：提示文案用真实输入绑定刷新（方案切换时由注册表调用本钩子）。
@@ -87,31 +80,34 @@ func _first_key_text() -> String:
 	return ""
 
 
-## INTERACTION 载荷 ADD / UPDATE：enabled 且 action != 0 才显示。
-func _on_interaction_changed(e: EntityData) -> void:
-	if e == null:
-		return
-	_apply(e)
-
-
-## 受控实体切换：立即按新实体的当前载荷刷新（没有就隐藏），不等下一次变化。
+## 受控实体切换：读取当前载荷，随后只观察该实体的增删改。
 func _on_controlled_entity_changed(e: EntityData) -> void:
-	_entity = e
-	if e == null:
-		set_data_visible(false)
-		return
-	_apply(e)
+	if e != _entity:
+		if _entity != null:
+			_entity.component_changed.disconnect(_on_component_changed)
+			_entity.component_removed.disconnect(_on_component_changed)
+		_entity = e
+		if _entity != null:
+			_entity.component_changed.connect(_on_component_changed)
+			_entity.component_removed.connect(_on_component_changed)
+	_apply()
 
 
-func _apply(e: EntityData) -> void:
-	var hint: Variant = e.get_component(BevyEnums.Payload.INTERACTION)
+func _on_component_changed(kind: int) -> void:
+	if kind == BevyEnums.Payload.INTERACTION:
+		_apply()
+
+
+func _apply() -> void:
+	var hint: Variant = _entity.get_component(BevyEnums.Payload.INTERACTION) if _entity != null else null
 	if not (hint is Dictionary):
 		set_data_visible(false)
 		return
 	var data: Dictionary = hint as Dictionary
 	var action := int(data.get("action", 0))
 	var enabled := bool(data.get("enabled", false))
-	set_data_visible(enabled and action != 0)
+	var target := int(data.get("target", InputBindings.TARGET_NONE))
+	set_data_visible(enabled and action != 0 and target == InputBindings.TARGET_ENTITY)
 
 
 ## UiRoot 暴露 client 属性 / get_client()；都不存在时返回 null（headless 安全）。

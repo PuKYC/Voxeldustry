@@ -3,10 +3,9 @@
 //! ## 数据流
 //!
 //! 1. 每 tick 从相机取一条射线（`VoxelRay::from_transform`）；
-//! 2. [`pick_nearest`] 在触及距离内对所有带 `VoxVolume` 的 body 做 DDA；
-//! 3. 把结果写进本玩家的 [`InteractionHint`]：命中 = `target BLOCK` 且
-//!    `enabled = true`，否则 `NONE / false`（Godot 主按钮据此把 attack 解析成
-//!    break_block）；
+//! 2. [`pick_nearest_with_tables`] 在触及距离内对所有带 `VoxVolume` 的 body 做 DDA；
+//! 3. 同一命中同时驱动本地玩家的 [`VoxelTarget`] 轮廓和 [`InteractionHint`]：
+//!    命中时 Godot 主按钮把 attack 解析成 break_block；未命中则清除轮廓和 BLOCK 上下文；
 //! 4. 若本 tick 有 `break_block` / `place_block` 按下边沿，且冷却已过：
 //!    - 破坏：命中格写空气；
 //!    - 放置：命中面外一格写当前方块，并拒绝与玩家碰撞体重叠的格子。
@@ -33,11 +32,13 @@ use crate::gameplay::{camera_system, CameraFlag, GameplaySet};
 use crate::input::control::LocalPlayer;
 use crate::input::snapshot::{PlayerInput, ResolvedInput};
 use crate::presentation::payload::{
-    InteractionHint, INTERACTION_TARGET_BLOCK, INTERACTION_TARGET_NONE,
+    InteractionHint, VoxelTarget, INTERACTION_TARGET_BLOCK, INTERACTION_TARGET_NONE,
 };
 use crate::static_data::voxel::{AIR_BLOCK, GRASS_BLOCK};
 use crate::static_data::ObjectTables;
-use crate::voxel::pick::{pick_nearest_with_tables, VoxelRay, DEFAULT_PICK_DISTANCE_M};
+use crate::voxel::pick::{
+    pick_nearest_with_tables, VoxelPickHit, VoxelRay, DEFAULT_PICK_DISTANCE_M,
+};
 
 /// `break_block` 的通道位（见 `input::actions::ACTION_TABLE`）。
 pub const BREAK_BLOCK_BIT: u64 = 1 << 9;
@@ -127,7 +128,20 @@ impl Plugin for BlockEditPlugin {
     }
 }
 
-/// 方块编辑系统的参数包：把 9 个参数折成一个 [SystemParam]。
+type BlockEditPlayers<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static ResolvedInput,
+        Option<&'static mut InteractionHint>,
+        Option<&'static mut VoxelTarget>,
+    ),
+    With<LocalPlayer>,
+>;
+
+/// 单机体素拾取、目标提示与编辑的参数包。
 #[derive(SystemParam)]
 pub struct BlockEditParams<'w, 's> {
     tick: Res<'w, SimulationTick>,
@@ -137,167 +151,152 @@ pub struct BlockEditParams<'w, 's> {
     cooldown: ResMut<'w, BlockEditCooldown>,
     interner: Res<'w, VoxelInterner>,
     cameras: Query<'w, 's, &'static Transform, With<CameraFlag>>,
-    players: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static Transform,
-            &'static ResolvedInput,
-            Option<&'static mut InteractionHint>,
-        ),
-        With<LocalPlayer>,
-    >,
-    bodies: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static VoxVolume,
-            &'static GlobalTransform,
-            &'static mut VoxelChangeBuffer,
-        ),
-    >,
+    players: BlockEditPlayers<'w, 's>,
+    bodies: Query<'w, 's, (Entity, &'static VoxVolume, &'static GlobalTransform)>,
+    edits: Query<'w, 's, &'static mut VoxelChangeBuffer>,
     commands: Commands<'w, 's>,
 }
 
+/// 用同一条视线更新目标提示，并在输入边沿到来时编辑命中的体素。
 pub fn block_edit_system(mut p: BlockEditParams) {
-    let hit = p.cameras.iter().next().and_then(|camera| {
-        let ray = VoxelRay::from_transform(camera)?;
-        pick_nearest_with_tables(
-            p.interner.inner(),
-            ray,
-            p.config.reach_m,
-            p.bodies
-                .iter()
-                .map(|(entity, volume, transform, _)| (entity, volume, transform)),
-            &p.tables,
-        )
-    });
-
-    // ── 1. 交互提示：每 tick 都写，命中方块 = BLOCK，否则 NONE ──
-    let next_hint = InteractionHint {
-        action: if hit.is_some() {
-            BREAK_ACTION
-        } else {
-            ATTACK_ACTION
-        },
-        enabled: hit.is_some(),
-        target: if hit.is_some() {
-            INTERACTION_TARGET_BLOCK
-        } else {
-            INTERACTION_TARGET_NONE
-        },
-    };
-    let mut actor: Option<(Vec3, PlayerInput)> = None;
-    for (entity, transform, input, hint) in &mut p.players {
-        if actor.is_none() {
-            actor = Some((transform.translation, input.0));
-        }
-        match hint {
-            Some(mut hint) => {
-                if *hint != next_hint {
-                    *hint = next_hint;
-                }
-            }
-            None => {
-                // 手搭的本地玩家可能没挂提示；补上，最迟下一 tick 生效。
-                p.commands.entity(entity).insert(next_hint);
-            }
-        }
-    }
-
-    let Some(hit) = hit else {
+    if p.players.is_empty() {
         return;
-    };
-    let Some((player_feet, input)) = actor else {
+    }
+    let hit = pick_target(&p);
+    let target = hit
+        .and_then(|hit| describe_target(&p, hit))
+        .unwrap_or_default();
+    let actor = publish_aim(&mut p, hit.is_some(), target);
+    let (Some(hit), Some((player_feet, input))) = (hit, actor) else {
         return;
     };
     if !p.cooldown.is_ready(p.tick.0, p.config.cooldown_ticks) {
         return;
     }
 
-    // ── 2. 破坏：命中格设为空气 ──
     if input.pressed & BREAK_BLOCK_BIT != 0 {
-        if push_edit(&mut p.bodies, hit.body, hit.voxel, AIR_BLOCK) {
+        if push_edit(&mut p.edits, hit.body, hit.voxel, AIR_BLOCK) {
             p.cooldown.mark(p.tick.0);
         }
+    } else if input.pressed & PLACE_BLOCK_BIT != 0 {
+        place_block(&mut p, hit, player_feet);
+    }
+}
+
+fn pick_target(p: &BlockEditParams) -> Option<VoxelPickHit> {
+    let camera = p.cameras.iter().next()?;
+    pick_nearest_with_tables(
+        p.interner.inner(),
+        VoxelRay::from_transform(camera)?,
+        p.config.reach_m,
+        p.bodies.iter(),
+        &p.tables,
+    )
+}
+
+fn describe_target(p: &BlockEditParams, hit: VoxelPickHit) -> Option<VoxelTarget> {
+    let (_, volume, transform) = p.bodies.get(hit.body).ok()?;
+    let voxel_size = volume.voxel_size.to_num::<f32>();
+    let affine = transform.affine();
+    Some(VoxelTarget {
+        active: true,
+        origin: affine
+            .transform_point3(hit.voxel.as_vec3() * voxel_size)
+            .to_array(),
+        edge_x: affine.transform_vector3(Vec3::X * voxel_size).to_array(),
+        edge_y: affine.transform_vector3(Vec3::Y * voxel_size).to_array(),
+        edge_z: affine.transform_vector3(Vec3::Z * voxel_size).to_array(),
+    })
+}
+
+fn publish_aim(
+    p: &mut BlockEditParams,
+    hit: bool,
+    target: VoxelTarget,
+) -> Option<(Vec3, PlayerInput)> {
+    let next_hint = InteractionHint {
+        action: if hit { BREAK_ACTION } else { ATTACK_ACTION },
+        enabled: hit,
+        target: if hit {
+            INTERACTION_TARGET_BLOCK
+        } else {
+            INTERACTION_TARGET_NONE
+        },
+    };
+    let mut actor = None;
+    for (entity, transform, input, hint, previous_target) in &mut p.players {
+        actor.get_or_insert((transform.translation, input.0));
+        if let Some(mut hint) = hint {
+            hint.set_if_neq(next_hint);
+        } else {
+            p.commands.entity(entity).insert(next_hint);
+        }
+        if let Some(mut previous_target) = previous_target {
+            previous_target.set_if_neq(target);
+        } else if target.active {
+            p.commands.entity(entity).insert(target);
+        }
+    }
+    actor
+}
+
+fn place_block(p: &mut BlockEditParams, hit: VoxelPickHit, player_feet: Vec3) {
+    if p.selected.0 == AIR_BLOCK {
         return;
     }
-
-    // ── 3. 放置：命中面外一格写当前方块，且不能和玩家碰撞体重叠 ──
-    if input.pressed & PLACE_BLOCK_BIT != 0 {
-        if p.selected.0 == AIR_BLOCK {
-            return;
-        }
-        let target = hit.voxel + hit.normal;
-        // 触及距离内一般都有 chunk；若目标落在尚未生成的区域，不要 push 一个
-        // 注定缺失的目标（apply 阶段会 debug_assert），直接跳过放置。
-        let Some((_, volume, _, _)) = p.bodies.get(hit.body).ok() else {
-            return;
-        };
-        if !chunk_exists(volume, target) {
-            return;
-        }
-        let current = read_block(volume, p.interner.inner(), target);
-        if !p
-            .tables
-            .block(current)
-            .is_some_and(|block| block.block_id() == Some(AIR_BLOCK) || block.replaceable)
-        {
-            return;
-        }
-        if !has_support_neighbor(volume, p.interner.inner(), target, &p.tables) {
-            debug!(
-                "block placement rejected: target {:?} has no supporting neighbor",
-                target
-            );
-            return;
-        }
-        let Some((voxel_size, body_transform)) = body_info(&p.bodies, hit.body) else {
-            return;
-        };
-        if placement_overlaps_player(
-            &body_transform,
-            target,
-            voxel_size,
-            player_feet,
-            p.config.player_radius_m,
-            p.config.player_height_m,
-        ) {
-            debug!(
-                "block placement rejected: target {:?} overlaps player at {:?}",
-                target, player_feet
-            );
-            return;
-        }
-        if push_edit(&mut p.bodies, hit.body, target, p.selected.0) {
-            p.cooldown.mark(p.tick.0);
-        }
+    let target = hit.voxel + hit.normal;
+    let Ok((_, volume, body_transform)) = p.bodies.get(hit.body) else {
+        return;
+    };
+    // 命中面外一格可能属于尚未生成的 chunk，不能写入缺失的目标。
+    if !chunk_exists(volume, target) {
+        return;
+    }
+    let current = read_block(volume, p.interner.inner(), target);
+    if !p
+        .tables
+        .block(current)
+        .is_some_and(|block| block.block_id() == Some(AIR_BLOCK) || block.replaceable)
+    {
+        return;
+    }
+    if !has_support_neighbor(volume, p.interner.inner(), target, &p.tables) {
+        debug!(
+            "block placement rejected: target {:?} has no supporting neighbor",
+            target
+        );
+        return;
+    }
+    if placement_overlaps_player(
+        body_transform,
+        target,
+        volume.voxel_size.to_num::<f32>(),
+        player_feet,
+        p.config.player_radius_m,
+        p.config.player_height_m,
+    ) {
+        debug!(
+            "block placement rejected: target {:?} overlaps player at {:?}",
+            target, player_feet
+        );
+        return;
+    }
+    if push_edit(&mut p.edits, hit.body, target, p.selected.0) {
+        p.cooldown.mark(p.tick.0);
     }
 }
 
 fn push_edit(
-    bodies: &mut Query<(Entity, &VoxVolume, &GlobalTransform, &mut VoxelChangeBuffer)>,
+    edits: &mut Query<&mut VoxelChangeBuffer>,
     body: Entity,
     voxel: IVec3,
     value: u8,
 ) -> bool {
-    match bodies.get_mut(body) {
-        Ok((_, _, _, mut buffer)) => {
-            buffer.push([voxel.x, voxel.y, voxel.z], value);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-fn body_info(
-    bodies: &Query<(Entity, &VoxVolume, &GlobalTransform, &mut VoxelChangeBuffer)>,
-    body: Entity,
-) -> Option<(f32, GlobalTransform)> {
-    let (_, volume, transform, _) = bodies.get(body).ok()?;
-    Some((volume.voxel_size.to_num::<f32>(), *transform))
+    let Ok(mut buffer) = edits.get_mut(body) else {
+        return false;
+    };
+    buffer.push(voxel.to_array(), value);
+    true
 }
 
 /// 读一个体素值；chunk 存在但树里没有该格时按空气处理。
@@ -714,6 +713,70 @@ mod tests {
         assert_eq!(hint.target, INTERACTION_TARGET_NONE);
         assert!(!hint.enabled);
         assert_eq!(hint.action, ATTACK_ACTION);
+    }
+
+    fn voxel_target(app: &App, player: Entity) -> VoxelTarget {
+        *app.world()
+            .entity(player)
+            .get::<VoxelTarget>()
+            .expect("target published on the controlled player")
+    }
+
+    #[test]
+    fn voxel_outline_and_edit_share_the_nearest_object_or_terrain_cell() {
+        use crate::voxel::{IslandTag, StructureTag};
+        use game_engine::math::FixedPoint;
+
+        let mut interner = test_interner();
+        let terrain_cell = IVec3::new(5, 0, 0);
+        let terrain_volume = single_voxel_volume(&mut interner, terrain_cell, GRASS_BLOCK);
+        let mut object_volume = single_voxel_volume(&mut interner, IVec3::X, GRASS_BLOCK);
+        object_volume.voxel_size = FixedPoint::from_num(0.5);
+        let mut app = test_app(interner);
+        let terrain = spawn_body(&mut app, terrain_volume, Transform::IDENTITY);
+        app.world_mut().entity_mut(terrain).insert(IslandTag);
+        let object = spawn_body(
+            &mut app,
+            object_volume,
+            Transform::from_xyz(1.0, 0.0, 1.1)
+                .with_rotation(Quat::from_rotation_y(FRAC_PI_2))
+                .with_scale(Vec3::new(1.5, 2.0, 0.5)),
+        );
+        app.world_mut().entity_mut(object).insert(StructureTag);
+        let player = spawn_player(&mut app, Vec3::ZERO);
+        spawn_camera(
+            &mut app,
+            Transform::from_xyz(0.1, 0.2, 0.2).with_rotation(Quat::from_rotation_y(-FRAC_PI_2)),
+        );
+
+        advance_tick(&mut app);
+        run_fixed_update(&mut app);
+        let target = voxel_target(&app, player);
+        assert!(target.active);
+        assert!(Vec3::from_array(target.origin).abs_diff_eq(Vec3::new(1.0, 0.0, 0.35), 1e-5));
+        assert!(Vec3::from_array(target.edge_x).abs_diff_eq(Vec3::NEG_Z * 0.75, 1e-5));
+        assert!(Vec3::from_array(target.edge_y).abs_diff_eq(Vec3::Y, 1e-5));
+        assert!(Vec3::from_array(target.edge_z).abs_diff_eq(Vec3::X * 0.25, 1e-5));
+
+        set_pressed(&mut app, player, BREAK_BLOCK_BIT);
+        advance_tick(&mut app);
+        run_fixed_update(&mut app);
+        assert_eq!(read_tree(&app, object, IVec3::X), None);
+        assert_eq!(read_tree(&app, terrain, terrain_cell), Some(GRASS_BLOCK));
+
+        set_pressed(&mut app, player, 0);
+        advance_tick(&mut app);
+        run_fixed_update(&mut app);
+        let target = voxel_target(&app, player);
+        let size = DEFAULT_VOXEL_SIZE.to_num::<f32>();
+        assert!(target.active);
+        assert!(Vec3::from_array(target.origin).abs_diff_eq(terrain_cell.as_vec3() * size, 1e-5));
+        assert_eq!(target.edge_x, [size, 0.0, 0.0]);
+
+        app.world_mut().resource_mut::<BlockEditConfig>().reach_m = 1.0;
+        advance_tick(&mut app);
+        run_fixed_update(&mut app);
+        assert_eq!(voxel_target(&app, player), VoxelTarget::default());
     }
 
     #[test]

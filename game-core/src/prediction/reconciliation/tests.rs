@@ -52,6 +52,7 @@ fn owner_uses_client_ack_and_rewrites_each_endpoint_once() {
             AuthoritativeSnapshot {
                 tick: 5000,
                 input_tick: Some(101),
+                motion: AvatarMotion::Planar,
                 state: authority,
             },
         ))
@@ -83,6 +84,7 @@ fn owner_uses_client_ack_and_rewrites_each_endpoint_once() {
         app.world_mut().entity_mut(e).insert(AuthoritativeSnapshot {
             tick,
             input_tick: Some(ack),
+            motion: AvatarMotion::Planar,
             state: snapshot(31.0),
         });
         app.world_mut().run_schedule(PreUpdate);
@@ -95,6 +97,7 @@ fn owner_uses_client_ack_and_rewrites_each_endpoint_once() {
     app.world_mut().entity_mut(e).insert(AuthoritativeSnapshot {
         tick: 5003,
         input_tick: Some(101),
+        motion: AvatarMotion::Planar,
         state: snapshot(15.0),
     });
     app.world_mut().run_schedule(PreUpdate);
@@ -130,6 +133,7 @@ fn owner_uses_client_ack_and_rewrites_each_endpoint_once() {
     app.world_mut().entity_mut(e).insert(AuthoritativeSnapshot {
         tick: 5004,
         input_tick: Some(103),
+        motion: AvatarMotion::Planar,
         state: snapshot(16.0),
     });
     app.world_mut().run_schedule(PreUpdate);
@@ -207,6 +211,7 @@ fn check_initial_baseline(ticks: &[u32], capacity: usize, now: u32, steps: usize
             AuthoritativeSnapshot {
                 tick: 1,
                 input_tick: None,
+                motion: AvatarMotion::Planar,
                 state: snapshot(7.0),
             },
         ))

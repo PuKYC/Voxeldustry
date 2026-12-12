@@ -60,6 +60,7 @@ game_engine::define_payloads! {
     // sub_kind 由 mod 清单在装配期分配（game-engine modding::presentation），
     // 0 保留给核心；表不进存档。code 12 是 11 之后的下一个可用位，只追加。
     Custom       = 12, "custom",      payload: CustomPayload;
+    VoxelTarget  = 13, "voxel_target", payload: VoxelTarget;
 }
 
 /// L5：精简表现状态。
@@ -228,7 +229,19 @@ impl RawVoxelGroupPayload {
     }
 }
 
-/// 交互提示的目标类型：无目标（仅提示按键，如"轻触交互"）。
+/// 本地玩家瞄准的单格体素。原点和三条边都以世界坐标表示，
+/// 不假定目标属于地形或与世界坐标轴对齐。
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VoxelTarget {
+    /// 丢失命中时下发 false，显式清除上一帧的轮廓。
+    pub active: bool,
+    pub origin: [f32; 3],
+    pub edge_x: [f32; 3],
+    pub edge_y: [f32; 3],
+    pub edge_z: [f32; 3],
+}
+
+/// 交互提示的目标类型：无目标。
 pub const INTERACTION_TARGET_NONE: u8 = 0;
 /// 交互提示的目标类型：实体（例如可拾取物 / NPC）。
 pub const INTERACTION_TARGET_ENTITY: u8 = 1;

@@ -20,7 +20,6 @@ use bevy::prelude::*;
 use game_engine::presentation::RenderTransform;
 use game_engine::rollback::{
     sample_render_states, RenderHistory, RenderSampleSystems, RollbackPlugin, RollbackState,
-    RollbackSystems,
 };
 
 use crate::gameplay::{Facing, Velocity, LOOK_SENSITIVITY};
@@ -58,18 +57,7 @@ impl Snapshot {
     /// 推进一个 tick：先按本 tick 的视角增量转 yaw，再用新 yaw 移动
     /// （与运行期 `facing_system`（Decision）先于移动（Motion）的顺序一致）。
     pub fn advance(self, input: &PlayerInput, max_speed: f32, accel: f32, dt: f32) -> Self {
-        let d_yaw = input.look_yaw.to_num::<f32>();
-        // 无视角输入时不碰 yaw：与 facing_system 一致，避免折回运算引入浮点噪声。
-        let yaw = if d_yaw == 0.0 && input.look_pitch.to_bits() == 0 {
-            self.yaw
-        } else {
-            Facing {
-                yaw: self.yaw,
-                pitch: 0.0,
-            }
-            .turned(-d_yaw * LOOK_SENSITIVITY, 0.0)
-            .yaw
-        };
+        let yaw = self.with_look(input).yaw;
         let (translation, velocity) = apply_input(
             self.translation,
             self.velocity,
@@ -84,6 +72,20 @@ impl Snapshot {
             velocity,
             yaw,
         }
+    }
+
+    fn with_look(mut self, input: &PlayerInput) -> Self {
+        let d_yaw = input.look_yaw.to_num::<f32>();
+        // 和 facing_system 一样，不在没有视角输入时折回 yaw。
+        if d_yaw != 0.0 || input.look_pitch.to_bits() != 0 {
+            self.yaw = Facing {
+                yaw: self.yaw,
+                pitch: 0.0,
+            }
+            .turned(-d_yaw * LOOK_SENSITIVITY, 0.0)
+            .yaw;
+        }
+        self
     }
 }
 
@@ -138,7 +140,11 @@ pub fn resimulate(
 }
 
 #[cfg(feature = "net")]
-pub(crate) type LocalMotionFilter = (With<LocalPlayer>, Without<crate::net::NetworkPlayer>);
+pub(crate) type LocalMotionFilter = (
+    With<LocalPlayer>,
+    Without<crate::net::NetworkPlayer>,
+    Without<crate::net::ServerDrivenPlayer>,
+);
 #[cfg(not(feature = "net"))]
 pub(crate) type LocalMotionFilter = With<LocalPlayer>;
 
@@ -153,7 +159,7 @@ type ControlledActors<'w, 's, F> = Query<
         Option<&'static crate::world::actor::ActorFootprint>,
         Option<&'static game_engine::residency::BodyRef>,
     ),
-    F,
+    (F, crate::gameplay::WithoutPlayerCapsule),
 >;
 
 /// Both roles consume filtered input after facing has advanced, once per fixed step.
@@ -265,12 +271,16 @@ pub struct PredictionPlugin;
 
 impl Plugin for PredictionPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(RollbackPlugin)
-            .add_systems(FixedUpdate, record_local_history.in_set(RollbackSystems))
-            .add_systems(
-                FixedPostUpdate,
+        let record = record_local_history.before(RenderSampleSystems);
+        #[cfg(feature = "physics")]
+        let record = record.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
+        app.add_plugins(RollbackPlugin).add_systems(
+            FixedPostUpdate,
+            (
+                record,
                 sample_render_states::<Snapshot>.in_set(RenderSampleSystems),
-            );
+            ),
+        );
     }
 }
 

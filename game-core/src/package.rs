@@ -11,8 +11,8 @@
 //!
 //! 解析分两步：先把清单读成**拥有所有权**的 [`PackageManifest`]（可在 FFI 里
 //! 持有、可测试），装配时再经 [`LoadedPackage::to_mod`] 转成 `'static` 的
-//! [`ModManifest`] 交给 [`game_engine::modding::Mods`]。`Box::leak` 只发生在
-//! 冷路径（启动一次），换取与编译期 native mod 完全相同的装配语义。
+//! [`ModManifest`] 交给 [`game_engine::modding::Mods`]。重复装配时复用最近的静态清单与补丁，
+//! 不把可执行逻辑、脚本或会话状态存入缓存。
 //!
 //! 包不参与存档身份：存档冻结的是 mod 清单 `(id, version)` 与插件装配序列，
 //! 包内容改了但 id/version 没变，读档照样放行——发布者必须升 version。
@@ -32,6 +32,7 @@ use game_engine::spec::GameSpec;
 
 use crate::static_data::{strip_jsonc, ObjectTableKind};
 
+mod static_adapter;
 mod ui;
 pub(crate) use ui::collect_active_mod_ui;
 pub use ui::ActiveModUi;
@@ -249,13 +250,10 @@ impl LoadedPackage {
 
     /// 改成 `'static` 的 mod，交给 `Mods::push`。
     ///
-    /// **每次调用都会泄漏一份清单与补丁文本**：只应在启动/建档的冷路径调用一次。
+    /// 仅限冷路径。最近 MAX_PACKAGES 个包按 id 查找、按内容复用。
+    /// 变更或淘汰后重新生成的静态数据仍会驻留到进程退出。
     pub fn to_mod<S: GameSpec>(&self) -> PackageMod<S> {
-        PackageMod {
-            manifest: leak_manifest(&self.manifest),
-            layers: self.data.iter().map(|data| leak_str(&data.text)).collect(),
-            _spec: PhantomData,
-        }
+        static_adapter::adapt(self)
     }
 }
 
@@ -1038,93 +1036,6 @@ fn validate_data_patch(path: &Path, text: &str) -> Result<(), PackageError> {
         ));
     }
     Ok(())
-}
-
-// ─────────────────────────── 泄漏成 'static ───────────────────────────
-
-fn leak_str(text: &str) -> &'static str {
-    Box::leak(text.to_string().into_boxed_str())
-}
-
-fn leak_slice<T>(values: Vec<T>) -> &'static [T] {
-    Box::leak(values.into_boxed_slice())
-}
-
-fn leak_str_slice(values: &[String]) -> &'static [&'static str] {
-    leak_slice(values.iter().map(|value| leak_str(value)).collect())
-}
-
-fn leak_manifest(manifest: &PackageManifest) -> &'static ModManifest {
-    let params = manifest
-        .params
-        .iter()
-        .map(|param| ParamSpec {
-            key: leak_str(&param.key),
-            ty: match &param.ty {
-                PackageParamType::Bool => ParamType::Bool,
-                PackageParamType::Int { min, max, step } => ParamType::Int {
-                    min: *min,
-                    max: *max,
-                    step: *step,
-                },
-                PackageParamType::Fixed {
-                    scale,
-                    min,
-                    max,
-                    step,
-                } => ParamType::Fixed {
-                    scale: *scale,
-                    min: *min,
-                    max: *max,
-                    step: *step,
-                },
-                PackageParamType::Enum { values } => ParamType::Enum {
-                    values: leak_str_slice(values),
-                },
-            },
-            default: param.default,
-            scope: match param.scope {
-                PackageParamScope::World => ParamScope::World,
-                PackageParamScope::Debug => ParamScope::Debug,
-            },
-            group: leak_str(&param.group),
-            visible_if: param.visible_if.as_ref().map(|(key, equals)| VisibleIf {
-                key: leak_str(key),
-                equals: *equals,
-            }),
-        })
-        .collect();
-    let presentation = manifest
-        .presentation
-        .iter()
-        .map(|payload| ModPayloadSpec {
-            name: leak_str(&payload.name),
-            fields: leak_slice(
-                payload
-                    .fields
-                    .iter()
-                    .map(|field| ModFieldSpec {
-                        key: field.key,
-                        name: leak_str(&field.name),
-                        visibility: field.visibility,
-                        required_bits: field.required_bits,
-                    })
-                    .collect(),
-            ),
-        })
-        .collect();
-    Box::leak(Box::new(ModManifest {
-        id: leak_str(&manifest.id),
-        version: manifest.version,
-        engine_api: manifest.engine_api,
-        load_after: leak_str_slice(&manifest.load_after),
-        load_after_optional: leak_str_slice(&manifest.load_after_optional),
-        conflicts: leak_str_slice(&manifest.conflicts),
-        exclusive_groups: leak_str_slice(&manifest.exclusive_groups),
-        params: leak_slice(params),
-        actions: leak_str_slice(&manifest.actions),
-        presentation: leak_slice(presentation),
-    }))
 }
 
 #[cfg(test)]

@@ -9,7 +9,15 @@ use game_core::{
 use game_engine::{backend::GameModule, identity::StableEntityId};
 use std::time::Duration;
 
+#[cfg(feature = "physics")]
+#[path = "net_loopback/streamed.rs"]
+mod streamed;
+
 fn loopback_app(plugin: impl Plugin) -> App {
+    loopback_app_with(plugin, |_| {})
+}
+
+fn loopback_app_with(plugin: impl Plugin, configure: impl FnOnce(&mut App)) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -19,6 +27,7 @@ fn loopback_app(plugin: impl Plugin) -> App {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
         20,
     )));
+    configure(&mut app);
     CoreGame.build(&mut app);
     app.add_plugins(plugin).finish();
     app.cleanup();

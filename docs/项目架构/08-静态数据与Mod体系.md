@@ -348,7 +348,7 @@ Godot FFI（`godot-client-ext/src/bevy_runtime_node.rs`，`BevyAppManager`）：
 
 ### 目录式 mod 包（运行期加载）
 
-编译期 native mod 的清单全是 `&'static`，Godot 造不出来。运行期包由 `game-core/src/package.rs` 解析成**拥有所有权**的 `LoadedPackage`（可跨 FFI 持有、可单测），装配时再 `to_mod()`：`Box::leak` 成 `'static` 并实现 `Mod<S>`，`install` 把 data 补丁交给 `ModContext::add_object_layer`。泄漏只发生在启动 / 建档冷路径，进程生命周期内一份。
+编译期 native mod 的清单全是 `&'static`，Godot 造不出来。运行期包由 `game-core/src/package.rs` 解析成**拥有所有权**的 `LoadedPackage`（可跨 FFI 持有、可单测），装配时再 `to_mod()`：`Box::leak` 成 `'static` 并实现 `Mod<S>`，`install` 把 data 补丁交给 `ModContext::add_object_layer`。建档、启动和未命中验证缓存时都可能转换。`package/static_adapter.rs` 按最近使用顺序保留最多 64 个包的索引；同 id 必须完整比较清单，补丁按位置比较文本，只有相同的部分才沿用静态引用。索引有界不等于静态内存有界：内容变化或被淘汰后再次转换，旧引用仍有效，内存直到进程退出才释放。
 
 格式是**目录**（不引入 zip 依赖）：
 

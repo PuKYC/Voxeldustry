@@ -391,10 +391,35 @@ fn filter_patch_leaves(
     }
 }
 
-fn find_entry_index(root: &Value, name: &str) -> Option<usize> {
-    root.as_array()?
-        .iter()
-        .position(|entry| entry.get("name").and_then(Value::as_str) == Some(name))
+// 只在本层排序前有效。累计扫描约八遍表后才支付复制名字的成本；
+// 反复命中表头或小批量补丁通常无需建索引。
+#[derive(Default)]
+struct LayerNames {
+    scanned: usize,
+    first: Option<HashMap<String, usize>>,
+}
+
+impl LayerNames {
+    fn find(&mut self, root: &Value, name: &str) -> Option<usize> {
+        let rows = root.as_array()?;
+        if self.first.is_none() && self.scanned < (8 * rows.len()).max(128) {
+            let found = rows
+                .iter()
+                .position(|row| row.get("name").and_then(Value::as_str) == Some(name));
+            self.scanned += found.map_or(rows.len(), |index| index + 1);
+            return found;
+        }
+        let first = self.first.get_or_insert_with(|| {
+            let mut names = HashMap::with_capacity(rows.len());
+            for (index, row) in rows.iter().enumerate() {
+                if let Some(name) = row.get("name").and_then(Value::as_str) {
+                    names.entry(name.to_owned()).or_insert(index);
+                }
+            }
+            names
+        });
+        first.get(name).copied()
+    }
 }
 
 fn apply_patch_layer(
@@ -422,98 +447,123 @@ fn apply_patch_layer(
         ));
     }
 
-    for entry in document.patch {
-        match (entry.set, entry.add) {
+    let mut names = LayerNames::default();
+    for mut entry in document.patch {
+        match (entry.set.take(), entry.add.take()) {
             (Some(_), Some(_)) => {
                 return Err(format!("{source}: {} 同时声明 set 与 add", entry.name))
             }
             (None, None) => return Err(format!("{source}: {} 必须声明 set 或 add", entry.name)),
-            (Some(set), None) => {
-                if !set.is_object() {
-                    return Err(format!("{source}: {} 的 set 必须是对象", entry.name));
-                }
-                let Some(index) = find_entry_index(root, &entry.name) else {
-                    return Err(format!("{source}: 找不到要修改的条目 {}", entry.name));
-                };
-                let current_name = root[index]
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let current_id = root[index].get("id").and_then(Value::as_u64);
-                if let Some(new_name) = set.get("name").and_then(Value::as_str) {
-                    if new_name != current_name {
-                        return Err(format!(
-                            "{source}: 不允许通过 set 改条目名字（{} -> {}）",
-                            current_name, new_name
-                        ));
-                    }
-                }
-                if let Some(new_id) = set.get("id").and_then(Value::as_u64) {
-                    if Some(new_id) != current_id {
-                        return Err(format!(
-                            "{source}: 不允许通过 set 改条目 id（{}）",
-                            entry.name
-                        ));
-                    }
-                }
-                let mut prefix = Vec::new();
-                let filtered = filter_patch_leaves(
-                    &set,
-                    &mut prefix,
-                    tracker,
-                    kind,
-                    &entry.name,
-                    &source,
-                    entry.priority,
-                )?;
-                if let Some(filtered) = filtered {
-                    merge_patch(&mut root[index], filtered);
-                }
-            }
-            (None, Some(add)) => {
-                if !entry.name.contains(':') {
-                    return Err(format!(
-                        "{source}: 新增条目 {} 必须带 mod 命名空间（name:item）",
-                        entry.name
-                    ));
-                }
-                if !add.is_object() {
-                    return Err(format!("{source}: {} 的 add 必须是对象", entry.name));
-                }
-                if find_entry_index(root, &entry.name).is_some() {
-                    return Err(format!("{source}: 新增条目 {} 已存在", entry.name));
-                }
-                let expected_id = mod_hash_id(&entry.name);
-                let mut add = add;
-                let object = add.as_object_mut().expect("checked object");
-                if let Some(id) = object.get("id").and_then(Value::as_u64) {
-                    if id as u32 != expected_id {
-                        return Err(format!(
-                            "{source}: 新增条目 {} 的 id 必须是 {}，实际 {}",
-                            entry.name, expected_id, id
-                        ));
-                    }
-                } else {
-                    object.insert("id".to_string(), Value::from(expected_id));
-                }
-                if let Some(name) = object.get("name").and_then(Value::as_str) {
-                    if name != entry.name {
-                        return Err(format!(
-                            "{source}: 新增条目 name 与补丁定位名不一致：{} != {}",
-                            name, entry.name
-                        ));
-                    }
-                } else {
-                    object.insert("name".to_string(), Value::from(entry.name.clone()));
-                }
-                root.as_array_mut().expect("root array checked").push(add);
-            }
+            (Some(set), None) => apply_set(root, &mut names, &entry, set, kind, &source, tracker)?,
+            (None, Some(add)) => apply_add(root, &mut names, &entry, add, &source)?,
         }
     }
     root.as_array_mut()
         .expect("root array checked")
         .sort_by_key(|entry| entry.get("id").and_then(Value::as_u64).unwrap_or(u64::MAX));
+    Ok(())
+}
+
+fn apply_set(
+    root: &mut Value,
+    names: &mut LayerNames,
+    entry: &PatchEntry,
+    set: Value,
+    kind: ObjectTableKind,
+    source: &str,
+    tracker: &mut ConflictTracker,
+) -> Result<(), String> {
+    if !set.is_object() {
+        return Err(format!("{source}: {} 的 set 必须是对象", entry.name));
+    }
+    let Some(index) = names.find(root, &entry.name) else {
+        return Err(format!("{source}: 找不到要修改的条目 {}", entry.name));
+    };
+    let current_name = &entry.name;
+    let current_id = root[index].get("id").and_then(Value::as_u64);
+    if let Some(new_name) = set.get("name").and_then(Value::as_str) {
+        if new_name != current_name {
+            return Err(format!(
+                "{source}: 不允许通过 set 改条目名字（{} -> {}）",
+                current_name, new_name
+            ));
+        }
+    }
+    if let Some(new_id) = set.get("id").and_then(Value::as_u64) {
+        if Some(new_id) != current_id {
+            return Err(format!(
+                "{source}: 不允许通过 set 改条目 id（{}）",
+                entry.name
+            ));
+        }
+    }
+    let mut prefix = Vec::new();
+    let filtered = filter_patch_leaves(
+        &set,
+        &mut prefix,
+        tracker,
+        kind,
+        &entry.name,
+        source,
+        entry.priority,
+    )?;
+    if let Some(filtered) = filtered {
+        merge_patch(&mut root[index], filtered);
+        // null 删除或非字符串覆盖 name 后，下一次查找可能命中后续同名项。
+        if root[index].get("name").and_then(Value::as_str).is_none() {
+            *names = LayerNames::default();
+        }
+    }
+    Ok(())
+}
+
+fn apply_add(
+    root: &mut Value,
+    names: &mut LayerNames,
+    entry: &PatchEntry,
+    add: Value,
+    source: &str,
+) -> Result<(), String> {
+    if !entry.name.contains(':') {
+        return Err(format!(
+            "{source}: 新增条目 {} 必须带 mod 命名空间（name:item）",
+            entry.name
+        ));
+    }
+    if !add.is_object() {
+        return Err(format!("{source}: {} 的 add 必须是对象", entry.name));
+    }
+    if names.find(root, &entry.name).is_some() {
+        return Err(format!("{source}: 新增条目 {} 已存在", entry.name));
+    }
+    let expected_id = mod_hash_id(&entry.name);
+    let mut add = add;
+    let object = add.as_object_mut().expect("checked object");
+    if let Some(id) = object.get("id").and_then(Value::as_u64) {
+        if id as u32 != expected_id {
+            return Err(format!(
+                "{source}: 新增条目 {} 的 id 必须是 {}，实际 {}",
+                entry.name, expected_id, id
+            ));
+        }
+    } else {
+        object.insert("id".to_string(), Value::from(expected_id));
+    }
+    if let Some(name) = object.get("name").and_then(Value::as_str) {
+        if name != entry.name {
+            return Err(format!(
+                "{source}: 新增条目 name 与补丁定位名不一致：{} != {}",
+                name, entry.name
+            ));
+        }
+    } else {
+        object.insert("name".to_string(), Value::from(entry.name.clone()));
+    }
+    let rows = root.as_array_mut().expect("root array checked");
+    if let Some(index) = &mut names.first {
+        index.insert(entry.name.clone(), rows.len());
+    }
+    rows.push(add);
     Ok(())
 }
 // ─────────────────────────── ObjectTables ───────────────────────────
@@ -1295,6 +1345,41 @@ mod tests {
         let torch = tables.item(ItemTypeId(4)).expect("torch");
         assert_eq!(torch.places, Some(PlacedObject::Entity(PrototypeId(30))));
         assert!(tables.entity(PrototypeId(30)).is_some());
+    }
+
+    #[test]
+    fn indexed_layer_tracks_appends_and_falls_back_when_name_is_removed() {
+        use serde_json::json;
+        let mut root = json!([{"id":2,"name":"dup"},{"id":1,"name":"dup"}]);
+        let mut patch = vec![json!({"name":"dup","set":{}}); 128];
+        patch.extend([
+            json!({"name":"m:new","add":{}}),
+            json!({"name":"m:new","set":{"added":true}}),
+            json!({"name":"dup","set":{"name":null}}),
+            json!({"name":"dup","set":{"second":true}}),
+        ]);
+        let document = serde_json::from_value(json!({"table":"voxel", "patch":patch})).unwrap();
+        let layer = ObjectLayer {
+            mod_id: "m",
+            load_order: 0,
+            src: "",
+        };
+        apply_patch_layer(
+            &mut root,
+            document,
+            ObjectTableKind::Voxel,
+            &layer,
+            &mut ConflictTracker::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            root,
+            json!([
+                {"id":1,"name":"dup","second":true},
+                {"id":2},
+                {"id":mod_hash_id("m:new"),"name":"m:new","added":true}
+            ])
+        );
     }
 
     #[test]
