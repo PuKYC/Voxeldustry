@@ -545,105 +545,108 @@ pub fn advance_proposals(
     // 两者同时存在时以真实磁盘为准，免得测试替身把生产读路径挡住（见模块文档
     // 「持久化来源」）。SaveStore::lookup 是固有方法，优先于同名的 trait 方法，
     // 不会递归。
-    let lookup = |body: BodyKey, key: ChunkKey| match save_store.as_deref() {
-        Some(store) => store.lookup(body, key),
-        None => persistence.lookup(body, key),
+    let lookup = |body: BodyKey, key: ChunkKey| {
+        let result = match save_store.as_deref() {
+            Some(store) => store.lookup(body, key),
+            None => persistence.lookup(body, key),
+        };
+        filter_store_version(result, key, config.generator_version)
     };
 
     for (pair, level) in keys {
-        let (body, key) = pair;
-
-        let Some(entity) = body_entity(io.index.as_deref(), body) else {
-            // body 没有实体就没有容器：这条请求永远无法完成，记错并出队。
-            error!("stream: body {body:?} 找不到实体，放弃区块 {key:?}");
-            drop_request(&mut io.gen, &mut io.wanted, pair);
-            continue;
-        };
-        let Ok(mut volume) = io.volumes.get_mut(entity) else {
-            error!("stream: 实体 {entity:?} 没有 VoxVolume，放弃区块 {key:?}");
-            drop_request(&mut io.gen, &mut io.wanted, pair);
-            continue;
-        };
-
-        if volume.contains_chunk(&key) {
-            // 防御：队列里的块被别的路径装进去了（`insert_chunk` 覆盖会
-            // debug_assert），这里只补发完成消息。
-            let raw = extract_block_raw(&volume, &io.interner, key, level);
-            finish_chunk(&mut io, pair, level, raw);
-            continue;
-        }
-
-        match lookup(body, key) {
-            StoreLookup::Pending => pending_count += 1,
-            StoreLookup::Hit(record) => {
-                // 运行期版本过滤。`load_world` 只在启动读档时按
-                // `generator_version` 丢弃旧块；这里从磁盘 / 内存缓冲读回来的
-                // 记录没有经过那一步，必须在装块之前再比一次，否则旧地形会
-                // 盖掉当前版本的地表。
-                //
-                // 只丢**内容**、不丢**实体**：实体是玩家造的，与地形生成器
-                // 版本无关。启动读档时实体已经恢复过，这里再发 ChunkEntities
-                // 会让消费方二次 apply；所以 stale 分支既不 install_chunk，
-                // 也不发 ChunkEntities，直接按「没有可用内容」重新生成。
-                // 版本不匹配是发布新地形时的正常现象，不是错误，只记 debug。
-                if record.generator_version != config.generator_version {
-                    debug!(
-                        "stream: 区块 {key:?} 存档版本 {} 与当前生成器版本 {} 不一致，重新生成",
-                        record.generator_version, config.generator_version
-                    );
-                    stage_chunk(&mut io, pair, &world);
-                    continue;
-                }
-                let ChunkRecord {
-                    content, entities, ..
-                } = record;
-                match content {
-                    Some(bytes) => {
-                        match game_engine::save::install_chunk(
-                            &mut volume,
-                            key,
-                            &bytes,
-                            io.interner.inner_mut(),
-                        ) {
-                            Ok(old) => {
-                                release_tree(&mut io.interner, old);
-                                // 磁盘内容就是权威编辑结果：标成已编辑，下一次卸载
-                                // 必须继续写 content，不能当未编辑块删成墓碑。
-                                if let Some(dirty) = io.staging.dirty.as_mut() {
-                                    dirty.mark_edited_for(Some(body), key, VoxelBox::FULL);
-                                }
-                                // 装块成功后才发；生成路径与空实体不发。
-                                if !entities.is_empty() {
-                                    entities_out.write(ChunkEntities {
-                                        body,
-                                        key,
-                                        entities,
-                                    });
-                                }
-                                let raw = extract_block_raw(&volume, &io.interner, key, level);
-                                finish_chunk(&mut io, pair, level, raw);
-                                io.stats.loaded_from_store += 1;
-                            }
-                            Err(error) => {
-                                error!("stream: 存档内容装不进区块 {key:?}：{error}");
-                                drop_request(&mut io.gen, &mut io.wanted, pair);
-                            }
-                        }
-                    }
-                    // 记录存在但没有整块内容（旧版本只写了实体 / 内容被清掉）：
-                    // 与 Miss 同样走生成 + 提案，不装空块。
-                    None => stage_chunk(&mut io, pair, &world),
-                }
+        match resolve_request(&mut io, pair, level, lookup, &mut entities_out) {
+            Resolution::Pending => pending_count += 1,
+            Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
+            Resolution::Generate => stage_chunk(&mut io, pair, &world),
+            Resolution::Resident(raw) => finish_chunk(&mut io, pair, level, raw),
+            Resolution::Loaded(raw) => {
+                finish_chunk(&mut io, pair, level, raw);
+                io.stats.loaded_from_store += 1;
             }
-            // 没有可用内容：本地生成基础地形 + 本块提案，压进暂存区。
-            // 内容态推到 `Undetermined`，容器与 `ChunkReached` 都不动。
-            StoreLookup::Miss => stage_chunk(&mut io, pair, &world),
         }
     }
 
     io.stats.queued = io.wanted.0.len();
     io.stats.pending = pending_count;
     io.stats.staged = io.staging.staged.0.len();
+}
+
+// 只在调用方修改队列。已驻留的块只补发完成消息，不计入存档命中。
+enum Resolution {
+    Pending,
+    Drop,
+    Generate,
+    Resident(Option<Vec<u8>>),
+    Loaded(Option<Vec<u8>>),
+}
+
+// 启动读档已恢复实体。版本不符时只重新生成地形，不重复发送实体。
+fn filter_store_version(result: StoreLookup, key: ChunkKey, generator_version: u32) -> StoreLookup {
+    match result {
+        StoreLookup::Hit(record) if record.generator_version != generator_version => {
+            debug!(
+                "stream: 区块 {key:?} 存档版本 {} 与当前生成器版本 {} 不一致，重新生成",
+                record.generator_version, generator_version
+            );
+            StoreLookup::Miss
+        }
+        other => other,
+    }
+}
+
+fn resolve_request(
+    io: &mut StreamWriters,
+    pair: (BodyKey, ChunkKey),
+    level: Residency,
+    lookup: impl FnOnce(BodyKey, ChunkKey) -> StoreLookup,
+    entities_out: &mut MessageWriter<ChunkEntities>,
+) -> Resolution {
+    let (body, key) = pair;
+
+    let Some(entity) = body_entity(io.index.as_deref(), body) else {
+        // body 没有实体就没有容器：这条请求永远无法完成，记错并出队。
+        error!("stream: body {body:?} 找不到实体，放弃区块 {key:?}");
+        return Resolution::Drop;
+    };
+    let Ok(mut volume) = io.volumes.get_mut(entity) else {
+        error!("stream: 实体 {entity:?} 没有 VoxVolume，放弃区块 {key:?}");
+        return Resolution::Drop;
+    };
+
+    if volume.contains_chunk(&key) {
+        return Resolution::Resident(extract_block_raw(&volume, &io.interner, key, level));
+    }
+    let record = match lookup(body, key) {
+        StoreLookup::Pending => return Resolution::Pending,
+        StoreLookup::Miss => return Resolution::Generate,
+        StoreLookup::Hit(record) => record,
+    };
+    let Some(bytes) = record.content else {
+        return Resolution::Generate;
+    };
+    let old =
+        match game_engine::save::install_chunk(&mut volume, key, &bytes, io.interner.inner_mut()) {
+            Ok(old) => old,
+            Err(error) => {
+                error!("stream: 存档内容装不进区块 {key:?}：{error}");
+                return Resolution::Drop;
+            }
+        };
+    release_tree(&mut io.interner, old);
+    // 磁盘内容就是权威编辑结果：标成已编辑，下一次卸载
+    // 必须继续写 content，不能当未编辑块删成墓碑。
+    if let Some(dirty) = io.staging.dirty.as_mut() {
+        dirty.mark_edited_for(Some(body), key, VoxelBox::FULL);
+    }
+    let entities = record.entities;
+    if !entities.is_empty() {
+        entities_out.write(ChunkEntities {
+            body,
+            key,
+            entities,
+        });
+    }
+    Resolution::Loaded(extract_block_raw(&volume, &io.interner, key, level))
 }
 
 /// 26 邻偏移，按邻键 `(x, y, z)` 升序排好。
@@ -784,7 +787,7 @@ pub struct SettleParams<'w, 's> {
 /// 的提案都已存在」，本轮不排 tick 等待。
 pub fn settle_chunks(mut p: SettleParams) {
     // 先把所有暂存块标成「看见过」，再挑出上一次就已标记的来结算。
-    for pair in collect_ready(&mut p.io.staging, p.config.max_resolve_per_tick) {
+    for pair in collect_ready(&mut p.io.staging.staged, p.config.max_resolve_per_tick) {
         let Some(staged_chunk) = p.io.staging.staged.0.remove(&pair) else {
             continue;
         };
@@ -976,16 +979,16 @@ fn install_chunk(
 /// 把暂存块标成「看见过」，挑出上一次就已标记、本 tick 可以结算的块。
 ///
 /// 预算按 tick 截断（`Pending` 也占一个名额，见 [VoxelStreamConfig::max_resolve_per_tick]）。
-fn collect_ready(staging: &mut Staging<'_>, budget: usize) -> Vec<(BodyKey, ChunkKey)> {
+fn collect_ready(staged: &mut StagedChunks, budget: usize) -> Vec<(BodyKey, ChunkKey)> {
     let mut ready = Vec::new();
-    for (pair, chunk) in staging.staged.0.iter_mut() {
-        if chunk.observed {
-            ready.push(*pair);
-        } else {
+    // 预算只限制入选数，不能提前退出：余下的新块也必须在本轮置位。
+    for (pair, chunk) in &mut staged.0 {
+        if !chunk.observed {
             chunk.observed = true;
+        } else if ready.len() < budget {
+            ready.push(*pair);
         }
     }
-    ready.truncate(budget);
     ready
 }
 

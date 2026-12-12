@@ -297,6 +297,16 @@ fn validate_slot_assembly(
 
 impl GameModule<CoreSpec> for CoreGameModule {
     fn build(&self, app: &mut App) {
+        self.insert_startup_resources(app);
+        // runner 在 Started 前拦截失败资源，不能向 Godot 发布半装配的世界。
+        if let Err(failure) = self.assemble_world(app) {
+            app.insert_resource(failure);
+        }
+    }
+}
+
+impl CoreGameModule {
+    fn insert_startup_resources(&self, app: &mut App) {
         // 地形参数必须在 CoreGame（进而 GameVoxelPlugin / TerrainPlugin）之前插入才会被注册。
         let terrain = match (self.terrain, self.terrain_perf) {
             (Some(config), _) => Some(config),
@@ -350,34 +360,10 @@ impl GameModule<CoreSpec> for CoreGameModule {
         {
             app.insert_resource(ObserverDrivenStreamingPlayer);
         }
-        // None 走默认 profile；Some 先归一 id（未知 id 结构化失败），再交给 build_with_profile。
-        let meta = if self.slot_mode != WorldSlotMode::Auto {
-            let Some(root) = self
-                .save_dir
-                .as_deref()
-                .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
-            else {
-                app.insert_resource(slot_error(
-                    "save.invalid_slot",
-                    "显式存档操作需要可写流式世界路径",
-                ));
-                return;
-            };
-            app.insert_resource(self.slot_mode);
-            if self.slot_mode == WorldSlotMode::Open {
-                match read_slot_meta(root) {
-                    Ok(meta) => Some(meta),
-                    Err(err) => {
-                        app.insert_resource(err);
-                        return;
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+    }
+
+    fn assemble_world(&self, app: &mut App) -> Result<(), ModuleBuildFailure> {
+        let meta = self.prepare_slot(app)?;
         let plugins = meta
             .as_ref()
             .map(|m| m.plugins.as_slice())
@@ -385,16 +371,8 @@ impl GameModule<CoreSpec> for CoreGameModule {
         let selection = match plugins {
             None if self.read_only => crate::world::readonly_plugin_selection(),
             None => default_plugin_selection(),
-            Some(ids) => match intern_plugin_selection(ids) {
-                Ok(selection) => selection,
-                Err(error) => {
-                    app.insert_resource(ModuleBuildFailure {
-                        code: error.code().to_string(),
-                        message: error.to_string(),
-                    });
-                    return;
-                }
-            },
+            Some(ids) => intern_plugin_selection(ids)
+                .map_err(|error| slot_error(error.code(), error.to_string()))?,
         };
         let packages: Vec<_> = self
             .packages
@@ -410,23 +388,8 @@ impl GameModule<CoreSpec> for CoreGameModule {
             saved_values = m.params.iter().map(|p| (p.key.clone(), p.value)).collect();
             overrides = &saved_values;
         }
-        // 装配失败不 panic：把稳定 code + 中文说明放进资源，由 runner 在
-        // 发 Started 之前拦截并回传 Godot，然后以失败退出。
-        // mod 包里的 Lua 脚本：先转成内存源，ScriptingPlugin 在 Startup 载入。
-        // 插件没被选中时这个资源只是闲置，不会拉起 BMS。
         #[cfg(feature = "scripting")]
-        {
-            let mut sources = crate::scripting::ScriptSources::default();
-            for package in &packages {
-                for script in &package.scripts {
-                    sources.push(
-                        format!("{}/{}", package.id(), script.path),
-                        script.source.clone(),
-                    );
-                }
-            }
-            app.insert_resource(sources);
-        }
+        insert_script_sources(app, &packages);
         // 目录式包追加在编译期 mod 之后：两者共享同一套拓扑排序与冲突校验。
         // `to_mod` 会 leak 清单与补丁文本（启动一次，进程生命周期）。
         let mut mods = self.mods.clone();
@@ -434,41 +397,43 @@ impl GameModule<CoreSpec> for CoreGameModule {
             mods = mods.push(package.to_mod::<CoreSpec>());
         }
         if self.slot_mode != WorldSlotMode::Auto {
-            if let Err(e) =
-                validate_slot_assembly(self.slot_mode, &selection, &mods, overrides, meta.as_ref())
-            {
-                app.insert_resource(e);
-                return;
-            }
+            validate_slot_assembly(self.slot_mode, &selection, &mods, overrides, meta.as_ref())?;
         }
-        if let Err(error) = CoreGame.build_with_profile(app, mods, overrides, &selection) {
-            app.insert_resource(ModuleBuildFailure {
-                code: error.code().to_string(),
-                message: error.to_string(),
-            });
-            return;
-        }
+        CoreGame
+            .build_with_profile(app, mods, overrides, &selection)
+            .map_err(|error| slot_error(error.code(), error.to_string()))?;
         if self.slot_mode == WorldSlotMode::Create {
-            let root = self.save_dir.as_ref().expect("explicit mode checked above");
-            let result = match root.parent() {
-                Some(parent) => {
-                    std::fs::create_dir_all(parent).and_then(|_| std::fs::create_dir(root))
-                }
-                None => Err(std::io::Error::other("无效的存档路径")),
-            };
-            if let Err(err) = result {
-                let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
-                    "save.slot_exists"
-                } else {
-                    "save.io"
-                };
-                app.insert_resource(slot_error(
-                    code,
-                    format!("无法新建存档 {}：{err}", root.display()),
-                ));
-                return;
-            }
+            let root = self
+                .save_dir
+                .as_deref()
+                .expect("explicit mode checked above");
+            create_slot_dir(root)?;
         }
+        self.publish_and_install_extras(app, &packages);
+        Ok(())
+    }
+
+    fn prepare_slot(
+        &self,
+        app: &mut App,
+    ) -> Result<Option<game_engine::save::WorldMeta>, ModuleBuildFailure> {
+        if self.slot_mode == WorldSlotMode::Auto {
+            return Ok(None);
+        }
+        let root = self
+            .save_dir
+            .as_deref()
+            .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
+            .ok_or_else(|| slot_error("save.invalid_slot", "显式存档操作需要可写流式世界路径"))?;
+        app.insert_resource(self.slot_mode);
+        if self.slot_mode == WorldSlotMode::Open {
+            read_slot_meta(root).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn publish_and_install_extras(&self, app: &mut App, packages: &[&LoadedPackage]) {
         // 发布全局动作表：Godot 线程拿不到 `World`，动作名翻译与动作表查询
         // 都从这里取，否则 mod 动作在客户端永远「查无此名」。
         if let Some(resolved) = app.world().get_resource::<ResolvedActions>() {
@@ -500,9 +465,40 @@ impl GameModule<CoreSpec> for CoreGameModule {
         }
         if let Some(tx) = &self.active_mod_ui_tx {
             // Only stage here. The first app update still has to accept/initialize the world.
-            let _ = tx.try_send(collect_active_mod_ui(&packages));
+            let _ = tx.try_send(collect_active_mod_ui(packages));
         }
     }
+}
+
+#[cfg(feature = "scripting")]
+fn insert_script_sources(app: &mut App, packages: &[&LoadedPackage]) {
+    // mod 包里的 Lua 脚本：先转成内存源，ScriptingPlugin 在 Startup 载入。
+    // 插件没被选中时这个资源只是闲置，不会拉起 BMS。
+    let mut sources = crate::scripting::ScriptSources::default();
+    for package in packages {
+        for script in &package.scripts {
+            sources.push(
+                format!("{}/{}", package.id(), script.path),
+                script.source.clone(),
+            );
+        }
+    }
+    app.insert_resource(sources);
+}
+
+fn create_slot_dir(root: &std::path::Path) -> Result<(), ModuleBuildFailure> {
+    let result = match root.parent() {
+        Some(parent) => std::fs::create_dir_all(parent).and_then(|_| std::fs::create_dir(root)),
+        None => Err(std::io::Error::other("无效的存档路径")),
+    };
+    result.map_err(|err| {
+        let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
+            "save.slot_exists"
+        } else {
+            "save.io"
+        };
+        slot_error(code, format!("无法新建存档 {}：{err}", root.display()))
+    })
 }
 
 /// 后台 Bevy App 的主入口函数，由 godot-client-ext/src/bevy_runtime_node.rs 在新线程中调用。

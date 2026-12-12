@@ -685,9 +685,16 @@ fn validate_meta_plugins(world: &World, meta: &WorldMeta) -> Result<(), SaveErro
 /// 类型变化 / 值非法），不是「存档值本来就和默认值不同」。
 #[must_use]
 pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
-    let mut diff = WorldLoadDiff::default();
+    WorldLoadDiff {
+        mods: diff_mods(world, meta),
+        plugins: diff_plugins(world, meta),
+        actions: diff_actions(world, meta),
+        params: diff_params(world, meta),
+    }
+}
 
-    // ── mod 清单 ────────────────────────────────────────────────
+fn diff_mods(world: &World, meta: &WorldMeta) -> Vec<ModDiff> {
+    let mut diff = Vec::new();
     let current_mods: BTreeMap<&str, u32> = world
         .get_resource::<AppliedModSet>()
         .map(|applied| {
@@ -711,28 +718,31 @@ pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
     for id in mod_ids {
         match (saved_mods.get(id), current_mods.get(id)) {
             (Some(saved), Some(current)) if saved != current => {
-                diff.mods.push(ModDiff::VersionMismatch {
+                diff.push(ModDiff::VersionMismatch {
                     id: id.to_string(),
                     saved: *saved,
                     current: *current,
                 });
             }
-            (Some(saved), None) => diff.mods.push(ModDiff::Missing {
+            (Some(saved), None) => diff.push(ModDiff::Missing {
                 id: id.to_string(),
                 saved_version: *saved,
             }),
-            (None, Some(current)) => diff.mods.push(ModDiff::Extra {
+            (None, Some(current)) => diff.push(ModDiff::Extra {
                 id: id.to_string(),
                 current_version: *current,
             }),
             _ => {}
         }
     }
+    diff
+}
 
-    // ── 插件序列 ────────────────────────────────────────────────
-    let current_plugins: Vec<&str> = world
+fn diff_plugins(world: &World, meta: &WorldMeta) -> PluginDiff {
+    let mut diff = PluginDiff::default();
+    let current_plugins = world
         .get_resource::<super::ActivePlugins>()
-        .map(|active| active.ids().to_vec())
+        .map(super::ActivePlugins::ids)
         .unwrap_or_default();
     let saved_plugins: Vec<&str> = meta.plugins.iter().map(String::as_str).collect();
     let saved_set: BTreeSet<&str> = saved_plugins.iter().copied().collect();
@@ -744,12 +754,12 @@ pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
         .copied()
         .filter(|id| !current_set.contains(id))
         .collect();
-    diff.plugins.missing = saved_set
+    diff.missing = saved_set
         .difference(&current_set)
         .filter(|id| !omitted.contains(*id))
         .map(|id| (*id).to_string())
         .collect();
-    diff.plugins.extra = current_set
+    diff.extra = current_set
         .difference(&saved_set)
         .map(|id| (*id).to_string())
         .collect();
@@ -758,15 +768,17 @@ pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
         .copied()
         .filter(|id| !omitted.contains(id))
         .collect();
-    diff.plugins.order_changed = diff.plugins.missing.is_empty()
-        && diff.plugins.extra.is_empty()
-        && saved_visible != current_plugins;
-    if diff.plugins.order_changed {
-        diff.plugins.saved = saved_visible.iter().map(|id| (*id).to_string()).collect();
-        diff.plugins.current = current_plugins.iter().map(|id| (*id).to_string()).collect();
+    diff.order_changed =
+        diff.missing.is_empty() && diff.extra.is_empty() && saved_visible != current_plugins;
+    if diff.order_changed {
+        diff.saved = saved_visible.iter().map(|id| (*id).to_string()).collect();
+        diff.current = current_plugins.iter().map(|id| (*id).to_string()).collect();
     }
+    diff
+}
 
-    // ── 动作表 ─────────────────────────────────────────────────
+fn diff_actions(world: &World, meta: &WorldMeta) -> Vec<ActionDiff> {
+    let mut diff = Vec::new();
     let current_actions: BTreeMap<&str, (u32, u32)> = world
         .get_resource::<ResolvedActions>()
         .map(|resolved| {
@@ -790,7 +802,7 @@ pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
     for name in action_names {
         match (saved_actions.get(name), current_actions.get(name)) {
             (Some(saved), Some(current)) if saved != current => {
-                diff.actions.push(ActionDiff::Changed {
+                diff.push(ActionDiff::Changed {
                     name: name.to_string(),
                     saved_action: saved.0,
                     saved_channel_bit: saved.1,
@@ -798,12 +810,12 @@ pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
                     current_channel_bit: current.1,
                 });
             }
-            (Some(saved), None) => diff.actions.push(ActionDiff::Missing {
+            (Some(saved), None) => diff.push(ActionDiff::Missing {
                 name: name.to_string(),
                 action: saved.0,
                 channel_bit: saved.1,
             }),
-            (None, Some(current)) => diff.actions.push(ActionDiff::Extra {
+            (None, Some(current)) => diff.push(ActionDiff::Extra {
                 name: name.to_string(),
                 action: current.0,
                 channel_bit: current.1,
@@ -811,8 +823,11 @@ pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
             _ => {}
         }
     }
+    diff
+}
 
-    // ── 世界参数 ────────────────────────────────────────────────
+fn diff_params(world: &World, meta: &WorldMeta) -> Vec<ParamDiff> {
+    let mut diff = Vec::new();
     let current_params_vec: Vec<ParamRecord> = world
         .get_resource::<ParamTable>()
         .map(ParamTable::world_values)
@@ -834,21 +849,20 @@ pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
     for key in param_keys {
         match (saved_params.get(key), current_params.get(key)) {
             (Some(saved), Some(current)) if saved != current => {
-                diff.params.push(ParamDiff::Changed {
+                diff.push(ParamDiff::Changed {
                     saved: (*saved).clone(),
                     current: (*current).clone(),
                 });
             }
-            (Some(saved), None) => diff.params.push(ParamDiff::Missing {
+            (Some(saved), None) => diff.push(ParamDiff::Missing {
                 record: (*saved).clone(),
             }),
-            (None, Some(current)) => diff.params.push(ParamDiff::Extra {
+            (None, Some(current)) => diff.push(ParamDiff::Extra {
                 record: (*current).clone(),
             }),
             _ => {}
         }
     }
-
     diff
 }
 

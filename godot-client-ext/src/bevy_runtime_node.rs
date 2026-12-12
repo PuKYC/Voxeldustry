@@ -9,9 +9,8 @@
 //! 这里**没有**任何业务判断：动作名查表、能力过滤、可见性、插值全部在 `game-core`。
 //!
 //! 线程约束（godot-rust 硬规则）：`Gd<T>` 是 `!Send + !Sync`，所有节点方法
-//! 只能在 Godot 主线程调用；后台 Bevy 线程只碰 [`ClientBridge`] 里的纯数据通道。
+//! 只能在 Godot 主线程调用；后台 Bevy 线程只碰 [`game_core::spec::ClientBridge`] 里的纯数据通道。
 
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use godot::builtin::{
     Array, PackedByteArray, PackedFloat32Array, PackedInt64Array, PackedStringArray, VarDictionary,
     VariantType,
@@ -22,16 +21,14 @@ use godot::prelude::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
 
 use game_core::bevy_backend::*;
 use game_core::mods::default_core_mods;
-use game_core::package::{load_package, scan_package_root, ActiveModUi, LoadedPackage};
+use game_core::package::{load_package, scan_package_root, LoadedPackage};
 use game_core::param_schema::{
     collect_param_schema, param_error_code, validate_param_overrides, ParamKind, ParamSchemaEntry,
 };
 use game_core::presentation::semantics::SemanticRegistry;
-use game_core::spec::ClientBridge;
 use game_core::static_data::ObjectTablesHandle;
 #[cfg(debug_assertions)]
 use game_core::static_data::ReloadObjectTables;
@@ -47,28 +44,8 @@ use game_core::world::WorldLoadRejectionHandle;
 
 use crate::presentation_bridge;
 
-#[derive(Default)]
-enum ModUiSession {
-    #[default]
-    Inactive,
-    Starting(Receiver<Vec<ActiveModUi>>),
-    Started(Vec<ActiveModUi>),
-}
-
-impl ModUiSession {
-    fn mark_started(&mut self) {
-        if let Self::Starting(rx) = self {
-            *self = Self::Started(rx.try_recv().unwrap_or_default());
-        }
-    }
-
-    fn rows(&self) -> &[ActiveModUi] {
-        match self {
-            Self::Started(rows) => rows,
-            Self::Inactive | Self::Starting(_) => &[],
-        }
-    }
-}
+mod session;
+use session::BackendSession;
 
 /// 管理后台 Bevy App 的 Godot 节点。
 #[derive(GodotClass)]
@@ -76,21 +53,7 @@ impl ModUiSession {
 pub struct BevyAppManager {
     base: Base<Node>,
 
-    /// 每次启动 Bevy 后台时递增。
-    /// 用于过滤旧线程残留消息。
-    session: u64,
-
-    /// Godot -> Bevy 控制通道。
-    to_bevy: Option<Sender<BevyControlMsg>>,
-
-    /// Bevy -> Godot 生命周期通道。
-    from_bevy: Option<Receiver<FromBevy>>,
-
-    /// Bevy 后台线程。
-    worker: Option<JoinHandle<()>>,
-
-    /// 输入 / 表现通道（与后台线程共享同一组 `Arc` 句柄）。
-    bridge: Option<ClientBridge>,
+    session: BackendSession,
 
     /// 运行时语义注册表：`init` 就创建，跨会话保留，mod 可随时注册。
     semantics: SemanticRegistry,
@@ -126,9 +89,6 @@ pub struct BevyAppManager {
     /// 就随之后每一次启动带进后台配置，直到下一次扫描覆盖。
     packages: Vec<LoadedPackage>,
 
-    /// Active local session only; never sourced from the installed catalog.
-    mod_ui: ModUiSession,
-
     /// 导入验证缓存：按 (mod_id, version, package_hash, engine_api, engine_version) 命中。
     ///
     /// 只服务默认 VerifyOptions；UI 若允许改 ticks / seed，应另行清空缓存。
@@ -146,11 +106,7 @@ impl INode for BevyAppManager {
     fn init(base: Base<Node>) -> Self {
         Self {
             base,
-            session: 0,
-            to_bevy: None,
-            from_bevy: None,
-            worker: None,
-            bridge: None,
+            session: BackendSession::default(),
             semantics: SemanticRegistry::new(),
             input_seq: 0,
             last_tick_clock_ms: 0,
@@ -160,7 +116,6 @@ impl INode for BevyAppManager {
             object_tables: ObjectTablesHandle::default(),
             world_load_rejection: WorldLoadRejectionHandle::default(),
             packages: Vec::new(),
-            mod_ui: ModUiSession::default(),
             verification_cache: VerificationCache::new(),
             last_error: None,
         }
@@ -171,23 +126,17 @@ impl INode for BevyAppManager {
     }
 
     fn process(&mut self, _delta: f64) {
-        let Some(rx) = self.from_bevy.clone() else {
-            return;
-        };
-        while let Ok(msg) = rx.try_recv() {
-            if msg.session != self.session {
-                continue;
-            }
-
-            match msg.payload {
-                BevyLifecycleMsg::Started => {
-                    self.mod_ui.mark_started();
-                    self.emit_started();
-                }
+        // 信号回调若启动了新会话，新通道留到下一帧再读。
+        let current = self.session.id();
+        while self.session.id() == current {
+            let Some(payload) = self.session.poll() else {
+                break;
+            };
+            match payload {
+                BevyLifecycleMsg::Started => self.emit_started(),
                 BevyLifecycleMsg::Paused => self.emit_paused(),
                 BevyLifecycleMsg::Resumed => self.emit_resumed(),
                 BevyLifecycleMsg::Error { code, message } => {
-                    self.mod_ui = ModUiSession::Inactive;
                     // 先留档再发信号：GDScript 可能在信号回调里立刻 stop_bevy()，
                     // 那时这条错误已经必须能被 world_load_rejection() 读到。
                     self.last_error = Some((code.clone(), message.clone()));
@@ -195,7 +144,6 @@ impl INode for BevyAppManager {
                 }
                 BevyLifecycleMsg::Custom(message) => self.emit_custom(message),
                 BevyLifecycleMsg::Stopped(exit_code) => {
-                    self.cleanup_after_stop();
                     self.emit_stopped(exit_code);
                 }
             }
@@ -203,7 +151,7 @@ impl INode for BevyAppManager {
     }
 
     fn exit_tree(&mut self) {
-        self.shutdown_blocking();
+        self.session.shutdown_blocking();
     }
 }
 
@@ -669,32 +617,33 @@ impl BevyAppManager {
 
     #[func]
     fn request_stop(&mut self) {
-        self.request_shutdown_internal();
+        self.session.request_shutdown();
     }
 
     #[func]
     fn stop_bevy(&mut self) {
-        self.shutdown_blocking();
+        self.session.shutdown_blocking();
     }
 
     #[func]
     fn pause_bevy(&self) {
-        self.send_control(BevyControlMsg::Pause);
+        self.session.send_control(BevyControlMsg::Pause);
     }
 
     #[func]
     fn resume_bevy(&self) {
-        self.send_control(BevyControlMsg::Resume);
+        self.session.send_control(BevyControlMsg::Resume);
     }
 
     #[func]
     fn send_custom_command(&self, command: GString) {
-        self.send_control(BevyControlMsg::Custom(command.to_string()));
+        self.session
+            .send_control(BevyControlMsg::Custom(command.to_string()));
     }
 
     #[func]
     fn is_bevy_running(&self) -> bool {
-        self.worker.is_some()
+        self.session.is_running()
     }
 
     // ───────────────────── 输入通道（Godot → game-core） ─────────────────────
@@ -723,10 +672,7 @@ impl BevyAppManager {
     /// Empty before Started and once stopping; never fall back to installed packages.
     #[func]
     fn get_active_mod_ui(&self) -> Array<VarDictionary> {
-        if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
-            return Array::new();
-        }
-        presentation_bridge::active_mod_ui_to_variant(self.mod_ui.rows())
+        presentation_bridge::active_mod_ui_to_variant(self.session.active_ui())
     }
 
     /// 输入通道表：`Array[{ key, mask, mode, actions }]`。
@@ -762,7 +708,7 @@ impl BevyAppManager {
         render_clock_ms: i64,
         source_id: i64,
     ) {
-        let Some(bridge) = self.bridge.clone() else {
+        let Some(bridge) = self.session.bridge() else {
             return;
         };
 
@@ -797,7 +743,7 @@ impl BevyAppManager {
     /// 返回空 `Dictionary` 表示**没有新帧**（正常情况，不是错误）。
     #[func]
     fn take_presentation_frame(&mut self) -> VarDictionary {
-        let Some(bridge) = self.bridge.clone() else {
+        let Some(bridge) = self.session.bridge() else {
             return VarDictionary::new();
         };
 
@@ -819,7 +765,7 @@ impl BevyAppManager {
     /// 返回空 `PackedByteArray` 表示没有新帧（正常情况）。
     #[func]
     fn take_packed_presentation_frame(&mut self) -> PackedByteArray {
-        let Some(bridge) = self.bridge.clone() else {
+        let Some(bridge) = self.session.bridge() else {
             return PackedByteArray::new();
         };
         let Some(bytes) = bridge.take_packed_presentation_frame() else {
@@ -870,7 +816,7 @@ impl BevyAppManager {
     /// 取走全部待处理表现事件（保序，不可丢）。
     #[func]
     fn drain_presentation_events(&mut self) -> Array<VarDictionary> {
-        let Some(bridge) = self.bridge.clone() else {
+        let Some(bridge) = self.session.bridge() else {
             return Array::new();
         };
 
@@ -1150,11 +1096,11 @@ impl BevyAppManager {
     #[func]
     fn presentation_diagnostics(&self) -> VarDictionary {
         let mut out = VarDictionary::new();
-        let Some(bridge) = self.bridge.clone() else {
+        let Some(bridge) = self.session.bridge() else {
             return out;
         };
 
-        out.set("session", self.session as i64);
+        out.set("session", self.session.id() as i64);
         out.set("input_seq", self.input_seq as i64);
         out.set("submitted_frames", bridge.submitted_frames() as i64);
         out.set("unknown_actions", bridge.unknown_actions() as i64);
@@ -1174,7 +1120,7 @@ impl BevyAppManager {
     /// 后台未启动 / 已停止时返回空字典。
     #[func]
     fn streaming_diagnostics(&self) -> VarDictionary {
-        let Some(bridge) = self.bridge.clone() else {
+        let Some(bridge) = self.session.bridge() else {
             return VarDictionary::new();
         };
         presentation_bridge::streaming_diagnostics_to_dictionary(&bridge.diagnostics())
@@ -1187,7 +1133,7 @@ impl BevyAppManager {
     /// 只读读档成功后才会有值，轮询方应在 streaming_diagnostics().world 出现后取一次。
     #[func]
     fn get_world_load_diff(&self) -> VarDictionary {
-        let Some(bridge) = self.bridge.clone() else {
+        let Some(bridge) = self.session.bridge() else {
             return VarDictionary::new();
         };
         let diagnostics = bridge.diagnostics();
@@ -1271,25 +1217,19 @@ fn selected_world_packages(
     ids: &[String],
     installed: &[LoadedPackage],
 ) -> Result<Vec<LoadedPackage>, RequestError> {
-    let mut packages = Vec::with_capacity(ids.len());
-    let mut seen = std::collections::BTreeSet::new();
-    for id in ids {
-        if !seen.insert(id.as_str()) {
-            return Err(("profile.duplicate_plugin", format!("插件被重复选择：{id}")));
+    use game_core::package::{select_world_packages, WorldPackageError};
+    select_world_packages(ids, installed).map_err(|error| match error {
+        WorldPackageError::Duplicate(id) => {
+            ("profile.duplicate_plugin", format!("插件被重复选择：{id}"))
         }
-        let name = id.strip_prefix("package:").ok_or_else(|| {
-            (
-                "profile.unknown_plugin",
-                format!("建档只能选择已安装的玩法包：{id}"),
-            )
-        })?;
-        let pkg = installed
-            .iter()
-            .find(|p| p.id() == name)
-            .ok_or_else(|| ("mod.package.missing", format!("找不到已选目录包 {name}")))?;
-        packages.push(pkg.clone());
-    }
-    Ok(packages)
+        WorldPackageError::Unknown(id) => (
+            "profile.unknown_plugin",
+            format!("建档只能选择已安装的玩法包：{id}"),
+        ),
+        WorldPackageError::Missing(name) => {
+            ("mod.package.missing", format!("找不到已选目录包 {name}"))
+        }
+    })
 }
 
 fn slot_config(
@@ -1551,29 +1491,7 @@ impl BevyAppManager {
     }
 
     fn start_configured_backend(&mut self, mut config: BevyBackendConfig) {
-        if self.worker.is_some() {
-            self.shutdown_blocking();
-        }
-
-        self.session = self.session.wrapping_add(1);
-        let session = self.session;
-
-        let (ctrl_tx, ctrl_rx) = unbounded();
-        let (life_tx, life_rx) = unbounded();
-
-        self.to_bevy = Some(ctrl_tx);
-        self.from_bevy = Some(life_rx);
-
-        // This entry point launches a local simulation, not a remote replica. Read-only
-        // inspection relaxes the saved mod identity checks, so do not mount UI there.
-        self.mod_ui = if config.read_only {
-            ModUiSession::Inactive
-        } else {
-            let (ui_tx, ui_rx) = bounded(1);
-            config.active_mod_ui_tx = Some(ui_tx);
-            ModUiSession::Starting(ui_rx)
-        };
-
+        self.session.shutdown_blocking();
         config.voxel_lod = Some(self.voxel_lod.clone());
         config.memory_soft_limit = Some(self.memory_soft_limit.clone());
         config.object_tables = Some(self.object_tables.clone());
@@ -1582,15 +1500,8 @@ impl BevyAppManager {
         self.last_error = None;
         config.world_load_rejection = Some(self.world_load_rejection.clone());
 
-        // 跨边界句柄：Godot 主线程留一份，后台线程拿一份克隆（内部是 Arc 共享）。
-        let bridge = ClientBridge::with_semantics(session, self.semantics.clone());
-        let thread_bridge = bridge.clone();
-        self.bridge = Some(bridge);
         self.input_seq = 0;
-
-        self.worker = Some(thread::spawn(move || {
-            run_bevy_backend(ctrl_rx, life_tx, session, config, thread_bridge);
-        }));
+        self.session.launch(config, self.semantics.clone());
     }
 
     /// 读取当前生效的 LOD 配置（未设置则默认 32/64/128），已 sanitized。
@@ -1601,40 +1512,6 @@ impl BevyAppManager {
             .and_then(|runtime| runtime.config)
             .unwrap_or_default()
             .sanitized()
-    }
-
-    fn send_control(&self, msg: BevyControlMsg) {
-        if let Some(tx) = &self.to_bevy {
-            let _ = tx.send(msg);
-        }
-    }
-
-    fn request_shutdown_internal(&mut self) {
-        self.mod_ui = ModUiSession::Inactive;
-        if let Some(tx) = self.to_bevy.take() {
-            let _ = tx.send(BevyControlMsg::Shutdown);
-        }
-    }
-
-    fn join_worker_internal(&mut self) {
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-
-    fn shutdown_blocking(&mut self) {
-        self.request_shutdown_internal();
-        self.join_worker_internal();
-        self.to_bevy = None;
-        self.worker = None;
-        self.bridge = None;
-    }
-
-    fn cleanup_after_stop(&mut self) {
-        self.mod_ui = ModUiSession::Inactive;
-        self.join_worker_internal();
-        self.to_bevy = None;
-        self.worker = None;
     }
 
     fn emit_started(&mut self) {
@@ -1671,36 +1548,9 @@ impl BevyAppManager {
     }
 }
 
-impl Drop for BevyAppManager {
-    fn drop(&mut self) {
-        self.shutdown_blocking();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mod_ui_session_only_reveals_rows_after_started() {
-        let (tx, rx) = bounded(1);
-        let mut state = ModUiSession::Starting(rx);
-        tx.send(vec![ActiveModUi {
-            id: "fishing".into(),
-            descriptor: "{}".into(),
-            actions: vec!["cast_line".into()],
-        }])
-        .unwrap();
-        assert!(state.rows().is_empty(), "assembly alone does not expose UI");
-        state.mark_started();
-        assert_eq!(state.rows()[0].id, "fishing");
-        state = ModUiSession::Inactive;
-        state.mark_started();
-        assert!(
-            state.rows().is_empty(),
-            "stopped/failed/remote state has no UI"
-        );
-    }
 
     #[test]
     fn world_selection_accepts_empty_and_rejects_internal_ids_and_missing_packages() {

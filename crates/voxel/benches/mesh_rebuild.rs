@@ -461,6 +461,25 @@ fn bench_chunk_shapes(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_unchanged_mesh(c: &mut Criterion) {
+    let mut interner = VoxInterner::<u8>::with_memory_budget(16 * 1024 * 1024);
+    let chunk = build_terrain_chunk(&mut interner, 0, 0, 0);
+    let occupancy = build_occupancy(&interner, &chunk);
+    let mut mesh = IncrementalMesh::new(occupancy.clone());
+    let mut group = c.benchmark_group("unchanged_mesh");
+    group.bench_function("same_occupancy", |b| {
+        b.iter_batched(
+            || occupancy.clone(),
+            |next| black_box(mesh.rebuild(next)),
+            BatchSize::PerIteration,
+        );
+    });
+    group.bench_function("no_external_edits", |b| {
+        b.iter(|| black_box(mesh.rebuild_external(black_box(&[]))));
+    });
+    group.finish();
+}
+
 /// same 32^3 terrain occupancy, full `extract_rects` vs
 /// `IncrementalMesh::rebuild` from the previous version, for a 1^3 / 4^3 /
 /// 16^3 material edit anchored at the +X / south-west corner (so the edit
@@ -574,5 +593,6 @@ criterion_group!(
     bench_occupancy_breakdown,
     bench_chunk_shapes,
     bench_incremental_slices,
+    bench_unchanged_mesh,
 );
 criterion_main!(benches);

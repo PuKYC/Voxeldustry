@@ -540,7 +540,37 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
     }
 
     let mut reader = Reader::new(bytes, 0);
+    let format_version = read_world_version(&mut reader)?;
+    check_world_codec(&mut reader)?;
+    let seed = reader.u64("world.meta.seed")?;
+    let world_tick = reader.u64("world.meta.world_tick")?;
+    let next_stable_entity_id = reader.u64("world.meta.next_stable_entity_id")?;
+    let bodies = read_body_table(&mut reader, bytes.len())?;
+    let mut meta = WorldMeta {
+        seed,
+        world_tick,
+        next_stable_entity_id,
+        bodies,
+        mods: Vec::new(),
+        params: Vec::new(),
+        actions: Vec::new(),
+        plugins: Vec::new(),
+        saved_with: SavedWith::default(),
+    };
+    let digest_offset = read_world_tail(bytes, reader.offset(), format_version, &mut meta)?;
+    let stored = read_u64_at(bytes, digest_offset);
+    let computed = digest(&bytes[..digest_offset]);
+    if stored != computed {
+        return Err(SaveError::new(
+            "world.meta.digest",
+            digest_offset,
+            SaveErrorKind::DigestMismatch { stored, computed },
+        ));
+    }
+    Ok(meta)
+}
 
+fn read_world_version(reader: &mut Reader) -> Result<u16, SaveError> {
     let magic = reader.take(8, "world.meta.magic")?;
     if magic != WORLD_MAGIC {
         let mut found = [0u8; 8];
@@ -579,7 +609,10 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
             },
         ));
     }
+    Ok(format_version)
+}
 
+fn check_world_codec(reader: &mut Reader) -> Result<(), SaveError> {
     let codec_id = reader.u16("world.meta.codec_id")?;
     if codec_id != CODEC_ID {
         return Err(SaveError::new(
@@ -603,11 +636,14 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
             },
         ));
     }
+    Ok(())
+}
 
-    let seed = reader.u64("world.meta.seed")?;
-    let world_tick = reader.u64("world.meta.world_tick")?;
-    let next_stable_entity_id = reader.u64("world.meta.next_stable_entity_id")?;
-
+fn read_body_table(
+    reader: &mut Reader,
+    file_len: usize,
+) -> Result<BTreeMap<BodyKey, BodyRecord>, SaveError> {
+    let header = reader.offset();
     let body_count = reader.u32("world.meta.body_count")?;
     if body_count > MAX_BODY_COUNT {
         return Err(SaveError::new(
@@ -634,13 +670,13 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
 
     let body_end = header + u32_len(body_count) * BODY_RECORD_LEN;
     let min_len = body_end + DIGEST_LEN;
-    if bytes.len() < min_len {
+    if file_len < min_len {
         return Err(SaveError::new(
             "world.meta.file_len",
-            bytes.len(),
+            file_len,
             SaveErrorKind::Truncated {
                 need: min_len,
-                have: bytes.len(),
+                have: file_len,
             },
         ));
     }
@@ -649,134 +685,165 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
     let mut previous_id: Option<u64> = None;
 
     for index in 0..u32_len(body_count) {
-        let path = |field: &str| field_path(&indexed_path("world.meta", "body", index), field);
-
-        let id_offset = reader.offset();
-        let id = reader.u64(&path("id"))?;
-        if let Some(previous) = previous_id {
-            if id <= previous {
-                let kind = if id == previous {
-                    SaveErrorKind::Duplicate {
-                        what: "body id",
-                        id,
-                    }
-                } else {
-                    SaveErrorKind::NotStrictlyIncreasing {
-                        what: "body id",
-                        previous,
-                        current: id,
-                    }
-                };
-                return Err(SaveError::new(path("id"), id_offset, kind));
-            }
-        }
+        let path = indexed_path("world.meta", "body", index);
+        let id = read_body_id(reader, &path, previous_id)?;
+        let body = read_body_record(reader, &path, id)?;
+        bodies.insert(body.id, body);
         previous_id = Some(id);
+    }
+    check_body_links(&bodies, header)?;
+    Ok(bodies)
+}
 
-        let kind_offset = reader.offset();
-        let kind_tag = reader.u8(&path("kind_tag"))?;
-        let Some(kind) = BodyKind::from_tag(kind_tag) else {
-            return Err(SaveError::new(
-                path("kind_tag"),
-                kind_offset,
-                SaveErrorKind::Unsupported {
-                    what: "kind_tag",
-                    value: u64::from(kind_tag),
-                },
-            ));
-        };
-
-        let attach_offset = reader.offset();
-        let attach_tag = reader.u8(&path("attach_tag"))?;
-        let Some(attach) = AttachTag::from_tag(attach_tag) else {
-            return Err(SaveError::new(
-                path("attach_tag"),
-                attach_offset,
-                SaveErrorKind::Unsupported {
-                    what: "attach_tag",
-                    value: u64::from(attach_tag),
-                },
-            ));
-        };
-
-        let biome = reader.u8(&path("biome"))?;
-        let anchored = reader.u8(&path("anchored"))?;
-
-        let body_reserved_offset = reader.offset();
-        let body_reserved = reader.u16(&path("reserved"))?;
-        if body_reserved != 0 {
-            return Err(SaveError::new(
-                path("reserved"),
-                body_reserved_offset,
-                SaveErrorKind::NonZeroReserved {
-                    value: u64::from(body_reserved),
-                },
-            ));
-        }
-
-        let voxel_offset = reader.offset();
-        let voxel_size = reader.i64(&path("voxel_size"))?;
-        if voxel_size <= 0 {
-            return Err(SaveError::new(
-                path("voxel_size"),
-                voxel_offset,
-                SaveErrorKind::InvalidValue {
-                    what: "voxel_size",
-                    value: voxel_size,
-                },
-            ));
-        }
-
-        let drift_x = reader.i64(&path("drift_x"))?;
-        let drift_y = reader.i64(&path("drift_y"))?;
-        let drift_z = reader.i64(&path("drift_z"))?;
-
-        let attach_to_offset = reader.offset();
-        let attach_to_raw = reader.u64(&path("attach_to"))?;
-
-        match attach {
-            AttachTag::Body => {
-                if attach_to_raw == 0 || attach_to_raw == id {
-                    return Err(SaveError::new(
-                        path("attach_to"),
-                        attach_to_offset,
-                        SaveErrorKind::InvalidValue {
-                            what: "attach_to for attach_tag = body",
-                            value: attach_to_raw as i64,
-                        },
-                    ));
+fn read_body_id(
+    reader: &mut Reader,
+    base: &str,
+    previous_id: Option<u64>,
+) -> Result<u64, SaveError> {
+    let path = field_path(base, "id");
+    let id_offset = reader.offset();
+    let id = reader.u64(&path)?;
+    if let Some(previous) = previous_id {
+        if id <= previous {
+            let kind = if id == previous {
+                SaveErrorKind::Duplicate {
+                    what: "body id",
+                    id,
                 }
-            }
-            AttachTag::World | AttachTag::Free => {
-                if attach_to_raw != 0 {
-                    return Err(SaveError::new(
-                        path("attach_to"),
-                        attach_to_offset,
-                        SaveErrorKind::Inconsistent {
-                            what: "attach_to for non-body attach_tag",
-                            expected: 0,
-                            found: attach_to_raw,
-                        },
-                    ));
+            } else {
+                SaveErrorKind::NotStrictlyIncreasing {
+                    what: "body id",
+                    previous,
+                    current: id,
                 }
-            }
+            };
+            return Err(SaveError::new(path, id_offset, kind));
         }
+    }
+    Ok(id)
+}
 
-        let key = BodyKey::new(StableEntityId(id));
-        bodies.insert(
-            key,
-            BodyRecord {
-                id: key,
-                kind,
-                attach,
-                biome,
-                anchored,
-                voxel_size,
-                drift: [drift_x, drift_y, drift_z],
-                attach_to: BodyKey::new(StableEntityId(attach_to_raw)),
+fn read_body_tags(reader: &mut Reader, base: &str) -> Result<(BodyKind, AttachTag), SaveError> {
+    let path = |field: &str| field_path(base, field);
+    let kind_offset = reader.offset();
+    let kind_tag = reader.u8(&path("kind_tag"))?;
+    let Some(kind) = BodyKind::from_tag(kind_tag) else {
+        return Err(SaveError::new(
+            path("kind_tag"),
+            kind_offset,
+            SaveErrorKind::Unsupported {
+                what: "kind_tag",
+                value: u64::from(kind_tag),
             },
-        );
+        ));
+    };
+
+    let attach_offset = reader.offset();
+    let attach_tag = reader.u8(&path("attach_tag"))?;
+    let Some(attach) = AttachTag::from_tag(attach_tag) else {
+        return Err(SaveError::new(
+            path("attach_tag"),
+            attach_offset,
+            SaveErrorKind::Unsupported {
+                what: "attach_tag",
+                value: u64::from(attach_tag),
+            },
+        ));
+    };
+    Ok((kind, attach))
+}
+
+fn read_body_record(reader: &mut Reader, base: &str, id: u64) -> Result<BodyRecord, SaveError> {
+    let path = |field: &str| field_path(base, field);
+    let (kind, attach) = read_body_tags(reader, base)?;
+    let biome = reader.u8(&path("biome"))?;
+    let anchored = reader.u8(&path("anchored"))?;
+
+    let body_reserved_offset = reader.offset();
+    let body_reserved = reader.u16(&path("reserved"))?;
+    if body_reserved != 0 {
+        return Err(SaveError::new(
+            path("reserved"),
+            body_reserved_offset,
+            SaveErrorKind::NonZeroReserved {
+                value: u64::from(body_reserved),
+            },
+        ));
     }
 
+    let voxel_offset = reader.offset();
+    let voxel_size = reader.i64(&path("voxel_size"))?;
+    if voxel_size <= 0 {
+        return Err(SaveError::new(
+            path("voxel_size"),
+            voxel_offset,
+            SaveErrorKind::InvalidValue {
+                what: "voxel_size",
+                value: voxel_size,
+            },
+        ));
+    }
+
+    let drift_x = reader.i64(&path("drift_x"))?;
+    let drift_y = reader.i64(&path("drift_y"))?;
+    let drift_z = reader.i64(&path("drift_z"))?;
+    let attach_to = read_body_target(reader, base, id, attach)?;
+    Ok(BodyRecord {
+        id: BodyKey::new(StableEntityId(id)),
+        kind,
+        attach,
+        biome,
+        anchored,
+        voxel_size,
+        drift: [drift_x, drift_y, drift_z],
+        attach_to,
+    })
+}
+
+fn read_body_target(
+    reader: &mut Reader,
+    base: &str,
+    id: u64,
+    attach: AttachTag,
+) -> Result<BodyKey, SaveError> {
+    let path = field_path(base, "attach_to");
+    let attach_to_offset = reader.offset();
+    let attach_to_raw = reader.u64(&path)?;
+
+    match attach {
+        AttachTag::Body => {
+            if attach_to_raw == 0 || attach_to_raw == id {
+                return Err(SaveError::new(
+                    path,
+                    attach_to_offset,
+                    SaveErrorKind::InvalidValue {
+                        what: "attach_to for attach_tag = body",
+                        value: attach_to_raw as i64,
+                    },
+                ));
+            }
+        }
+        AttachTag::World | AttachTag::Free => {
+            if attach_to_raw != 0 {
+                return Err(SaveError::new(
+                    path,
+                    attach_to_offset,
+                    SaveErrorKind::Inconsistent {
+                        what: "attach_to for non-body attach_tag",
+                        expected: 0,
+                        found: attach_to_raw,
+                    },
+                ));
+            }
+        }
+    }
+    Ok(BodyKey::new(StableEntityId(attach_to_raw)))
+}
+
+fn check_body_links(
+    bodies: &BTreeMap<BodyKey, BodyRecord>,
+    header: usize,
+) -> Result<(), SaveError> {
     // attach_to 允许前向引用，整表读完后解析。
     for (index, body) in bodies.values().enumerate() {
         if body.attach == AttachTag::Body && !bodies.contains_key(&body.attach_to) {
@@ -790,22 +857,25 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
             ));
         }
     }
+    Ok(())
+}
 
-    let (mods, params, actions, plugins, saved_with, digest_offset) = if format_version >= 2 {
+fn read_world_tail(
+    bytes: &[u8],
+    body_end: usize,
+    format_version: u16,
+    meta: &mut WorldMeta,
+) -> Result<usize, SaveError> {
+    if format_version >= 2 {
         let payload_end = bytes.len() - DIGEST_LEN;
         let mut extension = Reader::new(&bytes[body_end..payload_end], body_end);
-        let mut mods = Vec::new();
-        let mut params = Vec::new();
-        let mut actions = Vec::new();
-        let mut plugins = Vec::new();
-        let mut saved_with = SavedWith::default();
         decode_extension(
             &mut extension,
-            &mut mods,
-            &mut params,
-            &mut actions,
-            &mut plugins,
-            &mut saved_with,
+            &mut meta.mods,
+            &mut meta.params,
+            &mut meta.actions,
+            &mut meta.plugins,
+            &mut meta.saved_with,
         )?;
         if extension.remaining() != 0 {
             return Err(SaveError::new(
@@ -816,7 +886,7 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
                 },
             ));
         }
-        (mods, params, actions, plugins, saved_with, payload_end)
+        Ok(payload_end)
     } else {
         let expected_len = body_end + DIGEST_LEN;
         if bytes.len() != expected_len {
@@ -830,37 +900,8 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
                 },
             ));
         }
-        (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            SavedWith::default(),
-            body_end,
-        )
-    };
-
-    let stored = read_u64_at(bytes, digest_offset);
-    let computed = digest(&bytes[..digest_offset]);
-    if stored != computed {
-        return Err(SaveError::new(
-            "world.meta.digest",
-            digest_offset,
-            SaveErrorKind::DigestMismatch { stored, computed },
-        ));
+        Ok(body_end)
     }
-
-    Ok(WorldMeta {
-        seed,
-        world_tick,
-        next_stable_entity_id,
-        bodies,
-        mods,
-        params,
-        actions,
-        plugins,
-        saved_with,
-    })
 }
 
 /// 解码 v2 追加段；调用方保证 Reader 的切片在 digest 之前正好覆盖扩展区。

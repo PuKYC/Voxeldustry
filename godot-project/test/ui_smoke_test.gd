@@ -32,6 +32,65 @@ func _initialize() -> void:
 	_run.call_deferred()
 
 
+func _pack_widget(widget_name: String, size := Vector2(32.0, 32.0)) -> PackedScene:
+	var widget := HudWidget.new()
+	widget.name = widget_name
+	widget.custom_minimum_size = size
+	var packed := PackedScene.new()
+	var err := packed.pack(widget)
+	# pack 复制场景数据，不接管未入树的源节点。
+	widget.free()
+	_check(err == OK, "mod 场景打包成功：" + widget_name)
+	return packed
+
+
+func _check_mod_widgets(ui: CanvasLayer, slots: Dictionary) -> void:
+	var packed := _pack_widget("ModWidget")
+	var registered: HudWidget = ui.register_external(packed, {
+		"id": "smoke_mod",
+		"tray": HudWidget.Tray.BOTTOM,
+		"align": HudWidget.Align.CENTER,
+		"priority": 5,
+	})
+	_check(registered != null, "mod 路径：register_external 成功")
+	if registered != null:
+		await process_frame
+		_check(registered.get_parent() != null, "mod 路径：元素已进入槽位")
+		_check(not ui.registry.register(registered), "mod 路径：重复 id 被拒绝")
+
+	# 尺寸拒绝：超过上限的 mod UI。
+	var huge_scene := _pack_widget("HugeWidget", Vector2(2000.0, 900.0))
+	_check(ui.register_external(huge_scene, {"id": "smoke_huge"}) == null, "mod 路径：超尺寸被拒绝")
+	_check(ui.registry.get_widget(&"smoke_huge") == null, "mod 路径：超尺寸元素未留在注册表")
+
+	# P2：mod meta 支持 scheme_overrides，且 640x480 上限对所有方案的 min_size 都生效。
+	var packed_meta := _pack_widget("ModMetaWidget")
+	var meta_widget: HudWidget = ui.register_external(packed_meta, {
+		"id": "smoke_mod_meta",
+		"scheme_overrides": {
+			UiState.Scheme.TOUCH: {
+				"tray": HudWidget.Tray.BOTTOM,
+				"align": HudWidget.Align.BEGIN,
+				"min_size": Vector2(48.0, 48.0),
+			},
+		},
+	})
+	_check(meta_widget != null, "P2：mod meta 可传 scheme_overrides")
+	if meta_widget != null:
+		_check(meta_widget.scheme_overrides.has(UiState.Scheme.TOUCH), "P2：mod meta 的覆盖已写入元素")
+		ui.call("_set_scheme", UiState.Scheme.TOUCH)
+		await process_frame
+		_check(meta_widget.get_parent() == slots.get("bottom_begin"), "P2：mod 元素按覆盖落到 bottom_begin")
+		ui.call("_set_scheme", UiState.Scheme.KBM)
+		await process_frame
+
+	var packed_wide := _pack_widget("ModWideWidget")
+	_check(ui.register_external(packed_wide, {
+		"id": "smoke_mod_wide",
+		"scheme_overrides": {UiState.Scheme.TOUCH: {"min_size": Vector2(2000.0, 40.0)}},
+	}) == null, "P2：mod 只在 TOUCH 方案超尺寸也被拒绝")
+
+
 func _run() -> void:
 	await process_frame
 	print("[ui_smoke] boot: scale=%.2f logical=%.0fx%.0f scheme=%d" % [
@@ -555,68 +614,7 @@ func _run() -> void:
 	ui.close_pause_menu()
 	await process_frame
 
-	# mod 路径：运行时 PackedScene + meta。
-	var mod_widget := HudWidget.new()
-	mod_widget.name = "ModWidget"
-	mod_widget.custom_minimum_size = Vector2(32.0, 32.0)
-	var packed := PackedScene.new()
-	var pack_err := packed.pack(mod_widget)
-	_check(pack_err == OK, "mod 场景打包成功")
-	var registered: HudWidget = ui.register_external(packed, {
-		"id": "smoke_mod",
-		"tray": HudWidget.Tray.BOTTOM,
-		"align": HudWidget.Align.CENTER,
-		"priority": 5,
-	})
-	_check(registered != null, "mod 路径：register_external 成功")
-	if registered != null:
-		await process_frame
-		_check(registered.get_parent() != null, "mod 路径：元素已进入槽位")
-		_check(not ui.registry.register(registered), "mod 路径：重复 id 被拒绝")
-
-	# 尺寸拒绝：超过上限的 mod UI。
-	var huge := HudWidget.new()
-	huge.name = "HugeWidget"
-	huge.custom_minimum_size = Vector2(2000.0, 900.0)
-	var huge_scene := PackedScene.new()
-	huge_scene.pack(huge)
-	_check(ui.register_external(huge_scene, {"id": "smoke_huge"}) == null, "mod 路径：超尺寸被拒绝")
-	_check(ui.registry.get_widget(&"smoke_huge") == null, "mod 路径：超尺寸元素未留在注册表")
-
-	# P2：mod meta 支持 scheme_overrides，且 640x480 上限对所有方案的 min_size 都生效。
-	var meta_scene := HudWidget.new()
-	meta_scene.name = "ModMetaWidget"
-	meta_scene.custom_minimum_size = Vector2(32.0, 32.0)
-	var packed_meta := PackedScene.new()
-	packed_meta.pack(meta_scene)
-	var meta_widget: HudWidget = ui.register_external(packed_meta, {
-		"id": "smoke_mod_meta",
-		"scheme_overrides": {
-			UiState.Scheme.TOUCH: {
-				"tray": HudWidget.Tray.BOTTOM,
-				"align": HudWidget.Align.BEGIN,
-				"min_size": Vector2(48.0, 48.0),
-			},
-		},
-	})
-	_check(meta_widget != null, "P2：mod meta 可传 scheme_overrides")
-	if meta_widget != null:
-		_check(meta_widget.scheme_overrides.has(UiState.Scheme.TOUCH), "P2：mod meta 的覆盖已写入元素")
-		ui.call("_set_scheme", UiState.Scheme.TOUCH)
-		await process_frame
-		_check(meta_widget.get_parent() == slots.get("bottom_begin"), "P2：mod 元素按覆盖落到 bottom_begin")
-		ui.call("_set_scheme", UiState.Scheme.KBM)
-		await process_frame
-
-	var wide_scene := HudWidget.new()
-	wide_scene.name = "ModWideWidget"
-	wide_scene.custom_minimum_size = Vector2(32.0, 32.0)
-	var packed_wide := PackedScene.new()
-	packed_wide.pack(wide_scene)
-	_check(ui.register_external(packed_wide, {
-		"id": "smoke_mod_wide",
-		"scheme_overrides": {UiState.Scheme.TOUCH: {"min_size": Vector2(2000.0, 40.0)}},
-	}) == null, "P2：mod 只在 TOUCH 方案超尺寸也被拒绝")
+	await _check_mod_widgets(ui, slots)
 
 	# P0：unregister 必须先 detach —— 否则被拒 / 被卸载的 mod 元素会在 client 上留下回调。
 	var stub := _StubClient.new()

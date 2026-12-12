@@ -12,7 +12,7 @@ use super::Observer as ObserverTag;
 use super::{
     body_key_for, chunk_of, observer_chunks, AwaitingChunks, BodyRef, ChunkAnchor, ChunkReached,
     GameTickSet, LogicPos, MemoryPressure, MemorySoftLimitOverride, PathCorridor, PinRequests,
-    Real, RequestSource, Residency, ResidencyChanged, ResidencyConfig, ResidencySet,
+    Real, RequestSource, Residency, ResidencyChanged, ResidencyConfig, ResidencySet, ResidencySlot,
     ResidencyStats, ResidencyTable, UnsavedEditClear, UnsavedEditMark, WorkSites,
 };
 use crate::body_key::BodyKey;
@@ -342,117 +342,109 @@ fn resolve_levels(
     let tick = table.tick;
 
     // 运行期覆盖优先于配置：None = 沿用配置 / Some(None) = 关闭 / Some(Some(p)) = 该上限。
-    let limit = match limit_override
+    let limit = limit_override
         .as_deref()
         .and_then(MemorySoftLimitOverride::get)
-    {
-        Some(limit) => limit,
-        None => config.memory_soft_limit,
-    };
+        .unwrap_or(config.memory_soft_limit);
+    let blocked = limit
+        .zip(pressure.as_deref())
+        .is_some_and(|(limit, p)| p.is_over(limit));
 
-    // 压力在整轮 Resolve 里是同一个快照，循环外算一次即可。
-    let blocked = match (limit, pressure.as_deref()) {
-        (Some(limit), Some(p)) => p.is_over(limit),
-        _ => false,
-    };
-
-    // 1) 仍在被需求的槽位刷新防抖计时（O(槽位数)，不做全量请求扫描）。
-    for slot in table.slots.values_mut() {
-        let desired = slot
-            .requests
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(Residency::None);
-        if desired >= slot.target {
-            slot.last_requested_tick = tick;
-        }
-    }
-
-    // 2) 只处理被改动过的槽位；BTreeSet 升序 = ResidencyChanged 的发射顺序。
-    let dirty: Vec<(BodyKey, ChunkKey)> = std::mem::take(&mut table.dirty).into_iter().collect();
-    for key in dirty {
-        let mut change = None;
-        // 降级没走完（防抖未到期，或只降了一档还不够）时，下一 tick 继续看这个槽位。
-        let mut pending_demotion = false;
-        // 升级被内存压力扣下时同样要重新标脏，否则槽位不会再被评估。
-        let mut blocked_upgrade = false;
-        {
-            let Some(slot) = table.slots.get_mut(&key) else {
-                continue;
-            };
-            let desired = slot
-                .requests
-                .values()
-                .copied()
-                .max()
-                .unwrap_or(Residency::None);
-
-            if desired > slot.target {
-                if blocked {
-                    // 内存压力：只记录、不兑现。target 保持原值、不发
-                    // ResidencyChanged；把槽位重新标脏，压力消失后的下一
-                    // tick 才会再评估它（代价是压力期间每 tick 记一次）。
-                    stats.deferred_upgrades = stats.deferred_upgrades.saturating_add(1);
-                    blocked_upgrade = true;
-                } else {
-                    // 升级：立即兑现。
-                    change = Some((slot.target, desired));
-                    slot.target = desired;
-                    slot.last_requested_tick = tick;
+    // 消费本轮的有序集合。重试写入下一轮，不会在同一 tick 连降两档。
+    for key in std::mem::take(&mut table.dirty) {
+        let Some(slot) = table.slots.get_mut(&key) else {
+            continue;
+        };
+        let from = slot.target;
+        match resolve_slot(slot, tick, config.demote_grace_ticks, blocked) {
+            SlotDecision::Stable => {}
+            SlotDecision::Blocked => {
+                stats.deferred_upgrades = stats.deferred_upgrades.saturating_add(1);
+                table.dirty.insert(key);
+            }
+            SlotDecision::WaitForGrace => {
+                table.dirty.insert(key);
+            }
+            SlotDecision::Change { to, retry } => {
+                slot.target = to;
+                slot.last_requested_tick = tick;
+                if retry {
+                    table.dirty.insert(key);
                 }
-            } else if desired < slot.target {
-                let grace = config.demote_grace_ticks;
-                if tick.saturating_sub(slot.last_requested_tick) >= grace {
-                    let next = match slot.target {
-                        Residency::Render => Residency::Data,
-                        Residency::Data => Residency::None,
-                        Residency::None => Residency::None,
-                    };
-                    change = Some((slot.target, next));
-                    slot.target = next;
-                    // 每一档重新计时。
-                    slot.last_requested_tick = tick;
-                    pending_demotion = next > desired;
-                } else {
-                    pending_demotion = true;
-                }
+                table.pending_changes.push(ResidencyChanged {
+                    body: key.0,
+                    key: key.1,
+                    from,
+                    to,
+                });
             }
         }
-        if pending_demotion || blocked_upgrade {
-            table.dirty.insert(key);
-        }
-        if let Some((from, to)) = change {
-            table.pending_changes.push(ResidencyChanged {
-                body: key.0,
-                key: key.1,
-                from,
-                to,
-            });
-        }
     }
+    refresh_and_count(&mut table, &mut stats);
+}
 
-    // 3) 清掉彻底空闲的槽位，避免长会话里槽位只增不减。
+enum SlotDecision {
+    Stable,
+    Blocked,
+    WaitForGrace,
+    Change { to: Residency, retry: bool },
+}
+
+/// 单槽只读决策，不写表、不发事件。只有脏槽需要计算精确的最高档位。
+fn resolve_slot(slot: &ResidencySlot, tick: u64, grace: u64, blocked: bool) -> SlotDecision {
+    let desired = slot.requests.values().copied().max().unwrap_or_default();
+    if desired == slot.target {
+        return SlotDecision::Stable;
+    }
+    if desired > slot.target {
+        return if blocked {
+            SlotDecision::Blocked
+        } else {
+            SlotDecision::Change {
+                to: desired,
+                retry: false,
+            }
+        };
+    }
+    if tick.saturating_sub(slot.last_requested_tick) < grace {
+        return SlotDecision::WaitForGrace;
+    }
+    let to = match slot.target {
+        Residency::Render => Residency::Data,
+        Residency::Data | Residency::None => Residency::None,
+    };
+    SlotDecision::Change {
+        to,
+        retry: to > desired,
+    }
+}
+
+/// 已变档的槽位在提交时重置计时；其余槽位只需判断是否仍有足够高的请求。
+/// 等待降级时所有请求都低于目标，因此不会在这里意外延长宽限期。
+fn refresh_and_count(table: &mut ResidencyTable, stats: &mut ResidencyStats) {
+    let tick = table.tick;
+    stats.none_chunks = 0;
+    stats.data_chunks = 0;
+    stats.render_chunks = 0;
     table.slots.retain(|_, slot| {
-        !(slot.requests.is_empty()
+        if slot.requests.is_empty()
             && slot.target == Residency::None
-            && slot.reached == Residency::None)
-    });
-
-    // 4) 统计（目标档位区块数）。
-    let mut none_chunks = 0;
-    let mut data_chunks = 0;
-    let mut render_chunks = 0;
-    for slot in table.slots.values() {
-        match slot.target {
-            Residency::None => none_chunks += 1,
-            Residency::Data => data_chunks += 1,
-            Residency::Render => render_chunks += 1,
+            && slot.reached == Residency::None
+        {
+            return false;
         }
-    }
-    stats.none_chunks = none_chunks;
-    stats.data_chunks = data_chunks;
-    stats.render_chunks = render_chunks;
+        if slot.target == Residency::None
+            || slot.requests.values().any(|&level| level >= slot.target)
+        {
+            slot.last_requested_tick = tick;
+        }
+        match slot.target {
+            Residency::None => stats.none_chunks += 1,
+            Residency::Data => stats.data_chunks += 1,
+            Residency::Render => stats.render_chunks += 1,
+        }
+        true
+    });
 }
 
 // ───────────────────────────── Emit ─────────────────────────────

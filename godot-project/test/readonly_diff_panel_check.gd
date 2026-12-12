@@ -1,5 +1,5 @@
 extends SceneTree
-## ReadOnlyDiffPanel 的静态自检脚本（本机没有 godot / gdlint，未实际运行）。
+## ReadOnlyDiffPanel 的 headless 自检脚本。
 ##
 ## 用假 diff 字典构造面板，覆盖：空差异文案、四类差异分区与行数、
 ## 未知字段忽略、Close 信号。数据形状与 get_world_load_diff() 保持一致。
@@ -37,18 +37,27 @@ func _initialize() -> void:
 	_check(panel.row_count("mods") == 3, "mod 差异应有 3 行")
 	_check(panel.row_count("plugins") == 0, "无插件差异时 plugins 分区不应出现")
 
-	# 3) 插件差异：missing / extra / 顺序变化（顺序变化带 saved/current 两行）。
+	# 3) 后端仅在插件集合相同时比较顺序。
 	panel.load_diff({
 		"plugins": {
 			"missing": ["core.world", "core.terrain"],
 			"extra": ["core.streaming"],
+			"order_changed": false,
+		},
+	})
+	_check(panel.section_count() == 1, "插件增减应有 1 个分区")
+	_check(panel.row_count("plugins") == 3, "插件增减应有 2 missing + 1 extra")
+	_check(panel.summary_text().contains("3 项插件"), "插件增减计入摘要")
+	panel.load_diff({
+		"plugins": {
 			"order_changed": true,
 			"saved": ["core.world", "core.terrain"],
 			"current": ["core.terrain", "core.world"],
 		},
 	})
 	_check(panel.section_count() == 1, "只有插件差异应有 1 个分区")
-	_check(panel.row_count("plugins") == 5, "插件差异应有 2 missing + 1 extra + 2 顺序行")
+	_check(panel.row_count("plugins") == 3, "顺序变化应有提示、saved、current 三行")
+	_check(panel.summary_text().contains("1 项插件"), "顺序变化在摘要中只计一次")
 
 	# 4) 动作差异：missing / extra / changed 三种，各一行。
 	panel.load_diff({

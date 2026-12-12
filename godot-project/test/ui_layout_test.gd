@@ -36,12 +36,33 @@ func _run() -> void:
 	await _test_case(PHONE, true)
 	await _test_case(TABLET, false)
 	await _test_case(DESKTOP, false)
+	_test_no_wrap()
 	_test_touch_registry()
 	await _test_hud_registry()
 	_finish()
 
 
 # ───────────────────────── 用例 ─────────────────────────
+
+func _test_no_wrap() -> void:
+	var slot := HudSlot.new()
+	slot.size = Vector2(100, 40)
+	slot.wrap = false
+	slot.spacing = 8
+	root.add_child(slot)
+	var a := Control.new()
+	a.custom_minimum_size = Vector2(70, 20)
+	var b := Control.new()
+	b.custom_minimum_size = Vector2(50, 20)
+	slot.add_child(a)
+	slot.add_child(b)
+	var rects := slot.layout_rects()
+	_check(rects.get(b) == Rect2(78, 0, 22, 20), "不换行时只给第二项分配剩余宽度")
+	a.hide()
+	rects = slot.layout_rects()
+	_check(not rects.has(a) and rects.get(b) == Rect2(0, 0, 50, 20), "隐藏第一项后恢复第二项的完整宽度")
+	slot.free()
+
 
 func _test_case(size: Vector2, detailed: bool) -> void:
 	var tag := "%dx%d" % [int(size.x), int(size.y)]

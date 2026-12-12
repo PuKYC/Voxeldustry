@@ -222,6 +222,30 @@ func _relayout_deferred() -> void:
 	_relayout()
 
 
+# 每次重排临时构建，不持有跨帧节点引用。主轴、交叉轴始终按此顺序存放。
+class LayoutItem:
+	var control: Control
+	var main: float
+	var cross: float
+
+	func _init(child: Control, length: float, breadth: float) -> void:
+		control = child
+		main = length
+		cross = breadth
+
+
+class LayoutLine:
+	var items: Array[LayoutItem] = []
+	var extent := 0.0
+	var cross := 0.0
+	var start := 0.0
+
+	func append(item: LayoutItem) -> void:
+		items.append(item)
+		extent += item.main
+		cross = maxf(cross, item.cross)
+
+
 func _relayout() -> void:
 	_dirty = false
 	debug_warnings.clear()
@@ -231,21 +255,27 @@ func _relayout() -> void:
 	var main_vertical := vertical
 	var main_size := maxf(content.size.y if main_vertical else content.size.x, 0.0)
 	var cross_size := maxf(content.size.x if main_vertical else content.size.y, 0.0)
+	var lines := _measure_lines(main_vertical, main_size, cross_size)
+	_position_lines(lines, cross_size)
+	for line in lines:
+		_apply_line(line, content.position, main_vertical, main_size, cross_size)
 
-	var children: Array[Control] = []
+
+# 在读取自定义最小尺寸前固定本轮参与布局的节点和顺序。
+func _visible_controls() -> Array[Control]:
+	var controls: Array[Control] = []
 	for child in get_children():
 		var control := child as Control
-		if control == null or not control.visible:
-			continue
-		children.append(control)
-	if children.is_empty():
-		return
+		if control != null and control.visible:
+			controls.append(control)
+	return controls
 
-	# ── 第一遍：按主轴把子元素切成行 / 列（顺序 = child index）──
-	var lines: Array = []
-	var line: Array = []
+
+func _measure_lines(main_vertical: bool, main_size: float, cross_size: float) -> Array[LayoutLine]:
+	var lines: Array[LayoutLine] = []
+	var line := LayoutLine.new()
 	var used := 0.0
-	for control in children:
+	for control in _visible_controls():
 		var request := control.get_combined_minimum_size()
 		var req_main := request.y if main_vertical else request.x
 		var req_cross := request.x if main_vertical else request.y
@@ -255,93 +285,67 @@ func _relayout() -> void:
 		if req_cross > cross_size + LAYOUT_EPSILON:
 			debug_warnings.append("%s：交叉轴最小尺寸 %.1f 超出可用 %.1f，footprint 夹到可用空间" % [control.name, req_cross, cross_size])
 			req_cross = cross_size
-		if not line.is_empty() and used + spacing + req_main > main_size + LAYOUT_EPSILON:
+		if not line.items.is_empty() and used + spacing + req_main > main_size + LAYOUT_EPSILON:
 			if wrap:
 				lines.append(line)
-				line = []
+				line = LayoutLine.new()
 				used = 0.0
 			else:
 				var truncated := maxf(0.0, main_size - used - spacing)
 				if truncated < req_main - LAYOUT_EPSILON:
 					debug_warnings.append("%s：主轴放不下且 wrap=false，footprint 截断到 %.1f" % [control.name, truncated])
 				req_main = truncated
-		line.append({"node": control, "main": req_main, "cross": req_cross})
-		used += req_main + (spacing if line.size() > 1 else 0.0)
-	if not line.is_empty():
+		line.append(LayoutItem.new(control, req_main, req_cross))
+		used += req_main + (spacing if line.items.size() > 1 else 0.0)
+	if not line.items.is_empty():
 		lines.append(line)
+	return lines
 
-	# ── 第二遍：算每条线的范围，再按对齐放 ──
-	var line_extents: Array[float] = []
-	var line_cross: Array[float] = []
-	var cross_total := 0.0
-	for i in lines.size():
-		var group: Array = lines[i]
-		var extent := 0.0
-		var group_cross := 0.0
-		for item in group:
-			var dict: Dictionary = item
-			extent += float(dict["main"])
-			group_cross = maxf(group_cross, float(dict["cross"]))
-		extent += spacing * maxf(0.0, group.size() - 1)
-		line_extents.append(extent)
-		line_cross.append(group_cross)
-		cross_total += group_cross
-	cross_total += spacing * maxf(0.0, lines.size() - 1)
 
-	# 交叉轴：线从边缘往「远离该边缘」的方向堆（TOP 向下 / BOTTOM 向上 / LEFT 向右 / RIGHT 向左）。
-	var cross_positions: Array[float] = []
-	var cross_cursor := 0.0
-	if edge == Edge.BOTTOM or edge == Edge.RIGHT:
-		for i in lines.size():
-			cross_cursor += line_cross[i]
-			cross_positions.append(maxf(0.0, cross_size - cross_cursor))
-			cross_cursor += spacing
-	elif edge == Edge.CENTER:
-		cross_cursor = maxf(0.0, (cross_size - cross_total) * 0.5)
-		for i in lines.size():
-			cross_positions.append(cross_cursor)
-			cross_cursor += line_cross[i] + spacing
-	else:
-		for i in lines.size():
-			cross_positions.append(cross_cursor)
-			cross_cursor += line_cross[i] + spacing
+# BOTTOM / RIGHT 从远端向内堆叠，CENTER 对整个行组居中。
+func _position_lines(lines: Array[LayoutLine], cross_size: float) -> void:
+	var cursor := 0.0
+	if edge == Edge.CENTER:
+		var total := 0.0
+		for line in lines:
+			total += line.cross
+		total += spacing * maxf(0.0, lines.size() - 1)
+		cursor = maxf(0.0, (cross_size - total) * 0.5)
+	for line in lines:
+		line.extent += spacing * (line.items.size() - 1)
+		if edge == Edge.BOTTOM or edge == Edge.RIGHT:
+			cursor += line.cross
+			line.start = maxf(0.0, cross_size - cursor)
+			cursor += spacing
+		else:
+			line.start = cursor
+			cursor += line.cross + spacing
 
-	for i in lines.size():
-		var group: Array = lines[i]
-		var extent: float = line_extents[i]
-		var main_cursor := 0.0
-		match align:
-			Align.END:
-				main_cursor = main_size - extent
-			Align.CENTER:
-				main_cursor = (main_size - extent) * 0.5
-			_:
-				main_cursor = 0.0
-		main_cursor = maxf(main_cursor, 0.0)
-		var line_cross_start: float = cross_positions[i]
-		for item in group:
-			var dict: Dictionary = item
-			var control: Control = dict["node"]
-			var footprint_main := float(dict["main"])
-			var footprint_cross := float(dict["cross"])
-			var room_cross := maxf(0.0, cross_size - line_cross_start)
-			if footprint_cross > room_cross + LAYOUT_EPSILON:
-				footprint_cross = room_cross
-			var room_main := maxf(0.0, main_size - main_cursor)
-			if footprint_main > room_main + LAYOUT_EPSILON:
-				if footprint_main > float(dict["main"]) + LAYOUT_EPSILON:
-					debug_warnings.append("%s：主轴需要 %.1f，只剩 %.1f，footprint 截断" % [control.name, footprint_main, room_main])
-				footprint_main = room_main
-			var position := Vector2.ZERO
-			var footprint := Vector2.ZERO
-			if main_vertical:
-				position = Vector2(content.position.x + line_cross_start, content.position.y + main_cursor)
-				footprint = Vector2(footprint_cross, footprint_main)
-			else:
-				position = Vector2(content.position.x + main_cursor, content.position.y + line_cross_start)
-				footprint = Vector2(footprint_main, footprint_cross)
-			_apply_child(control, position, footprint)
-			main_cursor += footprint_main + spacing
+
+func _apply_line(line: LayoutLine, origin: Vector2, main_vertical: bool, main_size: float, cross_size: float) -> void:
+	var main_cursor := 0.0
+	match align:
+		Align.END:
+			main_cursor = main_size - line.extent
+		Align.CENTER:
+			main_cursor = (main_size - line.extent) * 0.5
+	main_cursor = maxf(main_cursor, 0.0)
+	var room_cross := maxf(0.0, cross_size - line.start)
+	for item in line.items:
+		var footprint_cross := item.cross
+		if footprint_cross > room_cross + LAYOUT_EPSILON:
+			footprint_cross = room_cross
+		var footprint_main := item.main
+		var room_main := maxf(0.0, main_size - main_cursor)
+		if footprint_main > room_main + LAYOUT_EPSILON:
+			footprint_main = room_main
+		var child_pos := Vector2(origin.x + main_cursor, origin.y + line.start)
+		var footprint := Vector2(footprint_main, footprint_cross)
+		if main_vertical:
+			child_pos = Vector2(origin.x + line.start, origin.y + main_cursor)
+			footprint = Vector2(footprint_cross, footprint_main)
+		_apply_child(item.control, child_pos, footprint)
+		main_cursor += footprint_main + spacing
 
 
 func _apply_child(control: Control, position: Vector2, footprint: Vector2) -> void:

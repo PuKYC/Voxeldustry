@@ -48,8 +48,8 @@ esac
 run_test() {
     local script_path="res://test/$1"
     if [ ! -f "$PROJECT_DIR/test/$1" ]; then
-        echo "[ui_check] 跳过（不存在）：$1"
-        return 0
+        echo "[ui_check] 缺少测试：$1" >&2
+        return 1
     fi
     echo "[ui_check] ==== $1 ===="
     "$GODOT_BIN" --headless --path "$PROJECT_DIR" --script "$script_path"
@@ -63,6 +63,10 @@ run_test ui_settings_test.gd
 run_test virtual_gameplay_input_test.gd
 run_test mod_ui_test.gd
 run_test presentation_access_test.gd
+run_test payload_codec_test.gd
+run_test voxel_group_test.gd
+run_test param_panel_check.gd
+run_test readonly_diff_panel_check.gd
 run_test world_launcher_check.gd
 
 # 可选：真实场景集成探针（需要 godot-project/bin/debug 下已构建 GDExtension，会启动 Bevy 后端）。

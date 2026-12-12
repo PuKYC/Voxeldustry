@@ -415,18 +415,32 @@ fn resolve_with<'a>(
     }
 
     // 2. DFS 收集闭包，同时检测缺失依赖与环。
-    let mut state = vec![0u8; reg.len()]; // 0=未访问 1=访问中 2=已完成
-    let mut included = vec![false; reg.len()];
+    let mut state = vec![Visit::Unseen; reg.len()];
     let mut stack = Vec::new();
     for root in roots {
-        visit(reg, &index, &mut state, &mut included, &mut stack, root)?;
+        visit(reg, &index, &mut state, &mut stack, root)?;
     }
 
-    // 3. Kahn 拓扑排序；同层取注册表下标最小者，保证确定性。
+    registry_order(reg, &index, &state)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    Unseen,
+    Active,
+    Included,
+}
+
+// DFS 成功后只剩 Unseen / Included；就绪集合按注册表位置而非 id 取最小值。
+fn registry_order<'a>(
+    reg: &'a [PluginEntry],
+    index: &HashMap<&str, usize>,
+    state: &[Visit],
+) -> Result<Vec<&'a PluginEntry>, ProfileError> {
     let mut indegree = vec![0usize; reg.len()];
     let mut dependents = vec![Vec::new(); reg.len()];
     for i in 0..reg.len() {
-        if !included[i] {
+        if state[i] != Visit::Included {
             continue;
         }
         let mut seen = HashSet::new();
@@ -441,11 +455,11 @@ fn resolve_with<'a>(
     }
 
     let mut ready: BTreeSet<usize> = (0..reg.len())
-        .filter(|&i| included[i] && indegree[i] == 0)
+        .filter(|&i| state[i] == Visit::Included && indegree[i] == 0)
         .collect();
-    let mut ordered = Vec::with_capacity(included.iter().filter(|&&yes| yes).count());
-    while let Some(&i) = ready.iter().next() {
-        ready.remove(&i);
+    let count = state.iter().filter(|&&s| s == Visit::Included).count();
+    let mut ordered = Vec::with_capacity(count);
+    while let Some(i) = ready.pop_first() {
         ordered.push(&reg[i]);
         for &dependent in &dependents[i] {
             indegree[dependent] -= 1;
@@ -455,10 +469,10 @@ fn resolve_with<'a>(
         }
     }
 
-    if ordered.len() != included.iter().filter(|&&yes| yes).count() {
+    if ordered.len() != count {
         // DFS 已先行检测环，这里只是防御性兜底（例如未来改解析器时漏了）。
         let chain = (0..reg.len())
-            .filter(|&i| included[i] && indegree[i] > 0)
+            .filter(|&i| state[i] == Visit::Included && indegree[i] > 0)
             .map(|i| reg[i].id)
             .collect::<Vec<_>>()
             .join(" -> ");
@@ -471,13 +485,12 @@ fn resolve_with<'a>(
 fn visit(
     reg: &[PluginEntry],
     index: &HashMap<&str, usize>,
-    state: &mut [u8],
-    included: &mut [bool],
+    state: &mut [Visit],
     stack: &mut Vec<usize>,
     node: usize,
 ) -> Result<(), ProfileError> {
     match state[node] {
-        1 => {
+        Visit::Active => {
             let start = stack.iter().position(|&n| n == node).unwrap_or(0);
             let mut chain: Vec<&str> = stack[start..].iter().map(|&i| reg[i].id).collect();
             chain.push(reg[node].id);
@@ -485,13 +498,12 @@ fn visit(
                 chain: chain.join(" -> "),
             });
         }
-        2 => return Ok(()),
-        _ => {}
+        Visit::Included => return Ok(()),
+        Visit::Unseen => {}
     }
 
-    state[node] = 1;
+    state[node] = Visit::Active;
     stack.push(node);
-    included[node] = true;
 
     for &dependency in reg[node].requires {
         let Some(&dependency_index) = index.get(dependency) else {
@@ -500,11 +512,11 @@ fn visit(
                 dependency: dependency.to_string(),
             });
         };
-        visit(reg, index, state, included, stack, dependency_index)?;
+        visit(reg, index, state, stack, dependency_index)?;
     }
 
     stack.pop();
-    state[node] = 2;
+    state[node] = Visit::Included;
     Ok(())
 }
 
@@ -714,6 +726,35 @@ mod tests {
         let resolved = resolve_with(TEST_ORDER, &["c"]).expect("依赖必须自动补齐");
         let ids: Vec<&str> = resolved.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, vec!["a", "c"]);
+    }
+
+    #[test]
+    fn ready_plugins_use_registry_position_not_lexical_id() {
+        let reg = [
+            PluginEntry {
+                id: "z",
+                requires: &[],
+                default_on: true,
+                build: noop,
+            },
+            PluginEntry {
+                id: "a",
+                requires: &["b", "b"],
+                default_on: true,
+                build: noop,
+            },
+            PluginEntry {
+                id: "b",
+                requires: &[],
+                default_on: true,
+                build: noop,
+            },
+        ];
+        let order = resolve_with(&reg, &["a", "z"]).unwrap();
+        assert_eq!(
+            order.iter().map(|p| p.id).collect::<Vec<_>>(),
+            ["z", "b", "a"]
+        );
     }
 
     #[test]

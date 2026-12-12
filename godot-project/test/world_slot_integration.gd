@@ -23,7 +23,8 @@ const FROZEN_SPEED := 7
 var manager: Node
 var _base := ""
 var _started := false
-var _stopped := 0
+var _stop_codes: Array[int] = []
+var _last_session := 0
 var _error_code := ""
 var _error_message := ""
 var _checks := 0
@@ -108,7 +109,7 @@ func run() -> void:
 		_fail("建档 A 未启动：%s %s" % [_error_code, _error_message])
 		_finish()
 		return
-	_stop()
+	await _stop(true)
 
 	created = manager.create_bevy_world(60, 60, slot_b, selection_b, {PACKAGE_KEY: FROZEN_SPEED})
 	if not _expect_ok(created, "建档 B"):
@@ -118,7 +119,7 @@ func run() -> void:
 		_fail("建档 B 未启动：%s %s" % [_error_code, _error_message])
 		_finish()
 		return
-	_stop()
+	await _stop()
 
 	_check(not _read_meta(slot_a).is_empty(), "建档后 A 写出 world.meta")
 	_check(not _read_meta(slot_b).is_empty(), "建档后 B 写出 world.meta")
@@ -202,7 +203,7 @@ func _on_started() -> void:
 
 
 func _on_stopped(code: int) -> void:
-	_stopped = code
+	_stop_codes.append(code)
 
 
 func _on_error(code: String, message: String) -> void:
@@ -248,13 +249,33 @@ func _load(slot: String, label: String) -> bool:
 	if not await _wait_started():
 		_fail("%s 未启动：%s %s" % [label, _error_code, _error_message])
 		return false
-	_stop()
+	await _stop()
 	return true
 
 
-func _stop() -> void:
-	_stopped = 0
-	manager.stop_bevy()
+func _stop(by_request := false) -> void:
+	var snapshot: Dictionary = manager.presentation_diagnostics()
+	var session := int(snapshot.get("session", 0))
+	_check(manager.is_bevy_running() and session > _last_session, "新会话已启动：%d" % session)
+	_last_session = session
+	_stop_codes.clear()
+	if by_request:
+		manager.request_stop()
+		manager.request_stop()
+	else:
+		manager.stop_bevy()
+		_check(not manager.is_bevy_running(), "阻塞停止已回收线程")
+	var deadline := Time.get_ticks_msec() + START_TIMEOUT_MS
+	while _stop_codes.is_empty() and Time.get_ticks_msec() < deadline:
+		await process_frame
+	await process_frame
+	_check(_stop_codes == [0], "会话 %d 恰好收到一次正常停止：%s" % [session, _stop_codes])
+	_check(not manager.is_bevy_running(), "停止信号后线程已回收")
+	var final_snapshot: Dictionary = manager.presentation_diagnostics()
+	if by_request:
+		_check(final_snapshot.get("session") == session, "请求停止保留最终快照")
+	else:
+		_check(final_snapshot.is_empty(), "阻塞停止释放桥接快照")
 	_started = false
 
 

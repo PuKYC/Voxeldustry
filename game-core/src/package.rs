@@ -259,6 +259,47 @@ impl LoadedPackage {
     }
 }
 
+/// 玩家建档时按输入顺序报告的第一个选择错误。
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorldPackageError {
+    /// 重复选择的完整插件 ID。
+    Duplicate(String),
+    /// 不是目录包的完整插件 ID。
+    Unknown(String),
+    /// 本地没有安装的包名（不含前缀）。
+    Missing(String),
+}
+
+/// 仅接受已安装的目录包，保持请求顺序；空选择代表基础世界。
+pub fn select_world_packages(
+    ids: &[String],
+    installed: &[LoadedPackage],
+) -> Result<Vec<LoadedPackage>, WorldPackageError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_name = std::collections::BTreeMap::new();
+    for package in installed {
+        // 与原来的顺序查找一致，同名时以第一个为准。
+        by_name.entry(package.id()).or_insert(package);
+    }
+    let mut packages = Vec::with_capacity(ids.len());
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if !seen.insert(id.as_str()) {
+            return Err(WorldPackageError::Duplicate(id.clone()));
+        }
+        let name = id
+            .strip_prefix("package:")
+            .ok_or_else(|| WorldPackageError::Unknown(id.clone()))?;
+        let &package = by_name
+            .get(name)
+            .ok_or_else(|| WorldPackageError::Missing(name.to_owned()))?;
+        packages.push(package.clone());
+    }
+    Ok(packages)
+}
+
 /// 目录式包转成的 native mod。
 pub struct PackageMod<S: GameSpec> {
     manifest: &'static ModManifest,
@@ -607,29 +648,53 @@ fn validate_manifest(path: &Path, raw: RawManifest) -> Result<PackageManifest, P
         return Err(schema("conflicts 不能引用自己".to_string()));
     }
 
-    let mut actions = Vec::with_capacity(raw.actions.len());
+    validate_actions(&raw.actions).map_err(&schema)?;
+    let params = validate_params(raw.params).map_err(&schema)?;
+    let presentation = validate_payloads(raw.presentation).map_err(&schema)?;
+    let data = validate_data_paths(raw.data).map_err(&schema)?;
+    let scripts = validate_script_paths(raw.scripts).map_err(&schema)?;
+
+    Ok(PackageManifest {
+        id: raw.id,
+        version: raw.version,
+        engine_api: raw.engine_api,
+        load_after: raw.load_after,
+        load_after_optional: raw.load_after_optional,
+        conflicts: raw.conflicts,
+        exclusive_groups: raw.exclusive_groups,
+        actions: raw.actions,
+        params,
+        presentation,
+        data,
+        scripts,
+    })
+}
+
+fn validate_actions(actions: &[String]) -> Result<(), String> {
     let mut action_names = BTreeSet::new();
-    for action in raw.actions {
+    for action in actions {
         if action.is_empty()
             || action.len() > ACTION_NAME_MAX_BYTES
             || action.chars().any(char::is_control)
         {
-            return Err(schema(format!(
+            return Err(format!(
                 "动作名 \"{action}\" 非法（必须非空、不超过 {ACTION_NAME_MAX_BYTES} 字节、且不含控制字符）"
-            )));
+            ));
         }
-        if !action_names.insert(action.clone()) {
-            return Err(schema(format!("动作名 \"{action}\" 在包内重复")));
+        if !action_names.insert(action.as_str()) {
+            return Err(format!("动作名 \"{action}\" 在包内重复"));
         }
-        actions.push(action);
     }
+    Ok(())
+}
 
-    let mut params: Vec<PackageParam> = Vec::with_capacity(raw.params.len());
+fn validate_params(raw: Vec<RawParam>) -> Result<Vec<PackageParam>, String> {
+    let mut params: Vec<PackageParam> = Vec::with_capacity(raw.len());
     let mut param_keys = BTreeSet::new();
-    for param in raw.params {
-        validate_package_param(&param).map_err(&schema)?;
+    for param in raw {
+        validate_package_param(&param)?;
         if !param_keys.insert(param.key.clone()) {
-            return Err(schema(format!("参数 key \"{}\" 在包内重复", param.key)));
+            return Err(format!("参数 key \"{}\" 在包内重复", param.key));
         }
         let RawParam {
             key,
@@ -668,158 +733,153 @@ fn validate_manifest(path: &Path, raw: RawManifest) -> Result<PackageManifest, P
             visible_if: visible_if.map(|visible| (visible.key, visible.equals)),
         });
     }
+    // 允许前向引用；所有参数自身的校验优先于引用检查。
     for param in &params {
         if let Some((key, _)) = &param.visible_if {
             if !param_keys.contains(key) {
-                return Err(schema(format!(
+                return Err(format!(
                     "参数 \"{}\" 的 visible_if 引用了未声明的 key \"{key}\"",
                     param.key
-                )));
+                ));
             }
         }
     }
+    Ok(params)
+}
 
-    let mut presentation = Vec::with_capacity(raw.presentation.len());
+fn validate_payloads(raw: Vec<RawPayload>) -> Result<Vec<PackagePayload>, String> {
+    let mut presentation = Vec::with_capacity(raw.len());
     let mut payload_names = BTreeSet::new();
-    for payload in raw.presentation {
+    for payload in raw {
         if payload.name.is_empty() || payload.name.len() > MAX_PACKAGE_NAME_BYTES {
-            return Err(schema(format!(
+            return Err(format!(
                 "表现子种类名 \"{}\" 必须非空且不超过 {MAX_PACKAGE_NAME_BYTES} 字节",
                 payload.name
-            )));
+            ));
         }
         if !payload_names.insert(payload.name.clone()) {
-            return Err(schema(format!(
-                "表现子种类 \"{}\" 在包内重复",
-                payload.name
-            )));
+            return Err(format!("表现子种类 \"{}\" 在包内重复", payload.name));
         }
-        let mut field_keys = BTreeSet::new();
-        let mut field_names = BTreeSet::new();
-        let mut fields = Vec::with_capacity(payload.fields.len());
-        for field in payload.fields {
-            if field.name.is_empty() || field.name.len() > MAX_PACKAGE_NAME_BYTES {
-                return Err(schema(format!(
-                    "表现字段名 \"{}\" 必须非空且不超过 {MAX_PACKAGE_NAME_BYTES} 字节",
-                    field.name
-                )));
-            }
-            if !field_keys.insert(field.key) {
-                return Err(schema(format!(
-                    "表现子种类 \"{}\" 的字段 key {} 重复",
-                    payload.name, field.key
-                )));
-            }
-            if !field_names.insert(field.name.clone()) {
-                return Err(schema(format!(
-                    "表现子种类 \"{}\" 的字段名 \"{}\" 重复",
-                    payload.name, field.name
-                )));
-            }
-            let (visibility, required_bits) = match field.visibility {
-                RawVisibility::All => (ModFieldVis::All, 0),
-                RawVisibility::ServerOnly => (ModFieldVis::ServerOnly, 0),
-                RawVisibility::Required => {
-                    if field.required_bits == 0 {
-                        return Err(schema(format!(
-                            "表现字段 \"{}\" 是 required，但 required_bits 为 0",
-                            field.name
-                        )));
-                    }
-                    (ModFieldVis::Required, field.required_bits)
-                }
-            };
-            if field.visibility != RawVisibility::Required && field.required_bits != 0 {
-                return Err(schema(format!(
-                    "表现字段 \"{}\" 不是 required，但 required_bits 非 0",
-                    field.name
-                )));
-            }
-            fields.push(PackageField {
-                key: field.key,
-                name: field.name,
-                visibility,
-                required_bits,
-            });
-        }
+        let fields = validate_fields(&payload.name, payload.fields)?;
         presentation.push(PackagePayload {
             name: payload.name,
             fields,
         });
     }
+    Ok(presentation)
+}
 
-    if raw.data.len() > MAX_DATA_FILES {
-        return Err(schema(format!(
-            "数据补丁数量 {} 超过上限 {MAX_DATA_FILES}",
-            raw.data.len()
-        )));
+fn validate_fields(payload_name: &str, raw: Vec<RawField>) -> Result<Vec<PackageField>, String> {
+    let mut field_keys = BTreeSet::new();
+    let mut field_names = BTreeSet::new();
+    let mut fields = Vec::with_capacity(raw.len());
+    for field in raw {
+        if field.name.is_empty() || field.name.len() > MAX_PACKAGE_NAME_BYTES {
+            return Err(format!(
+                "表现字段名 \"{}\" 必须非空且不超过 {MAX_PACKAGE_NAME_BYTES} 字节",
+                field.name
+            ));
+        }
+        if !field_keys.insert(field.key) {
+            return Err(format!(
+                "表现子种类 \"{}\" 的字段 key {} 重复",
+                payload_name, field.key
+            ));
+        }
+        if !field_names.insert(field.name.clone()) {
+            return Err(format!(
+                "表现子种类 \"{}\" 的字段名 \"{}\" 重复",
+                payload_name, field.name
+            ));
+        }
+        let (visibility, required_bits) = match field.visibility {
+            RawVisibility::All => (ModFieldVis::All, 0),
+            RawVisibility::ServerOnly => (ModFieldVis::ServerOnly, 0),
+            RawVisibility::Required => {
+                if field.required_bits == 0 {
+                    return Err(format!(
+                        "表现字段 \"{}\" 是 required，但 required_bits 为 0",
+                        field.name
+                    ));
+                }
+                (ModFieldVis::Required, field.required_bits)
+            }
+        };
+        if field.visibility != RawVisibility::Required && field.required_bits != 0 {
+            return Err(format!(
+                "表现字段 \"{}\" 不是 required，但 required_bits 非 0",
+                field.name
+            ));
+        }
+        fields.push(PackageField {
+            key: field.key,
+            name: field.name,
+            visibility,
+            required_bits,
+        });
     }
-    let mut data = Vec::with_capacity(raw.data.len());
+    Ok(fields)
+}
+
+fn validate_data_paths(paths: Vec<PathBuf>) -> Result<Vec<String>, String> {
+    if paths.len() > MAX_DATA_FILES {
+        return Err(format!(
+            "数据补丁数量 {} 超过上限 {MAX_DATA_FILES}",
+            paths.len()
+        ));
+    }
+    let mut data = Vec::with_capacity(paths.len());
     let mut seen_data = BTreeSet::new();
-    for path in raw.data {
+    for path in paths {
         if path.as_os_str().is_empty()
             || path
                 .components()
                 .any(|component| !matches!(component, Component::Normal(_)))
         {
-            return Err(schema(format!(
+            return Err(format!(
                 "数据补丁路径 \"{}\" 必须是包内相对路径",
                 path.display()
-            )));
+            ));
         }
         let text = path.to_string_lossy().to_string();
         if !seen_data.insert(text.clone()) {
-            return Err(schema(format!("数据补丁路径 \"{text}\" 重复")));
+            return Err(format!("数据补丁路径 \"{text}\" 重复"));
         }
         data.push(text);
     }
+    Ok(data)
+}
 
-    if raw.scripts.len() > MAX_SCRIPT_FILES {
-        return Err(schema(format!(
+fn validate_script_paths(paths: Vec<PathBuf>) -> Result<Vec<String>, String> {
+    if paths.len() > MAX_SCRIPT_FILES {
+        return Err(format!(
             "脚本数量 {} 超过上限 {MAX_SCRIPT_FILES}",
-            raw.scripts.len()
-        )));
+            paths.len()
+        ));
     }
-    let mut scripts = Vec::with_capacity(raw.scripts.len());
+    let mut scripts = Vec::with_capacity(paths.len());
     let mut seen_scripts = BTreeSet::new();
-    for path in raw.scripts {
+    for path in paths {
         if path.as_os_str().is_empty()
             || path
                 .components()
                 .any(|component| !matches!(component, Component::Normal(_)))
         {
-            return Err(schema(format!(
+            return Err(format!(
                 "脚本路径 \"{}\" 必须是包内相对路径",
                 path.display()
-            )));
+            ));
         }
         if path.extension().and_then(|ext| ext.to_str()) != Some("lua") {
-            return Err(schema(format!(
-                "脚本路径 \"{}\" 必须以 .lua 结尾",
-                path.display()
-            )));
+            return Err(format!("脚本路径 \"{}\" 必须以 .lua 结尾", path.display()));
         }
         let text = path.to_string_lossy().to_string();
         if !seen_scripts.insert(text.clone()) {
-            return Err(schema(format!("脚本路径 \"{text}\" 重复")));
+            return Err(format!("脚本路径 \"{text}\" 重复"));
         }
         scripts.push(text);
     }
-
-    Ok(PackageManifest {
-        id: raw.id,
-        version: raw.version,
-        engine_api: raw.engine_api,
-        load_after: raw.load_after,
-        load_after_optional: raw.load_after_optional,
-        conflicts: raw.conflicts,
-        exclusive_groups: raw.exclusive_groups,
-        actions,
-        params,
-        presentation,
-        data,
-        scripts,
-    })
+    Ok(scripts)
 }
 
 fn validate_name(name: &str) -> Result<(), String> {

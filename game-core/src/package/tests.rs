@@ -59,6 +59,39 @@ fn package_with(dir: &Path, manifest_text: &str, data: &[(&str, &str)]) {
 }
 
 #[test]
+fn world_selection_preserves_order_first_match_and_first_error() {
+    let dir = TempDir::new("select");
+    package_with(dir.path(), &manifest(""), &[]);
+    let fishing = load_package(dir.path()).unwrap();
+    let mut farming = fishing.clone();
+    farming.manifest.id = "farming".into();
+    let mut later = fishing.clone();
+    later.manifest.version += 1;
+    let installed = [fishing.clone(), farming.clone(), later];
+    let select = |ids: &[&str]| {
+        let ids: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
+        select_world_packages(&ids, &installed)
+    };
+    assert!(select(&[]).unwrap().is_empty());
+    assert_eq!(
+        select(&["package:farming", "package:fishing"]).unwrap(),
+        [farming, fishing]
+    );
+    assert_eq!(
+        select(&["package:fishing", "package:fishing", "bad"]),
+        Err(WorldPackageError::Duplicate("package:fishing".into()))
+    );
+    assert_eq!(
+        select(&["fishing", "package:cooking"]),
+        Err(WorldPackageError::Unknown("fishing".into()))
+    );
+    assert_eq!(
+        select(&["package:cooking", "bad"]),
+        Err(WorldPackageError::Missing("cooking".into()))
+    );
+}
+
+#[test]
 fn ui_sidecar_is_optional_bounded_utf8_text() {
     use super::ui::{read_descriptor, MAX_UI_DESCRIPTOR_BYTES, UI_DESCRIPTOR_FILE};
 
@@ -201,6 +234,44 @@ fn rejects_bad_script_paths() {
     );
     let error = load_package(dir.path()).expect_err("缺失脚本应拒绝");
     assert_eq!(error.kind(), PackageErrorKind::Data);
+}
+
+#[test]
+fn manifest_checks_references_after_all_param_values() {
+    let check = |target: &str, value: i64| {
+        let raw: RawManifest = serde_json::from_value(serde_json::json!({
+            "id": "demo",
+            "version": 1,
+            "engine_api": 1,
+            "params": [
+                {
+                    "key": "first",
+                    "type": {"kind": "bool"},
+                    "scope": "world",
+                    "default": 0,
+                    "visible_if": {"key": target, "equals": 1}
+                },
+                {
+                    "key": "later",
+                    "type": {"kind": "bool"},
+                    "scope": "world",
+                    "default": value
+                }
+            ]
+        }))
+        .unwrap();
+        validate_manifest(Path::new("manifest.json"), raw)
+    };
+
+    assert!(check("later", 0).is_ok());
+    assert_eq!(
+        check("absent", 2).unwrap_err().message,
+        r#"布尔参数 "later" 的默认值必须是 0 或 1"#
+    );
+    assert_eq!(
+        check("absent", 0).unwrap_err().message,
+        r#"参数 "first" 的 visible_if 引用了未声明的 key "absent""#
+    );
 }
 
 #[test]

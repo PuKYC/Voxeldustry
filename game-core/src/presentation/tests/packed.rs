@@ -900,28 +900,22 @@ fn godot_chunk_blocks_decoder_consumes_per_chunk_skirt_mask() {
     let codec_path = root.join("../godot-project/bevy_client/sync/payload_codec.gd");
     let codec = std::fs::read_to_string(&codec_path)
         .unwrap_or_else(|error| panic!("读不到 {}: {error}", codec_path.display()));
-    let marker = "BevyEnums.Wire.CHUNK_BLOCKS:";
-    let start = codec
-        .find(marker)
+    let (_, branch) = codec
+        .split_once("BevyEnums.Wire.CHUNK_BLOCKS:")
         .expect("payload_codec.gd 必须有 CHUNK_BLOCKS 分支");
-    let branch = &codec[start..];
-    // 截到下一个 wire 分支（EXT_BAG）之前，避免按字节切在多字节字符中间。
-    let end = branch
-        .find("BevyEnums.Wire.EXT_BAG:")
-        .unwrap_or(branch.len());
-    let window = &branch[..end];
-    assert!(
-        window.contains("skirt_mask"),
-        "CHUNK_BLOCKS 分支必须解码逐块 skirt_mask 并放进字典"
-    );
-    assert!(
-        window.contains("i32i + 4") && window.contains("i32i + 5"),
-        "记录头必须按池序含 skirt_mask(+4)/chunk_count(+5) 槽"
-    );
-    assert!(
-        window.contains("i32i += 6"),
-        "记录头必须前进 6 个槽（x,y,z,byte_len,skirt_mask,chunk_count）"
-    );
+    let (dispatch, _) = branch.split_once("BevyEnums.Wire.EXT_BAG:").unwrap();
+    assert!(dispatch.contains("reader.read_group() if grouped"));
+    assert!(dispatch.contains("i32i = reader.pos - c.i32_off"));
+
+    let (_, reader) = codec.split_once("func read_group()").unwrap();
+    let (group, words) = reader.split_once("func _read_words(").unwrap();
+    assert!(group.contains(r#""skirt_mask": pool[start + 4]"#));
+    // 前五槽由分组读取，紧随其后的 word_count 由共享读取器消费。
+    assert!(group.contains("end - pos < 6"));
+    assert!(group.contains("pos += 5"));
+    assert!(group.contains("_read_words(pool[start + 3])"));
+    assert!(words.contains("var count := pool[pos]"));
+    assert!(words.contains("pos += 1"));
 
     // Rust 侧同构自检：17 字节 = 3 个补齐 chunk，记录头 6 槽。
     let mut chunks = BTreeMap::new();

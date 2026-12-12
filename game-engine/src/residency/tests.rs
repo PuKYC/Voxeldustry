@@ -957,6 +957,38 @@ fn pressure_blocks_upgrade_and_counts() {
 }
 
 #[test]
+fn deferred_upgrades_resume_once_in_body_order() {
+    let mut h = Harness::with_soft_limit(2, Some(80));
+    h.set_pressure(80, 100);
+    h.spawn_real(82, pos_voxels(0, 0, 0));
+    h.spawn_real(81, pos_voxels(0, 0, 0));
+    h.tick();
+    assert!(h.take_changes().is_empty());
+    assert_eq!(h.stats().deferred_upgrades, 2);
+    assert_eq!(h.stats().none_chunks, 2);
+
+    h.set_pressure(79, 100);
+    h.tick();
+    assert_eq!(
+        h.take_changes(),
+        [81, 82].map(|id| ResidencyChanged {
+            body: body(id),
+            key: key(0, 0, 0),
+            from: Residency::None,
+            to: Residency::Data,
+        })
+    );
+    assert_eq!(h.stats().none_chunks, 0);
+    assert_eq!(h.stats().data_chunks, 2);
+    h.tick();
+    assert!(h.take_changes().is_empty());
+    let table = h.table();
+    let slot = table.slot(body(81), key(0, 0, 0)).unwrap();
+    assert_eq!(slot.last_requested_tick(), table.tick());
+    assert_eq!(h.stats().deferred_upgrades, 2);
+}
+
+#[test]
 fn upgrade_resumes_after_pressure_clears() {
     let mut harness = Harness::with_soft_limit(5, Some(80));
     harness.set_pressure(90, 100);

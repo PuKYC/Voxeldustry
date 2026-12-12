@@ -249,7 +249,49 @@ func _run() -> void:
 			"null" if extended_arrays == null else str(extended_arrays.layer_count),
 		])
 
+	_check_emission_channels(library.tile_size)
 	_finish()
+
+
+func _check_emission_channels(size: int) -> void:
+	var library := VoxelMaterialLibrary.new()
+	library.tile_size = size
+	var dark := VoxelMaterial.new()
+	dark.material_key = "dark"
+	dark.tiles = VoxelTileBaker.build(dark, size)
+	var lamp := VoxelMaterial.new()
+	lamp.material_key = "lamp"
+	lamp.emission_color = Color.RED
+	lamp.tiles = VoxelTileBaker.build(lamp, size)
+	lamp.emission_energy = 0.0
+	library.materials = [dark, lamp]
+	_check(not dark.tiles.emissive_enabled and lamp.tiles.emissive_enabled, "只有末层含发光像素")
+	var off := library.build_arrays()
+	_check(off != null and not off.has_emissive and off.emissive == null,
+		"能量与发光标记不在同一层时不建自发光数组")
+	lamp.emission_energy = 2.0
+	var lit := library.build_arrays()
+	_check(lit != null and lit.has_emissive, "末层开启发光会使缓存失效")
+	if lit == null or lit.emissive == null:
+		_check(false, "缺少自发光数组")
+		return
+	_check_array(lit.emissive, "emissive", Image.FORMAT_RGBA8, 2, size)
+	_check(lit.emissive.has_mipmaps(), "自发光数组生成 mip")
+	_check(not lamp.tiles.emissive.has_mipmaps(), "烘焙源图不被修改")
+	_check(library.build_arrays() == lit, "未变更时复用缓存")
+	library.generate_mipmaps = false
+	var flat := library.build_arrays()
+	_check(flat != null and flat.emissive != null and not flat.emissive.has_mipmaps(),
+		"关闭 mip 后重建自发光数组")
+	_check(lit.emissive.has_mipmaps(), "已发布数组不受重建影响")
+
+	# 即使不使用第四张数组，仍要求完整 bake，并按材质、方块的顺序报告错误。
+	lamp.emission_energy = 0.0
+	lamp.tiles.emissive = null
+	library.blocks.append(null)
+	var errors := library.validate()
+	_check(errors.size() == 2 and errors[0].contains("lamp") and errors[1] == "blocks 里有 null 条目",
+		"关闭发光仍检查源图，并保留分阶段错误顺序")
 
 
 # ───────────────────────── 断言 / 统计 helper ─────────────────────────

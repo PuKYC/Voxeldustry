@@ -255,6 +255,9 @@ fn build_dirty(
 ) -> BTreeSet<SliceKey> {
     let n = next.voxels_per_axis as usize;
     let any_external_change = ext_changed.iter().any(|&changed| changed);
+    if !any_external_change && layers == [0; 3] {
+        return BTreeSet::new();
+    }
     let ids: BTreeSet<usize> = old
         .materials
         .iter()
@@ -292,6 +295,31 @@ fn build_dirty(
     dirty
 }
 
+/// No dirty slices means no masks and no scan of the cached slice map.
+fn rebuild_slices(
+    slices: &mut BTreeMap<SliceKey, SliceFaces>,
+    occupancy: &OccupancyData,
+    dirty: BTreeSet<SliceKey>,
+) -> SliceRebuildReport {
+    if dirty.is_empty() {
+        return SliceRebuildReport {
+            total_slices: slices.len(),
+            reused_slices: slices.len(),
+            ..Default::default()
+        };
+    }
+    let masks = GlobalFaceMasks::compute(occupancy);
+    let changed_slices = apply_dirty(slices, occupancy, &masks, &dirty);
+    let touched = slices.keys().filter(|key| dirty.contains(*key)).count();
+    SliceRebuildReport {
+        total_slices: slices.len(),
+        dirty_slices: dirty.len(),
+        reused_slices: slices.len() - touched,
+        changed_slices,
+        dirty,
+    }
+}
+
 /// Recomputes and replaces the dirty slices, returning changed_slices.
 ///
 /// Mirrors the full extractor's activity filter.  Dirty keys are visited in
@@ -308,9 +336,6 @@ fn apply_dirty(
     masks: &GlobalFaceMasks,
     dirty: &BTreeSet<SliceKey>,
 ) -> usize {
-    if dirty.is_empty() {
-        return 0;
-    }
     let n = occupancy.voxels_per_axis as usize;
     let plane_len = n * n;
     // extract_rects short-circuits to empty when all six external sides are
@@ -478,17 +503,7 @@ impl IncrementalMesh {
         let layers = diff_layers(occupancy, &next);
         let ext_changed = external_changed(occupancy, &next);
         let dirty = build_dirty(occupancy, &next, layers, ext_changed);
-        let masks = GlobalFaceMasks::compute(&next);
-        let changed_slices = apply_dirty(slices, &next, &masks, &dirty);
-
-        let reported = slices.keys().filter(|key| dirty.contains(*key)).count();
-        let report = SliceRebuildReport {
-            total_slices: slices.len(),
-            dirty_slices: dirty.len(),
-            reused_slices: slices.len() - reported,
-            changed_slices,
-            dirty,
-        };
+        let report = rebuild_slices(slices, &next, dirty);
         *occupancy = next;
         report
     }
@@ -520,17 +535,7 @@ impl IncrementalMesh {
         // External changes never change the material set, so diffing the
         // occupancy against itself yields only the external-driven dirty keys.
         let dirty = build_dirty(occupancy, occupancy, [0u64; 3], ext_changed);
-        let masks = GlobalFaceMasks::compute(occupancy);
-        let changed_slices = apply_dirty(slices, occupancy, &masks, &dirty);
-
-        let reported = slices.keys().filter(|key| dirty.contains(*key)).count();
-        SliceRebuildReport {
-            total_slices: slices.len(),
-            dirty_slices: dirty.len(),
-            reused_slices: slices.len() - reported,
-            changed_slices,
-            dirty,
-        }
+        rebuild_slices(slices, occupancy, dirty)
     }
 
     /// Frozen-order batch (SliceKey order, then per-slice (row, col) order).
@@ -1065,6 +1070,24 @@ mod tests {
         assert_eq!(report.reused_slices, 0);
         assert_eq!(report.dirty_slices, report.total_slices);
         assert_batches_match(&mesh, &occ, "resolution change");
+    }
+
+    #[test]
+    fn unchanged_rebuild_reuses_all_slices() {
+        let mut grid = Grid::new(8);
+        grid.set(1, 2, 3, 1);
+        let occ = grid.occupancy(vec![0u64; 48], [false; 6]);
+        let mut mesh = IncrementalMesh::new(occ.clone());
+
+        let report = mesh.rebuild(occ.clone());
+        assert_ne!(report.total_slices, 0);
+        assert_eq!(report.total_slices, report.reused_slices);
+        assert_eq!(report.dirty_slices, 0);
+        assert_eq!(report.changed_slices, 0);
+        assert!(report.dirty.is_empty());
+        assert_batches_match(&mesh, &occ, "same occupancy");
+        assert_eq!(mesh.rebuild_external(&[]), report);
+        assert_batches_match(&mesh, &occ, "no external edits");
     }
 
     #[test]

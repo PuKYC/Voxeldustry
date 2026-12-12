@@ -55,6 +55,12 @@ func validate() -> PackedStringArray:
 	if not (is_finite(uv_scale) and uv_scale > 0.0):
 		errors.append("uv_scale 必须是有限正数（当前 %s）" % uv_scale)
 
+	_validate_materials(errors)
+	_validate_blocks(errors)
+	return errors
+
+
+func _validate_materials(errors: PackedStringArray) -> void:
 	var seen := {}
 	for i in materials.size():
 		var mat := materials[i]
@@ -86,6 +92,8 @@ func validate() -> PackedStringArray:
 				i, key, effective_uv
 			])
 
+
+func _validate_blocks(errors: PackedStringArray) -> void:
 	var seen_blocks := {}
 	for block in blocks:
 		if block == null:
@@ -106,7 +114,6 @@ func validate() -> PackedStringArray:
 				errors.append("方块 %s 的第 %d 面材质 id %d 越界（层数 %d）" % [
 					block.block_key, face, id, materials.size()
 				])
-	return errors
 
 
 ## 构建（或复用缓存的）GPU 数据；失败返回 null 并 push_error。
@@ -125,66 +132,47 @@ func build_arrays(force: bool = false) -> VoxelMaterialArrays:
 			push_error("[VoxelMaterialLibrary] " + error)
 		return null
 
-	var count := materials.size()
-	var albedo_images: Array[Image] = []
-	var normal_images: Array[Image] = []
-	var orm_images: Array[Image] = []
-	var emissive_images: Array[Image] = []
-	var params: Array[Vector4] = []
-	var has_emissive := false
-	var keys := PackedStringArray()
-
-	for i in count:
-		var mat := materials[i]
-		var tiles := mat.tiles
-		var albedo_image := _prepare(tiles.albedo)
-		var normal_image := _prepare(tiles.normal)
-		var orm_image := _prepare(tiles.orm)
-		var emissive_image := _prepare(tiles.emissive)
-		if albedo_image == null or normal_image == null or orm_image == null or emissive_image == null:
-			push_error("[VoxelMaterialLibrary] 第 %d 层（%s）瓦片 Image 不可用" % [i, mat.material_key])
-			return null
-		if generate_mipmaps:
-			for pair in [["albedo", albedo_image], ["normal", normal_image], ["orm", orm_image], ["emissive", emissive_image]]:
-				if pair[1].generate_mipmaps() != OK:
-					push_error("[VoxelMaterialLibrary] 第 %d 层 %s mipmap 生成失败" % [i, pair[0]])
-					return null
-		albedo_images.append(albedo_image)
-		normal_images.append(normal_image)
-		orm_images.append(orm_image)
-		emissive_images.append(emissive_image)
-		has_emissive = has_emissive or mat.is_emissive()
-		params.append(Vector4(mat.uv_scale * uv_scale, mat.alpha_scissor, mat.emission_energy, 0.0))
-		keys.append(mat.material_key)
-
-	var albedo := _create_array(albedo_images, "albedo")
-	var normal := _create_array(normal_images, "normal")
-	var orm := _create_array(orm_images, "orm")
-	if albedo == null or normal == null or orm == null:
+	var arrays := _compile_arrays()
+	if arrays == null:
 		return null
-	var emissive: Texture2DArray = null
-	if has_emissive:
-		emissive = _create_array(emissive_images, "emissive")
-		if emissive == null:
-			return null
-
-	var arrays := VoxelMaterialArrays.new()
-	arrays.albedo = albedo
-	arrays.normal = normal
-	arrays.orm = orm
-	arrays.emissive = emissive
-	arrays.params = ImageTexture.create_from_image(VoxelMaterialArrays.build_param_image(params))
-	arrays.layer_count = count
-	arrays.has_emissive = has_emissive
-	arrays.tile_size = tile_size
-	arrays.material_keys = keys
-	arrays.layer_params = params
 	if not arrays.is_ready():
 		push_error("[VoxelMaterialLibrary] 构建结果自检失败：%s" % arrays.describe())
 		return null
-
 	_cache = arrays
 	_cache_signature = signature
+	return arrays
+
+
+## 先收集只读引用，按通道上传；任一层发光时，第四张数组也必须覆盖所有层。
+func _compile_arrays() -> VoxelMaterialArrays:
+	var arrays := VoxelMaterialArrays.new()
+	var albedo: Array[Image] = []
+	var normal: Array[Image] = []
+	var orm: Array[Image] = []
+	for mat in materials:
+		albedo.append(mat.tiles.albedo)
+		normal.append(mat.tiles.normal)
+		orm.append(mat.tiles.orm)
+		arrays.has_emissive = arrays.has_emissive or mat.is_emissive()
+		arrays.material_keys.append(mat.material_key)
+		arrays.layer_params.append(Vector4(mat.uv_scale * uv_scale, mat.alpha_scissor, mat.emission_energy, 0.0))
+
+	arrays.albedo = _create_array(albedo, "albedo")
+	arrays.normal = _create_array(normal, "normal")
+	arrays.orm = _create_array(orm, "orm")
+	if arrays.albedo == null or arrays.normal == null or arrays.orm == null:
+		return null
+	if arrays.has_emissive:
+		var emissive: Array[Image] = []
+		for mat in materials:
+			emissive.append(mat.tiles.emissive)
+		arrays.emissive = _create_array(emissive, "emissive")
+		if arrays.emissive == null:
+			return null
+
+	arrays.params = ImageTexture.create_from_image(VoxelMaterialArrays.build_param_image(arrays.layer_params))
+	arrays.layer_count = materials.size()
+	arrays.tile_size = tile_size
 	return arrays
 
 
@@ -282,7 +270,18 @@ static func _prepare(source: Image) -> Image:
 
 
 ## 同尺寸 / 同层 / 同 mip 的 Texture2DArray；失败返回 null（首图决定格式与 mip）。
-func _create_array(images: Array[Image], label: String) -> Texture2DArray:
+func _create_array(sources: Array[Image], label: String) -> Texture2DArray:
+	# 工作副本只在当前通道内存活，不修改共享的 bake 资源。
+	var images: Array[Image] = []
+	for i in sources.size():
+		var image := _prepare(sources[i])
+		if image == null:
+			push_error("[VoxelMaterialLibrary] 第 %d 层（%s）瓦片 Image 不可用" % [i, materials[i].material_key])
+			return null
+		if generate_mipmaps and image.generate_mipmaps() != OK:
+			push_error("[VoxelMaterialLibrary] 第 %d 层 %s mipmap 生成失败" % [i, label])
+			return null
+		images.append(image)
 	var array := Texture2DArray.new()
 	if array.create_from_images(images) != OK:
 		push_error("[VoxelMaterialLibrary] %s Texture2DArray 创建失败（%d 层）" % [label, images.size()])

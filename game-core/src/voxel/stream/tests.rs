@@ -730,6 +730,39 @@ fn streaming_reports_memory_pressure() {
 }
 
 #[test]
+fn ready_budget_preserves_observation_and_order() {
+    let body = harness(vec![]).body;
+    for mask in 0u8..16 {
+        for budget in 0usize..=5 {
+            let mut staged = StagedChunks::default();
+            for x in (0..4i32).rev() {
+                staged.0.insert(
+                    (body, chunk_key(x, 0, 0)),
+                    StagedChunk {
+                        tree: VoxTree::<u8>::new(MaxDepth::new(CHUNK_DEPTH)),
+                        proposals: Vec::new(),
+                        observed: mask & (1u8 << x) != 0,
+                    },
+                );
+            }
+            let mut expected: Vec<_> = staged
+                .0
+                .iter()
+                .filter(|(_, c)| c.observed)
+                .map(|(k, _)| *k)
+                .collect();
+            expected.truncate(budget);
+            let first = collect_ready(&mut staged, budget);
+            assert_eq!(first, expected, "mask={mask}, budget={budget}");
+            assert!(staged.0.values().all(|c| c.observed));
+            let second = collect_ready(&mut staged, budget);
+            let all_ready: Vec<_> = staged.0.keys().take(budget).copied().collect();
+            assert_eq!(second, all_ready, "mask={mask}, budget={budget}");
+        }
+    }
+}
+
+#[test]
 fn budget_limits_resolves_per_tick() {
     let first = chunk_key(5, 0, 5);
     let second = chunk_key(6, 0, 5);

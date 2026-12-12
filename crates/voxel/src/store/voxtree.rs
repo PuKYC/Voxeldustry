@@ -363,6 +363,13 @@ fn set_at_root<T: VoxelTrait>(
     }
 }
 
+/// 单点写入路径只借用旧树的节点 ID。原根由 VoxTree::set 在新根完成后释放。
+#[derive(Clone, Copy)]
+struct WriteFrame {
+    parent: BlockId,
+    index: u8,
+}
+
 fn set_at_depth_iterative<T: VoxelTrait>(
     interner: &mut VoxInterner<T>,
     initial_node_id: &BlockId,
@@ -370,167 +377,103 @@ fn set_at_depth_iterative<T: VoxelTrait>(
     initial_depth: &TraversalDepth,
     voxel: T,
 ) -> BlockId {
+    let mut stack = [WriteFrame {
+        parent: BlockId::INVALID,
+        index: 0,
+    }; MAX_ALLOWED_DEPTH as usize];
+    let start = initial_depth.current() as usize;
+    let end = initial_depth.max() as usize;
+    let path = &mut stack[start..end];
     trace_refs! {
-        println!(
-            "set_at_depth_iterative initial_node: {initial_node_id:?} position: {position:?} voxel: {voxel}"
-        );
+        println!("set_at_depth_iterative initial_node: {initial_node_id:?} position: {position:?} voxel: {voxel}");
+        interner.dump_node(*initial_node_id, 0, "  ");
+    }
+    if !record_write_path(interner, *initial_node_id, position, start, path, &voxel) {
+        // 同值早退：没有分配节点、增加引用或转移原根。
+        return BlockId::INVALID;
     }
 
-    let mut stack =
-        [const { (BlockId::INVALID, BlockId::INVALID, u8::MAX) }; MAX_ALLOWED_DEPTH as usize];
-    let mut current_node_id = *initial_node_id;
-
-    let max_depth = initial_depth.max() as usize;
-    let initial_depth = initial_depth.current() as usize;
-    let mut current_depth = initial_depth;
-
-    // Phase 1: descend down the tree and build the chain
+    // 每轮只转交一个拥有的引用：新叶 → 重建的父节点 → 新根。
+    let mut child = interner.get_or_create_leaf(voxel);
+    for &frame in path.iter().rev() {
+        child = rebuild_write_parent(interner, frame, child);
+    }
     trace_refs! {
-        println!(" Phase 1 - Find the spot");
-        interner.dump_node(current_node_id, 0, "  ");
+        println!("  new_root: {child:?}");
+        interner.dump_node(child, 0, "  ");
     }
+    child
+}
 
-    let mut leaf_node_id = BlockId::EMPTY;
-    while current_depth < max_depth {
-        trace_refs! { let current_node_ref_count = interner.get_ref(&current_node_id); }
-
-        let index = child_index2(position, current_depth, max_depth);
-
-        if current_node_id.is_branch() {
-            trace_refs! {
-                println!(
-                    "  depth: {current_depth}/{max_depth} i: {index:2x} current: {current_node_id:?} leaf: {leaf_node_id:?} ref_count: {current_node_ref_count} [1]"
-                );
-            }
-
-            stack[current_depth] = (current_node_id, leaf_node_id, index as u8);
-
-            current_node_id = interner.get_child_id(&current_node_id, index);
-        } else {
-            if interner.get_value(&current_node_id) == &voxel {
-                return BlockId::INVALID; // Nothing changed
-            }
-
-            // Split leaf node
-            leaf_node_id = current_node_id;
-            current_node_id = BlockId::EMPTY;
-
-            trace_refs! {
-                println!(
-                    "  depth: {current_depth}/{max_depth} i: {index:2x} current: {current_node_id:?} leaf: {leaf_node_id:?} ref_count: {current_node_ref_count} [2]"
-                );
-            }
-
-            stack[current_depth] = (current_node_id, leaf_node_id, index as u8);
-        }
-
-        current_depth += 1;
+/// 返回 false 表示已有同值叶。遇到均匀叶时，余下每层的兄弟都继承它，
+/// 不需要真的向下创建节点；空子树也不需要查找子节点。
+fn record_write_path<T: VoxelTrait>(
+    interner: &VoxInterner<T>,
+    mut node: BlockId,
+    position: &IVec3,
+    start: usize,
+    path: &mut [WriteFrame],
+    voxel: &T,
+) -> bool {
+    let end = start + path.len();
+    let mut frames = path.iter_mut().enumerate();
+    while !node.is_empty() && node.is_branch() {
+        let Some((offset, frame)) = frames.next() else {
+            return true;
+        };
+        let index = child_index2(position, start + offset, end);
+        *frame = WriteFrame {
+            parent: node,
+            index: index as u8,
+        };
+        node = interner.get_child_id(&node, index);
     }
+    if node.is_leaf() && interner.get_value(&node) == voxel {
+        return false;
+    }
+    for (offset, frame) in frames {
+        *frame = WriteFrame {
+            parent: node,
+            index: child_index2(position, start + offset, end) as u8,
+        };
+    }
+    true
+}
 
-    // Phase 2: create a leaf at the correct depth
+/// child 已有一份引用。只为未改写的兄弟增加引用；命中已有分支时，
+/// get_or_create_branch 会归还整组子引用，返回共享分支的一份引用。
+fn rebuild_write_parent<T: VoxelTrait>(
+    interner: &mut VoxInterner<T>,
+    WriteFrame { parent, index }: WriteFrame,
+    child: BlockId,
+) -> BlockId {
+    let slot = index as usize;
+    let bit = 1u8 << index;
+    let leaf_bit = (child.is_leaf() as u8) << index;
     trace_refs! {
-        println!(" Phase 2 - Create leaf");
-        println!(
-            "  depth: {current_depth}/{max_depth} current: {current_node_id:?} ref_count: {} is_valid: {}",
-            interner.get_ref(&current_node_id),
-            interner.is_valid_block_id(&current_node_id)
-        );
+        println!("  parent: {parent:?} i: {index} child: {child:?} refs: {}", interner.get_ref(&child));
+    }
+    if parent.is_empty() {
+        let mut children = EMPTY_CHILD;
+        children[slot] = child;
+        return interner.get_or_create_branch(children, leaf_bit, bit);
+    }
+    if parent.is_leaf() {
+        let mut children = [parent; MAX_CHILDREN];
+        children[slot] = child;
+        interner.inc_ref_by(&parent, 7);
+        return interner.get_or_create_branch(children, !bit | leaf_bit, u8::MAX);
     }
 
-    if current_node_id.is_leaf() && interner.get_value(&current_node_id) == &voxel {
-        trace_refs! { println!("  voxel already exists, no change required"); }
-        return BlockId::INVALID; // Nothing changed
+    let mut children = interner.get_children(&parent);
+    children[slot] = child;
+    let types = (parent.types() & !bit) | leaf_bit;
+    if types == u8::MAX && children.iter().all(|&id| id == child) {
+        // 八个同值叶折叠成一个；直接向上转交 child 的引用。
+        return child;
     }
-
-    current_node_id = interner.get_or_create_leaf(voxel);
-
-    trace_refs! {
-        println!(
-            "   current: {current_node_id:?} ref_count: {}",
-            interner.get_ref(&current_node_id)
-        );
-    }
-
-    // Phase 3: propagate upwards and create new branch nodes
-    trace_refs! { println!(" Phase 3 - Propagate upwards"); }
-    while current_depth > initial_depth {
-        current_depth -= 1;
-
-        let (parent_node_id, leaf_node_id, parent_node_index) = stack[current_depth];
-
-        if !parent_node_id.is_empty() {
-            trace_refs! {
-                println!(
-                    "  depth: {current_depth}/{max_depth} i: {parent_node_index:2x} parent: {parent_node_id:?} current: {current_node_id:?} leaf: {leaf_node_id:?} [B]"
-                );
-            }
-
-            trace_refs! {
-                for (child_idx, child) in interner.get_children(&parent_node_id).iter().enumerate() {
-                    if child_idx == parent_node_index as usize {
-                        println!(
-                            "   child[{child_idx}]: {child:?} [{}] => {current_node_id:?} [{}]",
-                            interner.get_ref(child),
-                            interner.get_ref(&current_node_id),
-                        );
-                    } else {
-                        println!(
-                            "   child[{child_idx}]: {child:?} [{}]",
-                            interner.get_ref(child)
-                        );
-                    }
-                }
-            }
-
-            let types =
-                parent_node_id.types() | ((current_node_id.is_leaf() as u8) << parent_node_index);
-
-            let mut branch = interner.get_children(&parent_node_id);
-            branch[parent_node_index as usize] = current_node_id;
-
-            if !(types == 0xFF && branch.iter().all(|item| item == &current_node_id)) {
-                let mask = parent_node_id.mask() | (1 << parent_node_index);
-
-                interner.inc_child_refs(&branch, parent_node_index as usize);
-
-                current_node_id = interner.get_or_create_branch(branch, types, mask);
-            }
-        } else if leaf_node_id.is_empty() {
-            trace_refs! {
-                println!(
-                    "  depth: {current_depth}/{max_depth} i: {parent_node_index:2x} parent: {parent_node_id:?} current: {current_node_id:?} leaf: {leaf_node_id:?} [E]"
-                );
-            }
-
-            let mut children = EMPTY_CHILD;
-            children[parent_node_index as usize] = current_node_id;
-            let types = (current_node_id.is_leaf() as u8) << parent_node_index;
-            let mask = 1 << parent_node_index;
-            current_node_id = interner.get_or_create_branch(children, types, mask);
-        } else {
-            trace_refs! {
-                println!(
-                    "  depth: {current_depth}/{max_depth} i: {parent_node_index:2x} parent: {parent_node_id:?} current: {current_node_id:?} leaf: {leaf_node_id:?} [ESL]"
-                );
-            }
-
-            let mut children = [leaf_node_id; MAX_CHILDREN];
-            interner.inc_ref_by(&leaf_node_id, 7);
-            children[parent_node_index as usize] = current_node_id;
-            let types = !(1 << parent_node_index)
-                | ((current_node_id.is_leaf() as u8) << parent_node_index);
-            let mask = 0xFF;
-            current_node_id = interner.get_or_create_branch(children, types, mask);
-        }
-    }
-
-    trace_refs! {
-        println!(" Phase 4 - Finalize");
-        println!("  new_root: {current_node_id:?}");
-        interner.dump_node(current_node_id, 0, "  ");
-    }
-
-    current_node_id
+    interner.inc_child_refs(&children, slot);
+    interner.get_or_create_branch(children, types, parent.mask() | bit)
 }
 
 fn remove_at_depth<T: VoxelTrait>(
@@ -1582,6 +1525,37 @@ mod tests {
 
         assert!(tree.apply_batch(&mut interner, &batch));
         assert!(!tree.apply_batch(&mut interner, &batch));
+    }
+
+    #[test]
+    fn shared_root_splits_rejoins_and_releases_all_nodes() {
+        let mut pool = VoxInterner::<u8>::with_memory_budget(1 << 20);
+        let baseline = pool.alive_nodes();
+        let mut a = VoxTree::new(MaxDepth::new(3));
+        let mut b = VoxTree::new(MaxDepth::new(3));
+        a.fill(&mut pool, 4);
+        b.fill(&mut pool, 4);
+        let root = b.get_root_id();
+        assert_eq!(a.get_root_id(), root);
+        let pos = IVec3::new(5, 2, 7);
+        a.clear_dirty();
+        assert!(!a.set(&mut pool, pos, 4));
+        assert!(!a.is_dirty());
+        assert_eq!(pool.get_ref(&root), 2);
+
+        assert!(a.set(&mut pool, pos, 9));
+        assert_eq!(a.get(&pool, pos - IVec3::X), Some(4));
+        assert_eq!(b.get(&pool, pos), Some(4));
+        assert!(b.set(&mut pool, pos, 9));
+        assert_eq!(a.get_root_id(), b.get_root_id());
+        assert!(a.set(&mut pool, pos, 4));
+        assert_eq!(a.get_root_id(), root);
+        assert_eq!(b.get(&pool, pos), Some(9));
+        assert!(b.set(&mut pool, pos, 4));
+        assert_eq!(pool.get_ref(&root), 2);
+        a.clear(&mut pool);
+        b.clear(&mut pool);
+        assert_eq!(pool.alive_nodes(), baseline);
     }
 
     #[test]

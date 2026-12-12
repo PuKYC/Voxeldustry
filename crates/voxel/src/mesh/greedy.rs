@@ -20,6 +20,7 @@
 //! The AO level formula is the classic voxel one: a corner is fully dark when
 //! both edge neighbours occlude, otherwise 3 - (side1 + side2 + corner).
 
+#[cfg(debug_assertions)]
 use glam::Vec3;
 
 use crate::mesh::incremental::SliceFaces;

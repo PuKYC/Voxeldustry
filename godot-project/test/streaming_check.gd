@@ -72,12 +72,10 @@ var _failures: Array[String] = []
 
 # 各阶段的快照（用于「增量」断言，避免绝对值受世界内容影响）。
 var _boot: Dictionary = {}
-var _load: Dictionary = {}
 var _edit: Dictionary = {}
-var _out: Dictionary = {}
 var _back: Dictionary = {}
-var _pressure: Dictionary = {}
-var _restart: Dictionary = {}
+var _last_deferred := -1
+var _stable_since_ms := 0
 
 var _last_generated: int = -1
 var _stop_requested: bool = false
@@ -177,17 +175,13 @@ func _tick_load() -> void:
 		_fail("体素流式：generated 回退 %d -> %d" % [_last_generated, generated])
 	_last_generated = generated
 	var groups := _int(stream, "render_groups")
-	var queued := _int(stream, "queued")
-	var pending := _int(stream, "pending")
-	var staged := _int(stream, "staged")
-	if groups < 8 or queued != 0 or pending != 0 or staged != 0:
+	if groups < 8 or not _queues_empty(stream):
 		return
-	_load = diag
 	var boot_stream := _dict(_boot, "stream")
 	var residency := _dict(diag, "residency")
 	_check(generated > 0 and generated > _int(boot_stream, "generated"), "体素流式：generated %d -> %d（单调增长）" % [_int(boot_stream, "generated"), generated])
 	_check(groups > _int(boot_stream, "render_groups"), "体素流式：render_groups %d -> %d（分组增长）" % [_int(boot_stream, "render_groups"), groups])
-	_check(queued == 0 and pending == 0 and staged == 0, "体素流式：queued / pending / staged 全部回落到 0")
+	_check(_queues_empty(stream), "体素流式：queued / pending / staged 全部回落到 0")
 	_check(_int(residency, "render_chunks") > 0, "体素流式：驻留 render_chunks=%d > 0" % _int(residency, "render_chunks"))
 	_enter(Phase.DISPLAY)
 
@@ -214,9 +208,10 @@ func _tick_edit() -> void:
 	if _now() - _last_break_ms >= BREAK_INTERVAL_MS:
 		_last_break_ms = _now()
 		_submit_break()
-	var edited := _int(_diag(), "edited_chunks")
+	var diag := _diag()
+	var edited := _int(diag, "edited_chunks")
 	if edited > 0:
-		_edit = _diag()
+		_edit = diag
 		_check(true, "方块编辑：edited_chunks=%d > 0（该块卸载时会写内容）" % edited)
 		_enter(Phase.FLY_OUT)
 
@@ -231,7 +226,6 @@ func _tick_fly_out() -> void:
 	var before := _int(_dict(_edit, "stream"), "unloaded")
 	var now := _int(stream, "unloaded")
 	if now - before >= 8 and _int(stream, "pending_unloads") == 0:
-		_out = diag
 		_check(true, "驻留卸档：unloaded %d -> %d，pending_unloads 归 0" % [before, now])
 		_enter(Phase.FLY_BACK)
 
@@ -249,13 +243,13 @@ func _tick_fly_back() -> void:
 		_back = diag
 		_check(true, "驻留回程：loaded_from_store %d -> %d（已编辑块命中存档）" % [before, now])
 		_check(_int(_dict(diag, "residency"), "render_chunks") > 0, "驻留回程：render_chunks 重新 > 0")
+		_client.call("set_memory_soft_limit", 0)
+		_push_observer(PRESSURE_POS)
 		_enter(Phase.PRESSURE)
 
 
 ## 内存压力：把软上限压到 0，新区域的升档应被压住（deferred_upgrades 增长）。
 func _tick_pressure() -> void:
-	_push_observer(PRESSURE_POS)
-	_client.call("set_memory_soft_limit", 0)
 	var diag := _diag()
 	var stream := _dict(diag, "stream")
 	if stream.is_empty():
@@ -263,26 +257,44 @@ func _tick_pressure() -> void:
 	var before := _int(_dict(_back, "residency"), "deferred_upgrades")
 	var now := _int(_dict(diag, "residency"), "deferred_upgrades")
 	if now > before:
-		_pressure = diag
+		_last_deferred = now
+		_client.call("set_memory_soft_limit", -1)
+		var limit: Dictionary = _client.call("memory_soft_limit")
+		_check(limit.get("override") == false, "内存压力：已撤销软上限覆盖")
 		_check(true, "内存压力：memory_soft_limit=0 时 deferred_upgrades %d -> %d（升档被压住）" % [before, now])
 		_enter(Phase.PRESSURE_RECOVER)
 
 
 ## 内存压力解除：撤销上限后新区域应升到 Render。
 func _tick_pressure_recover() -> void:
-	_client.call("set_memory_soft_limit", -1)
 	var diag := _diag()
 	var stream := _dict(diag, "stream")
-	if stream.is_empty():
+	var residency := _dict(diag, "residency")
+	if stream.is_empty() or residency.is_empty():
 		return
+	# 撤销覆盖与后台 tick 并发，最后一次受限的计数可能晚于撤销才可见。
+	# 要看累计数是否停止增长，不能要求它永远等于发命令前的旧快照。
+	var deferred := _int(residency, "deferred_upgrades")
+	if deferred < _last_deferred:
+		_fail("内存压力：deferred_upgrades 回退 %d -> %d" % [_last_deferred, deferred])
+		_finish()
+		return
+	if deferred != _last_deferred:
+		_last_deferred = deferred
+		_stable_since_ms = 0
 	var groups := _int(stream, "render_groups")
-	var pending := _int(stream, "pending")
-	var deferred := _int(_dict(diag, "residency"), "deferred_upgrades")
-	if deferred != _int(_dict(_pressure, "residency"), "deferred_upgrades"):
+	if groups < 8 or _int(residency, "render_chunks") == 0 or not _queues_empty(stream):
+		_stable_since_ms = 0
 		return
-	if groups >= 8 and pending == 0:
-		_check(true, "内存压力解除：撤销上限后 render_groups=%d 恢复，deferred_upgrades 停在 %d" % [groups, deferred])
+	if _stable_since_ms == 0:
+		_stable_since_ms = _now()
+	if _now() - _stable_since_ms >= DISPLAY_SETTLE_MS:
+		_check(true, "内存压力解除：队列排空，render_groups=%d，deferred_upgrades 稳定在 %d" % [groups, deferred])
 		_enter(Phase.RESTART_STOP)
+
+
+func _queues_empty(stream: Dictionary) -> bool:
+	return stream.get("queued") == 0 and stream.get("pending") == 0 and stream.get("staged") == 0
 
 
 ## 世界存档（一）：把观察者放回出生点，request_stop，等后端退出（退出前落盘）。
@@ -296,7 +308,7 @@ func _tick_restart_stop() -> void:
 		return
 	if _stopped_code == -999:
 		return
-	_check(true, "世界存档：后端已停止（exit_code=%d），世界应已落盘" % _stopped_code)
+	_check(_stopped_code == 0, "世界存档：后端已停止（exit_code=%d），世界应已落盘" % _stopped_code)
 	_enter(Phase.RESTART_START)
 
 
@@ -320,7 +332,6 @@ func _tick_restart_wait() -> void:
 	var groups := _int(stream, "render_groups")
 	if groups <= 0:
 		return
-	_restart = diag
 	var restart_ms := _now() - _restart_requested_at_ms
 	_check(true, "世界存档：重进后 world.loaded=true（%d ms 内读档完成）" % restart_ms)
 	_check(_int(world, "chunks") >= 1, "世界存档：重进恢复 %d 块 / %d 体 / %d 实体（stale=%d）" % [_int(world, "chunks"), _int(world, "bodies"), _int(world, "entities"), _int(world, "stale_chunks")])

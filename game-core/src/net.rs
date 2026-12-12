@@ -243,14 +243,18 @@ impl Inbox {
         overflow
     }
 }
+mod input_policy;
+
 fn receive_inputs(
     mut msgs: MessageReader<FromClient<ClientInput>>,
     mut stats: ResMut<ServerInputStats>,
     owners: Query<(Entity, &NetworkPlayer)>,
     clients: Query<(), With<AuthorizedClient>>,
     mut incoming: ResMut<Incoming>,
+    mut bound: Local<EntityHashMap<Option<Entity>>>,
 ) {
-    let mut bound = EntityHashMap::default();
+    // Reuse storage only: permissions and unique ownership must be rebuilt each frame.
+    bound.clear();
     for (avatar, owner) in &owners {
         bound
             .entry(owner.client)
@@ -284,7 +288,6 @@ fn consume_inputs(
     owners: Query<(Entity, &NetworkPlayer)>,
     mut players: Query<(Entity, &NetworkPlayer, &InputAvailability, &mut RawResolved)>,
 ) {
-    use game_engine::math::FixedPoint;
     // Ownership can change between PreUpdate and a fixed step (including catch-up steps).
     incoming.0.retain(|c, q| {
         clients.contains(*c)
@@ -300,7 +303,6 @@ fn consume_inputs(
             incoming.0.remove(&owner.client);
         }
     }
-    let one = FixedPoint::from_num(1);
     for (avatar, owner, caps, mut raw) in &mut players {
         raw.0 = PlayerInput::NONE;
         let Some(q) = incoming
@@ -310,60 +312,7 @@ fn consume_inputs(
         else {
             continue;
         };
-        let fresh = q.queue.pop_front();
-        let mut i = if let Some(msg) = fresh {
-            q.ack = Some(msg.tick);
-            q.hold_left = INPUT_HOLD_TICKS;
-            msg.input
-        } else if q.hold_left != 0 {
-            q.hold_left -= 1;
-            q.continuous
-        } else {
-            continue;
-        };
-        i = i.filtered(caps.mask);
-        if !caps.look {
-            i = i.without_look();
-        }
-        i.move_x = i.move_x.clamp(-one, one);
-        i.move_y = i.move_y.clamp(-one, one);
-        let allowed =
-            |name| caps.mask & crate::input::actions::mask_of_name(name).unwrap_or(0) != 0;
-        if !allowed(if i.move_x < 0 {
-            "move_left"
-        } else {
-            "move_right"
-        }) {
-            i.move_x = FixedPoint::ZERO;
-        }
-        if !allowed(if i.move_y < 0 {
-            "move_back"
-        } else {
-            "move_forward"
-        }) {
-            i.move_y = FixedPoint::ZERO;
-        }
-        raw.0 = i;
-        // Explicit allowlist: new/mod actions are never replayed by default. Use the
-        // filtered result so restoring a permission cannot resurrect a revoked hold.
-        q.continuous = PlayerInput {
-            move_x: i.move_x,
-            move_y: i.move_y,
-            held: i.held
-                & crate::input::actions::mask_of_names([
-                    "move_left",
-                    "move_right",
-                    "move_forward",
-                    "move_back",
-                    "sprint",
-                    "glide",
-                    "crouch",
-                ]),
-            ..PlayerInput::NONE
-        };
-        if fresh.is_none() && i != PlayerInput::NONE {
-            stats.held_ticks = stats.held_ticks.saturating_add(1);
-        }
+        raw.0 = q.sample(caps, &mut stats);
     }
 }
 type Captured<'w, 's> = Query<

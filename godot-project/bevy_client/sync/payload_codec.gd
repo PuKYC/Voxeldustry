@@ -111,6 +111,8 @@ func _decode_wire(e: EntityData, c: CommandCursor, schema: Dictionary) -> Varian
 				)
 				f32i += 3
 			BevyEnums.Wire.I32:
+				if i32i >= c.i32_cnt or c.i32_off + i32i >= c.i32_pool.size():
+					return null
 				value[name] = int(c.i32_pool[c.i32_off + i32i])
 				i32i += 1
 			BevyEnums.Wire.BOOL:
@@ -121,49 +123,14 @@ func _decode_wire(e: EntityData, c: CommandCursor, schema: Dictionary) -> Varian
 				i32i += 1
 				value[name] = _read_tags(c.i32_pool, c.i32_off + i32i, n)
 				i32i += n
-			BevyEnums.Wire.BYTES:
-				# 原始体素 halo：i32 池 = [byte_len, chunk_count, chunk...]，每个 chunk
-				# 是 8 字节小端打包的 u64（Rust 侧 as i64 推入，最高位可能为负）。
-				# 逐字节取 chunk 的第 (j & 7) 个小端字节；chunk 下标 = j >> 3。
-				var byte_len := int(c.i32_pool[c.i32_off + i32i])
-				var chunk_count := int(c.i32_pool[c.i32_off + i32i + 1])
-				if byte_len < 0 or chunk_count < 0:
+			BevyEnums.Wire.BYTES, BevyEnums.Wire.CHUNK_BLOCKS:
+				var reader := BlockReader.new(c, i32i)
+				var grouped := token == BevyEnums.Wire.CHUNK_BLOCKS
+				var decoded: Variant = reader.read_group() if grouped else reader.read_bytes()
+				if decoded == null:
 					return null
-				i32i += 2
-				var blocks := PackedByteArray()
-				blocks.resize(byte_len)
-				for j in byte_len:
-					var chunk := int(c.i32_pool[c.i32_off + i32i + (j >> 3)])
-					blocks[j] = (chunk >> ((j & 7) * 8)) & 0xFF
-				i32i += chunk_count
-				value[name] = blocks
-			BevyEnums.Wire.CHUNK_BLOCKS:
-				# 体素分组：i32 池 = [count, (x, y, z, byte_len, skirt_mask, chunk_count, chunk...)*]，
-				# 每个 chunk 的字节与 BYTES 同构；逐块读出，保持 Rust BTreeMap 的升序。
-				# skirt_mask 是 6 bit 跨 LOD 接缝裙边掩码（0 = 无裙边），必须逐块传给子节点。
-				var group_count := int(c.i32_pool[c.i32_off + i32i])
-				if group_count < 0:
-					return null
-				i32i += 1
-				var chunks := []
-				for _chunk in group_count:
-					var cx := int(c.i32_pool[c.i32_off + i32i])
-					var cy := int(c.i32_pool[c.i32_off + i32i + 1])
-					var cz := int(c.i32_pool[c.i32_off + i32i + 2])
-					var byte_len := int(c.i32_pool[c.i32_off + i32i + 3])
-					var skirt_mask := int(c.i32_pool[c.i32_off + i32i + 4])
-					var chunk_count := int(c.i32_pool[c.i32_off + i32i + 5])
-					if byte_len < 0 or chunk_count < 0:
-						return null
-					i32i += 6
-					var blocks := PackedByteArray()
-					blocks.resize(byte_len)
-					for j in byte_len:
-						var chunk := int(c.i32_pool[c.i32_off + i32i + (j >> 3)])
-						blocks[j] = (chunk >> ((j & 7) * 8)) & 0xFF
-					i32i += chunk_count
-					chunks.append({"x": cx, "y": cy, "z": cz, "skirt_mask": skirt_mask, "blocks": blocks})
-				value[name] = chunks
+				value[name] = decoded
+				i32i = reader.pos - c.i32_off
 			BevyEnums.Wire.EXT_BAG:
 				var bag: Variant = _decode_ext(e, c, c.i32_off + i32i)
 				if bag == null:
@@ -179,6 +146,64 @@ func _decode_wire(e: EntityData, c: CommandCursor, schema: Dictionary) -> Varian
 			_:
 				return null
 	return value
+
+
+## 只在遇到体素字段时创建。pos 是整数池绝对下标，不修改命令或浮点游标。
+class BlockReader:
+	var pool: PackedInt64Array
+	var pos: int
+	var end: int
+
+	func _init(c: CommandCursor, offset: int) -> void:
+		pool = c.i32_pool
+		pos = c.i32_off + offset
+		end = mini(pool.size(), c.i32_off + c.i32_cnt)
+
+	# 单块：[byte_len, word_count, words...]。
+	func read_bytes() -> Variant:
+		if end - pos < 2:
+			return null
+		var size := pool[pos]
+		pos += 1
+		return _read_words(size)
+
+	# 每块：[x, y, z, byte_len, skirt_mask, word_count, words...]。
+	func read_group() -> Variant:
+		if pos >= end:
+			return null
+		var count := pool[pos]
+		pos += 1
+		if count < 0:
+			return null
+		var chunks := []
+		for _chunk in count:
+			if end - pos < 6:
+				return null
+			var start := pos
+			pos += 5
+			var blocks: Variant = _read_words(pool[start + 3])
+			if blocks == null:
+				return null
+			chunks.append({
+				"x": pool[start], "y": pool[start + 1], "z": pool[start + 2],
+				"skirt_mask": pool[start + 4], "blocks": blocks,
+			})
+		return chunks
+
+	func _read_words(byte_len: int) -> Variant:
+		var count := pool[pos]
+		pos += 1
+		if byte_len < 0 or count < 0 or count != ((byte_len + 7) >> 3) or count > end - pos:
+			return null
+		var blocks := PackedByteArray()
+		if blocks.resize(count * 8) != OK:
+			return null
+		# 按小端整字写回，包括最高位为 1 的负数；最后裁掉 Rust 补齐的尾字节。
+		for i in count:
+			blocks.encode_s64(i * 8, pool[pos + i])
+		pos += count
+		blocks.resize(byte_len)
+		return blocks
 
 
 # ───────────────────────── mod 表现组 ─────────────────────────

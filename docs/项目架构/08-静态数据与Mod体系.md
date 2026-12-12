@@ -340,6 +340,8 @@ Godot FFI（`godot-client-ext/src/bevy_runtime_node.rs`，`BevyAppManager`）：
 
 玩家建档时，启动器从 `user://mods` 扫描已有的目录包，不捆绑、下载或安装玩法包。包默认均不勾选；目录缺失、为空或玩家不选包时，都可以用默认引擎 profile 创建基础世界。这与 Rust 装配 API 的 `BevyBackendConfig.plugins = Some(vec![])`（显式不选可选引擎插件，不回退到默认 profile）不同；`start_bevy_streaming_with_plugins` 是对应的开发入口，不是玩家的建档菜单。
 
+玩家建档与参数预览共用 `game_core::package::select_world_packages`。核心按请求顺序解析 `package:<包名>`，不排序，不自动加入其他包；同名时取安装列表中的第一项。遇到首个错误即停止，桥接层将重复选择、非目录包 ID、未安装分别映射为 `profile.duplicate_plugin`、`profile.unknown_plugin`、`mod.package.missing`。
+
 建档和读档接口的 `ok` 表示请求被接受，不代表已完成。后台错误通过 `bev_error` 返回。节点不保存供下次启动使用的参数覆盖。
 
 错误码统一 `param.*` 前缀（与 `mod.*` / `profile.*` 分开）：`param.duplicate_key`、`param.unknown_key`、`param.invalid_spec`、`param.invalid_default`、`param.out_of_range`、`param.invalid_bool`、`param.invalid_enum`、`param.invalid_override`；客户端代理缺扩展方法时为 `param.unsupported`。

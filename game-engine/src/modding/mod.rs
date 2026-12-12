@@ -29,7 +29,7 @@ pub use presentation::{
 };
 pub use registry::{NamedEntry, OverridePriority, Registry, RegistryEntry, RegistryError};
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -406,89 +406,8 @@ impl<S: GameSpec> Mods<S> {
     /// 校验 conflicts 与 exclusive_groups，依次 register_data + install，
     /// 并返回 mod_set_hash。
     pub fn apply(self, app: &mut App, data: &mut DataRegistry) -> Result<u64, ModError> {
-        let count = self.mods.len();
-
-        let mut index: HashMap<&'static str, usize> = HashMap::with_capacity(count);
-        for (position, module) in self.mods.iter().enumerate() {
-            let id = module.manifest().id;
-            if index.insert(id, position).is_some() {
-                return Err(ModError::DuplicateId { id: id.to_string() });
-            }
-        }
-
-        let mut group_members: HashMap<&'static str, &'static str> = HashMap::new();
-        for module in self.mods.iter() {
-            let manifest = module.manifest();
-            for other in manifest.conflicts {
-                if index.contains_key(other) {
-                    return Err(ModError::Conflict {
-                        a: manifest.id.to_string(),
-                        b: (*other).to_string(),
-                    });
-                }
-            }
-            for group in manifest.exclusive_groups {
-                if let Some(previous) = group_members.insert(group, manifest.id) {
-                    if previous != manifest.id {
-                        return Err(ModError::ExclusiveGroup {
-                            group: (*group).to_string(),
-                            a: previous.to_string(),
-                            b: manifest.id.to_string(),
-                        });
-                    }
-                }
-            }
-            for dependency in manifest.load_after {
-                if !index.contains_key(dependency) {
-                    return Err(ModError::MissingDependency {
-                        module: manifest.id.to_string(),
-                        missing: (*dependency).to_string(),
-                    });
-                }
-            }
-        }
-
-        // Kahn 拓扑排序；就绪集合按 id 字典序，保证可复现。
-        let mut indegree = vec![0usize; count];
-        let mut edges: Vec<Vec<usize>> = vec![Vec::new(); count];
-        for (position, module) in self.mods.iter().enumerate() {
-            for dependency in module.manifest().load_after {
-                let dependency_index = index[dependency];
-                edges[dependency_index].push(position);
-                indegree[position] += 1;
-            }
-            for dependency in module.manifest().load_after_optional {
-                if let Some(&dependency_index) = index.get(dependency) {
-                    edges[dependency_index].push(position);
-                    indegree[position] += 1;
-                }
-            }
-        }
-
-        let mut ready: Vec<usize> = (0..count).filter(|&i| indegree[i] == 0).collect();
-        let mut order: Vec<usize> = Vec::with_capacity(count);
-        while !ready.is_empty() {
-            ready.sort_by_key(|&i| self.mods[i].manifest().id);
-            let next = ready.remove(0);
-            order.push(next);
-            for &successor in &edges[next] {
-                indegree[successor] -= 1;
-                if indegree[successor] == 0 {
-                    ready.push(successor);
-                }
-            }
-        }
-
-        if order.len() != count {
-            let module = self
-                .mods
-                .iter()
-                .find(|m| indegree[index[m.manifest().id]] > 0)
-                .map(|m| m.manifest().id.to_string())
-                .unwrap_or_default();
-            return Err(ModError::CircularDependency { module });
-        }
-
+        let order = mod_order(&self.manifests())?;
+        let count = order.len();
         for (load_order, &position) in order.iter().enumerate() {
             let module = &self.mods[position];
             module.register_data(data);
@@ -534,6 +453,90 @@ impl<S: GameSpec> Mods<S> {
 
         Ok(hash)
     }
+}
+
+// 先检查所有重复 id，再按注册顺序逐个检查冲突、互斥组、硬依赖。
+// 在构边时检查硬依赖，避免再次查询；重复边成对计入和扣除。
+fn mod_order(manifests: &[&ModManifest]) -> Result<Vec<usize>, ModError> {
+    let count = manifests.len();
+    let mut index = HashMap::with_capacity(count);
+    for (position, manifest) in manifests.iter().enumerate() {
+        let id = manifest.id;
+        if index.insert(id, position).is_some() {
+            return Err(ModError::DuplicateId { id: id.to_string() });
+        }
+    }
+    let mut group_members = HashMap::new();
+    let mut indegree = vec![0usize; count];
+    let mut edges = vec![Vec::new(); count];
+    for (position, manifest) in manifests.iter().enumerate() {
+        for other in manifest.conflicts {
+            if index.contains_key(other) {
+                return Err(ModError::Conflict {
+                    a: manifest.id.to_string(),
+                    b: (*other).to_string(),
+                });
+            }
+        }
+        for group in manifest.exclusive_groups {
+            if let Some(previous) = group_members.insert(group, manifest.id) {
+                if previous != manifest.id {
+                    return Err(ModError::ExclusiveGroup {
+                        group: (*group).to_string(),
+                        a: previous.to_string(),
+                        b: manifest.id.to_string(),
+                    });
+                }
+            }
+        }
+        for &dependency in manifest.load_after {
+            let Some(&source) = index.get(dependency) else {
+                return Err(ModError::MissingDependency {
+                    module: manifest.id.to_string(),
+                    missing: dependency.to_string(),
+                });
+            };
+            edges[source].push(position);
+            indegree[position] += 1;
+        }
+        for &dependency in manifest.load_after_optional {
+            if let Some(&source) = index.get(dependency) {
+                edges[source].push(position);
+                indegree[position] += 1;
+            }
+        }
+    }
+    lexical_order(manifests, indegree, &edges)
+}
+
+// 每轮都选当前就绪的最小 id；新就绪的节点可排在已有候选之前。
+fn lexical_order(
+    manifests: &[&ModManifest],
+    mut indegree: Vec<usize>,
+    edges: &[Vec<usize>],
+) -> Result<Vec<usize>, ModError> {
+    let mut ready: BTreeSet<_> = manifests
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| indegree[*i] == 0)
+        .map(|(i, m)| (m.id, i))
+        .collect();
+    let mut order = Vec::with_capacity(manifests.len());
+    while let Some((_, next)) = ready.pop_first() {
+        order.push(next);
+        for &successor in &edges[next] {
+            indegree[successor] -= 1;
+            if indegree[successor] == 0 {
+                ready.insert((manifests[successor].id, successor));
+            }
+        }
+    }
+    if let Some(i) = indegree.iter().position(|&n| n > 0) {
+        return Err(ModError::CircularDependency {
+            module: manifests[i].id.to_string(),
+        });
+    }
+    Ok(order)
 }
 
 #[cfg(test)]
@@ -708,6 +711,24 @@ mod tests {
         assert_eq!(entries, vec![("a_layer", "early"), ("z_layer", "late")]);
         assert_eq!(layers.iter().next().unwrap().load_order, 0);
         assert_eq!(layers.iter().nth(1).unwrap().load_order, 1);
+    }
+
+    #[test]
+    fn newly_ready_mod_preempts_larger_id_even_with_repeated_edges() {
+        static Z: ModManifest = ModManifest { id: "z", ..MB };
+        static A: ModManifest = ModManifest {
+            load_after_optional: &["b", "absent"],
+            ..MA
+        };
+        let mut app = App::new();
+        app.init_resource::<OrderLog>();
+        Mods::<DefaultSpec>::new()
+            .push(LogMod(&Z, "z"))
+            .push(LogMod(&A, "a"))
+            .push(LogMod(&MB, "b"))
+            .apply(&mut app, &mut DataRegistry::new())
+            .unwrap();
+        assert_eq!(app.world().resource::<OrderLog>().0, ["b", "a", "z"]);
     }
 
     #[test]

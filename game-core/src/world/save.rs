@@ -40,8 +40,8 @@ use game_engine::modding::ParamTable;
 use game_engine::save::{
     capture as capture_snapshot, export_chunk, read_region, region_of, write_region,
     write_world_meta, ActionRecord, AttachTag, BodyKind as SaveBodyKind, BodyRecord, ChunkRecord,
-    ModRecord, OpaqueComponents, PersistRegistry, RegionFile, SaveError, SaveErrorKind, SavePaths,
-    SavedWith, WorldMeta,
+    EntitySnapshot, ModRecord, OpaqueComponents, PersistRegistry, RegionFile, SaveError,
+    SaveErrorKind, SavePaths, SavedWith, WorldMeta,
 };
 use game_engine::voxel::{Attachment, ChunkKey, VoxVolume, VoxelDirtySet, VoxelInterner};
 
@@ -129,10 +129,31 @@ pub fn capture_world(
         .get_resource::<StableIdAllocator>()
         .ok_or_else(|| missing_resource("StableIdAllocator"))?
         .next_id();
+    let bodies = collect_bodies(query.iter(world), islands)?;
+    let snapshot_chunks = index_snapshot(&snapshot, &bodies)?;
+    let regions = capture_regions(
+        world,
+        &bodies,
+        snapshot_chunks,
+        &snapshot,
+        interner,
+        dirty,
+        generator_version,
+    )?;
+    let meta = capture_meta(world, seed, world_tick, next_stable_entity_id, bodies);
+    Ok(WorldCapture { meta, regions })
+}
 
+type CapturedBodies = BTreeMap<BodyKey, (Entity, BodyRecord)>;
+type SnapshotChunks = BTreeMap<BodyKey, BTreeSet<ChunkKey>>;
+
+fn collect_bodies<'a>(
+    volumes: impl Iterator<Item = (Entity, &'a StableEntityId, &'a VoxVolume, Option<&'a Body>)>,
+    islands: &IslandRegistry,
+) -> Result<CapturedBodies, SaveError> {
     // body 表：BTreeMap 保证按 BodyKey 严格升序，且重复稳定 ID 会被发现。
     let mut bodies: BTreeMap<BodyKey, (Entity, BodyRecord)> = BTreeMap::new();
-    for (entity, stable, volume, body) in query.iter(world) {
+    for (entity, stable, volume, body) in volumes {
         let key = BodyKey::new(*stable);
         let record = body_record(entity, key, volume, body, islands)?;
         if bodies.insert(key, (entity, record)).is_some() {
@@ -145,7 +166,13 @@ pub fn capture_world(
             ));
         }
     }
+    Ok(bodies)
+}
 
+fn index_snapshot(
+    snapshot: &EntitySnapshot,
+    bodies: &CapturedBodies,
+) -> Result<SnapshotChunks, SaveError> {
     // 快照里每个 body 的块集合：先按 body 归档，便于和体素的块做并集。
     let mut snapshot_chunks: BTreeMap<BodyKey, BTreeSet<ChunkKey>> = BTreeMap::new();
     for ((body_key, chunk_key), _) in snapshot.chunks() {
@@ -169,7 +196,7 @@ pub fn capture_world(
     }
 
     // attach_to 必须引用 body 表里的另一个 body（§2）。
-    for (body_key, (_, record)) in &bodies {
+    for (body_key, (_, record)) in bodies {
         if record.attach == AttachTag::Body && !bodies.contains_key(&record.attach_to) {
             return Err(SaveError::semantic(
                 format!("capture.body[{body_key:?}].attach_to"),
@@ -180,10 +207,21 @@ pub fn capture_world(
             ));
         }
     }
+    Ok(snapshot_chunks)
+}
 
+fn capture_regions(
+    world: &World,
+    bodies: &CapturedBodies,
+    mut snapshot_chunks: SnapshotChunks,
+    snapshot: &EntitySnapshot,
+    interner: &VoxelInterner,
+    dirty: Option<&VoxelDirtySet>,
+    generator_version: u32,
+) -> Result<BTreeMap<(BodyKey, ChunkKey), RegionFile>, SaveError> {
     // region：同 (body, region) 的块合并进一个文件。
     let mut regions: BTreeMap<(BodyKey, ChunkKey), RegionFile> = BTreeMap::new();
-    for (body_key, (entity, _)) in &bodies {
+    for (body_key, (entity, _)) in bodies {
         let Some(volume) = world.get::<VoxVolume>(*entity) else {
             return Err(SaveError::semantic(
                 format!("capture.body[{body_key:?}].VoxVolume"),
@@ -194,11 +232,9 @@ pub fn capture_world(
             ));
         };
 
-        let mut chunk_keys: BTreeSet<ChunkKey> = volume.chunks.keys().copied().collect();
-        if let Some(extra) = snapshot_chunks.get(body_key) {
-            chunk_keys.extend(extra.iter().copied());
-        }
-
+        // 引用校验已经完成，直接复用本 body 的集合来做并集。
+        let mut chunk_keys = snapshot_chunks.remove(body_key).unwrap_or_default();
+        chunk_keys.extend(volume.chunks.keys().copied());
         for chunk_key in chunk_keys {
             // 只有玩家实际写过的块才导出内容；未编辑块由生成器按种子重算。
             let edited = dirty.is_none_or(|dirty| dirty.is_edited_for(Some(*body_key), &chunk_key));
@@ -225,7 +261,16 @@ pub fn capture_world(
                 .insert(chunk_key, record);
         }
     }
+    Ok(regions)
+}
 
+fn capture_meta(
+    world: &World,
+    seed: u64,
+    world_tick: u64,
+    next_stable_entity_id: u64,
+    bodies: CapturedBodies,
+) -> WorldMeta {
     let mut body_table: BTreeMap<BodyKey, BodyRecord> = BTreeMap::new();
     for (key, (_, record)) in bodies {
         body_table.insert(key, record);
@@ -247,8 +292,30 @@ pub fn capture_world(
         None => (Vec::new(), Vec::new()),
     };
 
+    let actions = capture_actions(world);
+    // 插件清单同理：装配过 profile 的会话有 `ActivePlugins`，直接搭 World 的单测没有。
+    // 顺序原样写盘（不是字典序），读档要逐项比对。
+    let plugins: Vec<String> = match world.get_resource::<super::ActivePlugins>() {
+        Some(active) => active.ids().iter().map(|id| (*id).to_string()).collect(),
+        None => Vec::new(),
+    };
+
+    WorldMeta {
+        seed,
+        world_tick,
+        next_stable_entity_id,
+        bodies: body_table,
+        mods,
+        params,
+        actions,
+        plugins,
+        saved_with: current_saved_with(),
+    }
+}
+
+fn capture_actions(world: &World) -> Vec<ActionRecord> {
     // 动作表同理：装配过 mod 的会话有 `ResolvedActions`，直接搭 World 的单测没有，写空表。
-    let actions = match world.get_resource::<ResolvedActions>() {
+    match world.get_resource::<ResolvedActions>() {
         Some(resolved) => {
             let mut actions: Vec<ActionRecord> = resolved
                 .table()
@@ -263,29 +330,7 @@ pub fn capture_world(
             actions
         }
         None => Vec::new(),
-    };
-
-    // 插件清单同理：装配过 profile 的会话有 `ActivePlugins`，直接搭 World 的单测没有。
-    // 顺序原样写盘（不是字典序），读档要逐项比对。
-    let plugins: Vec<String> = match world.get_resource::<super::ActivePlugins>() {
-        Some(active) => active.ids().iter().map(|id| (*id).to_string()).collect(),
-        None => Vec::new(),
-    };
-
-    Ok(WorldCapture {
-        meta: WorldMeta {
-            seed,
-            world_tick,
-            next_stable_entity_id,
-            bodies: body_table,
-            mods,
-            params,
-            actions,
-            plugins,
-            saved_with: current_saved_with(),
-        },
-        regions,
-    })
+    }
 }
 
 /// 落盘：**先**按 `BTreeMap` 顺序写完所有 region，**全部成功**后才写 `world.meta`。
