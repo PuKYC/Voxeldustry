@@ -1,0 +1,169 @@
+use super::*;
+use crate::{
+    actor::ActorArchetype,
+    gameplay::{
+        death::{DamageEvent, Deaths, EventDeath, PendingDespawn},
+        DeathPlugin, GameplayPlugin,
+    },
+    privacy::ExactHealth,
+};
+use game_engine::{
+    actor::{spawn_actor, ActorRuntime},
+    identity::StableEntityId,
+};
+
+fn app(prepared: Option<PreparedRules>, role: SimulationRole) -> App {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).insert_resource(role);
+    if let Some(rules) = prepared {
+        app.insert_resource(rules);
+    }
+    app.add_plugins((GameplayPlugin, DeathPlugin));
+    app
+}
+
+fn step(app: &mut App, n: usize) {
+    for _ in 0..n {
+        app.world_mut().run_schedule(FixedUpdate);
+        if let Some(fault) = app.world().get_resource::<RuleFault>() {
+            assert_eq!(fault.0, None);
+        }
+    }
+}
+
+fn player(app: &mut App) -> Entity {
+    let archetype = app
+        .world()
+        .resource::<ActorRuntime>()
+        .archetype_id(ActorArchetype::Player.name())
+        .unwrap();
+    let entity = spawn_actor(app.world_mut(), archetype).unwrap();
+    app.world_mut().entity_mut(entity).insert((
+        StableEntityId(42),
+        ExactHealth::full(2),
+        Hunger::new(1, 10).unwrap(),
+    ));
+    entity
+}
+
+fn hungry(app: &mut App, entity: Entity, value: i32) {
+    app.world_mut()
+        .get_mut::<Hunger>(entity)
+        .unwrap()
+        .set_current(value);
+}
+
+fn health(app: &App, entity: Entity) -> i32 {
+    app.world().get::<ExactHealth>(entity).unwrap().current
+}
+
+#[test]
+fn timeline_100_160_220_221() {
+    let mut app = app(
+        Some(PreparedRules::builtin(true).unwrap()),
+        SimulationRole::OfflineAuthority,
+    );
+    let e = player(&mut app);
+    step(&mut app, 99);
+    hungry(&mut app, e, 0);
+    step(&mut app, 60);
+    assert_eq!(health(&app, e), 2);
+    hungry(&mut app, e, 0);
+    step(&mut app, 1);
+    assert_eq!(health(&app, e), 1);
+    step(&mut app, 60);
+    assert_eq!(health(&app, e), 0);
+    assert_eq!(app.world().resource::<RuleTick>().0, 220);
+    assert!(app.world().get::<PendingDespawn>(e).is_some());
+    assert_eq!(app.world().resource::<Deaths>().count, 0);
+    assert!(app.world().resource::<runtime::State>().active.is_empty());
+    step(&mut app, 1);
+    assert!(app.world().get_entity(e).is_err());
+    assert_eq!(app.world().resource::<Deaths>().count, 1);
+}
+
+#[test]
+fn cancel_on_due_tick_and_reenter_with_custom_interval() {
+    let program = source::with_options(
+        &[],
+        source::Options {
+            survival: Some(true),
+            interval_ticks: Some(30),
+            damage_amount: None,
+        },
+    )
+    .unwrap()
+    .program;
+    let mut app = app(
+        Some(PreparedRules::new(program, true)),
+        SimulationRole::OfflineAuthority,
+    );
+    let e = player(&mut app);
+    hungry(&mut app, e, 0);
+    step(&mut app, 30);
+    hungry(&mut app, e, 1);
+    step(&mut app, 1);
+    assert_eq!(health(&app, e), 2);
+    hungry(&mut app, e, 0);
+    step(&mut app, 30);
+    assert_eq!(health(&app, e), 2);
+    step(&mut app, 1);
+    assert_eq!(health(&app, e), 1);
+    app.world_mut().entity_mut(e).remove::<Hunger>();
+    step(&mut app, 30);
+    assert_eq!(health(&app, e), 1);
+}
+
+#[test]
+fn replica_and_read_only_skip_legacy_and_compiled_damage() {
+    for role in [SimulationRole::ClientReplica, SimulationRole::ReadOnly] {
+        for prepared in [None, Some(PreparedRules::builtin(true).unwrap())] {
+            let mut app = app(prepared, role);
+            let entity = app.world_mut().spawn(ExactHealth::full(1)).id();
+            app.world_mut()
+                .write_message(DamageEvent { entity, amount: 2 });
+            step(&mut app, 2);
+            assert_eq!(health(&app, entity), 1);
+            assert!(app
+                .world()
+                .get_resource::<RuleTick>()
+                .is_none_or(|t| t.0 == 0));
+        }
+    }
+}
+
+fn death_trace(prepared: Option<PreparedRules>) -> Vec<u64> {
+    let mut app = app(prepared, SimulationRole::OfflineAuthority);
+    let mut ids = std::collections::HashMap::new();
+    for (id, current) in [(7, 0), (4, -2), (3, 1), (8, 2)] {
+        let entity = app
+            .world_mut()
+            .spawn((StableEntityId(id), ExactHealth { current, max: 2 }))
+            .id();
+        ids.insert(entity, id);
+        if id == 8 {
+            for _ in 0..2 {
+                app.world_mut()
+                    .write_message(DamageEvent { entity, amount: 1 });
+            }
+        }
+    }
+    step(&mut app, 2);
+    assert_eq!(app.world().resource::<Deaths>().count, 3);
+    let events = app.world().resource::<Messages<EventDeath>>();
+    events
+        .get_cursor()
+        .read(events)
+        .map(|event| ids[&event.entity])
+        .collect()
+}
+
+#[test]
+fn compiled_matches_legacy_death_trace() {
+    let legacy = death_trace(None);
+    assert_eq!(legacy, [4, 7, 8]);
+    assert_eq!(
+        death_trace(Some(PreparedRules::builtin(false).unwrap())),
+        legacy
+    );
+}

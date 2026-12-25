@@ -1,0 +1,450 @@
+//! 每个阶段独立观察变更。分组只读快照，所有写入推迟到提交点。
+use super::{is_authority, Hunger, PreparedRules};
+use crate::gameplay::{
+    death::{DamageEvent, DeathDecision, DeathRequest, PendingDespawn},
+    GameplaySet,
+};
+use crate::privacy::ExactHealth;
+use bevy::prelude::*;
+use game_engine::identity::StableEntityId;
+use game_engine::rules::{Action, Attribute, Phase, Trigger};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+const MAX_COMMANDS: usize = 65_536;
+const MAX_CANDIDATES: usize = 1_048_576;
+
+/// 最后执行的固定步。发生故障时不能发布当前步。
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleTick(pub u64);
+
+/// 首个错误锁住结算，候选世界必须丢弃或从完整检查点重建。
+#[derive(Resource, Default, Debug)]
+pub struct RuleFault(pub Option<String>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Active {
+    Entered,
+    Due(u64),
+}
+
+fn advance(
+    old: Option<Active>,
+    matches: bool,
+    trigger: Trigger,
+    now: u64,
+) -> Result<(Option<Active>, bool), String> {
+    use Active::*;
+    if !matches {
+        return Ok((None, false));
+    }
+    match (trigger, old) {
+        (Trigger::OnEnter, None | Some(Entered)) => Ok((Some(Entered), old.is_none())),
+        (Trigger::Interval { ticks }, None) => next_due(now, ticks, false),
+        (Trigger::Interval { .. }, Some(Due(d))) if d > now => Ok((old, false)),
+        (Trigger::Interval { ticks }, Some(Due(d))) if d == now => next_due(d, ticks, true),
+        _ => Err(format!("invalid trigger state {old:?} at {now}")),
+    }
+}
+
+fn next_due(now: u64, ticks: u32, fire: bool) -> Result<(Option<Active>, bool), String> {
+    let due = now
+        .checked_add(u64::from(ticks))
+        .ok_or("rule timer overflow")?;
+    Ok((Some(Active::Due(due)), fire))
+}
+
+#[derive(Resource, Default)]
+pub(super) struct State {
+    pub(super) active: BTreeMap<Entity, BTreeMap<usize, Active>>,
+    timers: BTreeMap<(u64, usize), BTreeSet<Entity>>,
+    used: usize,
+}
+
+impl State {
+    pub(super) fn set(&mut self, entity: Entity, index: usize, value: Option<Active>) {
+        if let Some(entries) = self.active.get_mut(&entity) {
+            if let Some(Active::Due(d)) = entries.remove(&index) {
+                Self::unschedule(&mut self.timers, d, index, entity);
+            }
+            if entries.is_empty() {
+                self.active.remove(&entity);
+            }
+        }
+        if let Some(active) = value {
+            self.active.entry(entity).or_default().insert(index, active);
+            if let Active::Due(d) = active {
+                self.timers.entry((d, index)).or_default().insert(entity);
+            }
+        }
+    }
+
+    fn unschedule(
+        timers: &mut BTreeMap<(u64, usize), BTreeSet<Entity>>,
+        due: u64,
+        index: usize,
+        entity: Entity,
+    ) {
+        if let Some(bucket) = timers.get_mut(&(due, index)) {
+            bucket.remove(&entity);
+            if bucket.is_empty() {
+                timers.remove(&(due, index));
+            }
+        }
+    }
+
+    fn cancel(&mut self, entity: Entity) {
+        if let Some(entries) = self.active.remove(&entity) {
+            for (index, active) in entries {
+                if let Active::Due(d) = active {
+                    Self::unschedule(&mut self.timers, d, index, entity);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Resource)]
+struct Layout {
+    rules: PreparedRules,
+    slots: BTreeMap<Phase, Vec<usize>>,
+    routes: BTreeMap<Phase, Vec<(usize, usize)>>,
+}
+
+impl Layout {
+    fn new(rules: PreparedRules) -> Self {
+        let indices: BTreeMap<_, _> = rules
+            .program
+            .rules()
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (&r.id, i))
+            .collect();
+        let mut slots = BTreeMap::<_, Vec<_>>::new();
+        let mut routes = BTreeMap::<_, Vec<_>>::new();
+        for (slot, batch) in rules.plan.batches().iter().enumerate() {
+            slots.entry(batch.phase).or_default().push(slot);
+            for name in &batch.rules {
+                routes
+                    .entry(batch.phase)
+                    .or_default()
+                    .push((indices[name], slot));
+            }
+        }
+        Self {
+            rules,
+            slots,
+            routes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Subject {
+    Stable(u64),
+    Local(Entity),
+}
+
+struct Sample {
+    entity: Entity,
+    subject: Subject,
+    index: usize,
+    value: Option<i32>,
+    old: Option<Active>,
+}
+
+struct Change {
+    entity: Entity,
+    subject: Subject,
+    index: usize,
+    next: Option<Active>,
+    fire: bool,
+}
+
+#[derive(Default)]
+struct Slot {
+    inputs: Vec<Sample>,
+    output: OnceLock<Result<Vec<Change>, String>>,
+}
+
+#[derive(Resource, Default)]
+struct Frame {
+    slots: Vec<Slot>,
+    epoch: Option<(u64, Phase)>,
+}
+
+fn begin(mut tick: ResMut<RuleTick>, mut state: ResMut<State>, mut fault: ResMut<RuleFault>) {
+    state.used = 0;
+    match tick.0.checked_add(1) {
+        Some(next) => tick.0 = next,
+        None => fault.0 = Some("rule tick overflow".into()),
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct Observer<'w, 's> {
+    changed: Query<
+        'w,
+        's,
+        Entity,
+        Or<(
+            Changed<ExactHealth>,
+            Changed<Hunger>,
+            Added<PendingDespawn>,
+            Changed<StableEntityId>,
+        )>,
+    >,
+    removed_health: RemovedComponents<'w, 's, ExactHealth>,
+    removed_hunger: RemovedComponents<'w, 's, Hunger>,
+    removed_id: RemovedComponents<'w, 's, StableEntityId>,
+    facts: Query<
+        'w,
+        's,
+        (
+            &'static ExactHealth,
+            Option<&'static Hunger>,
+            Option<&'static StableEntityId>,
+        ),
+        Without<PendingDespawn>,
+    >,
+}
+
+impl Observer<'_, '_> {
+    fn sample(&self, entity: Entity, index: usize, attribute: Attribute, state: &State) -> Sample {
+        let facts = self.facts.get(entity).ok();
+        let subject = facts
+            .and_then(|(_, _, id)| id)
+            .map_or(Subject::Local(entity), |id| Subject::Stable(id.0));
+        let value = facts.and_then(|(hp, hunger, _)| match attribute {
+            Attribute::Health => Some(hp.current),
+            Attribute::Hunger => hunger.map(Hunger::current),
+        });
+        let old = state
+            .active
+            .get(&entity)
+            .and_then(|items| items.get(&index))
+            .copied();
+        Sample {
+            entity,
+            subject,
+            index,
+            value,
+            old,
+        }
+    }
+}
+
+fn observe<const PRE: bool>(
+    mut observer: Observer,
+    layout: Res<Layout>,
+    state: Res<State>,
+    tick: Res<RuleTick>,
+    mut frame: ResMut<Frame>,
+    mut fault: ResMut<RuleFault>,
+) {
+    let phase = if PRE {
+        Phase::PreCombat
+    } else {
+        Phase::Reaction
+    };
+    frame.epoch = Some((tick.0, phase));
+    let dirty: BTreeSet<_> = observer
+        .changed
+        .iter()
+        .chain(observer.removed_health.read())
+        .chain(observer.removed_hunger.read())
+        .chain(observer.removed_id.read())
+        .collect();
+    let Some(routes) = layout.routes.get(&phase) else {
+        return;
+    };
+    let mut count = 0;
+    for &(index, slot) in routes {
+        let attribute = layout.rules.program.rules()[index].when.attribute;
+        let due = state
+            .timers
+            .get(&(tick.0, index))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|e| !dirty.contains(e));
+        for entity in dirty.iter().copied().chain(due) {
+            count += 1;
+            if count > MAX_CANDIDATES {
+                fault.0 = Some(format!("rule candidates exceeded {MAX_CANDIDATES}"));
+                return;
+            }
+            frame.slots[slot]
+                .inputs
+                .push(observer.sample(entity, index, attribute, &state));
+        }
+    }
+}
+
+fn evaluate(slot: &Slot, layout: &Layout, tick: u64) -> Result<Vec<Change>, String> {
+    slot.inputs
+        .iter()
+        .map(|sample| {
+            let rule = &layout.rules.program.rules()[sample.index];
+            let matches = sample.value.is_some_and(|v| v <= rule.when.lte);
+            let (next, fire) = advance(sample.old, matches, rule.trigger, tick)?;
+            Ok(Change {
+                entity: sample.entity,
+                subject: sample.subject,
+                index: sample.index,
+                next,
+                fire,
+            })
+        })
+        .collect()
+}
+
+fn collect(
+    frame: &mut Frame,
+    layout: &Layout,
+    phase: Phase,
+    tick: u64,
+    used: usize,
+) -> Result<Vec<Change>, String> {
+    if frame.epoch.take() != Some((tick, phase)) {
+        return Err("rule epoch mismatch".into());
+    }
+    let mut changes = Vec::new();
+    for &slot in layout.slots.get(&phase).into_iter().flatten() {
+        let batch = &mut frame.slots[slot];
+        batch.inputs.clear();
+        changes.extend(batch.output.take().ok_or("missing batch result")??);
+    }
+    let rules = layout.rules.program.rules();
+    let count: usize = changes
+        .iter()
+        .filter(|c| c.fire)
+        .map(|c| rules[c.index].actions.len())
+        .sum();
+    if used + count > MAX_COMMANDS {
+        return Err(format!("rule commands exceed budget: {used} + {count}"));
+    }
+    changes.sort_unstable_by(|a, b| {
+        let key = |c: &Change| {
+            let r = &rules[c.index];
+            (Reverse(r.priority), &r.id, c.subject)
+        };
+        key(a).cmp(&key(b))
+    });
+    if changes
+        .windows(2)
+        .any(|p| p[0].index == p[1].index && p[0].subject == p[1].subject)
+    {
+        return Err("duplicate rule subject".into());
+    }
+    Ok(changes)
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct Output<'w> {
+    damage: MessageWriter<'w, DamageEvent>,
+    deaths: MessageWriter<'w, DeathRequest>,
+}
+
+fn commit<const PRE: bool>(
+    mut frame: ResMut<Frame>,
+    mut state: ResMut<State>,
+    layout: Res<Layout>,
+    tick: Res<RuleTick>,
+    mut fault: ResMut<RuleFault>,
+    mut out: Output,
+) {
+    let phase = if PRE {
+        Phase::PreCombat
+    } else {
+        Phase::Reaction
+    };
+    let changes = match collect(&mut frame, &layout, phase, tick.0, state.used) {
+        Ok(changes) => changes,
+        Err(error) => {
+            fault.0 = Some(error);
+            return;
+        }
+    };
+    for c in changes {
+        let entity = c.entity;
+        state.set(entity, c.index, c.next);
+        if !c.fire {
+            continue;
+        }
+        for &action in &layout.rules.program.rules()[c.index].actions {
+            state.used += 1;
+            match action {
+                Action::Damage { amount } => {
+                    out.damage.write(DamageEvent { entity, amount });
+                }
+                Action::RequestDeath => {
+                    state.cancel(entity);
+                    out.deaths.write(DeathRequest(entity));
+                }
+            }
+        }
+    }
+}
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Evaluate(Phase);
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RuleBatchSet(u32);
+
+pub(super) fn install(app: &mut App, rules: PreparedRules) {
+    let mut frame = Frame::default();
+    for (slot, batch) in rules.plan.batches().iter().enumerate() {
+        frame.slots.push(Slot::default());
+        let run = move |frame: Res<Frame>, layout: Res<Layout>, tick: Res<RuleTick>| {
+            let slot = &frame.slots[slot];
+            assert!(
+                slot.output.set(evaluate(slot, &layout, tick.0)).is_ok(),
+                "duplicate batch"
+            );
+        };
+        app.add_systems(
+            FixedUpdate,
+            run.in_set(RuleBatchSet(batch.id))
+                .in_set(Evaluate(batch.phase))
+                .run_if(is_authority),
+        );
+    }
+    app.init_resource::<RuleTick>()
+        .init_resource::<RuleFault>()
+        .init_resource::<State>()
+        .insert_resource(frame)
+        .insert_resource(Layout::new(rules))
+        .add_systems(
+            FixedUpdate,
+            begin.before(GameplaySet::Input).run_if(is_authority),
+        );
+    stages::<true>(app, Phase::PreCombat);
+    stages::<false>(app, Phase::Reaction);
+}
+
+fn stages<const PRE: bool>(app: &mut App, phase: Phase) {
+    #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct Stage(Phase);
+    let stage = Stage(phase);
+    if PRE {
+        app.configure_sets(
+            FixedUpdate,
+            stage.after(GameplaySet::Motion).before(GameplaySet::Combat),
+        );
+    } else {
+        app.configure_sets(FixedUpdate, stage.in_set(DeathDecision));
+    }
+    app.configure_sets(FixedUpdate, Evaluate(phase).in_set(stage))
+        .add_systems(
+            FixedUpdate,
+            (
+                observe::<PRE>.before(Evaluate(phase)).run_if(is_authority),
+                commit::<PRE>.after(Evaluate(phase)).run_if(is_authority),
+            )
+                .in_set(stage)
+                .chain(),
+        );
+}

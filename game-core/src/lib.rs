@@ -50,6 +50,7 @@ pub mod param_schema;
 mod prediction;
 pub mod presentation;
 pub mod privacy;
+pub mod rules;
 /// BMS 脚本层（feature = "scripting"）：Lua 脚本作为 ECS 附件。
 #[cfg(feature = "scripting")]
 pub mod scripting;
