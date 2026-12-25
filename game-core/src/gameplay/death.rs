@@ -3,8 +3,16 @@ use bevy::prelude::*;
 use game_engine::actor::{
     ActorInstance, ActorMessage, ActorProducer, ActorRuntime, ExtensionIdAllocator,
 };
+use game_engine::identity::StableEntityId;
 
 use crate::privacy::ExactHealth;
+use crate::rules::is_authority;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DeathDecision;
+
+#[derive(Message)]
+pub(crate) struct DeathRequest(pub Entity);
 
 #[derive(Resource, Debug, Default)]
 pub struct Deaths {
@@ -17,7 +25,7 @@ struct DeathProducer(ActorProducer);
 
 /// 已收到死亡消息、等待 Actor 进入 `actor.dead` 后再销毁的实体。
 #[derive(Component)]
-struct PendingDespawn;
+pub(crate) struct PendingDespawn;
 
 pub struct DeathPlugin;
 
@@ -26,6 +34,7 @@ impl Plugin for DeathPlugin {
         app.init_resource::<Deaths>()
             .init_resource::<ExtensionIdAllocator>()
             .add_message::<DamageEvent>()
+            .add_message::<DeathRequest>()
             .add_message::<EventDeath>();
         if app
             .world()
@@ -39,26 +48,40 @@ impl Plugin for DeathPlugin {
             .resource_mut::<ExtensionIdAllocator>()
             .allocate_producer();
         app.insert_resource(DeathProducer(ActorProducer::new(id)))
-            // 阶段顺序由 game-engine 的 EngineSetPlugin 一次 chain：
-            // Combat -> Reaction -> Cleanup。
-            .add_systems(
+            .configure_sets(
                 FixedUpdate,
-                damage_system.in_set(super::GameplaySet::Combat),
+                DeathDecision.in_set(super::GameplaySet::Reaction),
             )
             .add_systems(
                 FixedUpdate,
-                death_check_system.in_set(super::GameplaySet::Reaction),
-            )
-            .add_systems(
-                FixedUpdate,
-                (death_system, finish_pending_deaths)
-                    .chain()
-                    .in_set(super::GameplaySet::Cleanup),
+                (
+                    damage_system
+                        .in_set(super::GameplaySet::Combat)
+                        .run_if(is_authority),
+                    commit_death_requests
+                        .after(DeathDecision)
+                        .in_set(super::GameplaySet::Reaction)
+                        .run_if(is_authority),
+                    finish_pending_deaths
+                        .in_set(super::GameplaySet::Cleanup)
+                        .run_if(is_authority),
+                ),
             );
+        if !crate::rules::install(app) {
+            app.add_systems(
+                FixedUpdate,
+                death_check_system
+                    .in_set(DeathDecision)
+                    .run_if(is_authority),
+            );
+        }
     }
 }
 
-fn damage_system(mut events: MessageReader<DamageEvent>, mut query: Query<&mut ExactHealth>) {
+fn damage_system(
+    mut events: MessageReader<DamageEvent>,
+    mut query: Query<&mut ExactHealth, Without<PendingDespawn>>,
+) {
     for damage in events.read() {
         if let Ok(mut health) = query.get_mut(damage.entity) {
             health.current = health.current.saturating_sub(damage.amount);
@@ -67,18 +90,42 @@ fn damage_system(mut events: MessageReader<DamageEvent>, mut query: Query<&mut E
 }
 
 fn death_check_system(
-    runtime: Option<Res<ActorRuntime>>,
     query: Query<(Entity, &ExactHealth), (Changed<ExactHealth>, Without<PendingDespawn>)>,
+    mut requests: MessageWriter<DeathRequest>,
+) {
+    for (entity, health) in &query {
+        if health.current <= 0 {
+            requests.write(DeathRequest(entity));
+        }
+    }
+}
+
+fn needs_die(runtime: Option<&ActorRuntime>, actor: Option<&ActorInstance>) -> bool {
+    matches!((runtime, actor), (Some(runtime), Some(actor)) if actor.fault().is_none() && !actor.is_dead(runtime))
+}
+
+fn commit_death_requests(
+    mut requests: MessageReader<DeathRequest>,
+    targets: Query<(Option<&StableEntityId>, Option<&ActorInstance>), Without<PendingDespawn>>,
+    mut commands: Commands,
+    runtime: Option<Res<ActorRuntime>>,
     mut deaths: MessageWriter<EventDeath>,
     mut actor_messages: MessageWriter<ActorMessage>,
     mut producer: ResMut<DeathProducer>,
 ) {
-    for (entity, health) in query.iter() {
-        if health.current > 0 {
-            continue;
-        }
+    let mut batch: Vec<_> = requests
+        .read()
+        .filter_map(|&DeathRequest(entity)| {
+            let (id, actor) = targets.get(entity).ok()?;
+            Some((id.map(|id| id.0), entity, actor))
+        })
+        .collect();
+    batch.sort_unstable_by_key(|&(id, entity, _)| (id, entity));
+    batch.dedup_by_key(|entry| entry.1);
+    for (_, entity, actor) in batch {
+        commands.entity(entity).try_insert(PendingDespawn);
         deaths.write(EventDeath { entity });
-        if runtime.is_some() {
+        if needs_die(runtime.as_deref(), actor) {
             actor_messages.write(ActorMessage {
                 target: entity,
                 order: producer.0.next_order(),
@@ -88,44 +135,18 @@ fn death_check_system(
     }
 }
 
-fn death_system(
-    runtime: Option<Res<ActorRuntime>>,
-    mut deaths: MessageReader<EventDeath>,
-    mut commands: Commands,
-    mut counter: ResMut<Deaths>,
-    actors: Query<&ActorInstance>,
-) {
-    for death in deaths.read() {
-        let dead_now = match (runtime.as_deref(), actors.get(death.entity)) {
-            (Some(runtime), Ok(actor)) => actor.fault().is_some() || actor.is_dead(runtime),
-            _ => true,
-        };
-        if dead_now {
-            counter.count += 1;
-            commands.entity(death.entity).despawn();
-        } else {
-            commands.entity(death.entity).insert(PendingDespawn);
-        }
-    }
-}
-
 fn finish_pending_deaths(
     runtime: Option<Res<ActorRuntime>>,
     mut commands: Commands,
-    mut counter: ResMut<Deaths>,
-    query: Query<(Entity, &ActorInstance), With<PendingDespawn>>,
+    query: Query<(Entity, Option<&ActorInstance>), With<PendingDespawn>>,
 ) {
-    let Some(runtime) = runtime else {
-        for (entity, _) in &query {
-            counter.count += 1;
-            commands.entity(entity).despawn();
-        }
-        return;
-    };
     for (entity, actor) in &query {
-        if actor.is_dead(&runtime) || actor.fault().is_some() {
-            counter.count += 1;
-            commands.entity(entity).despawn();
+        if !needs_die(runtime.as_deref(), actor) {
+            commands.queue(move |world: &mut World| {
+                if world.try_despawn(entity).is_ok() {
+                    world.resource_mut::<Deaths>().count += 1;
+                }
+            });
         }
     }
 }
