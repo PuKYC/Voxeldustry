@@ -5,10 +5,12 @@
 //! 通知。这里定义本游戏的角色状态图、能力、技能与角色原型。
 
 pub mod abilities;
+mod checkpoint;
 pub mod components;
 pub(crate) mod graph;
 
 pub use crate::gameplay::AttackExecuted;
+pub use checkpoint::ActorCheckpoint;
 pub use components::{LookDelta, MoveDirection};
 pub use graph::{archetype_for_player, build_runtime, capability_id, runtime, ActorArchetype};
 
@@ -40,7 +42,9 @@ impl Plugin for CoreActorPlugin {
         {
             return;
         }
-        app.insert_resource(runtime());
+        if !app.world().contains_resource::<ActorRuntime>() {
+            app.insert_resource(runtime());
+        }
         if !app.is_plugin_added::<EngineActorPlugin>() {
             app.add_plugins(EngineActorPlugin);
         }
