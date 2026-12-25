@@ -3,7 +3,7 @@ title: ECS 与调度
 type: 架构文档
 status: active
 created: 2026-10-19
-updated: 2026-12-12
+updated: 2026-12-25
 tags:
   - 项目架构
   - ECS
@@ -85,10 +85,10 @@ flowchart LR
 | `ActorSet::ApplyEffects` | 从 `ActorEffects` 读取一次性通知和诊断。 |
 | `ActorSet::Simulate` → `EngineSet::Motion` | 从 `ActorInstance` 读取本 tick 最终意图。读取意图与实际执行位移是两件事。 |
 
-例如，决策阶段发送重击事件，位移阶段就能读取本 tick 已生效的动作。若在 `ApplyEffects` 或 `Simulate` 中再发消息，则下一 tick 才处理。
+例如，决策阶段发送重击技能请求（`ActorEvent::RequestAbility`），位移阶段就能读取本 tick 已生效的动作。若在 `ApplyEffects` 或 `Simulate` 中再发消息，则下一 tick 才处理。
 
 - **消息排序**：同一 tick、同一目标、同一消息类型按 `(producer, sequence)` 升序处理。为每个生产者分配固定编号并自行维护序号；键冲突时整组拒绝，不取先到的一条。
-- **实例生命周期**：完成动作时回传启动该动作时的 `ActionInstanceId`。移除或替换运行时资源会隔离旧实例，重新插回资源不能恢复它们，需要重新调用 `spawn_actor`。
+- **实例生命周期**：`ActionIntent` 和 `ActionStarted` / `ActionPhaseChanged` / `ActionExecuted` / `ActionStopped` 通知都带回启动该动作时的 `ActionInstanceId`。移除或替换运行时资源会隔离旧实例，重新插回资源不能恢复它们，需要重新调用 `spawn_actor`。
 - **持久化边界**：引擎插件只接入调度，不会自动保存或回滚 Actor 快照、定时器和待处理消息。不能仅凭固定帧排序就假定支持预测回放。
 
 ## 表现侧阶段

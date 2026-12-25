@@ -3,18 +3,18 @@ title: Actor 状态机
 type: 架构文档
 status: active
 created: 2026-12-12
-updated: 2026-12-12
+updated: 2026-12-25
 tags:
   - 项目架构
   - 状态机
-source: "game-engine/src/actor.rs；PuKYC/ActorRuntime @ 056f6bc2"
+source: "game-engine/src/actor.rs；PuKYC/ActorRuntime @ 76f6adb6"
 ---
 
 # Actor 状态机
 
 状态机回答两个问题：**这个实体现在能做什么？收到事件后，它要保持或切换到什么状态？** 例如，角色可以一边跑一边蹲伏，重击结束后仍保持蹲伏。状态机给出移动和动作意图，位移、伤害和动画仍由各自的系统执行。
 
-**接入现状**：`game-engine/src/actor.rs` 通过 `game_engine::actor` 导出上游 API，并用 `EngineActorPlugin` 安排固定帧顺序。`actor` 默认关闭，现有玩法尚未迁移。下文使用[上游原型图](https://github.com/PuKYC/ActorRuntime/blob/056f6bc2/src/prototype.rs)解释机制，不代表本游戏已经定义这些角色或数值。
+**接入现状**：`game-engine/src/actor.rs` 通过 `game_engine::actor` 导出上游 API，并用 `EngineActorPlugin` 安排固定帧顺序。`actor` 默认关闭，现有玩法尚未迁移。下文使用[上游原型图](https://github.com/PuKYC/ActorRuntime/blob/76f6adb6/src/prototype.rs)解释机制，不代表本游戏已经定义这些角色或数值。
 
 ## 一张状态图，多个实例
 
@@ -27,21 +27,21 @@ source: "game-engine/src/actor.rs；PuKYC/ActorRuntime @ 056f6bc2"
 
 ## 层级与并行区域
 
-根状态在 `Alive` 和 `Dead` 中二选一。进入 `Alive` 后，移动、姿态、动作三个区域同时生效，每个区域各选一个子状态。这里的并行指状态共存，不要求多线程执行。
+根状态在 `actor.alive` 和 `actor.dead` 中二选一。进入 `actor.alive` 后，移动、姿态、动作三个区域同时生效，每个区域各选一个子状态。这里的并行指状态共存，不要求多线程执行。
 
 ```mermaid
 flowchart TD
-  Root[Actor] --> Alive[Alive · 默认]
-  Root --> Dead[Dead]
+  Root[Actor] --> Alive[actor.alive · 默认]
+  Root --> Dead[actor.dead]
   Alive --> M[移动 Movement]
   Alive --> P[姿态 Posture]
   Alive --> A[动作 Action]
   M --> MS[Idle / Run / Fly / Swim]
   P --> PS[Standing / Crouch]
-  A --> AS[None / Attack / Heavy]
+  A --> AS[None / Executing · 技能执行]
 ```
 
-图中的线表示包含关系。死亡事件让实体整体退出 `Alive`，不必在每个移动、姿态和动作子状态中重复定义死亡转换。复活重新进入默认组合 `Idle + Standing + None`，不恢复死亡前的重击。
+图中的线表示包含关系。死亡事件让实体整体退出 `actor.alive`，不必在每个移动、姿态和动作子状态中重复定义死亡转换。复活重新进入默认组合 `Idle + Standing + None`，不恢复死亡前的技能执行。
 
 ## 示例：跑动中蹲伏并重击
 
@@ -52,10 +52,10 @@ flowchart TD
 | 创建实例 | Idle | Standing | None | 进入三个区域的默认状态 |
 | `move` | Run | Standing | None | 产生跑动意图 |
 | `crouch` | Run | Crouch | None | 蹲伏贡献 0.8 倍速修正 |
-| `attack.heavy` | Run | Crouch | Heavy | 重击额外贡献 0.4 倍速修正并禁止飞行 |
-| 匹配的 `action.finished` | Run | Crouch | None | 只撤销重击的限制，蹲伏的 0.8 倍速仍生效 |
+| `RequestAbility("heavy")` | Run | Crouch | Executing | 重击额外贡献 0.4 倍速修正并禁止飞行 |
+| 匹配的 `ability.finish` | Run | Crouch | None | 只撤销重击的限制，蹲伏的 0.8 倍速仍生效 |
 
-动作开始时记录 `ActionInstanceId`，完成回调带回当时的 ID。若旧动画的回调迟到，不能临时读取当前动作的 ID 代替，否则可能结束后一次动作。
+技能动作开始时记录 `ActionInstanceId`，`ActionIntent` 与生命周期通知都带回当时的 ID。若旧动画的回调迟到，不能临时读取当前动作的 ID 代替，否则可能结束后一次动作。
 
 ## 权限、回退与故障
 

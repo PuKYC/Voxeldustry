@@ -75,7 +75,7 @@ dependencies = [
 [[package]]
 name = "actor_runtime"
 version = "0.1.0"
-source = "git+https://github.com/PuKYC/ActorRuntime.git?branch=main#056f6bc2ecaf3daef5ad34aaabdc420c5fa7697e"
+source = "git+https://github.com/PuKYC/ActorRuntime.git?branch=main#76f6adb63ae3fe45bfabdde9ca587b1116c2c3da"
 dependencies = [
  "bevy",
  "fixedbitset",
@@ -83,6 +83,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "smallvec",
  "thiserror 2.0.20",
 ]
 
@@ -3645,9 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "plusthree"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "953da34dc851c8b47e0f05fefecfed5c245648ffef3b870f2325567790d3f6ed"
+version = "0.1.9"
 dependencies = [
  "once_cell",
  "plusthree-core",
@@ -3658,18 +3657,14 @@ dependencies = [
 
 [[package]]
 name = "plusthree-core"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f27391d8d5fd341b16cc7b19371f1f358c642852180e665592b43d9f7aa19fb"
+version = "0.1.9"
 dependencies = [
  "plusthree-ir",
 ]
 
 [[package]]
 name = "plusthree-derive"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28952d8f59c07cf5cb8fd23597645a1cd9f8e6df656a85ba4783d6f934bc6bf2"
+version = "0.1.9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3678,15 +3673,11 @@ dependencies = [
 
 [[package]]
 name = "plusthree-ir"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a912bcdc5e7ce98a428f46661ea5b2a55a02f744ea41caf306629c54fa75d2a"
+version = "0.1.9"
 
 [[package]]
 name = "plusthree-system"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88d9f6e49deffd6f65295e354ab2f0b1ca42ff0568a43042756b90df2b4ca893"
+version = "0.1.9"
 dependencies = [
  "plusthree-core",
  "plusthree-ir",

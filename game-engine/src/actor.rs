@@ -31,6 +31,7 @@ mod tests {
     fn motion_sees_decision_in_same_tick() {
         let runtime = prototype().unwrap();
         let player = runtime.archetype_id("player").unwrap();
+        let heavy = runtime.request_ability("heavy").unwrap();
         let mut app = App::new();
         app.insert_resource(runtime)
             .add_plugins((EngineSetPlugin, EngineActorPlugin));
@@ -45,7 +46,7 @@ mod tests {
                             producer: 0,
                             sequence: 1,
                         },
-                        event: ActorEvent::HeavyAttack,
+                        event: heavy,
                     });
                 })
                 .in_set(EngineSet::Decision),

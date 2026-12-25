@@ -42,3 +42,13 @@ gungraun = "0.20"
 [workspace.lints.clippy]
 perf = "warn"
 complexity = "warn"
+
+# plusthree 0.1.9 声明 Rust 1.98，实际内核可在 1.95 上编译。
+# 上游 ActorRuntime 自带的 [patch.crates-io] 对下游不生效，这里同步其
+# vendor 副本（只改 MSRV 元数据，内核源码不变）以保持工作区 MSRV 1.95。
+[patch.crates-io]
+plusthree = { path = "vendor/plusthree-0.1.9" }
+plusthree-core = { path = "vendor/plusthree-core-0.1.9" }
+plusthree-derive = { path = "vendor/plusthree-derive-0.1.9" }
+plusthree-ir = { path = "vendor/plusthree-ir-0.1.9" }
+plusthree-system = { path = "vendor/plusthree-system-0.1.9" }
