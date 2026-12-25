@@ -58,6 +58,33 @@ fn health(app: &App, entity: Entity) -> i32 {
 }
 
 #[test]
+fn fresh_world_continues_before_damage_between_hits_and_after_death_request() {
+    let rules = PreparedRules::builtin(true).unwrap();
+    for cut in [159, 190, 220] {
+        let mut original = app(Some(rules.clone()), SimulationRole::OfflineAuthority);
+        let e = player(&mut original);
+        step(&mut original, 99);
+        hungry(&mut original, e, 0);
+        step(&mut original, cut - 99);
+        let checkpoint = RuleCheckpoint::capture(original.world_mut()).unwrap();
+        let mut restored = app(Some(rules.clone()), SimulationRole::OfflineAuthority);
+        // 改变局部 Entity 编号，验证所有引用均已重映射。
+        restored.world_mut().spawn_empty();
+        checkpoint.restore(restored.world_mut()).unwrap();
+        for tick in cut..=222 {
+            assert_eq!(
+                source::rules_checksum_v1(original.world_mut()),
+                source::rules_checksum_v1(restored.world_mut()),
+                "cut={cut}, tick={tick}"
+            );
+            step(&mut original, 1);
+            step(&mut restored, 1);
+        }
+        assert_eq!(restored.world().resource::<Deaths>().count, 1);
+    }
+}
+
+#[test]
 fn timeline_100_160_220_221() {
     let mut app = app(
         Some(PreparedRules::builtin(true).unwrap()),
