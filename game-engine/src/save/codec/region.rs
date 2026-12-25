@@ -4,9 +4,9 @@ use super::reader::{field_path, indexed_path, read_u64_at, u32_len, Reader, Writ
 use super::record::{decode_record, encode_record};
 use super::{expect_eq, expect_max, expect_nonzero, expect_reserved_zero};
 use crate::save::format::{
-    digest, ChunkRecord, RegionFile, DIGEST_LEN, FORMAT_VERSION, MAX_CHUNK_COUNT, MAX_RECORD_LEN,
-    MAX_REGION_FILE_LEN, MIN_SUPPORTED_FORMAT_VERSION, REGION_HEADER_LEN, REGION_INDEX_ENTRY_LEN,
-    REGION_MAGIC,
+    digest, ChunkRecord, RegionFile, DIGEST_LEN, MAX_CHUNK_COUNT, MAX_RECORD_LEN,
+    MAX_REGION_FILE_LEN, MIN_SUPPORTED_REGION_FORMAT_VERSION, REGION_FORMAT_VERSION,
+    REGION_HEADER_LEN, REGION_INDEX_ENTRY_LEN, REGION_MAGIC,
 };
 use crate::save::{SaveError, SaveErrorKind};
 use ::voxel::ChunkKey;
@@ -99,7 +99,7 @@ pub fn encode_region(region: &RegionFile) -> Result<Vec<u8>, SaveError> {
 
     let mut writer = Writer::new();
     writer.bytes(&REGION_MAGIC);
-    writer.u16(FORMAT_VERSION);
+    writer.u16(REGION_FORMAT_VERSION);
     writer.u16(REGION_HEADER_LEN);
     writer.u32(chunk_count);
     writer.u64(index_offset);
@@ -235,7 +235,7 @@ pub(crate) fn check_header(bytes: &[u8]) -> Result<RegionHeader, SaveError> {
     }
 
     let format_version = reader.u16("region.format_version")?;
-    if !(MIN_SUPPORTED_FORMAT_VERSION..=FORMAT_VERSION).contains(&format_version) {
+    if !(MIN_SUPPORTED_REGION_FORMAT_VERSION..=REGION_FORMAT_VERSION).contains(&format_version) {
         return Err(SaveError::new(
             "region.format_version",
             R_FORMAT_VERSION,

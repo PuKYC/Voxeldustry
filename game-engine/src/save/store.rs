@@ -50,8 +50,7 @@ use ::voxel::ChunkKey;
 
 use super::codec::{decode_region, decode_world_meta, encode_region, encode_world_meta};
 use super::format::{
-    region_of, RegionFile, WorldMeta, BODY_RECORD_LEN, DIGEST_LEN, MAX_BODY_COUNT,
-    MAX_REGION_FILE_LEN, WORLD_HEADER_LEN,
+    region_of, RegionFile, WorldMeta, MAX_REGION_FILE_LEN, MAX_WORLD_META_FILE_LEN,
 };
 use super::fs_atomic::{self, io_error};
 use super::{SaveError, SaveErrorKind};
@@ -59,10 +58,6 @@ use crate::body_key::BodyKey;
 use crate::identity::StableEntityId;
 
 pub use super::fs_atomic::write_atomic;
-
-/// `world.meta` 的读取上限：48 B 头 + 65536 × 54 B body + 8 B 摘要（§2）。
-const MAX_WORLD_META_FILE_LEN: u64 =
-    WORLD_HEADER_LEN as u64 + MAX_BODY_COUNT as u64 * BODY_RECORD_LEN as u64 + DIGEST_LEN as u64;
 
 /// 存档目录布局 + 本会话的读失败状态。
 ///
@@ -279,7 +274,7 @@ fn quarantined_error(path: &Path) -> SaveError {
 ///
 /// 先按 `max_len` 检查长度再读，避免拿一个畸形大文件把内存撑爆（§0 的上限）。
 fn read_file(path: &Path, max_len: u64) -> Result<Option<Vec<u8>>, SaveError> {
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(io_error(fs_atomic::STAGE_OPEN, path, err)),
@@ -300,8 +295,18 @@ fn read_file(path: &Path, max_len: u64) -> Result<Option<Vec<u8>>, SaveError> {
         ));
     }
     let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-    file.read_to_end(&mut bytes)
+    // metadata 后文件仍可能增长。
+    file.take(max_len + 1)
+        .read_to_end(&mut bytes)
         .map_err(|err| io_error(fs_atomic::STAGE_READ, path, err))?;
+    super::codec::expect_max(
+        &path.display().to_string(),
+        "file_len",
+        0,
+        "file length",
+        bytes.len() as u64,
+        max_len,
+    )?;
     Ok(Some(bytes))
 }
 
@@ -1209,6 +1214,26 @@ mod tests {
         assert_eq!(target, paths.world_meta());
         assert_eq!(read_world_meta(&paths).expect("读回").expect("命中"), meta);
         assert!(!paths.tmp(&target).exists());
+    }
+
+    #[test]
+    fn full_body_table_with_v2_extension_fits_disk_limit() {
+        let dir = TempDir::new("world-meta-limit");
+        let paths = dir.paths();
+        let ids = (1..=u64::from(crate::save::MAX_BODY_COUNT))
+            .map(body)
+            .collect::<Vec<_>>();
+        let meta = meta_with(&ids);
+        write_world_meta(&paths, &meta).unwrap();
+        assert_eq!(read_world_meta(&paths).unwrap().unwrap(), meta);
+        File::create(paths.world_meta())
+            .unwrap()
+            .set_len(MAX_WORLD_META_FILE_LEN + 1)
+            .unwrap();
+        assert!(matches!(
+            read_world_meta(&paths).unwrap_err().kind(),
+            SaveErrorKind::TooLarge { .. }
+        ));
     }
 
     #[test]

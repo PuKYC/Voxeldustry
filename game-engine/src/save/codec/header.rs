@@ -7,10 +7,10 @@ use crate::input::actions::MAX_INPUT_CHANNELS;
 use crate::modding::ParamRecord;
 use crate::save::format::{
     digest, ActionRecord, AttachTag, BodyKind, BodyRecord, ModRecord, SavedWith, WorldMeta,
-    BODY_RECORD_LEN, CODEC_ID, DIGEST_LEN, FORMAT_VERSION, MAX_ACTION_COUNT, MAX_ACTION_NAME_LEN,
-    MAX_BODY_COUNT, MAX_GAME_VERSION_LEN, MAX_MOD_COUNT, MAX_MOD_ID_LEN, MAX_PARAM_COUNT,
-    MAX_PARAM_KEY_LEN, MAX_PLUGIN_COUNT, MAX_PLUGIN_ID_LEN, MIN_SUPPORTED_FORMAT_VERSION,
-    WORLD_HEADER_LEN, WORLD_MAGIC,
+    BODY_RECORD_LEN, CODEC_ID, DIGEST_LEN, MAX_ACTION_COUNT, MAX_ACTION_NAME_LEN, MAX_BODY_COUNT,
+    MAX_GAME_VERSION_LEN, MAX_MOD_COUNT, MAX_MOD_ID_LEN, MAX_PARAM_COUNT, MAX_PARAM_KEY_LEN,
+    MAX_PLUGIN_COUNT, MAX_PLUGIN_ID_LEN, MAX_WORLD_META_FILE_LEN,
+    MIN_SUPPORTED_WORLD_FORMAT_VERSION, WORLD_FORMAT_VERSION, WORLD_HEADER_LEN, WORLD_MAGIC,
 };
 use crate::save::{SaveError, SaveErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,7 +60,7 @@ pub fn encode_world_meta(meta: &WorldMeta) -> Result<Vec<u8>, SaveError> {
 
     let mut writer = Writer::new();
     writer.bytes(&WORLD_MAGIC);
-    writer.u16(FORMAT_VERSION);
+    writer.u16(WORLD_FORMAT_VERSION);
     writer.u16(WORLD_HEADER_LEN);
     writer.u16(CODEC_ID);
     writer.u16(0);
@@ -185,7 +185,19 @@ pub fn encode_world_meta(meta: &WorldMeta) -> Result<Vec<u8>, SaveError> {
     encode_extension(&mut writer, meta)?;
     let digest_value = digest(&writer.buf);
     writer.u64(digest_value);
+    check_file_len(writer.len())?;
     Ok(writer.into_vec())
+}
+
+fn check_file_len(len: usize) -> Result<(), SaveError> {
+    super::expect_max(
+        "world.meta",
+        "file_len",
+        0,
+        "file length",
+        len as u64,
+        MAX_WORLD_META_FILE_LEN,
+    )
 }
 
 /// 编码 v2 追加段：mod 清单 + 世界参数 + 动作表（均严格升序）+ 插件清单（装配顺序）。
@@ -526,6 +538,7 @@ fn encode_param_record(
 /// 未知 kind_tag / attach_tag、非 0 flags / reserved、版本/头长不符、body 表非严格升序、
 /// voxel_size <= 0、attach_to 悬空、长度不符、摘要不符都返回 Err；不跳过任何 body。
 pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
+    check_file_len(bytes.len())?;
     let header = usize::from(WORLD_HEADER_LEN);
     let min_len = header + DIGEST_LEN;
     if bytes.len() < min_len {
@@ -586,7 +599,7 @@ fn read_world_version(reader: &mut Reader) -> Result<u16, SaveError> {
     }
 
     let format_version = reader.u16("world.meta.format_version")?;
-    if !(MIN_SUPPORTED_FORMAT_VERSION..=FORMAT_VERSION).contains(&format_version) {
+    if !(MIN_SUPPORTED_WORLD_FORMAT_VERSION..=WORLD_FORMAT_VERSION).contains(&format_version) {
         return Err(SaveError::new(
             "world.meta.format_version",
             W_FORMAT_VERSION,

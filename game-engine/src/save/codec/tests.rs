@@ -17,9 +17,9 @@ use std::collections::BTreeMap;
 
 use crate::save::format::SavedWith;
 use crate::save::format::{
-    region_of, CODEC_ID, DIGEST_LEN, FORMAT_VERSION, MAX_BODY_COUNT, MAX_CHUNK_COUNT,
-    MAX_COMPONENT_PAYLOAD_LEN, MAX_GAME_VERSION_LEN, MAX_PLUGIN_COUNT, MAX_PLUGIN_ID_LEN,
-    MAX_RECORD_LEN, PROPOSAL_RECORD_LEN, REGION_HEADER_LEN, REGION_MAGIC, WORLD_HEADER_LEN,
+    region_of, CODEC_ID, DIGEST_LEN, MAX_BODY_COUNT, MAX_CHUNK_COUNT, MAX_COMPONENT_PAYLOAD_LEN,
+    MAX_GAME_VERSION_LEN, MAX_PLUGIN_COUNT, MAX_PLUGIN_ID_LEN, MAX_RECORD_LEN, PROPOSAL_RECORD_LEN,
+    REGION_FORMAT_VERSION, REGION_HEADER_LEN, REGION_MAGIC, WORLD_HEADER_LEN,
 };
 
 /// region 索引项内 record_len 的偏移（§3 索引项 32 B 布局）。
@@ -264,7 +264,7 @@ fn world_meta_roundtrip() {
     assert_eq!(bytes.len(), 48 + 2 * 54 + 12 + 4 + EMPTY_SAVED_WITH_LEN + 8);
     assert_eq!(u16_at(&bytes, W_HEADER_LEN), WORLD_HEADER_LEN);
     assert_eq!(u16_at(&bytes, W_CODEC_ID), CODEC_ID);
-    assert_eq!(u16_at(&bytes, W_FORMAT_VERSION), FORMAT_VERSION);
+    assert_eq!(u16_at(&bytes, W_FORMAT_VERSION), 2);
     assert_eq!(u32_at(&bytes, W_BODY_COUNT), 2);
     assert_eq!(u64_at(&bytes, 16), meta.seed);
     assert_eq!(u64_at(&bytes, 24), meta.world_tick);
@@ -329,7 +329,7 @@ fn region_roundtrip() {
         u16_at(&bytes, 0),
         u16::from_le_bytes([REGION_MAGIC[0], REGION_MAGIC[1]])
     );
-    assert_eq!(u16_at(&bytes, R_FORMAT_VERSION), FORMAT_VERSION);
+    assert_eq!(u16_at(&bytes, R_FORMAT_VERSION), REGION_FORMAT_VERSION);
     assert_eq!(u16_at(&bytes, R_HEADER_LEN), REGION_HEADER_LEN);
     assert_eq!(u32_at(&bytes, R_CHUNK_COUNT), 3);
     assert_eq!(u64_at(&bytes, R_MAX_STABLE_ENTITY_ID), 100);
@@ -1003,7 +1003,7 @@ fn world_meta_encode_rejects_inconsistent_keys_and_attach() {
 fn raw_region(entries: &[(ChunkKey, u32, Vec<u8>)], max_id: u64) -> Vec<u8> {
     let mut writer = Writer::new();
     writer.bytes(&REGION_MAGIC);
-    writer.u16(FORMAT_VERSION);
+    writer.u16(REGION_FORMAT_VERSION);
     writer.u16(REGION_HEADER_LEN);
     writer.u32(entries.len() as u32);
     let index_offset: usize = 32

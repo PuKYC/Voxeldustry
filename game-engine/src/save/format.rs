@@ -20,9 +20,15 @@ pub const REGION_MAGIC: [u8; 8] = *b"VXREGION";
 ///
 /// v2 在 body 表之后追加「mod 清单 + 世界参数 + 动作表 + 插件清单」段；
 /// v1 存档仍可读（扩展段解为空）；v2 缺任一扩展段按坏档拒绝。
+pub const WORLD_FORMAT_VERSION: u16 = 2;
+/// region 独立版本，世界扩展不改变区块格式。
+pub const REGION_FORMAT_VERSION: u16 = 2;
+/// 最早支持的世界文件。
+pub const MIN_SUPPORTED_WORLD_FORMAT_VERSION: u16 = 1;
+/// 最早支持的区块文件。
+pub const MIN_SUPPORTED_REGION_FORMAT_VERSION: u16 = 1;
+/// 兼容旧调用方：最后共用的线格式版本。下次破坏性 API 升级时移除。
 pub const FORMAT_VERSION: u16 = 2;
-/// 仍可读取的最低格式版本（§6.1 支持区间 `MIN_SUPPORTED..=CURRENT`）。
-pub const MIN_SUPPORTED_FORMAT_VERSION: u16 = 1;
 /// 组件负载编码；v1 = 1 = postcard 1.1.3（§2 偏移 12 / §4.3）。
 pub const CODEC_ID: u16 = 1;
 /// world.meta 头长（§2 偏移 10）。
@@ -57,6 +63,20 @@ pub const MAX_PLUGIN_COUNT: u32 = 64;
 pub const MAX_PLUGIN_ID_LEN: u16 = 64;
 /// 游戏版本字符串的 UTF-8 字节长度上限。
 pub const MAX_GAME_VERSION_LEN: u16 = 32;
+/// 四张表的 u32 计数、最大记录（含字符串长度前缀）与 saved_with。
+const MAX_V2_EXTENSION_LEN: u64 = 4 * 4
+    + MAX_MOD_COUNT as u64 * (2 + MAX_MOD_ID_LEN as u64 + 4)
+    + MAX_PARAM_COUNT as u64 * (2 + MAX_PARAM_KEY_LEN as u64 + 1 + 4 + 8)
+    + MAX_ACTION_COUNT as u64 * (2 + MAX_ACTION_NAME_LEN as u64 + 4 + 4)
+    + MAX_PLUGIN_COUNT as u64 * (2 + MAX_PLUGIN_ID_LEN as u64)
+    + 2
+    + MAX_GAME_VERSION_LEN as u64
+    + 4;
+/// 编解码与文件 IO 共用的 world.meta 上限。
+pub const MAX_WORLD_META_FILE_LEN: u64 = WORLD_HEADER_LEN as u64
+    + MAX_BODY_COUNT as u64 * BODY_RECORD_LEN as u64
+    + MAX_V2_EXTENSION_LEN
+    + DIGEST_LEN as u64;
 /// 单 region 区块数上限（§3 偏移 12）。
 pub const MAX_CHUNK_COUNT: u32 = 64;
 /// 单条记录体长度上限（§0）。
