@@ -7,11 +7,12 @@
 mod attack;
 mod block_edit;
 mod camera;
-mod death;
+pub(crate) mod death;
 mod interaction;
 mod movement;
 #[cfg(feature = "physics")]
 pub(crate) mod physics_player;
+pub mod survival;
 
 #[cfg(feature = "physics")]
 pub(crate) type WithoutPlayerCapsule = Without<physics_player::PlayerCollider>;
