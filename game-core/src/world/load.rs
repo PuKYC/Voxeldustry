@@ -1267,6 +1267,7 @@ fn install_plan_chunks(
 
 /// 阶段二：按块键升序应用实体记录；找不到稳定 ID 就新建（挂 StableEntityId + 索引）。
 fn apply_plan_entities(world: &mut World, plan: &Plan) -> Result<usize, SaveError> {
+    let mut owned = super::save::EntityChunks::default();
     let mut applied = 0usize;
     world.resource_scope::<PersistRegistry, _>(|world, registry| {
         world.resource_scope::<OpaqueComponents, _>(|world, mut opaque| {
@@ -1281,6 +1282,7 @@ fn apply_plan_entities(world: &mut World, plan: &Plan) -> Result<usize, SaveErro
                             world
                                 .entity_mut(entity)
                                 .insert(ChunkAnchor::new(body.key, key));
+                            owned.0.insert((body.key, key));
                             applied += 1;
                         }
                     }
@@ -1290,6 +1292,7 @@ fn apply_plan_entities(world: &mut World, plan: &Plan) -> Result<usize, SaveErro
         })?;
         Ok::<(), SaveError>(())
     })?;
+    world.insert_resource(owned);
     Ok(applied)
 }
 

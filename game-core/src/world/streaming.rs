@@ -220,6 +220,13 @@ impl Plugin for StreamingWorldPlugin {
         }
 
         configure_tick_sets(app);
+        app.init_resource::<super::save::EntityChunks>()
+            .add_systems(
+                FixedUpdate,
+                track_entity_chunks
+                    .after(GameTickSet::Streaming)
+                    .before(GameTickSet::WorldChunk),
+            );
 
         // Streaming 的地形体创建已从 TerrainPlugin 挪到这里：有档读档、无档建空
         // 容器，再由 attach_terrain_body 挂 body 身份。chain 保证顺序，与插件添加
@@ -526,6 +533,22 @@ fn reject_world_load(world: &mut World, error: &SaveError) {
     world.insert_resource(rejection);
     world.insert_resource(SaveBlocked);
     world.write_message(AppExit::error());
+}
+
+/// 流式层只在卸载已确认后发出最终释放消息；未确认的写仍归本世界负责。
+fn track_entity_chunks(
+    mut arrivals: MessageReader<crate::voxel::stream::ChunkEntities>,
+    mut releases: MessageReader<crate::voxel::stream::ChunkWillUnload>,
+    mut owned: ResMut<super::save::EntityChunks>,
+) {
+    for batch in arrivals.read() {
+        owned.0.insert((batch.body, batch.key));
+    }
+    for release in releases.read() {
+        if release.to == game_engine::residency::Residency::None {
+            owned.0.remove(&(release.body, release.key));
+        }
+    }
 }
 
 /// 固定 [GameTickSet] 的全局顺序：驻留 → 流式 → 世界区块 → 玩法 → 存档。

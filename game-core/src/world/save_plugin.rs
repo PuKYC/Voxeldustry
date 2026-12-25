@@ -335,6 +335,20 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
         Some(store) => match store.quiesce(QUIESCE_TIMEOUT) {
             Ok(()) => {
                 let dirty = store.dirty_count();
+                if dirty > 0
+                    && world
+                        .get_resource::<crate::voxel::stream::PendingUnloads>()
+                        .is_some_and(|pending| {
+                            pending.0.iter().any(|(&(body, key), entry)| {
+                                entry
+                                    .version
+                                    .is_some_and(|v| !store.is_committed(body, key, v))
+                            })
+                        })
+                {
+                    record_error(world, "卸载块尚未提交，保留旧存档并等待重试");
+                    return;
+                }
                 if dirty > 0 {
                     warn!(
                         "世界存档：屏障完成，但仍有 {dirty} 个块未落盘（写失败？）；本次快照照常写入，残留块交给 Flush 重试"
@@ -359,7 +373,11 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
                 write_capture(&paths.0, &capture)
             };
             match written {
-                Ok(()) => record_success(world, tick),
+                Ok(()) => {
+                    let mut owned = world.resource_mut::<super::save::EntityChunks>();
+                    owned.0.retain(|pair| !capture.deletions.contains(pair));
+                    record_success(world, tick);
+                }
                 Err(error) => record_error(world, format!("写盘失败：{error}")),
             }
         }
@@ -947,6 +965,58 @@ mod tests {
         assert_eq!(status.saves, 1);
         assert_eq!(status.last_world_tick, Some(1));
         assert_eq!(status.last_error, None);
+    }
+
+    #[test]
+    fn failed_pending_unload_keeps_ownership_and_retries_before_meta() {
+        use crate::voxel::stream::{PendingUnload, PendingUnloads};
+        use game_engine::residency::Residency;
+
+        let dir = TempDir::new("unload_retry");
+        let mut app = test_app(dir.path(), None);
+        let (body, key) = spawn_island_with_chunk(app.world_mut());
+        let paths = SavePaths::new(dir.path());
+        let target = paths.region(body, key);
+        fs::create_dir_all(&target).unwrap();
+        let version = app
+            .world()
+            .resource::<SaveStore>()
+            .write(body, key, pending_record(7))
+            .unwrap();
+        let mut pending = PendingUnloads::default();
+        pending.0.insert(
+            (body, key),
+            PendingUnload {
+                from: Residency::Data,
+                version: Some(version),
+                failed: false,
+            },
+        );
+        app.insert_resource(pending);
+        perform_save(app.world_mut(), 1);
+        assert!(app
+            .world()
+            .resource::<WorldSaveStatus>()
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("卸载"));
+        assert!(!paths.world_meta().exists());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body, key)));
+        fs::remove_dir(&target).unwrap();
+        perform_save(app.world_mut(), 2);
+        assert!(app
+            .world()
+            .resource::<SaveStore>()
+            .is_committed(body, key, version));
+        assert_eq!(
+            app.world().resource::<WorldSaveStatus>().last_world_tick,
+            Some(2)
+        );
     }
 
     #[test]

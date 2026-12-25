@@ -61,6 +61,11 @@ use crate::world::{IslandId, IslandRegistry, WorldSeed};
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SaveBlocked;
 
+/// 已恢复或采集过实体的块。即使没有体素，也要记住死亡或迁移前的归属。
+/// 只有已提交的卸载才能交还归属；失败的全量写保留旧锚点供重试。
+#[derive(Resource, Default)]
+pub(super) struct EntityChunks(pub BTreeSet<(BodyKey, ChunkKey)>);
+
 /// 一次**世界级**采集结果：一份 `world.meta` 的语义 + 按 (body, region) 分组的 region 文件。
 ///
 /// `regions` 的键是 **(body, region 键)**，不是块键：同一个 body 的同一 region 里
@@ -69,6 +74,10 @@ pub struct SaveBlocked;
 pub struct WorldCapture {
     /// 世界元数据（body 表按 `BodyKey` 升序）。
     pub meta: WorldMeta,
+    /// 本次对实体列表有完整所有权的块（含空块）。
+    pub captured_chunks: BTreeSet<(BodyKey, ChunkKey)>,
+    /// 无新记录的已采集块：清空旧实体，合并后仍为空才删除。
+    pub deletions: BTreeSet<(BodyKey, ChunkKey)>,
     /// (body, region 键) -> region 文件；键升序，落盘顺序即此顺序。
     pub regions: BTreeMap<(BodyKey, ChunkKey), RegionFile>,
 }
@@ -96,10 +105,9 @@ pub fn capture_world(
     world_tick: u64,
     generator_version: u32,
 ) -> Result<WorldCapture, SaveError> {
-    // 查询状态要在 `&mut World` 上建；建好之后整个采集过程只读。
+    // 查询状态要在 `&mut World` 上建；校验通过后再登记实体归属。
     let mut query =
         world.query_filtered::<(Entity, &StableEntityId, &VoxVolume, Option<&Body>), ()>();
-    let world: &World = &*world;
 
     // 实体快照（Persist 实体）：缺注册表 / 不透明组件直接报错。
     let snapshot = {
@@ -140,8 +148,37 @@ pub fn capture_world(
         dirty,
         generator_version,
     )?;
+    let mut captured_chunks = BTreeSet::new();
+    for (body, (entity, _)) in &bodies {
+        if let Some(volume) = world.get::<VoxVolume>(*entity) {
+            captured_chunks.extend(volume.chunks.keys().map(|key| (*body, *key)));
+        }
+    }
     let meta = capture_meta(world, seed, world_tick, next_stable_entity_id, bodies);
-    Ok(WorldCapture { meta, regions })
+    let mut history = world.get_resource_or_init::<EntityChunks>();
+    history.0.extend(snapshot.chunks().map(|(pair, _)| pair));
+    captured_chunks.extend(
+        history
+            .0
+            .iter()
+            .filter(|(body, _)| meta.bodies.contains_key(body))
+            .copied(),
+    );
+    let deletions = captured_chunks
+        .iter()
+        .copied()
+        .filter(|(body, key)| {
+            !regions
+                .get(&(*body, region_of(*key)))
+                .is_some_and(|file| file.chunks.contains_key(key))
+        })
+        .collect();
+    Ok(WorldCapture {
+        meta,
+        regions,
+        captured_chunks,
+        deletions,
+    })
 }
 
 type CapturedBodies = BTreeMap<BodyKey, (Entity, BodyRecord)>;
@@ -359,37 +396,46 @@ fn capture_actions(world: &World) -> Vec<ActionRecord> {
 /// 的 `save_now_system`），否则在途的「读旧 region -> 整文件覆盖」写会与本函数
 /// 竞争：后台那条写可能在 SaveNow 之后落地，用旧内容盖掉这里刚写下的块。
 pub fn write_capture(paths: &SavePaths, capture: &WorldCapture) -> Result<(), SaveError> {
-    // 第一遍：把所有旧 region 读进内存。它既是「合并写」的原料，也是失败回滚的
-    // 目标。任何一个读失败都发生在动笔之前，磁盘一个字节都没改。
-    let mut prior: Vec<(BodyKey, ChunkKey, Option<RegionFile>)> =
-        Vec::with_capacity(capture.regions.len());
-    for ((body, region_key), file) in &capture.regions {
-        let anchor = region_anchor_of(*body, *region_key, file)?;
-        prior.push((*body, *region_key, read_region(paths, *body, anchor)?));
+    // 删除也可能是该 region 唯一的变更。回滚和写入都要用块键，不能再除一次。
+    let mut anchors = BTreeMap::new();
+    for (&(body, region), file) in &capture.regions {
+        anchors.insert((body, region), region_anchor_of(body, region, file)?);
     }
-
-    // 第二遍：按序写 region，最后写 meta。任一步失败都把已覆盖的 region 写回旧
-    // 内容，让磁盘停在「完整的旧存档」而不是新旧混合。
+    for &(body, key) in &capture.deletions {
+        anchors.entry((body, region_of(key))).or_insert(key);
+    }
+    let mut prior = Vec::new();
+    let mut updates = Vec::new();
+    for ((body, region), anchor) in anchors {
+        let old = read_region(paths, body, anchor)?;
+        let mut merged = old.clone().unwrap_or_default();
+        merged.chunks.retain(|key, record| {
+            if capture.deletions.contains(&(body, *key)) {
+                record.entities.clear();
+            }
+            !record.is_empty()
+        });
+        if let Some(file) = capture.regions.get(&(body, region)) {
+            for (&key, record) in &file.chunks {
+                // 只采集到实体时，原来的地形或提案仍然有效。
+                if record.content.is_none() && record.proposals.is_empty() {
+                    if let Some(previous) = merged.chunks.get_mut(&key) {
+                        previous.entities.clone_from(&record.entities);
+                        continue;
+                    }
+                }
+                merged.chunks.insert(key, record.clone());
+            }
+        } else if old.as_ref().is_none_or(|file| *file == merged) {
+            continue;
+        }
+        prior.push((body, anchor, old));
+        updates.push(merged);
+    }
     let mut written = 0usize;
     let result = (|| -> Result<(), SaveError> {
-        for ((body, region_key), file) in &capture.regions {
-            let anchor = region_anchor_of(*body, *region_key, file)?;
-            match &prior[written].2 {
-                Some(existing) => {
-                    // capture 里的块优先；磁盘上已有、但本次没采集到的块原样保留。
-                    let mut merged = file.clone();
-                    for (chunk_key, record) in &existing.chunks {
-                        merged
-                            .chunks
-                            .entry(*chunk_key)
-                            .or_insert_with(|| record.clone());
-                    }
-                    write_region(paths, *body, anchor, &merged)?;
-                }
-                None => {
-                    write_region(paths, *body, anchor, file)?;
-                }
-            }
+        for ((body, anchor, _), file) in prior.iter().zip(&updates) {
+            write_region(paths, *body, *anchor, file)?;
             written += 1;
         }
         write_world_meta(paths, &capture.meta)?;
@@ -1178,6 +1224,104 @@ mod tests {
                 .is_some(),
             "重放成功后新 region 必须存在"
         );
+    }
+
+    #[test]
+    fn move_then_death_clears_entity_only_chunks_and_retries_failed_move() {
+        let dir = TempDir::new("move_death");
+        let paths = SavePaths::new(dir.path());
+        let mut world = test_world(17);
+        world
+            .resource_mut::<PersistRegistry>()
+            .register::<Persist>()
+            .unwrap();
+        let (_, body) = spawn_island_with_chunks(&mut world, Vec3F::ZERO, true, BiomeId(1), &[]);
+        let old = ChunkKey::new(-9, 0, 0);
+        let new = ChunkKey::new(8, 0, 0);
+        let id = world.resource_mut::<StableIdAllocator>().allocate();
+        let entity = world
+            .spawn((
+                id,
+                Persist {
+                    prototype_type_id: 7,
+                },
+                ChunkAnchor::new(body, old),
+            ))
+            .id();
+        write_capture(&paths, &capture_world(&mut world, 1, 1).unwrap()).unwrap();
+        let original = std::fs::read(paths.region(body, old)).unwrap();
+        world.entity_mut(entity).insert(ChunkAnchor::new(body, new));
+        block_region_tmp(&paths, body, new);
+        write_capture(&paths, &capture_world(&mut world, 2, 1).unwrap()).unwrap_err();
+        assert_eq!(std::fs::read(paths.region(body, old)).unwrap(), original);
+        unblock_region_tmp(&paths, body, new);
+        let moved = capture_world(&mut world, 3, 1).unwrap();
+        assert!(moved.deletions.contains(&(body, old)));
+        write_capture(&paths, &moved).unwrap();
+        assert!(read_region(&paths, body, old).unwrap().unwrap().is_empty());
+        let mut loaded = test_world(0);
+        loaded
+            .resource_mut::<PersistRegistry>()
+            .register::<Persist>()
+            .unwrap();
+        let info = crate::world::load_world(&mut loaded, &paths, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.stats.entities, 1);
+        let restored = loaded.resource::<StableEntityIndex>().entity(id).unwrap();
+        assert_eq!(loaded.get::<ChunkAnchor>(restored).unwrap().chunk, new);
+        loaded.despawn(restored);
+        write_capture(&paths, &capture_world(&mut loaded, 4, 1).unwrap()).unwrap();
+        let info = crate::world::load_world(&mut test_world(0), &paths, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.stats.entities, 0);
+        assert_eq!(info.stats.chunks, 0);
+    }
+
+    #[test]
+    fn empty_owned_chunks_keep_terrain_and_proposals_but_unloaded_entities_survive() {
+        let dir = TempDir::new("empty_owned");
+        let paths = SavePaths::new(dir.path());
+        let mut world = test_world(18);
+        let keys = [
+            ChunkKey::ZERO,
+            ChunkKey::new(1, 0, 0),
+            ChunkKey::new(2, 0, 0),
+        ];
+        let (_, body) =
+            spawn_island_with_chunks(&mut world, Vec3F::ZERO, true, BiomeId(1), &keys[..2]);
+        world.insert_resource(VoxelDirtySet::default());
+        let mut file = RegionFile::default();
+        for (i, key) in keys.into_iter().enumerate() {
+            let mut record = stored_record(5);
+            record.entities.push(game_engine::save::EntityRecord {
+                stable_entity_id: 10 + i as u64,
+                stable_type_id: 7,
+                payload: vec![0, 0],
+            });
+            if i == 1 {
+                record.content = None;
+                record
+                    .proposals
+                    .push(game_engine::streaming::ProposalRecord {
+                        feature_type: 1,
+                        seq: 0,
+                        priority: 1,
+                        tie_break: 0,
+                        origin: [0; 3],
+                        bounds_min: [0; 3],
+                        bounds_max: [1; 3],
+                    });
+            }
+            file.chunks.insert(key, record);
+        }
+        write_region(&paths, body, keys[0], &file).unwrap();
+        write_capture(&paths, &capture_world(&mut world, 2, 3).unwrap()).unwrap();
+        for key in &keys[..2] {
+            file.chunks.get_mut(key).unwrap().entities.clear();
+        }
+        assert_eq!(read_region(&paths, body, keys[0]).unwrap(), Some(file));
     }
 
     #[test]
