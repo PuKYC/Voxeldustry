@@ -9,13 +9,14 @@
 //! `ActorInputCaps` 由 Actor 实例的能力派生，只作为表现侧 `INPUTCAPS` 载荷
 //! 的数据源，不再参与输入过滤。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use bevy::prelude::*;
 use game_engine::actor::{
-    ActorEvent, ActorInstance, ActorMessage, ActorProducer, ActorRuntime, CapabilityId,
-    ExtensionIdAllocator,
+    ActorEvent, ActorInstance, ActorMessage, ActorProducer, ActorProducerParts, ActorRuntime,
+    CapabilityId, ExtensionIdAllocator,
 };
+use game_engine::identity::StableEntityId;
 use game_engine::input::{
     actions::ActionMap,
     control::{ControlledBy, InputSourceId, LocalPlayer},
@@ -47,6 +48,32 @@ pub struct ActorInputProducers {
 }
 
 impl ActorInputProducers {
+    pub(crate) fn to_parts(&self) -> BTreeMap<u64, ActorProducerParts> {
+        self.by_source
+            .iter()
+            .map(|(&source, producer)| (source, producer.to_parts()))
+            .collect()
+    }
+
+    pub(crate) fn from_parts(
+        parts: &BTreeMap<u64, ActorProducerParts>,
+        next_producer: u32,
+    ) -> Result<Self, String> {
+        let mut ids = HashSet::new();
+        let mut producers = Self::default();
+        for (&source, &part) in parts {
+            if part.id >= next_producer || !ids.insert(part.id) {
+                return Err(format!(
+                    "invalid input producer {} for source {source}",
+                    part.id
+                ));
+            }
+            let producer = ActorProducer::from_parts(part).map_err(|e| e.to_string())?;
+            producers.by_source.insert(source, producer);
+        }
+        Ok(producers)
+    }
+
     fn producer(
         &mut self,
         source: InputSourceId,
@@ -114,13 +141,14 @@ pub fn apply_input_state(
 
 /// 把折叠后的输入翻译成 Actor 请求，必须运行在 `ActorSet::Collect`。
 ///
-/// 每个输入源独立 `ActorProducer`，消息按 `(source, entity)` 排序生成，
+/// 每个输入源独立 `ActorProducer`，消息按 `(source, StableEntityId)` 排序生成，
 /// 保证跨平台确定性。能力判定交给 Actor；这里只避免无意义的重复事件。
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn emit_actor_requests(
     runtime: Option<Res<ActorRuntime>>,
     mut allocator: ResMut<ExtensionIdAllocator>,
     mut producers: ResMut<ActorInputProducers>,
+    ids: Query<&StableEntityId>,
     actors: Query<(Entity, &ControlledBy, &PlayerInput, &ActorInstance)>,
     mut removed: RemovedComponents<ControlledBy>,
     mut lost: Query<
@@ -136,11 +164,15 @@ pub fn emit_actor_requests(
     let Some(runtime) = runtime else {
         return;
     };
+    // 未参与持久化的临时实体仍可接收输入，排在有稳定 ID 的实体之后。
+    let key = |entity| (ids.get(entity).map_or(u64::MAX, |id| id.0), entity);
     let mut items: Vec<_> = actors.iter().collect();
-    items.sort_by_key(|(entity, controlled, ..)| (controlled.source.0, *entity));
+    items.sort_by_cached_key(|(entity, controlled, ..)| (controlled.source.0, key(*entity)));
 
     // 仅处理失去控制的边沿，后续 tick 交还给 AI。
-    for entity in removed.read() {
+    let mut removed: Vec<_> = removed.read().collect();
+    removed.sort_by_cached_key(|&entity| key(entity));
+    for entity in removed {
         let Ok((mut input, direction, look)) = lost.get_mut(entity) else {
             continue;
         };
@@ -350,4 +382,61 @@ pub fn actor_has_capability(runtime: &ActorRuntime, actor: &ActorInstance, name:
 /// 把能力名翻译成 typed ID（测试/外部工具用）。
 pub fn capability_id(runtime: &ActorRuntime, name: &str) -> Option<CapabilityId> {
     runtime.capability_id(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_producers_reject_unallocated_duplicate_and_exhausted_ids() {
+        let part = ActorProducer::new(1).to_parts();
+        let mut parts = BTreeMap::from([(7, part)]);
+        assert!(ActorInputProducers::from_parts(&parts, 1).is_err());
+        parts.insert(8, part);
+        assert!(ActorInputProducers::from_parts(&parts, 2).is_err());
+        parts.remove(&8);
+        parts.get_mut(&7).unwrap().sequence = u64::MAX;
+        assert!(ActorInputProducers::from_parts(&parts, 2).is_err());
+    }
+
+    #[test]
+    fn shared_source_and_control_loss_follow_stable_ids() {
+        let mut app = App::new();
+        app.add_plugins(crate::actor::CoreActorPlugin);
+        let world = app.world_mut();
+        let player = crate::actor::archetype_for_player(world.resource::<ActorRuntime>());
+        let mut entities = [world.spawn_empty().id(), world.spawn_empty().id()];
+        entities.sort();
+        let [high, low] = entities;
+        for (entity, id) in [(high, 9), (low, 2)] {
+            world.entity_mut(entity).insert((
+                StableEntityId(id),
+                ControlledBy {
+                    source: InputSourceId(1),
+                },
+                PlayerInput {
+                    pressed: actions::jump_mask(),
+                    ..PlayerInput::NONE
+                },
+            ));
+            crate::actor::attach_actor(world, entity, player).unwrap();
+        }
+        let mut cursor = world.resource::<Messages<ActorMessage>>().get_cursor();
+        world.run_schedule(FixedUpdate);
+        let targets = |m: &ActorMessage| m.target;
+        assert_eq!(
+            cursor
+                .read(world.resource())
+                .map(targets)
+                .collect::<Vec<_>>(),
+            [low, high]
+        );
+        for entity in [high, low] {
+            world.entity_mut(entity).remove::<ControlledBy>();
+        }
+        world.run_schedule(FixedUpdate);
+        let lost: Vec<_> = cursor.read(world.resource()).map(targets).collect();
+        assert_eq!(lost, [low, low, low, low, high, high, high, high]);
+    }
 }
