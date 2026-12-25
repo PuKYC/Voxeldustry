@@ -7,8 +7,10 @@ use game_engine::voxel::{
 };
 
 use super::{Facing, GameplaySet, Velocity};
-use crate::input::{capability::jump_mask, snapshot::ResolvedInput};
+use crate::actor::abilities::JUMP_SIGNAL;
+use crate::actor::MoveDirection;
 use crate::world::actor::ActorFootprint;
+use game_engine::actor::{ActorEffect, ActorEffects, ActorInstance, ActorRuntime, MovementIntent};
 
 const PLAYER_CAPSULE_RADIUS: f32 = 0.35;
 const PLAYER_CAPSULE_LENGTH: f32 = 1.0;
@@ -101,7 +103,8 @@ type PhysicsPlayers<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static ResolvedInput,
+        &'static ActorInstance,
+        Option<&'static MoveDirection>,
         Option<&'static Facing>,
         &'static PlayerCollider,
         &'static Transform,
@@ -111,6 +114,8 @@ type PhysicsPlayers<'w, 's> = Query<
 
 fn drive_physics_player(
     time: Res<Time<Fixed>>,
+    runtime: Option<Res<ActorRuntime>>,
+    effects: Option<Res<ActorEffects>>,
     spatial_query: SpatialQuery,
     colliders: Query<&Collider>,
     mut players: PhysicsPlayers,
@@ -119,19 +124,40 @@ fn drive_physics_player(
     if blend == 0.0 {
         return;
     }
-    let jump = jump_mask();
-    for (entity, input, facing, collider, transform, mut linear) in &mut players {
+    let Some(runtime) = runtime else {
+        return;
+    };
+    let mut items: Vec<_> = players.iter_mut().collect();
+    items.sort_by_key(|(entity, ..)| *entity);
+    for (entity, actor, direction, facing, collider, transform, mut linear) in items {
+        if actor.fault().is_some() || actor.is_dead(&runtime) {
+            linear.x = 0.;
+            linear.z = 0.;
+            continue;
+        }
         let yaw = facing.map_or(0.0, |facing| facing.yaw);
-        let axis = Vec3::new(
-            input.0.move_x.to_num(),
-            0.0,
-            -input.0.move_y.to_num::<f32>(),
-        );
-        let target = Quat::from_rotation_y(yaw) * axis.clamp_length_max(1.0) * MOVE_SPEED;
+        let axis = if matches!(
+            actor.movement(),
+            MovementIntent::Run | MovementIntent::Fly | MovementIntent::Swim
+        ) {
+            direction.map_or(Vec2::ZERO, |d| d.axis)
+        } else {
+            Vec2::ZERO
+        };
+        let modifiers = actor.modifiers();
+        let speed = modifiers.final_speed(MOVE_SPEED);
+        let axis3 = Vec3::new(axis.x, 0.0, -axis.y);
+        let target = Quat::from_rotation_y(yaw) * axis3.clamp_length_max(1.0) * speed;
         linear.x += (target.x - linear.x) * blend;
         linear.z += (target.z - linear.z) * blend;
 
-        if input.0.pressed & jump != 0
+        let jumped = effects.as_deref().is_some_and(|effects| {
+            effects.effects().iter().any(|&(target, effect)| {
+                target == entity
+                    && matches!(effect, ActorEffect::Signal(signal) if signal == JUMP_SIGNAL)
+            })
+        });
+        if jumped
             && linear.y <= 0.1
             && colliders.get(collider.0).is_ok_and(|shape| {
                 is_grounded(

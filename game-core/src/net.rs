@@ -7,7 +7,7 @@ pub use player::queue_streamed_player;
 
 use crate::{
     gameplay::GameplaySet,
-    input::capability::*,
+    input::ActorInputCaps,
     prediction::{move_controlled_player, HISTORY_CAPACITY},
     privacy::*,
     static_data::prototype::{Prototype, PrototypeId},
@@ -20,18 +20,16 @@ pub use crate::{
 use bevy::{ecs::entity::EntityHashMap, prelude::*};
 use bevy_replicon::prelude::*;
 use game_engine::net::AoiReplicationBridgePlugin;
+use game_engine::{
+    actor::{ActorInstance, ActorRuntime},
+    input::{ControlsEntity, InputBuffer, InputSet, InputSource, LocalPlayer, SimulationTick},
+    presentation::{PresentedTransform, RenderTransform},
+    rollback::RenderHistory,
+};
 pub use game_engine::{
     identity::StableEntityId,
     input::{ControlledBy, InputSourceId, PlayerInput},
     net::NetworkPlayer,
-};
-use game_engine::{
-    input::{
-        ControlsEntity, InputAvailability, InputBuffer, InputSet, InputSource, LocalPlayer,
-        RawResolved, ResolvedInput, SimulationTick,
-    },
-    presentation::{PresentedTransform, RenderTransform},
-    rollback::RenderHistory,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -103,60 +101,6 @@ impl From<PrototypeId> for Prototype {
     }
 }
 
-// Replicate capability components, not resolved input or local authority markers.
-// As these are zero-sized markers, the wire representation is the unit value.
-macro_rules! flags { ($($c:ty),+) => {
-    $(impl From<$c> for () {fn from(_: $c)->Self {}}
-    impl From<()> for $c {fn from(_:())->Self {Self::default()}})*
-    fn register_flags(app:&mut App) { $(app.replicate_as::<$c,()>();)* }
-}; }
-flags!(
-    MoveChannel,
-    JumpChannel,
-    GlideChannel,
-    FlightChannel,
-    AttackChannel,
-    BreakBlockChannel,
-    PlaceBlockChannel,
-    SprintChannel,
-    LookChannel,
-    Rooted,
-    Stunned
-);
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct DisabledMask(u64);
-impl From<InputDisabled> for DisabledMask {
-    fn from(value: InputDisabled) -> Self {
-        Self(value.0)
-    }
-}
-impl From<DisabledMask> for InputDisabled {
-    fn from(value: DisabledMask) -> Self {
-        Self(value.0)
-    }
-}
-impl From<ModActionChannel> for u64 {
-    fn from(value: ModActionChannel) -> Self {
-        value.0
-    }
-}
-impl From<u64> for ModActionChannel {
-    fn from(value: u64) -> Self {
-        Self(value)
-    }
-}
-impl From<InteractChannel> for game_engine::math::FixedPoint {
-    fn from(value: InteractChannel) -> Self {
-        value.range
-    }
-}
-impl From<game_engine::math::FixedPoint> for InteractChannel {
-    fn from(range: game_engine::math::FixedPoint) -> Self {
-        Self { range }
-    }
-}
-
 pub struct CoreNetSharedPlugin;
 impl Plugin for CoreNetSharedPlugin {
     fn build(&self, app: &mut App) {
@@ -176,16 +120,12 @@ impl Plugin for CoreNetSharedPlugin {
             .replicate::<AuthoritativeSnapshot>()
             .replicate::<OwnerInputAck>()
             .replicate_as::<Prototype, PrototypeId>()
-            .replicate_as::<InputDisabled, DisabledMask>()
-            .replicate_as::<ModActionChannel, u64>()
-            .replicate_as::<InteractChannel, game_engine::math::FixedPoint>()
             .replicate::<crate::presentation::payload::PresentationState>()
             .replicate::<crate::presentation::payload::InteractionHint>()
             .replicate::<ExactHealth>()
             .replicate::<InventoryContents>()
             .replicate::<StealthDetail>()
             .add_client_message::<ClientInput>(Channel::Ordered);
-        register_flags(app);
     }
 }
 
@@ -313,7 +253,7 @@ fn consume_inputs(
     mut stats: ResMut<ServerInputStats>,
     clients: Query<(), With<AuthorizedClient>>,
     owners: Query<(Entity, &NetworkPlayer)>,
-    mut players: Query<(Entity, &NetworkPlayer, &InputAvailability, &mut RawResolved)>,
+    mut players: Query<(Entity, &NetworkPlayer, &mut PlayerInput), With<ActorInstance>>,
 ) {
     // Ownership can change between PreUpdate and a fixed step (including catch-up steps).
     incoming.0.retain(|c, q| {
@@ -330,8 +270,8 @@ fn consume_inputs(
             incoming.0.remove(&owner.client);
         }
     }
-    for (avatar, owner, caps, mut raw) in &mut players {
-        raw.0 = PlayerInput::NONE;
+    for (avatar, owner, mut input) in &mut players {
+        *input = PlayerInput::NONE;
         let Some(q) = incoming
             .0
             .get_mut(&owner.client)
@@ -339,7 +279,7 @@ fn consume_inputs(
         else {
             continue;
         };
-        raw.0 = q.sample(caps, &mut stats);
+        *input = q.sample(&mut stats);
     }
 }
 type Captured<'w, 's> = Query<
@@ -452,6 +392,7 @@ impl Plugin for CoreNetClientPlugin {
         )
         .configure_sets(PreUpdate, BindLocalPlayerSet.after(ClientSystems::Receive))
         .add_systems(PreUpdate, bind_local.in_set(BindLocalPlayerSet))
+        .add_systems(PreUpdate, attach_local_actor.after(BindLocalPlayerSet))
         .add_systems(
             FixedPreUpdate,
             send_input
@@ -517,6 +458,7 @@ fn bind_local(mut commands: Commands, local: Option<Res<LocalNetworkPlayer>>, pl
             presented.set_sampled(pose, pose);
             let mut owner = commands.entity(e);
             set_owner_motion(&mut owner, snapshot.motion);
+            owner.insert(crate::prediction::MotionHistory::default());
             owner.insert((
                 LocalBinding(l.source),
                 LocalPlayer,
@@ -525,9 +467,10 @@ fn bind_local(mut commands: Commands, local: Option<Res<LocalNetworkPlayer>>, pl
                 ControlsEntity { target: l.id },
                 presented,
                 InputBuffer::default(),
-                RawResolved::default(),
-                ResolvedInput::default(),
-                InputAvailability::default(),
+                PlayerInput::default(),
+                crate::actor::MoveDirection::default(),
+                crate::actor::LookDelta::default(),
+                ActorInputCaps::default(),
                 Transform::from_translation(s.translation),
                 Velocity { linear: s.velocity },
                 Facing {
@@ -545,13 +488,17 @@ fn bind_local(mut commands: Commands, local: Option<Res<LocalNetworkPlayer>>, pl
                 InputSource,
                 ControlsEntity,
                 InputBuffer,
-                RawResolved,
-                ResolvedInput,
-                InputAvailability,
+                PlayerInput,
+                crate::actor::MoveDirection,
+                crate::actor::LookDelta,
+                ActorInputCaps,
                 RenderHistory<Snapshot>,
                 Velocity,
                 Facing,
             )>();
+            commands
+                .entity(e)
+                .remove::<(ActorInstance, crate::prediction::MotionHistory)>();
             if snapshot.is_some() {
                 // Let remote ingestion keep the displayed endpoints across this frame.
                 commands
@@ -565,15 +512,36 @@ fn bind_local(mut commands: Commands, local: Option<Res<LocalNetworkPlayer>>, pl
         }
     }
 }
+/// 给刚绑定的本地实体挂上 Actor 实例（客户端不复制 Actor 组件）。
+fn attach_local_actor(world: &mut World) {
+    let Some(runtime) = world.get_resource::<ActorRuntime>() else {
+        return;
+    };
+    let player = runtime.archetype_id("player").unwrap();
+    let streamed = runtime.archetype_id("streamed_player").unwrap();
+    let entities: Vec<Entity> = world
+        .query_filtered::<Entity, (With<LocalBinding>, Without<ActorInstance>)>()
+        .iter(world)
+        .collect();
+    for entity in entities {
+        let archetype = if world.get::<ServerDrivenPlayer>(entity).is_some() {
+            streamed
+        } else {
+            player
+        };
+        crate::actor::attach_actor(world, entity, archetype).expect("attach local actor instance");
+    }
+}
+
 fn send_input(
     tick: Res<SimulationTick>,
-    players: Query<&ResolvedInput, With<LocalBinding>>,
+    players: Query<&PlayerInput, With<LocalBinding>>,
     mut msgs: MessageWriter<ClientInput>,
 ) {
-    if let Ok(i) = players.single() {
+    if let Ok(input) = players.single() {
         msgs.write(ClientInput {
             tick: tick.0,
-            input: i.0,
+            input: *input,
         });
     }
 }
@@ -581,7 +549,42 @@ fn send_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use game_engine::actor::{
+        ActorInstance, ActorRuntime, PermissionSource, PermissionSourceParts, SourceToken,
+    };
     use game_engine::math::FixedPoint;
+
+    fn attach_player(app: &mut App, entity: Entity) {
+        let archetype = app
+            .world()
+            .resource::<ActorRuntime>()
+            .archetype_id("player")
+            .unwrap();
+        crate::actor::attach_actor(app.world_mut(), entity, archetype).unwrap();
+    }
+
+    fn set_blocked(app: &mut App, entity: Entity, blocked: &[&str]) {
+        let mut parts = app
+            .world()
+            .get::<ActorInstance>(entity)
+            .unwrap()
+            .to_parts()
+            .unwrap();
+        let runtime = app.world().resource::<ActorRuntime>();
+        let caps = blocked
+            .iter()
+            .filter_map(|name| runtime.capability_id(name))
+            .collect();
+        parts.permissions.sources = vec![PermissionSourceParts::new(
+            SourceToken(1),
+            PermissionSource {
+                block_capabilities: caps,
+                ..Default::default()
+            },
+        )];
+        let instance = ActorInstance::from_parts(runtime, parts).unwrap();
+        app.world_mut().entity_mut(entity).insert(instance);
+    }
 
     #[test]
     fn owner_to_remote_keeps_render_endpoints_and_stops_integrating() {
@@ -741,21 +744,18 @@ mod tests {
     #[test]
     fn bounded_hold_never_repeats_edges_or_advances_ack() {
         let mut app = App::new();
-        app.init_resource::<Incoming>()
+        app.add_plugins(crate::actor::CoreActorPlugin)
+            .init_resource::<Incoming>()
             .init_resource::<ServerInputStats>()
             .add_message::<FromClient<ClientInput>>()
             .add_systems(PreUpdate, receive_inputs)
             .add_systems(FixedPreUpdate, consume_inputs);
         let world = app.world_mut();
         let client = world.spawn(AuthorizedClient).id();
-        let caps = InputAvailability {
-            look: true,
-            mask: u64::MAX,
-            ..default()
-        };
         let avatar = world
-            .spawn((NetworkPlayer { client }, caps, RawResolved::default()))
+            .spawn((NetworkPlayer { client }, PlayerInput::default()))
             .id();
+        attach_player(&mut app, avatar);
         let sprint = crate::input::actions::mask_of_name("sprint").unwrap();
         let jump = crate::input::actions::mask_of_name("jump").unwrap();
         let input = PlayerInput {
@@ -767,45 +767,45 @@ mod tests {
             look_pitch: FixedPoint::from_num(-1),
             ..default()
         };
-        for tick in 0..=QUEUE_LIMIT as u32 {
+        {
+            let world = app.world_mut();
+            for tick in 0..=QUEUE_LIMIT as u32 {
+                world.write_message(FromClient {
+                    client_id: ClientId::Client(client),
+                    message: ClientInput { tick, input },
+                });
+            }
+            world.run_schedule(PreUpdate);
+            assert_eq!(world.resource::<ServerInputStats>().overflow_drops, 1);
+            assert_eq!(world.resource::<Incoming>().0[&client].ack, None);
+            for tick in 1..=QUEUE_LIMIT as u32 {
+                world.run_schedule(FixedPreUpdate);
+                assert_eq!(*world.get::<PlayerInput>(avatar).unwrap(), input);
+                assert_eq!(world.resource::<Incoming>().0[&client].ack, Some(tick));
+            }
+            // A replay does not extend the deadline. Actor permissions do not rewrite raw samples.
             world.write_message(FromClient {
                 client_id: ClientId::Client(client),
-                message: ClientInput { tick, input },
+                message: ClientInput {
+                    tick: QUEUE_LIMIT as u32,
+                    input,
+                },
             });
+            world.run_schedule(PreUpdate);
         }
-        world.run_schedule(PreUpdate);
-        assert_eq!(world.resource::<ServerInputStats>().overflow_drops, 1);
-        assert_eq!(world.resource::<Incoming>().0[&client].ack, None);
-        for tick in 1..=QUEUE_LIMIT as u32 {
-            world.run_schedule(FixedPreUpdate);
-            assert_eq!(world.get::<RawResolved>(avatar).unwrap().0, input);
-            assert_eq!(world.resource::<Incoming>().0[&client].ack, Some(tick));
-        }
-        // A replay does not extend the deadline. Permissions are rechecked each tick.
-        world.write_message(FromClient {
-            client_id: ClientId::Client(client),
-            message: ClientInput {
-                tick: QUEUE_LIMIT as u32,
-                input,
-            },
-        });
-        world.run_schedule(PreUpdate);
         for n in 0..INPUT_HOLD_TICKS {
             if n == 1 {
-                world.get_mut::<InputAvailability>(avatar).unwrap().mask = sprint;
+                set_blocked(&mut app, avatar, &["walk", "jump"]);
             } else {
-                *world.get_mut::<InputAvailability>(avatar).unwrap() = caps;
+                set_blocked(&mut app, avatar, &[]);
             }
+            let world = app.world_mut();
             world.run_schedule(FixedPreUpdate);
             assert_eq!(
-                world.get::<RawResolved>(avatar).unwrap().0,
+                *world.get::<PlayerInput>(avatar).unwrap(),
                 PlayerInput {
                     held: sprint,
-                    move_x: if n == 0 {
-                        input.move_x
-                    } else {
-                        FixedPoint::ZERO
-                    },
+                    move_x: input.move_x,
                     ..PlayerInput::NONE
                 }
             );
@@ -814,58 +814,56 @@ mod tests {
                 Some(QUEUE_LIMIT as u32)
             );
         }
-        world.run_schedule(FixedPreUpdate);
-        assert_eq!(
-            world.get::<RawResolved>(avatar).unwrap().0,
-            PlayerInput::NONE
-        );
-        assert_eq!(
-            world.resource::<ServerInputStats>().held_ticks,
-            u64::from(INPUT_HOLD_TICKS)
-        );
+        {
+            let world = app.world_mut();
+            world.run_schedule(FixedPreUpdate);
+            assert_eq!(
+                *world.get::<PlayerInput>(avatar).unwrap(),
+                PlayerInput::NONE
+            );
+            assert_eq!(
+                world.resource::<ServerInputStats>().held_ticks,
+                u64::from(INPUT_HOLD_TICKS)
+            );
 
-        world.write_message(FromClient {
-            client_id: ClientId::Client(client),
-            message: ClientInput {
-                tick: QUEUE_LIMIT as u32 + 1,
-                input,
-            },
-        });
-        world.run_schedule(PreUpdate);
-        world.entity_mut(client).remove::<AuthorizedClient>();
-        world.run_schedule(FixedPreUpdate);
-        assert_eq!(
-            world.get::<RawResolved>(avatar).unwrap().0,
-            PlayerInput::NONE
-        );
-        assert!(world.resource::<Incoming>().0.is_empty());
+            world.write_message(FromClient {
+                client_id: ClientId::Client(client),
+                message: ClientInput {
+                    tick: QUEUE_LIMIT as u32 + 1,
+                    input,
+                },
+            });
+            world.run_schedule(PreUpdate);
+            world.entity_mut(client).remove::<AuthorizedClient>();
+            world.run_schedule(FixedPreUpdate);
+            assert_eq!(
+                *world.get::<PlayerInput>(avatar).unwrap(),
+                PlayerInput::NONE
+            );
+            assert!(world.resource::<Incoming>().0.is_empty());
+        }
     }
 
     #[test]
-    fn routed_input_requires_unique_authorized_owner_and_current_capabilities() {
+    fn routed_input_requires_unique_authorized_owner_and_clamps_axes() {
         let mut app = App::new();
-        app.init_resource::<Incoming>()
+        app.add_plugins(crate::actor::CoreActorPlugin)
+            .init_resource::<Incoming>()
             .init_resource::<ServerInputStats>()
             .add_message::<FromClient<ClientInput>>()
             .add_systems(Update, (receive_inputs, consume_inputs).chain());
         let client = app.world_mut().spawn(AuthorizedClient).id();
         let other = app.world_mut().spawn_empty().id();
-        let caps = InputAvailability {
-            mask: crate::input::actions::mask_of_name("move_right").unwrap(),
-            ..Default::default()
-        };
         let target = app
             .world_mut()
-            .spawn((NetworkPlayer { client }, caps, RawResolved::default()))
+            .spawn((NetworkPlayer { client }, PlayerInput::default()))
             .id();
         let denied = app
             .world_mut()
-            .spawn((
-                NetworkPlayer { client: other },
-                caps,
-                RawResolved::default(),
-            ))
+            .spawn((NetworkPlayer { client: other }, PlayerInput::default()))
             .id();
+        attach_player(&mut app, target);
+        attach_player(&mut app, denied);
         let input = PlayerInput {
             move_x: FixedPoint::from_num(42),
             move_y: FixedPoint::from_num(-1),
@@ -879,14 +877,15 @@ mod tests {
         }
         app.update();
         assert_eq!(
-            app.world().get::<RawResolved>(target).unwrap().0,
+            *app.world().get::<PlayerInput>(target).unwrap(),
             PlayerInput {
                 move_x: FixedPoint::from_num(1),
+                move_y: FixedPoint::from_num(-1),
                 ..Default::default()
             }
         );
         assert_eq!(
-            app.world().get::<RawResolved>(denied).unwrap().0,
+            *app.world().get::<PlayerInput>(denied).unwrap(),
             PlayerInput::NONE
         );
         assert_eq!(app.world().resource::<Incoming>().0[&client].ack, Some(9));
@@ -897,7 +896,7 @@ mod tests {
         });
         app.update();
         assert_eq!(
-            app.world().get::<RawResolved>(target).unwrap().0,
+            *app.world().get::<PlayerInput>(target).unwrap(),
             PlayerInput::NONE
         );
         assert!(app.world().resource::<Incoming>().0.is_empty());

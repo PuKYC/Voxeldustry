@@ -96,12 +96,10 @@ fn authoritative_motion_crosses_replication_boundary() {
 fn owner_pair() -> (App, App, Entity, Entity, game_engine::input::InputSourceId) {
     use bevy_replicon::test_app::TestClientEntity;
     use game_core::{
-        input::{
-            control::{ControlledBy, InputSourceId, LocalPlayer},
-            LookChannel, MoveChannel,
-        },
+        input::control::{ControlledBy, InputSourceId, LocalPlayer},
         net::{Facing, LocalNetworkPlayer, NetworkPlayer, Velocity},
     };
+    use game_engine::actor::ActorRuntime;
     let (mut server, mut client) = connected_pair();
     let connection = **client.world().resource::<TestClientEntity>();
     let id = StableEntityId(9);
@@ -115,15 +113,20 @@ fn owner_pair() -> (App, App, Entity, Entity, game_engine::input::InputSourceId)
             Transform::default(),
             Velocity { linear: Vec3::ZERO },
             Facing { yaw: 0., pitch: 0. },
-            game_engine::input::InputAvailability::default(),
-            game_engine::input::RawResolved::default(),
-            game_engine::input::ResolvedInput::default(),
-            LookChannel,
-            MoveChannel,
+            game_core::actor::MoveDirection::default(),
+            game_core::actor::LookDelta::default(),
+            game_engine::input::PlayerInput::default(),
+            game_core::input::ActorInputCaps::default(),
             ControlledBy { source },
             NetworkPlayer { client: connection },
         ))
         .id();
+    let archetype = server
+        .world()
+        .resource::<ActorRuntime>()
+        .archetype_id("player")
+        .unwrap();
+    game_core::actor::attach_actor(server.world_mut(), player, archetype).unwrap();
     for app in [&mut server, &mut client] {
         let dt = app.world().resource::<Time<Fixed>>().timestep();
         app.insert_resource(TimeUpdateStrategy::ManualDuration(dt));
@@ -207,6 +210,7 @@ fn idle_input_ack_advances_only_on_the_owner_replica() {
 #[test]
 fn delayed_input_burst_converges_at_each_acknowledged_boundary() {
     use game_core::input::{raw::RawInputFrame, staging::InputStaging, CoreActions};
+    use game_engine::actor::ActorRuntime;
     use game_engine::input::SimulationTick;
     let (mut server, mut client, player, owner, source) = owner_pair();
     let mut predicted = Vec::new();
@@ -278,10 +282,12 @@ fn delayed_input_burst_converges_at_each_acknowledged_boundary() {
 #[test]
 fn listen_server_local_network_player_advances_once() {
     use game_core::{
+        actor::MoveDirection,
         net::{Facing, NetworkPlayer, Velocity},
         net::{NetPredictionPlugin, ACCEL, MAX_SPEED},
     };
-    use game_engine::input::{LocalPlayer, PlayerInput, ResolvedInput};
+    use game_engine::actor::{ActorEvent, ActorMessage, ActorOrder, ActorRuntime};
+    use game_engine::input::{LocalPlayer, PlayerInput};
     let mut app = loopback_app(|app: &mut App| {
         app.add_plugins((CoreNetServerPlugin, NetPredictionPlugin));
     });
@@ -299,9 +305,27 @@ fn listen_server_local_network_player_advances_once() {
             Transform::default(),
             Velocity { linear: Vec3::ZERO },
             Facing { yaw: 0., pitch: 0. },
-            ResolvedInput(input),
+            MoveDirection {
+                axis: Vec2::new(1.0, 0.0),
+            },
         ))
         .id();
+    let archetype = app
+        .world()
+        .resource::<ActorRuntime>()
+        .archetype_id("player")
+        .unwrap();
+    game_core::actor::attach_actor(app.world_mut(), entity, archetype).unwrap();
+    app.world_mut()
+        .resource_mut::<bevy::ecs::message::Messages<ActorMessage>>()
+        .write(ActorMessage {
+            target: entity,
+            order: ActorOrder {
+                producer: 0xFFFF_FFFC,
+                sequence: 1,
+            },
+            event: ActorEvent::Move,
+        });
     let dt = app
         .world()
         .resource::<Time<Fixed>>()

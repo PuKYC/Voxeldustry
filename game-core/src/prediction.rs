@@ -13,6 +13,8 @@
 #[cfg(feature = "net")]
 mod reconciliation;
 #[cfg(feature = "net")]
+pub(crate) use reconciliation::MotionHistory;
+#[cfg(feature = "net")]
 pub use reconciliation::NetPredictionPlugin;
 
 use bevy::prelude::*;
@@ -22,10 +24,12 @@ use game_engine::rollback::{
     sample_render_states, RenderHistory, RenderSampleSystems, RollbackPlugin, RollbackState,
 };
 
+use crate::actor::MoveDirection;
 use crate::gameplay::{Facing, Velocity, LOOK_SENSITIVITY};
 use crate::input::control::LocalPlayer;
-use crate::input::snapshot::{PlayerInput, ResolvedInput};
+use crate::input::snapshot::PlayerInput;
 use crate::input::SimulationTick;
+use game_engine::actor::{ActorInstance, ActorRuntime, MovementIntent};
 
 /// 预测快照：回滚的基线（参与预测的组件状态）。
 #[cfg_attr(feature = "net", derive(serde::Serialize, serde::Deserialize))]
@@ -55,7 +59,7 @@ mod vec3_wire {
 
 impl Snapshot {
     /// 推进一个 tick：先按本 tick 的视角增量转 yaw，再用新 yaw 移动
-    /// （与运行期 `facing_system`（Decision）先于移动（Motion）的顺序一致）。
+    /// （与运行期 `facing_system`（Simulate）先于移动（Motion）的顺序一致）。
     pub fn advance(self, input: &PlayerInput, max_speed: f32, accel: f32, dt: f32) -> Self {
         let yaw = self.with_look(input).yaw;
         let (translation, velocity) = apply_input(
@@ -74,10 +78,17 @@ impl Snapshot {
         }
     }
 
-    fn with_look(mut self, input: &PlayerInput) -> Self {
-        let d_yaw = input.look_yaw.to_num::<f32>();
+    fn with_look(self, input: &PlayerInput) -> Self {
+        self.with_delta(crate::actor::LookDelta {
+            yaw: input.look_yaw,
+            pitch: input.look_pitch,
+        })
+    }
+
+    fn with_delta(mut self, look: crate::actor::LookDelta) -> Self {
+        let d_yaw = look.yaw.to_num::<f32>();
         // 和 facing_system 一样，不在没有视角输入时折回 yaw。
-        if d_yaw != 0.0 || input.look_pitch.to_bits() != 0 {
+        if d_yaw != 0.0 || look.pitch.to_bits() != 0 {
             self.yaw = Facing {
                 yaw: self.yaw,
                 pitch: 0.0,
@@ -110,11 +121,30 @@ pub fn apply_input(
     accel: f32,
     dt: f32,
 ) -> (Vec3, Vec3) {
+    integrate_axis(
+        translation,
+        velocity,
+        yaw,
+        Vec2::new(input.move_x.to_num(), input.move_y.to_num()),
+        max_speed,
+        accel,
+        dt,
+    )
+}
+
+fn integrate_axis(
+    translation: Vec3,
+    velocity: Vec3,
+    yaw: f32,
+    axis: Vec2,
+    max_speed: f32,
+    accel: f32,
+    dt: f32,
+) -> (Vec3, Vec3) {
     let (sin, cos) = yaw.sin_cos();
     let forward = Vec3::new(-sin, 0.0, -cos);
     let right = Vec3::new(cos, 0.0, -sin);
-    let target =
-        (right * input.move_x.to_num::<f32>() + forward * input.move_y.to_num::<f32>()) * max_speed;
+    let target = (right * axis.x + forward * axis.y) * max_speed;
     let velocity = velocity + (target - velocity) * (accel * dt);
     let translation = translation + velocity * dt;
     (translation, velocity)
@@ -154,7 +184,8 @@ type ControlledActors<'w, 's, F> = Query<
     (
         &'static mut Transform,
         &'static mut Velocity,
-        &'static ResolvedInput,
+        &'static ActorInstance,
+        Option<&'static MoveDirection>,
         Option<&'static Facing>,
         Option<&'static crate::world::actor::ActorFootprint>,
         Option<&'static game_engine::residency::BodyRef>,
@@ -162,22 +193,26 @@ type ControlledActors<'w, 's, F> = Query<
     (F, crate::gameplay::WithoutPlayerCapsule),
 >;
 
-/// Both roles consume filtered input after facing has advanced, once per fixed step.
+/// Both roles consume the Actor movement intent after facing has advanced, once per fixed step.
 pub(crate) fn move_controlled_player<F: bevy::ecs::query::QueryFilter>(
     time: Res<Time<Fixed>>,
+    runtime: Option<Res<ActorRuntime>>,
     mut query: ControlledActors<F>,
     mut gate: crate::world::actor::ActorMotionGate,
 ) {
     let dt = time.timestep().as_secs_f32();
+    let Some(runtime) = runtime else {
+        return;
+    };
 
-    for (mut transform, mut velocity, input, facing, footprint, body) in &mut query {
-        // 移动相对朝向：facing_system（Decision）已先于本系统（Motion）更新 yaw。
-        let (translation, new_velocity) = apply_input(
+    for (mut transform, mut velocity, actor, direction, facing, footprint, body) in &mut query {
+        let (axis, speed) = actor_motion(actor, &runtime, direction);
+        let (translation, new_velocity) = integrate_axis(
             transform.translation,
             velocity.linear,
             facing.map_or(0.0, |f| f.yaw),
-            input.0,
-            MAX_SPEED,
+            axis,
+            speed,
             ACCEL,
             dt,
         );
@@ -188,6 +223,24 @@ pub(crate) fn move_controlled_player<F: bevy::ecs::query::QueryFilter>(
             velocity.linear = Vec3::ZERO;
         }
     }
+}
+
+fn actor_motion(
+    actor: &ActorInstance,
+    runtime: &ActorRuntime,
+    direction: Option<&MoveDirection>,
+) -> (Vec2, f32) {
+    let axis = if actor.fault().is_none()
+        && !actor.is_dead(runtime)
+        && matches!(
+            actor.movement(),
+            MovementIntent::Run | MovementIntent::Fly | MovementIntent::Swim
+        ) {
+        direction.map_or(Vec2::ZERO, |d| d.axis)
+    } else {
+        Vec2::ZERO
+    };
+    (axis, actor.modifiers().final_speed(MAX_SPEED))
 }
 
 /// 同时装配演示与网络时，只推进一次本地玩家。
@@ -506,9 +559,34 @@ mod tests {
                     yaw: start.yaw,
                     pitch: 0.0,
                 },
-                ResolvedInput(input),
+                crate::actor::MoveDirection {
+                    axis: Vec2::new(0.0, 1.0),
+                },
+                crate::actor::LookDelta {
+                    yaw: input.look_yaw,
+                    pitch: input.look_pitch,
+                },
             ))
             .id();
+        let archetype = app
+            .world()
+            .resource::<game_engine::actor::ActorRuntime>()
+            .archetype_id("player")
+            .unwrap();
+        crate::actor::attach_actor(app.world_mut(), owner, archetype).unwrap();
+        {
+            use game_engine::actor::{ActorMessage, ActorOrder};
+            app.world_mut()
+                .resource_mut::<bevy::ecs::message::Messages<ActorMessage>>()
+                .write(ActorMessage {
+                    target: owner,
+                    order: ActorOrder {
+                        producer: 0xFFFF_FFFC,
+                        sequence: 1,
+                    },
+                    event: game_engine::actor::ActorEvent::Move,
+                });
+        }
         let mut replay = start;
         for _ in 0..6 {
             app.world_mut().run_schedule(FixedUpdate);

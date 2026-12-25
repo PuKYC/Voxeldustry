@@ -44,6 +44,7 @@ struct PerfEntityCount(usize);
 
 impl Plugin for PerfDemoPlugin {
     fn build(&self, app: &mut App) {
+        crate::actor::ensure_actor_plugin(app);
         app.insert_resource(PerfEntityCount(self.entity_count.max(1)))
             .add_systems(Startup, spawn_perf_world)
             .add_systems(FixedUpdate, perf_move_entities.in_set(GameplaySet::Motion));
@@ -149,6 +150,7 @@ struct VoxelPerfConfig {
 
 impl Plugin for VoxelPerfPlugin {
     fn build(&self, app: &mut App) {
+        crate::actor::ensure_actor_plugin(app);
         let radius = observer_radius_meters(self.terrain.radius_blocks);
         // 地形参数必须在 GameVoxelPlugin 之前插入才会被注册（见 TerrainPlugin::build）；
         // CoreGame 路径已挂过 GameVoxelPlugin / TerrainPlugin，这里不重复挂。

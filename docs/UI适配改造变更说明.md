@@ -203,7 +203,7 @@ PROBE PASS
 
 ## 不在本轮范围
 
-- Rust 输入链路、量化、能力过滤、暂停：零改动。
+- Rust 保留输入量化和暂停机制，角色能力由 ActorRuntime 管理。
 - CJK 字体与本地化：UI 文案仍为英文。
 - mod UI 加载器（manifest 驱动）：仍只有 `register_external` 入口。
 - 设置项扩容：Settings 仍只有 UI SCALE；音量 / 灵敏度 / 摇杆死区 / 按钮布局要扩 `UiState` + 存档，属于后续轮次。
@@ -217,8 +217,8 @@ PROBE PASS
 
 | 层 | 文件 | 改动 |
 | --- | --- | --- |
-| Rust | `game-core/src/input/{actions,capability,mod}.rs` | tool → attack / break_block / place_block 三个独立动作 + 通道 + 能力组件；眩晕削减三者 available；删除 TOOL_ACTIONS / ToolUseChannel |
-| Rust | `game-core/src/dev/spawn.rs` | 本地玩家补 Attack/BreakBlock/PlaceBlock/Sprint 能力组件 |
+| Rust | `game-core/src/input/{actions,adapter,mod}.rs` + `game-core/src/actor/` | tool → attack / break_block / place_block 三个独立动作；能力由 ActorRuntime 状态图/原型提供，输入适配器翻译为 Actor 请求；能力求解器已删除 |
+| Rust | `game-core/src/dev/spawn.rs` | 本地玩家挂载 player 原型，能力快照由 ActorInstance 派生 |
 | Rust | `presentation/payload/{mod,packed}.rs` + `godot-client-ext` | InteractionHint 增加 target:u8（none/entity/block），GPF1 池与 Godot 契约同步 |
 | 布局 | `godot-project/ui/hud_slot.gd`（新增） | 9 个区域层：最小尺寸只取 reserve、换行 / 换列、align / edge、inset、reserve 带 |
 | 布局 | `godot-project/ui/touch_regions.gd`（新增）、`ui_root.gd`、`hud_registry.gd` | 触控区域避让层；UiRoot 改 9 HudSlot；注册表去 BoxContainer 依赖；bottom_center 预留 72 |

@@ -11,8 +11,7 @@ use game_engine::{
 };
 
 use super::{
-    ControlledBy, Facing, Incoming, InputAvailability, InputSourceId, JumpChannel, LookChannel,
-    MoveChannel, NetworkPlayer, RawResolved, ResolvedInput, StableEntityId, Velocity,
+    ControlledBy, Facing, Incoming, InputSourceId, NetworkPlayer, StableEntityId, Velocity,
 };
 use crate::{
     gameplay::physics_player::{attach_player_capsule, player_footprint, PhysicsPlayerPlugin},
@@ -22,6 +21,7 @@ use crate::{
     static_data::prototype::{Prototype, PROTOTYPE_PLAYER},
     world::actor::{ActorSpawnQueue, ActorSpawnRequest},
 };
+use game_engine::actor::ActorRuntime;
 
 #[derive(Component)]
 struct PendingAvatar;
@@ -117,29 +117,34 @@ fn spawn_avatar(
     id: StableEntityId,
     feet: Vec3,
 ) -> Entity {
-    let mut avatar = world.spawn((
-        Replicated,
-        id,
-        NetworkPlayer { client },
-        Transform::from_translation(feet),
-        Facing::default(),
-        Velocity { linear: Vec3::ZERO },
-        Size(None),
-        AoiObserver::new(80.0),
-        PerceptionMask(0b0001),
-        Prototype::new(PROTOTYPE_PLAYER),
-        PresentationState::idle(),
-    ));
-    avatar.insert((
+    let entity = world
+        .spawn((
+            Replicated,
+            id,
+            NetworkPlayer { client },
+            Transform::from_translation(feet),
+            Facing::default(),
+            Velocity { linear: Vec3::ZERO },
+            Size(None),
+            AoiObserver::new(80.0),
+            PerceptionMask(0b0001),
+            Prototype::new(PROTOTYPE_PLAYER),
+            PresentationState::idle(),
+        ))
+        .id();
+    let archetype = world
+        .get_resource::<ActorRuntime>()
+        .and_then(|runtime| runtime.archetype_id("streamed_player"))
+        .expect("streamed_player archetype requires ActorRuntime");
+    crate::actor::attach_actor(world, entity, archetype)
+        .expect("attach streamed player actor instance");
+    world.entity_mut(entity).insert((
         ControlledBy { source },
-        InputAvailability::default(),
-        RawResolved::default(),
-        ResolvedInput::default(),
-        MoveChannel,
-        LookChannel,
-        JumpChannel,
+        game_engine::input::PlayerInput::default(),
+        crate::actor::MoveDirection::default(),
+        crate::actor::LookDelta::default(),
+        crate::input::ActorInputCaps::default(),
     ));
-    let entity = avatar.id();
     world.resource_mut::<StableEntityIndex>().insert(id, entity);
     attach_player_capsule(world, entity);
     entity

@@ -1,16 +1,15 @@
 //! 输入系统链骨架。
 //!
 //! 调度顺序是**显式**的（`.chain()` + 命名 [`super::InputSet`]），因为确定性
-//! 边界要求「不依赖并行调度器的不确定顺序」。引擎提供与具体能力无关的
-//! 骨架；游戏侧把「能力 − 禁用 = 可用」的求解插进 `InputSet::Availability`。
+//! 边界要求「不依赖并行调度器的不确定顺序」。引擎只负责折叠原始帧、把输入
+//! 写到被控实体的 `PlayerInput`、记录历史并派生输入边沿事件；能力判定和玩法
+//! 决策由业务层的 ActorRuntime 负责。
 //!
 //! 1. `advance_simulation_tick` —— 推进逻辑 tick
 //! 2. `ingest_raw_input` —— 把暂存区折叠成本 tick 的原始输入
-//! 3. `resolve_controlled_entity` —— 输入源 → 被控实体
-//! 4. （游戏侧）`compute_input_availability` —— 能力组件 − 禁用状态
-//! 5. `write_resolved_input` —— 原始 ∩ 可用 = `ResolvedInput`
-//! 6. `record_input_history` —— 每 tick 一条进 `InputBuffer`
-//! 7. `derive_input_events` —— 派生瞬时事件（按下 / 松开）
+//! 3. `resolve_controlled_entity` —— 输入源 → 被控实体，写 `PlayerInput`
+//! 4. `record_input_history` —— 每 tick 一条进 `InputBuffer`
+//! 5. `derive_input_events` —— 派生瞬时事件（按下 / 松开）
 
 use std::collections::HashMap;
 
@@ -19,10 +18,9 @@ use bevy::prelude::*;
 use crate::identity::{StableEntityId, StableEntityIndex};
 
 use super::actions::{ActionMap, ResolvedActions, MAX_INPUT_CHANNELS};
-use super::capability::InputAvailability;
 use super::control::{ControlledBy, ControlsEntity, InputSource, InputSourceId};
 use super::events::{InputActionPressed, InputActionReleased};
-use super::snapshot::{InputBuffer, RawResolved, ResolvedInput};
+use super::snapshot::{InputBuffer, PlayerInput};
 use super::staging::{InputStaging, TickInput};
 use super::SimulationTick;
 
@@ -65,8 +63,12 @@ pub fn resolve_controlled_entity(
     folded: Res<FoldedInput>,
     sources: Query<(&InputSource, &ControlsEntity)>,
     index: Res<StableEntityIndex>,
-    mut targets: Query<&mut RawResolved>,
+    mut targets: Query<(&ControlledBy, &mut PlayerInput)>,
 ) {
+    // A stale or broken binding must never replay the previous edge or look delta.
+    for (_, mut input) in &mut targets {
+        *input = PlayerInput::NONE;
+    }
     for (source, controls) in &sources {
         let Some(tick_input) = folded.get(source.id) else {
             continue;
@@ -74,48 +76,32 @@ pub fn resolve_controlled_entity(
         let Some(entity) = index.entity(controls.target) else {
             continue;
         };
-        let Ok(mut raw) = targets.get_mut(entity) else {
+        let Ok((owner, mut input)) = targets.get_mut(entity) else {
             continue;
         };
-        raw.0 = tick_input.to_player_input();
+        if owner.source == source.id {
+            *input = tick_input.to_player_input();
+        }
     }
 }
 
-/// 5. 原始 ∩ 可用 = `ResolvedInput`。
-///
-/// 可用掩码由游戏侧的求解系统写入 [`InputAvailability`]。
-/// 视角是独立轴：没有 `LookChannel` 时清零 `look_*`，但保留移动 / 动作位。
-pub fn write_resolved_input(
-    mut query: Query<(&RawResolved, &InputAvailability, &mut ResolvedInput)>,
-) {
-    for (raw, availability, mut resolved) in &mut query {
-        let input = raw.0.filtered(availability.mask);
-        resolved.0 = if availability.look {
-            input
-        } else {
-            input.without_look()
-        };
-    }
-}
-
-/// 6. 每 tick 记录一条输入历史（供回滚重放）。
+/// 4. 每 tick 记录一条输入历史（供回滚重放）。
 pub fn record_input_history(
     tick: Res<SimulationTick>,
-    mut query: Query<(&ResolvedInput, &mut InputBuffer)>,
+    mut query: Query<(&PlayerInput, &mut InputBuffer)>,
 ) {
-    for (resolved, mut buffer) in &mut query {
-        buffer.push(tick.0, resolved.0);
+    for (input, mut buffer) in &mut query {
+        buffer.push(tick.0, *input);
     }
 }
 
-/// 7. 派生瞬时事件（按下 / 松开）。
+/// 5. 派生瞬时事件（按下 / 松开）。
 ///
-/// 具体游戏若有额外语义事件（如交互请求），在游戏侧向
-/// [`super::InputSet::Events`] 追加自己的系统。
+/// 具体游戏若有额外语义事件，在业务层的适配系统里发布。
 pub fn derive_input_events<A: ActionMap>(
     resolved_actions: Option<Res<ResolvedActions>>,
     tick: Res<SimulationTick>,
-    query: Query<(&StableEntityId, &ResolvedInput)>,
+    query: Query<(&StableEntityId, &PlayerInput)>,
     mut pressed_writer: MessageWriter<InputActionPressed>,
     mut released_writer: MessageWriter<InputActionReleased>,
 ) {
@@ -124,7 +110,7 @@ pub fn derive_input_events<A: ActionMap>(
     let mut pressed_msgs = Vec::new();
     let mut released_msgs = Vec::new();
 
-    for (id, resolved) in &query {
+    for (id, input) in &query {
         for bit in 0..MAX_INPUT_CHANNELS {
             let bit_mask = 1u64 << bit;
             let action = match resolved_actions {
@@ -135,7 +121,7 @@ pub fn derive_input_events<A: ActionMap>(
                 continue;
             };
 
-            if resolved.0.pressed & bit_mask != 0 {
+            if input.pressed & bit_mask != 0 {
                 pressed_msgs.push(InputActionPressed {
                     entity: *id,
                     action,
@@ -143,7 +129,7 @@ pub fn derive_input_events<A: ActionMap>(
                 });
             }
 
-            if resolved.0.released & bit_mask != 0 {
+            if input.released & bit_mask != 0 {
                 released_msgs.push(InputActionReleased {
                     entity: *id,
                     action,
@@ -161,105 +147,22 @@ pub fn derive_input_events<A: ActionMap>(
     }
 }
 
-/// 被控实体上输入管线相关组件的组合查询。
-type ControlledInputsData = (
-    Entity,
-    Option<&'static RawResolved>,
-    Option<&'static ResolvedInput>,
-    Option<&'static InputAvailability>,
-    Option<&'static InputBuffer>,
-);
+/// 被控实体上输入管线需要的组件：本 tick 输入与历史缓冲。
+type ControlledInputsData = (Entity, Has<PlayerInput>, Has<InputBuffer>);
 
 /// 确保被控实体带着输入管线需要的组件。
 ///
-/// 放在 `Update`（不是 `FixedPreUpdate`）：新生成的实体最迟下一帧就能拿到组件，
-/// 而 `FixedPreUpdate` 里的系统可以全部使用 `Query<&mut T>` 而不需要 `Commands`，
-/// 避免「本帧插入、本帧查不到」的延迟陷阱。
+/// 放在 `Update`（不是 `FixedPreUpdate`）：新生成的实体最迟下一帧就能拿到组件。
 pub fn ensure_input_components(
     mut commands: Commands,
     query: Query<ControlledInputsData, With<ControlledBy>>,
 ) {
-    for (entity, raw, resolved, availability, buffer) in &query {
-        if raw.is_none() {
-            commands.entity(entity).insert(RawResolved::default());
+    for (entity, has_input, has_buffer) in &query {
+        if !has_input {
+            commands.entity(entity).insert(PlayerInput::default());
         }
-        if resolved.is_none() {
-            commands.entity(entity).insert(ResolvedInput::default());
-        }
-        if availability.is_none() {
-            commands.entity(entity).insert(InputAvailability::default());
-        }
-        if buffer.is_none() {
+        if !has_buffer {
             commands.entity(entity).insert(InputBuffer::default());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use crate::input::snapshot::PlayerInput;
-    use crate::math::FixedPoint;
-
-    /// 视角门控：没有 LookChannel 时只清 look 轴，动作位仍按 mask 过滤。
-    #[test]
-    fn write_resolved_input_gates_look_by_availability() {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
-        app.add_systems(Update, write_resolved_input);
-
-        let input = PlayerInput {
-            look_yaw: FixedPoint::from_num(1),
-            look_pitch: FixedPoint::from_num(2),
-            held: 0b1,
-            ..PlayerInput::NONE
-        };
-        let no_look = app
-            .world_mut()
-            .spawn((
-                RawResolved(input),
-                InputAvailability {
-                    mask: 0b1,
-                    look: false,
-                    ..Default::default()
-                },
-                ResolvedInput::default(),
-            ))
-            .id();
-        let with_look = app
-            .world_mut()
-            .spawn((
-                RawResolved(input),
-                InputAvailability {
-                    mask: 0b1,
-                    look: true,
-                    ..Default::default()
-                },
-                ResolvedInput::default(),
-            ))
-            .id();
-
-        app.update();
-
-        let gated = app
-            .world()
-            .entity(no_look)
-            .get::<ResolvedInput>()
-            .expect("实体必须有 ResolvedInput")
-            .0;
-        let open = app
-            .world()
-            .entity(with_look)
-            .get::<ResolvedInput>()
-            .expect("实体必须有 ResolvedInput")
-            .0;
-
-        assert_eq!(gated.look_yaw, FixedPoint::from_bits(0));
-        assert_eq!(gated.look_pitch, FixedPoint::from_bits(0));
-        assert_eq!(gated.held, 0b1, "动作位不受 look 门控影响");
-        assert_eq!(open.look_yaw, input.look_yaw);
-        assert_eq!(open.look_pitch, input.look_pitch);
-        assert_eq!(open.held, 0b1);
     }
 }

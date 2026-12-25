@@ -53,6 +53,7 @@ pub struct DemoPlugin;
 impl Plugin for DemoPlugin {
     fn build(&self, app: &mut App) {
         LocalMotionPlugin::install(app);
+        crate::actor::ensure_actor_plugin(app);
         app.add_systems(Startup, spawn_demo_world)
             // 位移挂在 Motion 阶段，保证回滚历史每 tick 记录到推进后的 Transform。
             .add_systems(FixedUpdate, demo_move_drifters.in_set(GameplaySet::Motion))
@@ -280,16 +281,17 @@ mod tests {
     /// 零的 `Velocity`，P3 的 step/resimulate 因此会丢动量。
     #[test]
     fn local_player_snapshot_velocity_is_nonzero_after_moving() {
+        use crate::actor::{CoreActorPlugin, MoveDirection};
         use crate::gameplay::Velocity;
-        use crate::input::snapshot::{PlayerInput, ResolvedInput};
         use crate::prediction::{move_controlled_player, LocalMotionFilter};
         use crate::prediction::{record_local_history, Snapshot, HISTORY_CAPACITY};
-        use game_engine::math::FixedPoint;
+        use game_engine::actor::{ActorEvent, ActorMessage, ActorOrder, ActorRuntime};
         use game_engine::rollback::RenderHistory;
         use std::time::Duration;
 
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
+        app.add_plugins((CoreActorPlugin, game_engine::sim::EngineSetPlugin));
         app.insert_resource(Time::<Fixed>::from_hz(60.0));
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             Duration::from_millis(20),
@@ -301,7 +303,8 @@ mod tests {
                 move_controlled_player::<LocalMotionFilter>,
                 record_local_history,
             )
-                .chain(),
+                .chain()
+                .in_set(crate::gameplay::GameplaySet::Motion),
         );
 
         let entity = app
@@ -310,13 +313,30 @@ mod tests {
                 LocalPlayer,
                 Transform::from_translation(Vec3::ZERO),
                 Velocity { linear: Vec3::ZERO },
-                ResolvedInput(PlayerInput {
-                    move_x: FixedPoint::from_num(1),
-                    ..PlayerInput::NONE
-                }),
+                MoveDirection {
+                    axis: Vec2::new(1.0, 0.0),
+                },
                 RenderHistory::<Snapshot>::predicted(HISTORY_CAPACITY),
             ))
             .id();
+        let archetype = app
+            .world()
+            .resource::<ActorRuntime>()
+            .archetype_id("player")
+            .unwrap();
+        crate::actor::attach_actor(app.world_mut(), entity, archetype).unwrap();
+        app.world_mut()
+            .resource_mut::<bevy::ecs::message::Messages<ActorMessage>>()
+            .write(ActorMessage {
+                target: entity,
+                order: ActorOrder {
+                    producer: 0xFFFF_FFFC,
+                    sequence: 7,
+                },
+                event: ActorEvent::Move,
+            });
+        app.finish();
+        app.cleanup();
 
         // fixed 累积可能让某次 update 不产生逻辑步，多跑几次直到有记录。
         let mut latest_velocity = None;

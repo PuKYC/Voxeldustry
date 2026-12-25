@@ -4,7 +4,7 @@
 //!
 //! | 组件 | 角色 | 谁写 |
 //! | --- | --- | --- |
-//! | [`Facing`] | **朝向状态**（yaw / pitch，弧度） | [`facing_system`]：消费 `ResolvedInput.look_*` |
+//! | [`Facing`] | **朝向状态**（yaw / pitch，弧度） | [`facing_system`]：消费适配层 `LookDelta` |
 //! | [`LocalPlayer`] | **玩家标志位**（相机跟谁） | 装配时挂 |
 //! | [`CameraFlag`] | **相机标志位**（这个实体是相机） | 装配时挂 |
 //!
@@ -23,7 +23,7 @@
 //!
 //! ## 阶段
 //!
-//! `facing_system` 在 `Decision`，`camera_system` 在 `Reaction`：后者要读到
+//! `facing_system` 在 `ActorSet::Simulate`，`camera_system` 在 `Reaction`：后者要读到
 //! `Motion` 推进后的玩家位置，否则相机永远慢一个 tick。
 //!
 //! ## 已知限制
@@ -37,8 +37,8 @@ use bevy::prelude::*;
 
 use game_engine::identity::{StableEntityId, StableIdWorldExt};
 
+use crate::actor::LookDelta;
 use crate::input::control::LocalPlayer;
-use crate::input::snapshot::ResolvedInput;
 use crate::presentation::PresentedTransform;
 use crate::privacy::CoreRequiredPerception;
 
@@ -102,15 +102,15 @@ pub struct CameraView {
 
 /// 系统：把本 tick 的视角增量累加进 `Facing`。
 ///
-/// 任何有 `ResolvedInput` 的被控实体都会转向（附身 / 驾驶同理），
-/// 不限于 `LocalPlayer`。
-pub fn facing_system(mut query: Query<(&ResolvedInput, &mut Facing)>) {
-    for (input, mut facing) in &mut query {
-        let d_yaw = input.0.look_yaw.to_num::<f32>();
-        let d_pitch = input.0.look_pitch.to_num::<f32>();
-        if d_yaw == 0.0 && d_pitch == 0.0 {
-            continue; // 不碰 Facing，避免无谓的 Changed
+/// `LookDelta` 由输入适配层按 Actor 视角能力门控后每 tick 覆盖写入；
+/// 任何有 `LookDelta` 的被控实体都会转向；输入适配层每 tick 覆盖该组件。
+pub fn facing_system(mut query: Query<(&LookDelta, &mut Facing)>) {
+    for (look, mut facing) in &mut query {
+        if look.is_zero() {
+            continue;
         }
+        let d_yaw = look.yaw.to_num::<f32>();
+        let d_pitch = look.pitch.to_num::<f32>();
         *facing = facing.turned(-d_yaw * LOOK_SENSITIVITY, -d_pitch * LOOK_SENSITIVITY);
     }
 }
@@ -187,7 +187,12 @@ pub struct CameraPlugin;
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, ensure_facing)
-            .add_systems(FixedUpdate, facing_system.in_set(GameplaySet::Decision))
+            .add_systems(
+                FixedUpdate,
+                facing_system
+                    .in_set(game_engine::actor::ActorSet::Simulate)
+                    .before(GameplaySet::Motion),
+            )
             .add_systems(FixedUpdate, camera_system.in_set(GameplaySet::Reaction));
     }
 }
@@ -195,7 +200,6 @@ impl Plugin for CameraPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::snapshot::PlayerInput;
     use game_engine::math::FixedPoint;
 
     #[test]
@@ -253,7 +257,7 @@ mod tests {
                 LocalPlayer,
                 Transform::from_xyz(3.0, 0.0, -4.0),
                 Facing::default(),
-                ResolvedInput::default(),
+                LookDelta::default(),
             ))
             .id();
         let camera = app
@@ -268,13 +272,10 @@ mod tests {
     #[test]
     fn mouse_right_turns_right_and_mouse_down_looks_down() {
         let (mut app, player, _camera) = app_with_camera();
-        app.world_mut()
-            .entity_mut(player)
-            .insert(ResolvedInput(PlayerInput {
-                look_yaw: FixedPoint::from_num(0.1),
-                look_pitch: FixedPoint::from_num(0.1),
-                ..PlayerInput::NONE
-            }));
+        app.world_mut().entity_mut(player).insert(LookDelta {
+            yaw: FixedPoint::from_num(0.1),
+            pitch: FixedPoint::from_num(0.1),
+        });
         app.world_mut().run_schedule(FixedUpdate);
 
         let facing = *app.world().entity(player).get::<Facing>().unwrap();
@@ -290,12 +291,10 @@ mod tests {
     #[test]
     fn camera_copies_player_facing_and_follows_position() {
         let (mut app, player, camera) = app_with_camera();
-        app.world_mut()
-            .entity_mut(player)
-            .insert(ResolvedInput(PlayerInput {
-                look_yaw: FixedPoint::from_num(0.2),
-                ..PlayerInput::NONE
-            }));
+        app.world_mut().entity_mut(player).insert(LookDelta {
+            yaw: FixedPoint::from_num(0.2),
+            pitch: FixedPoint::ZERO,
+        });
         app.world_mut().run_schedule(FixedUpdate);
 
         let facing = *app.world().entity(player).get::<Facing>().unwrap();

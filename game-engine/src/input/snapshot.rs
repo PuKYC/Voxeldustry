@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::FixedPoint;
 
-/// 经过能力过滤后的、确定性的、单 tick 输入。
+/// 由输入源折叠的单 tick 输入，保留原始动作请求。
 ///
 /// `Default` 即 [`PlayerInput::NONE`]（全零）。
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -40,10 +40,6 @@ impl PlayerInput {
         released: 0,
     };
 
-    /// 用能力掩码过滤：没有对应通道的位直接归零。
-    ///
-    /// 上层玩法系统因此不需要再判断「这个实体能不能跳」——
-    /// 不能跳的实体拿到的 `pressed` 里根本没有 jump 位。
     #[inline]
     pub fn filtered(mut self, allowed: u64) -> Self {
         self.held &= allowed;
@@ -54,9 +50,7 @@ impl PlayerInput {
 
     /// 清掉视角增量，保留移动 / 动作位。
     ///
-    /// 视角是独立轴，不占动作位；没有 `LookChannel` 的实体在
-    /// `write_resolved_input` 里走这条路径，于是 `facing_system` 不会转动，
-    /// 但移动方向仍可用已有的 yaw。
+    /// 视角是独立轴，不占动作位。
     #[inline]
     pub fn without_look(mut self) -> Self {
         self.look_yaw = FixedPoint::from_bits(0);
@@ -73,17 +67,6 @@ impl PlayerInput {
             && self.move_y == FixedPoint::from_bits(0)
     }
 }
-
-/// 折叠后的原始输入（还没经过能力过滤），挂在被控实体上。
-///
-/// 由 `resolve_controlled_entity` 写入；`write_resolved_input` 读取并与
-/// `InputAvailability` 求交后写入 [`ResolvedInput`]。
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct RawResolved(pub PlayerInput);
-
-/// 当前 tick 的过滤后输入（玩法系统只 `Query` 这个）。
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct ResolvedInput(pub PlayerInput);
 
 /// 输入历史环形缓冲。
 ///

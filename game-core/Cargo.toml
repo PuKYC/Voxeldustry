@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-game-engine = { path = "../game-engine", features = ["voxel"] }
+game-engine = { path = "../game-engine", features = ["voxel", "actor"] }
 bevy = { workspace = true, features = ["std", "multi_threaded", "bevy_log"] }
 fixed = { workspace = true }
 rand_pcg = { workspace = true }

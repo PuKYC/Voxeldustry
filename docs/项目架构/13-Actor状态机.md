@@ -14,7 +14,7 @@ source: "game-engine/src/actor.rs；PuKYC/ActorRuntime @ 76f6adb6"
 
 状态机回答两个问题：**这个实体现在能做什么？收到事件后，它要保持或切换到什么状态？** 例如，角色可以一边跑一边蹲伏，重击结束后仍保持蹲伏。状态机给出移动和动作意图，位移、伤害和动画仍由各自的系统执行。
 
-**接入现状**：`game-engine/src/actor.rs` 通过 `game_engine::actor` 导出上游 API，并用 `EngineActorPlugin` 安排固定帧顺序。`actor` 默认关闭，现有玩法尚未迁移。下文使用[上游原型图](https://github.com/PuKYC/ActorRuntime/blob/76f6adb6/src/prototype.rs)解释机制，不代表本游戏已经定义这些角色或数值。
+**接入现状**：`game-core/src/actor/` 已定义本游戏唯一角色状态图，`GameplayPlugin` 安装 `CoreActorPlugin`。输入层 `input/adapter.rs` 只把 `PlayerInput` 翻译为 `ActorMessage`（移动/行为/技能/跳跃请求）与可选的 `CapabilityMessage`（权限来源）；玩法层只消费 `ActorInstance` 的 `movement()/action()/modifiers()/is_dead()/fault()` 和 `ActorEffects`（`ActionExecuted` / `Signal` 等）。旧的输入能力组件、`InputAvailability`、求解器 `input/capability.rs` 与 `ResolvedInput` 已删除。
 
 ## 一张状态图，多个实例
 
@@ -68,7 +68,17 @@ flowchart TD
 1. 在业务层注册 Rust Guard（判断能否转换）和 Action（转换时执行的行为）。JSON 只引用已注册回调，不执行脚本。
 2. 用 manifest 按序组织状态、转换和原型片段。转换可由事件、无条件转换（`always`）或延时（`after`）触发。同源同触发条件先比较优先级，再看声明顺序。
 3. 用 `load_actor_runtime` 加载整张图，成功后再插入 World。按原型调用 `spawn_actor` 创建实例。不要用替换资源的方式热更新：旧实例会被隔离。
-4. 在决策阶段发送定向消息，在位移或结算系统消费最终意图。当前适配不自动接管存档与预测回滚，迁移玩法前需另外定义快照恢复和消息重放规则。
+4. 在决策阶段发送定向消息，在位移或结算系统消费最终意图。位姿校正与状态机检查点的边界见下文。
+
+## 本游戏状态图（`game-core/src/actor`）
+
+- **能力**（`abilities::cap`，声明顺序即 typed ID）：`walk / sprint / crouch / jump / glide / flight / swim / attack / break_block / place_block / interact / stun / rooted / look`。
+- **并行区域**：`actor.movement`（idle/run/fly/swim/glide）、`actor.pace`（normal/fast，冲刺 1.5 倍速）、`actor.posture`（standing/crouch，蹲伏 0.8 倍速）、`actor.stun`（normal/stunned，`stun` 状态 block 移动/跳跃/攻击/破坏/放置）、`actor.root`（free/held，阻止移动模式和冲刺）、`actor.action`（none/executing，共享技能执行区）、`actor.jump`（ready，独立跳跃区）。
+- **技能**：`attack / break_block / place_block / interact` 都是 `Instant` 技能，执行时产生 `ActionStarted → ActionExecuted → ActionStopped`；玩法侧必须消费 `ActorEffects::ActionExecuted`，不能只轮询 `actor.action()`（瞬间技能同 tick 就结束）。跳跃不是共享技能槽里的能力，而是在独立 `actor.jump` 区域由 `jump` 事件触发 `Signal(JUMP_SIGNAL)`，因此可与攻击同一 tick 并存。
+- **原型**：`player`（本地演示/测试，全部核心能力）、`streamed_player`（网络流式头像，仅 `walk/jump/look`，与旧最小能力集一致）、`npc`、`fish`。所有原型都授予可选状态；状态进入仍受目标 `requires` 能力约束。
+- **生命周期**：唯一 `actor.alive → actor.dead`（`actor.die`）与 `actor.dead → actor.alive`（`actor.revive`）转换；死亡判定写 `ActorMessage(Die)`，清理系统等待 `is_dead` 后销毁并计数。
+- **输入组件**：`actor::MoveDirection { axis: Vec2 }` 保存方向轴（`MovementIntent` 只表达模式）；`actor::LookDelta` 保存本 tick 视角增量。`ActorInputCaps` 仅由 Actor 权限派生给表现侧，不参与输入过滤。
+- **回滚边界**：`ActorRollbackState` 使用上游 `WorldParts`。在固定帧之间捕获状态机、权限、计时队列及内部收件箱，映射实体后恢复到相同步长的全新 World。外部请求未消费时捕获会失败，调用方应保留请求并等待收取。网络位姿校正只重演已记录的运动决策，见 [[07-网络隐私与预测回滚]]。
 
 ## 相关入口
 

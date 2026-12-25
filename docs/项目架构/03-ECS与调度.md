@@ -24,12 +24,12 @@ source: "代码阅读 @ commit 67d5a1f"
 | 插件 | 作用 |
 | --- | --- |
 | `StaticDataPlugin` | 构建物品标签反查索引与 `WorldTables` |
-| `GameInputPlugin` | 动作表、输入链、能力通道 |
+| `GameInputPlugin` | 动作表、输入链（原始帧 → PlayerInput / 输入事件） |
 | `PresentationPlugin` | 表现收集与发布、组件同步表 |
 | `StableIdPlugin` | 稳定实体 id 分配 |
 | `SpatialPlugin<GlobalTransform, Size>` | 空间索引，区块 32 m |
 | `AoIPlugin<GlobalTransform>` | 观察者视野增量维护 |
-| `GameplayPlugin` | `EngineSet` 阶段顺序 |
+| `GameplayPlugin` | `EngineSet` 阶段顺序 + ActorRuntime 状态图/输入适配系统 |
 | `MovementPlugin` / `DeathPlugin` / `CameraPlugin` | 位移、死亡、朝向与相机 |
 | `WorldPlugin` | 世界种子、岛屿、随机源 |
 | `GameVoxelPlugin` | LOD 策略、体素世界层、碰撞 |
@@ -61,26 +61,27 @@ flowchart LR
 | 阶段 | 内容 |
 | --- | --- |
 | `Input` | 采集、折叠输入、控制关系 |
-| `Availability` | 能力求解，游戏侧插入 |
+| `Availability` | 兼容命名锚点；能力求解已迁移到 ActorRuntime |
 | `Decision` | AI 与决策、朝向 |
 | `Motion` | 位移 |
 | `Combat` | 结算 |
 | `Reaction` | 判定，例如死亡检查 |
 | `Cleanup` | 清理 |
 
-输入细链在 `FixedPreUpdate` 里另有四个集合：`InputSet::Collect`、`Availability`、`Apply`、`Events`，按序链式执行。
+输入细链在 `FixedPreUpdate` 里另有四个集合：`InputSet::Collect`、`Availability`、`Apply`、`Events`，按序链式执行。`FixedUpdate` 的 `ActorSet::Collect` 生成请求，`ApplyEffects` 更新方向和视角增量，`Simulate` 更新朝向。
 
 ## ActorRuntime 固定帧调度
 
 状态图结构、权限回退和重击示例见 [[13-Actor状态机]]。本节只说明系统在何时读写状态。
 
-**启用 `actor` 只开放 API，不会自动运行状态机。** 宿主需要装配 `EngineActorPlugin` 并提供只读的 `ActorRuntime` 资源，详见 [[01-分层与依赖#ActorRuntime 接入与更新]]。同一个 World 中的实例共享状态图，各自保存状态快照。业务层负责定义状态、注册回调，并将动作或移动意图转换为游戏逻辑。
+本游戏由 `GameplayPlugin` 安装 `CoreActorPlugin`：构造并插入唯一的 `ActorRuntime` 资源（状态图、能力、技能、原型），并安装上游调度与输入适配系统。同一个 World 中的实例共享状态图，各自保存状态快照。输入层只发请求，玩法层读写意图和效果，不再有独立的能力过滤求解器。
 
-`game-engine/src/actor.rs` 把上游的五个 `ActorSet` 排在 `EngineSet::Decision` 之后、`EngineSet::Motion` 之前，不改变原有阶段的相对顺序。
+`game-engine/src/actor.rs` 把上游的 `ActorSet` 排在 `EngineSet::Decision` 之后、`EngineSet::Motion` 之前（`Collect.after(Decision)`、`Simulate.before(Motion)`），不改变原有阶段的相对顺序。
 
 | FixedUpdate 阶段 | 业务系统如何配合 |
 | --- | --- |
-| `Decision` 或 `ActorSet::Collect` | 向目标实体发送 `CapabilityMessage`（权限变更）或 `ActorMessage`（事件）。 |
+| `FixedPreUpdate::Events` | 从已记录的输入派生按下和释放事件。 |
+| `ActorSet::Collect` | 输入适配器与业务系统向目标实体发送 `CapabilityMessage`（权限变更）或 `ActorMessage`（事件）。 |
 | `ActorSet::UpdateCapabilities` → `ActorSet::Dispatch` | 上游收集并分发消息。每个实例先处理权限变更，再处理到期定时器，最后处理普通事件。 |
 | `ActorSet::ApplyEffects` | 从 `ActorEffects` 读取一次性通知和诊断。 |
 | `ActorSet::Simulate` → `EngineSet::Motion` | 从 `ActorInstance` 读取本 tick 最终意图。读取意图与实际执行位移是两件事。 |
@@ -89,7 +90,7 @@ flowchart LR
 
 - **消息排序**：同一 tick、同一目标、同一消息类型按 `(producer, sequence)` 升序处理。为每个生产者分配固定编号并自行维护序号；键冲突时整组拒绝，不取先到的一条。
 - **实例生命周期**：`ActionIntent` 和 `ActionStarted` / `ActionPhaseChanged` / `ActionExecuted` / `ActionStopped` 通知都带回启动该动作时的 `ActionInstanceId`。移除或替换运行时资源会隔离旧实例，重新插回资源不能恢复它们，需要重新调用 `spawn_actor`。
-- **持久化边界**：引擎插件只接入调度，不会自动保存或回滚 Actor 快照、定时器和待处理消息。不能仅凭固定帧排序就假定支持预测回放。
+- **回滚边界**：`ActorRollbackState` 使用上游 `WorldParts`。在固定帧之间捕获状态机、权限、计时队列及内部收件箱，映射实体后恢复到相同步长的全新 World。外部请求未消费时捕获会失败，调用方应保留请求并等待收取。网络位姿校正只重演已记录的运动决策，见 [[07-网络隐私与预测回滚]]。
 
 ## 表现侧阶段
 

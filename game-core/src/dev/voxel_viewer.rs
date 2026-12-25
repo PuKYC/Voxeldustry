@@ -29,6 +29,7 @@ pub struct VoxelViewerPlugin;
 
 impl Plugin for VoxelViewerPlugin {
     fn build(&self, app: &mut App) {
+        crate::actor::ensure_actor_plugin(app);
         app.add_systems(PostStartup, spawn_voxel_viewer);
         if !app.world().contains_resource::<ReadOnlySession>() {
             PhysicsPlayerPlugin::install(app);

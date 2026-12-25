@@ -1,12 +1,14 @@
 //! 玩法层：阶段集装配 + movement / death / 朝向与相机系统。
 //!
 //! 玩法系统**不自己声明彼此顺序**，只挂到 [`GameplaySet`] 的某个阶段；
-//! [`GameplayPlugin`] 只挂引擎的 `EngineSetPlugin`；阶段顺序由 game-engine
+//! [`GameplayPlugin`] 装配引擎阶段和角色状态机；阶段顺序由 game-engine
 //! 在 `FixedUpdate` 里一次 `.chain()` 声明（见 `game-engine/src/sim.rs`）。
 
+mod attack;
 mod block_edit;
 mod camera;
 mod death;
+mod interaction;
 mod movement;
 #[cfg(feature = "physics")]
 pub(crate) mod physics_player;
@@ -16,6 +18,7 @@ pub(crate) type WithoutPlayerCapsule = Without<physics_player::PlayerCollider>;
 #[cfg(not(feature = "physics"))]
 pub(crate) type WithoutPlayerCapsule = ();
 
+pub use attack::AttackExecuted;
 #[cfg(test)]
 pub use block_edit::BlockEditConfig;
 pub use block_edit::BlockEditPlugin;
@@ -39,12 +42,27 @@ pub(crate) use game_engine::sim::{EngineSet, EngineSetPlugin};
 /// 玩法阶段现在就是引擎的稳定阶段集（mod 也按它排序）。
 pub type GameplaySet = EngineSet;
 
-/// 只声明 [`EngineSet`] 的先后顺序，**不注册任何玩法系统**。
+/// 安装固定帧调度、角色状态机和交互通知。
 pub struct GameplayPlugin;
 
 impl Plugin for GameplayPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(EngineSetPlugin);
+        if app
+            .world()
+            .contains_resource::<crate::input::ReadOnlySession>()
+        {
+            return;
+        }
+        crate::actor::ensure_actor_plugin(app);
+        app.add_message::<AttackExecuted>().add_systems(
+            FixedUpdate,
+            (
+                attack::publish_attacks,
+                interaction::interaction_request_system,
+            )
+                .in_set(game_engine::actor::ActorSet::ApplyEffects),
+        );
     }
 }
 

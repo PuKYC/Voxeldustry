@@ -153,7 +153,7 @@ fn replay_rewrites_wrapped_endpoints_and_omits_future_input() {
         history.insert(tick, snapshot(-1.0));
     }
     let baseline = snapshot(4.0);
-    let (end, correction) = rewrite(&mut history, &inputs, u32::MAX - 1, 1, baseline, dt);
+    let (end, correction) = rewrite(&mut history, &inputs, u32::MAX - 1, 1, baseline, dt, None);
     assert_eq!(correction, Correction::Replayed);
     let mut expected = baseline;
     for tick in [u32::MAX, 0, 1] {
@@ -176,7 +176,7 @@ fn lost_input_snaps_instead_of_integrating_a_discontinuous_suffix() {
         let mut h = StateHistory::new(4);
         h.insert(13, snapshot(123.0));
         assert_eq!(
-            rewrite(&mut h, &inputs, 10, 14, snapshot(5.0), dt),
+            rewrite(&mut h, &inputs, 10, 14, snapshot(5.0), dt, None),
             (snapshot(5.0), Correction::Snapped)
         );
         assert_eq!(h.len(), 1);
@@ -234,4 +234,45 @@ fn no_ack_replays_from_possession_not_start_of_server_session() {
 #[test]
 fn first_ackless_authority_after_eviction_snaps() {
     check_initial_baseline(&[u32::MAX, 0, 1], 2, 1, 0);
+}
+
+#[test]
+fn replay_respects_actor_denials_and_modifiers_and_snaps_on_missing_decisions() {
+    let mut inputs = InputBuffer::new(8);
+    let mut history = StateHistory::new(8);
+    let mut decisions = MotionHistory::default();
+    let start = snapshot(1.0);
+    let dt = 1.0 / 60.0;
+    inputs.push(1, turn_and_move());
+    inputs.push(2, turn_and_move());
+    decisions.0.insert(
+        1,
+        MotionFrame {
+            axis: Vec2::ZERO,
+            speed: 14.,
+            look: default(),
+        },
+    );
+    assert_eq!(
+        rewrite(&mut history, &inputs, 0, 2, start, dt, Some(&decisions)),
+        (start, Correction::Snapped)
+    );
+    decisions.0.insert(
+        2,
+        MotionFrame {
+            axis: Vec2::Y,
+            speed: 7.,
+            look: default(),
+        },
+    );
+    let expected = start.step(&PlayerInput::NONE, dt).advance(
+        &turn_and_move().without_look(),
+        7.,
+        super::super::ACCEL,
+        dt,
+    );
+    assert_eq!(
+        rewrite(&mut history, &inputs, 0, 2, start, dt, Some(&decisions)),
+        (expected, Correction::Replayed)
+    );
 }

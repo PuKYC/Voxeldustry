@@ -32,6 +32,7 @@
 /// 不参与放行 / 拒绝存档，也不按大小比较。
 pub const GAME_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod actor;
 pub mod app;
 pub mod bevy_backend;
 mod dev;

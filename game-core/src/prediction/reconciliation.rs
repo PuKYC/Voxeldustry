@@ -12,6 +12,46 @@ use crate::net::{
 };
 use crate::presentation::owner_visual;
 
+// Authority carries a pose, not a new Actor timeline. Retain the actual decisions so
+// correcting that pose never dispatches requests, advances timers or publishes effects twice.
+#[derive(Component)]
+pub(crate) struct MotionHistory(StateHistory<MotionFrame>);
+impl Default for MotionHistory {
+    fn default() -> Self {
+        Self(StateHistory::new(super::HISTORY_CAPACITY))
+    }
+}
+#[derive(Clone, Copy)]
+struct MotionFrame {
+    axis: Vec2,
+    speed: f32,
+    look: crate::actor::LookDelta,
+}
+
+fn record_motion(
+    tick: Res<SimulationTick>,
+    runtime: Option<Res<super::ActorRuntime>>,
+    mut owners: Query<(
+        &super::ActorInstance,
+        &super::MoveDirection,
+        &crate::actor::LookDelta,
+        &mut MotionHistory,
+    )>,
+) {
+    let Some(runtime) = runtime else { return };
+    for (actor, direction, look, mut history) in &mut owners {
+        let (axis, speed) = super::actor_motion(actor, &runtime, Some(direction));
+        history.0.insert(
+            tick.0,
+            MotionFrame {
+                axis,
+                speed,
+                look: *look,
+            },
+        );
+    }
+}
+
 #[derive(Component, Clone, Copy)]
 struct AppliedAuthority {
     server_tick: u32,
@@ -41,13 +81,33 @@ fn rewrite(
     now: u32,
     baseline: Snapshot,
     dt: f32,
+    decisions: Option<&MotionHistory>,
 ) -> (Snapshot, Correction) {
     history.truncate_after(base_tick);
     history.insert(base_tick, baseline);
     let (state, correction) = replay_inputs(inputs, base_tick, now, baseline, |tick, s, input| {
-        let next = s.step(&input, dt);
+        let next = if let Some(history) = decisions {
+            let frame = history.0.get(tick)?;
+            let yaw = s.with_delta(frame.look).yaw;
+            let (translation, velocity) = super::integrate_axis(
+                s.translation,
+                s.velocity,
+                yaw,
+                frame.axis,
+                frame.speed,
+                super::ACCEL,
+                dt,
+            );
+            Snapshot {
+                translation,
+                velocity,
+                yaw,
+            }
+        } else {
+            s.step(&input, dt)
+        };
         history.insert(tick, next);
-        next
+        Some(next)
     });
     if correction == Correction::Snapped {
         *history = StateHistory::new(history.capacity());
@@ -61,7 +121,7 @@ fn replay_inputs(
     base_tick: u32,
     now: u32,
     baseline: Snapshot,
-    mut step: impl FnMut(u32, Snapshot, PlayerInput) -> Snapshot,
+    mut step: impl FnMut(u32, Snapshot, PlayerInput) -> Option<Snapshot>,
 ) -> (Snapshot, Correction) {
     let mut current = baseline;
     let mut verified = base_tick;
@@ -72,7 +132,10 @@ fn replay_inputs(
         if verified.wrapping_add(1) != tick {
             break;
         }
-        current = step(tick, current, input);
+        let Some(next) = step(tick, current, input) else {
+            break;
+        };
+        current = next;
         verified = tick;
     }
     if verified == now {
@@ -93,14 +156,21 @@ impl AppliedAuthority {
         baseline: Snapshot,
         now: u32,
         dt: f32,
+        decisions: Option<&MotionHistory>,
     ) -> (Snapshot, Correction) {
         let base_tick = self.input_tick.unwrap_or(self.initial_base);
         match self.motion {
-            AvatarMotion::Planar => rewrite(history, inputs, base_tick, now, baseline, dt),
+            AvatarMotion::Planar => {
+                rewrite(history, inputs, base_tick, now, baseline, dt, decisions)
+            }
             AvatarMotion::ServerOnly => {
                 // The client has no reproducible solver/terrain state at this input boundary.
-                replay_inputs(inputs, base_tick, now, baseline, |_, state, input| {
-                    state.with_look(&input)
+                replay_inputs(inputs, base_tick, now, baseline, |tick, state, input| {
+                    Some(if let Some(h) = decisions {
+                        state.with_delta(h.0.get(tick)?.look)
+                    } else {
+                        state.with_look(&input)
+                    })
                 })
             }
         }
@@ -116,6 +186,7 @@ type OwnerQuery<'w, 's> = Query<
         Option<&'static OwnerInputAck>,
         Option<&'static AppliedAuthority>,
         &'static InputBuffer,
+        Option<&'static MotionHistory>,
         &'static mut RenderHistory<Snapshot>,
         &'static mut Transform,
         &'static mut Velocity,
@@ -136,6 +207,7 @@ fn reconcile_owner(
         advance,
         last,
         inputs,
+        decisions,
         mut render,
         mut transform,
         mut velocity,
@@ -155,6 +227,7 @@ fn reconcile_owner(
             packet.state,
             now.0,
             fixed.timestep().as_secs_f32(),
+            decisions,
         );
         let old_position = transform.translation;
         if sample.motion == AvatarMotion::Planar {
@@ -188,6 +261,10 @@ pub struct NetPredictionPlugin;
 impl Plugin for NetPredictionPlugin {
     fn build(&self, app: &mut App) {
         LocalMotionPlugin::install(app);
+        app.add_systems(
+            FixedUpdate,
+            record_motion.in_set(crate::gameplay::GameplaySet::Motion),
+        );
         crate::presentation::owner_visual::install(app);
         app.add_systems(PreUpdate, reconcile_owner.after(BindLocalPlayerSet));
         // Rebinding an existing entity to a new input source replaces LocalPlayer

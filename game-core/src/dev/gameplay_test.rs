@@ -45,6 +45,7 @@ pub struct GameplayTestPlugin;
 impl Plugin for GameplayTestPlugin {
     fn build(&self, app: &mut App) {
         PhysicsPlayerPlugin::install(app);
+        crate::actor::ensure_actor_plugin(app);
         app.add_systems(Startup, spawn_gameplay_test_world);
     }
 }

@@ -218,3 +218,127 @@ mod tests {
         assert_eq!(channel_bit_of("jump"), Some(4));
     }
 }
+
+/// 语义动作名 → [`ActionId`]。
+pub fn action_of_name(name: &str) -> Option<ActionId> {
+    CoreActions::lookup(name).map(|def| def.action)
+}
+
+// ───────────────────────── 通道元数据与纯掩码辅助 ─────────────────────────
+//
+// 这些定义只在输入边界 / UI 元数据里使用；角色能否行动由 ActorRuntime 的能力
+// 决定；输入层不再维护独立的可用性掩码求解器。
+
+pub const MOVE_ACTIONS: &[&str] = &["move_forward", "move_back", "move_left", "move_right"];
+pub const JUMP_ACTIONS: &[&str] = &["jump"];
+pub const GLIDE_ACTIONS: &[&str] = &["glide"];
+pub const FLIGHT_ACTIONS: &[&str] = &["flight_toggle"];
+pub const INTERACT_ACTIONS: &[&str] = &["interact"];
+pub const ATTACK_ACTIONS: &[&str] = &["attack"];
+pub const BREAK_BLOCK_ACTIONS: &[&str] = &["break_block"];
+pub const PLACE_BLOCK_ACTIONS: &[&str] = &["place_block"];
+pub const SPRINT_ACTIONS: &[&str] = &["sprint"];
+
+fn mask_of(actions: &[&str]) -> u64 {
+    mask_of_names(actions.iter().copied())
+}
+
+pub fn move_mask() -> u64 {
+    mask_of(MOVE_ACTIONS)
+}
+pub fn jump_mask() -> u64 {
+    mask_of(JUMP_ACTIONS)
+}
+pub fn glide_mask() -> u64 {
+    mask_of(GLIDE_ACTIONS)
+}
+pub fn flight_mask() -> u64 {
+    mask_of(FLIGHT_ACTIONS)
+}
+pub fn interact_mask() -> u64 {
+    mask_of(INTERACT_ACTIONS)
+}
+pub fn attack_mask() -> u64 {
+    mask_of(ATTACK_ACTIONS)
+}
+pub fn break_block_mask() -> u64 {
+    mask_of(BREAK_BLOCK_ACTIONS)
+}
+pub fn place_block_mask() -> u64 {
+    mask_of(PLACE_BLOCK_ACTIONS)
+}
+pub fn sprint_mask() -> u64 {
+    mask_of(SPRINT_ACTIONS)
+}
+pub fn all_actions_mask() -> u64 {
+    ACTION_TABLE.iter().fold(0u64, |acc, def| {
+        acc | (1u64 << (def.channel_bit % MAX_INPUT_CHANNELS))
+    })
+}
+
+/// 一个输入通道的静态描述（UI 控件形态，不含物理按键）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputChannelDef {
+    pub key: &'static str,
+    pub actions: &'static [&'static str],
+    pub mode: &'static str,
+}
+
+/// 通道表（顺序即 Godot 侧遍历顺序，确定性要求）。
+pub const INPUT_CHANNEL_TABLE: &[InputChannelDef] = &[
+    InputChannelDef {
+        key: "move",
+        actions: MOVE_ACTIONS,
+        mode: "axis2d",
+    },
+    InputChannelDef {
+        key: "jump",
+        actions: JUMP_ACTIONS,
+        mode: "button",
+    },
+    InputChannelDef {
+        key: "glide",
+        actions: GLIDE_ACTIONS,
+        mode: "hold",
+    },
+    InputChannelDef {
+        key: "flight",
+        actions: FLIGHT_ACTIONS,
+        mode: "toggle",
+    },
+    InputChannelDef {
+        key: "interact",
+        actions: INTERACT_ACTIONS,
+        mode: "button",
+    },
+    InputChannelDef {
+        key: "attack",
+        actions: ATTACK_ACTIONS,
+        mode: "button",
+    },
+    InputChannelDef {
+        key: "break_block",
+        actions: BREAK_BLOCK_ACTIONS,
+        mode: "button",
+    },
+    InputChannelDef {
+        key: "place_block",
+        actions: PLACE_BLOCK_ACTIONS,
+        mode: "button",
+    },
+    InputChannelDef {
+        key: "sprint",
+        actions: SPRINT_ACTIONS,
+        mode: "hold",
+    },
+];
+
+pub fn input_channels() -> &'static [InputChannelDef] {
+    INPUT_CHANNEL_TABLE
+}
+
+pub fn channel_of_action(name: &str) -> Option<&'static InputChannelDef> {
+    INPUT_CHANNEL_TABLE
+        .iter()
+        .find(|channel| channel.actions.contains(&name))
+}

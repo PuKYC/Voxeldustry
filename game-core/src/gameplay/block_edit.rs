@@ -28,9 +28,10 @@ use game_engine::voxel::{
     VoxelInterner, VoxelSet,
 };
 
+use game_engine::actor::{ActorEffects, ActorInstance, ActorRuntime};
+
 use crate::gameplay::{camera_system, CameraFlag, GameplaySet};
 use crate::input::control::LocalPlayer;
-use crate::input::snapshot::{PlayerInput, ResolvedInput};
 use crate::presentation::payload::{
     InteractionHint, VoxelTarget, INTERACTION_TARGET_BLOCK, INTERACTION_TARGET_NONE,
 };
@@ -41,8 +42,10 @@ use crate::voxel::pick::{
 };
 
 /// `break_block` 的通道位（见 `input::actions::ACTION_TABLE`）。
+#[allow(dead_code)]
 pub const BREAK_BLOCK_BIT: u64 = 1 << 9;
 /// `place_block` 的通道位。
+#[allow(dead_code)]
 pub const PLACE_BLOCK_BIT: u64 = 1 << 14;
 
 /// `attack` 的 ActionId（无方块目标时的提示）。
@@ -134,7 +137,7 @@ type BlockEditPlayers<'w, 's> = Query<
     (
         Entity,
         &'static Transform,
-        &'static ResolvedInput,
+        Option<&'static ActorInstance>,
         Option<&'static mut InteractionHint>,
         Option<&'static mut VoxelTarget>,
     ),
@@ -145,6 +148,8 @@ type BlockEditPlayers<'w, 's> = Query<
 #[derive(SystemParam)]
 pub struct BlockEditParams<'w, 's> {
     tick: Res<'w, SimulationTick>,
+    runtime: Option<Res<'w, ActorRuntime>>,
+    effects: Option<Res<'w, ActorEffects>>,
     config: Res<'w, BlockEditConfig>,
     selected: Res<'w, SelectedBlock>,
     tables: Res<'w, ObjectTables>,
@@ -157,7 +162,7 @@ pub struct BlockEditParams<'w, 's> {
     commands: Commands<'w, 's>,
 }
 
-/// 用同一条视线更新目标提示，并在输入边沿到来时编辑命中的体素。
+/// 用同一条视线更新目标提示，并在 Actor 执行动作时编辑命中的体素。
 pub fn block_edit_system(mut p: BlockEditParams) {
     if p.players.is_empty() {
         return;
@@ -167,20 +172,32 @@ pub fn block_edit_system(mut p: BlockEditParams) {
         .and_then(|hit| describe_target(&p, hit))
         .unwrap_or_default();
     let actor = publish_aim(&mut p, hit.is_some(), target);
-    let (Some(hit), Some((player_feet, input))) = (hit, actor) else {
+    let (Some(hit), Some((player_entity, player_feet))) = (hit, actor) else {
         return;
     };
     if !p.cooldown.is_ready(p.tick.0, p.config.cooldown_ticks) {
         return;
     }
 
-    if input.pressed & BREAK_BLOCK_BIT != 0 {
+    let (do_break, do_place) = executed_actions(&p, player_entity);
+    if do_break {
         if push_edit(&mut p.edits, hit.body, hit.voxel, AIR_BLOCK) {
             p.cooldown.mark(p.tick.0);
         }
-    } else if input.pressed & PLACE_BLOCK_BIT != 0 {
+    } else if do_place {
         place_block(&mut p, hit, player_feet);
     }
+}
+
+/// 读取本 tick `ActorEffects` 中该玩家已执行的破坏/放置动作；破坏优先。
+fn executed_actions(p: &BlockEditParams, entity: Entity) -> (bool, bool) {
+    let (Some(runtime), Some(effects)) = (p.runtime.as_deref(), p.effects.as_deref()) else {
+        return (false, false);
+    };
+    (
+        super::attack::executed_ability(effects, runtime, entity, "break_block"),
+        super::attack::executed_ability(effects, runtime, entity, "place_block"),
+    )
 }
 
 fn pick_target(p: &BlockEditParams) -> Option<VoxelPickHit> {
@@ -209,11 +226,7 @@ fn describe_target(p: &BlockEditParams, hit: VoxelPickHit) -> Option<VoxelTarget
     })
 }
 
-fn publish_aim(
-    p: &mut BlockEditParams,
-    hit: bool,
-    target: VoxelTarget,
-) -> Option<(Vec3, PlayerInput)> {
+fn publish_aim(p: &mut BlockEditParams, hit: bool, target: VoxelTarget) -> Option<(Entity, Vec3)> {
     let next_hint = InteractionHint {
         action: if hit { BREAK_ACTION } else { ATTACK_ACTION },
         enabled: hit,
@@ -224,8 +237,12 @@ fn publish_aim(
         },
     };
     let mut actor = None;
-    for (entity, transform, input, hint, previous_target) in &mut p.players {
-        actor.get_or_insert((transform.translation, input.0));
+    for (entity, transform, instance, hint, previous_target) in &mut p.players {
+        if let (Some(instance), Some(runtime)) = (instance, p.runtime.as_deref()) {
+            if instance.fault().is_none() && !instance.is_dead(runtime) {
+                actor.get_or_insert((entity, transform.translation));
+            }
+        }
         if let Some(mut hint) = hint {
             hint.set_if_neq(next_hint);
         } else {
@@ -411,8 +428,10 @@ pub fn placement_overlaps_player(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gameplay::GameplayPlugin;
     use crate::input::actions::mask_of_name;
     use crate::static_data::voxel::DEFAULT_VOXEL_SIZE;
+    use game_engine::actor::{ActorMessage, ActorOrder, ActorRuntime};
     use game_engine::voxel::{
         ChunkKey, MaxDepth, VoxOpsRead, VoxOpsWrite, VoxTree, VoxelPlugin, CHUNK_DEPTH,
     };
@@ -429,6 +448,9 @@ mod tests {
         volume.insert_chunk(ChunkKey::new(0, 0, 0), tree);
         volume
     }
+
+    #[derive(Resource, Default)]
+    struct TestProducer(u64);
 
     fn run_fixed_update(app: &mut App) {
         let step = app.world().resource::<Time<Fixed>>().timestep();
@@ -457,7 +479,8 @@ mod tests {
             cooldown_ticks: 1,
             ..BlockEditConfig::default()
         });
-        app.add_plugins(BlockEditPlugin);
+        app.add_plugins((GameplayPlugin, BlockEditPlugin));
+        app.init_resource::<TestProducer>();
         app
     }
 
@@ -469,7 +492,8 @@ mod tests {
     }
 
     fn spawn_player(app: &mut App, feet: Vec3) -> Entity {
-        app.world_mut()
+        let entity = app
+            .world_mut()
             .spawn((
                 LocalPlayer,
                 Transform::from_translation(feet),
@@ -478,9 +502,16 @@ mod tests {
                     enabled: false,
                     target: INTERACTION_TARGET_NONE,
                 },
-                ResolvedInput(PlayerInput::NONE),
             ))
-            .id()
+            .id();
+        let archetype = app
+            .world()
+            .resource::<ActorRuntime>()
+            .archetype_id("player")
+            .unwrap();
+        crate::actor::attach_actor(app.world_mut(), entity, archetype)
+            .expect("attach player actor");
+        entity
     }
 
     fn spawn_camera(app: &mut App, transform: Transform) -> Entity {
@@ -490,12 +521,43 @@ mod tests {
     }
 
     fn set_pressed(app: &mut App, player: Entity, pressed: u64) {
-        app.world_mut()
-            .entity_mut(player)
-            .insert(ResolvedInput(PlayerInput {
-                pressed,
-                ..PlayerInput::NONE
-            }));
+        let runtime = app.world().resource::<ActorRuntime>();
+        let mut events = Vec::new();
+        if pressed & BREAK_BLOCK_BIT != 0 {
+            if let Some(event) = runtime.request_ability("break_block") {
+                events.push(event);
+            }
+        }
+        if pressed & PLACE_BLOCK_BIT != 0 {
+            if let Some(event) = runtime.request_ability("place_block") {
+                events.push(event);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        let mut seq = {
+            let mut p = app.world_mut().resource_mut::<TestProducer>();
+            let mut out = Vec::new();
+            for event in events {
+                p.0 += 1;
+                out.push((p.0, event));
+            }
+            out
+        };
+        let mut msgs = app
+            .world_mut()
+            .resource_mut::<bevy::ecs::message::Messages<ActorMessage>>();
+        for (seq, event) in seq.drain(..) {
+            msgs.write(ActorMessage {
+                target: player,
+                order: ActorOrder {
+                    producer: 0xFFFF_FFFD,
+                    sequence: seq,
+                },
+                event,
+            });
+        }
     }
 
     fn advance_tick(app: &mut App) {

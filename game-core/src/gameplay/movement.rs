@@ -64,6 +64,7 @@ type MovingEntities<'w, 's> = Query<
     (
         &'static mut Transform,
         &'static Velocity,
+        Option<&'static game_engine::actor::ActorInstance>,
         Option<&'static ActorFootprint>,
         Option<&'static BodyRef>,
     ),
@@ -78,15 +79,27 @@ type MovingEntities<'w, 's> = Query<
 pub fn movement_system(
     time: Res<Time<Fixed>>,
     mut query: MovingEntities,
+    runtime: Option<Res<game_engine::actor::ActorRuntime>>,
     strategy: Res<MovementStrategy<CoreSpec>>,
     mut gate: ActorMotionGate,
 ) {
     // 运行期逻辑步长的唯一真值是 `Time<Fixed>`（由 EngineConfig.fixed_hz 注入）。
     // 用 `timestep()` 而非 `delta_secs()`：直接跑 schedule 的测试里也稳定。
     let dt = time.timestep().as_secs_f32();
-    for (mut transform, velocity, footprint, body) in &mut query {
+    for (mut transform, velocity, actor, footprint, body) in &mut query {
+        let velocity = if let Some(actor) = actor {
+            if actor.fault().is_some()
+                || runtime.as_deref().is_none_or(|rt| actor.is_dead(rt))
+                || actor.movement() == game_engine::actor::MovementIntent::Idle
+            {
+                continue;
+            }
+            velocity.linear * actor.modifiers().final_speed(1.)
+        } else {
+            velocity.linear
+        };
         let from = transform.translation;
-        let to = strategy.integrate(from, velocity.linear, dt);
+        let to = strategy.integrate(from, velocity, dt);
         if gate.allows(footprint, body, from, to) {
             transform.translation = to;
         }

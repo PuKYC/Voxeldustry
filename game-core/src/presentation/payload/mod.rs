@@ -115,13 +115,15 @@ pub struct PresentedPrototype(pub u32);
 
 /// 输入能力载荷（本地玩家 / 当前被操纵对象的输入能力快照）。
 ///
-/// - `present`：能力组件（MoveChannel / JumpChannel / …）存在 -> 动作位并集；
-/// - `available`：`present` 经 `InputDisabled` / `Stunned` / `Rooted` 削减后的
-///   当前可用位（对应逻辑侧 `InputAvailability.mask`）；
+/// - `present`：Actor 原型静态能力映射出的动作位并集；
+/// - `available`：Actor 当前有效能力（受状态 block / 死亡 / 故障影响）的可用位；
 /// - `source`：`ControlledBy.source.0`（0 = 无控制源哨兵）；
 /// - `local`：实体是否挂 `LocalPlayer`（表现侧据此筛选本地玩家）；
-/// - `look`：视角轴是否开放（`LookChannel`）。视角不占动作位，所以单独一列；
+/// - `look`：Actor 是否具备视角能力。视角不占动作位，所以单独一列；
 ///   UI 据此决定要不要显示 / 启用视角区。
+///
+/// 逻辑侧来源是 `input::ActorInputCaps`（由 `ActorInstance` 权限派生），
+/// 不再存在输入能力组件求解器。
 ///
 /// 位掩码按 u64 保存，GPF1 里按位写成 i64（S 侧不做真假判断，只做展示）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
