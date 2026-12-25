@@ -16,13 +16,16 @@ pub struct AttackExecuted {
 pub(super) fn publish_attacks(
     runtime: Res<ActorRuntime>,
     effects: Res<ActorEffects>,
+    pending: Query<(), With<super::death::PendingDespawn>>,
     mut out: MessageWriter<AttackExecuted>,
 ) {
     let Some(attack) = runtime.ability_id("attack") else {
         return;
     };
     for &(actor, effect) in effects.effects() {
-        if matches!(effect, ActorEffect::ActionExecuted(intent) if intent.ability == attack) {
+        if !pending.contains(actor)
+            && matches!(effect, ActorEffect::ActionExecuted(intent) if intent.ability == attack)
+        {
             out.write(AttackExecuted { actor });
         }
     }

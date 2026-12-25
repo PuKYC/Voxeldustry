@@ -110,6 +110,7 @@ type PhysicsPlayers<'w, 's> = Query<
         &'static Transform,
         &'static mut LinearVelocity,
     ),
+    Without<super::death::PendingDespawn>,
 >;
 
 fn drive_physics_player(

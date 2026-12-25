@@ -141,7 +141,7 @@ type BlockEditPlayers<'w, 's> = Query<
         Option<&'static mut InteractionHint>,
         Option<&'static mut VoxelTarget>,
     ),
-    With<LocalPlayer>,
+    (With<LocalPlayer>, Without<super::death::PendingDespawn>),
 >;
 
 /// 单机体素拾取、目标提示与编辑的参数包。

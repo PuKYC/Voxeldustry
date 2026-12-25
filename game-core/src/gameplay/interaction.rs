@@ -16,7 +16,7 @@ pub fn interaction_request_system(
     effects: Option<Res<ActorEffects>>,
     runtime: Option<Res<ActorRuntime>>,
     tick: Option<Res<SimulationTick>>,
-    actors: Query<&StableEntityId>,
+    actors: Query<&StableEntityId, Without<super::death::PendingDespawn>>,
     mut writer: MessageWriter<InteractRequest>,
 ) {
     let (Some(effects), Some(runtime)) = (effects, runtime) else {
