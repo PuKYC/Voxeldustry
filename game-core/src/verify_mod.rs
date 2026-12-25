@@ -49,7 +49,7 @@ use game_engine::identity::StableEntityId;
 use game_engine::modding::ModFieldVis;
 
 /// 包哈希域前缀（改变哈希语义时递增）。
-const HASH_DOMAIN: &str = "voxeldustry.package.v1";
+const HASH_DOMAIN: &str = "voxeldustry.package.v2";
 /// FNV-1a 64 初始 offset basis。
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64 prime。
@@ -115,7 +115,7 @@ pub struct VerificationReport {
     pub cached: bool,
 }
 
-/// 包哈希：FNV-1a 64，混入 manifest 语义字段 + 每个已声明 data/script 的
+/// 包哈希：FNV-1a 64，混入 manifest 语义字段 + 每个已声明 data/rules/script 的
 /// 相对路径与字节。未声明文件不参与。
 pub fn package_hash(package: &LoadedPackage) -> u64 {
     let m = &package.manifest;
@@ -172,6 +172,7 @@ pub fn package_hash(package: &LoadedPackage) -> u64 {
     }
 
     h = hash_str_vec(h, &m.data);
+    h = hash_str_vec(h, &m.rules);
     h = hash_str_vec(h, &m.scripts);
 
     // 已声明文件的实际内容（按 LoadedPackage 的读取顺序，即 manifest 声明顺序）。
@@ -179,6 +180,11 @@ pub fn package_hash(package: &LoadedPackage) -> u64 {
     for data in &package.data {
         h = hash_str(h, &data.path);
         h = hash_str(h, &data.text);
+    }
+    h = hash_u32(h, package.rules.len() as u32);
+    for rule in &package.rules {
+        h = hash_str(h, &rule.path);
+        h = hash_str(h, &rule.text);
     }
     h = hash_u32(h, package.scripts.len() as u32);
     for script in &package.scripts {
@@ -383,6 +389,14 @@ fn verify_package_with_mods(
             return report;
         }
     };
+    if let Err(message) = crate::rules::source::installed(app_a.world(), true) {
+        report.errors.push(VerificationError {
+            code: "mod.package.rules".into(),
+            message,
+            tick: None,
+        });
+        return report;
+    }
     let mut app_b = match build_verification_app(mods, options.seed) {
         Ok(app) => app,
         Err(error) => {

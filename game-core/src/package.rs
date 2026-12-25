@@ -45,7 +45,7 @@ pub const PACKAGE_MANIFEST_FILE: &str = "mod.json";
 /// `[MIN_SUPPORTED_ENGINE_API, CURRENT_ENGINE_API]` 内即放行。
 /// 只增不改的扩展（新字段、新载荷）只把它加一；
 /// 破坏性变更才同时提高 [`MIN_SUPPORTED_ENGINE_API`]。
-pub const CURRENT_ENGINE_API: u32 = 1;
+pub const CURRENT_ENGINE_API: u32 = 2;
 /// 引擎仍然兼容的最低 `engine_api`。低于它的包按「需要更新」拒绝。
 pub const MIN_SUPPORTED_ENGINE_API: u32 = 1;
 /// 单次扫描的包数量上限。
@@ -60,7 +60,7 @@ pub const MAX_SCRIPT_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 /// 单个数据补丁文件大小上限。
 pub const MAX_DATA_FILE_BYTES: u64 = 1024 * 1024;
-/// 单个包的数据补丁总大小上限。
+/// 数据补丁、规则和脚本共用的包预算。
 pub const MAX_PACKAGE_BYTES: u64 = 8 * 1024 * 1024;
 /// mod id / 依赖名 / 动作名 / 表现字段名的通用长度上限（字节）。
 pub const MAX_PACKAGE_NAME_BYTES: usize = 64;
@@ -222,6 +222,7 @@ pub struct PackageManifest {
     pub presentation: Vec<PackagePayload>,
     /// 数据补丁路径（相对包根目录，清单里写的原样）。
     pub data: Vec<String>,
+    pub rules: Vec<String>,
     /// Lua 脚本路径（相对包根目录，清单里写的原样）。
     pub scripts: Vec<String>,
 }
@@ -233,6 +234,7 @@ pub struct LoadedPackage {
     pub source: PathBuf,
     pub manifest: PackageManifest,
     pub data: Vec<PackageData>,
+    pub rules: Vec<PackageData>,
     /// 已读取的 Lua 脚本，按清单顺序；装配时交给 `ScriptSources`。
     pub scripts: Vec<PackageScript>,
 }
@@ -302,6 +304,7 @@ pub fn select_world_packages(
 pub struct PackageMod<S: GameSpec> {
     manifest: &'static ModManifest,
     layers: Vec<&'static str>,
+    rules: RulePackage,
     _spec: PhantomData<S>,
 }
 
@@ -311,11 +314,37 @@ impl<S: GameSpec> Mod<S> for PackageMod<S> {
     }
 
     fn install(&self, ctx: &mut ModContext<'_, S>) {
+        ctx.app()
+            .world_mut()
+            .get_resource_or_init::<RulePackages>()
+            .0
+            .push(self.rules.clone());
         for layer in &self.layers {
             ctx.add_object_layer(layer);
         }
     }
 }
+
+/// 只携带解析规则所需的包元数据和原文；不将规则文本泄漏到静态适配器。
+#[derive(Clone)]
+pub(crate) struct RulePackage {
+    pub id: String,
+    pub dependencies: Vec<String>,
+    pub files: std::sync::Arc<[PackageData]>,
+}
+
+impl From<&LoadedPackage> for RulePackage {
+    fn from(package: &LoadedPackage) -> Self {
+        Self {
+            id: package.id().to_owned(),
+            dependencies: package.manifest.load_after.clone(),
+            files: package.rules.as_slice().into(),
+        }
+    }
+}
+
+#[derive(bevy::prelude::Resource, Default)]
+pub(crate) struct RulePackages(pub Vec<RulePackage>);
 
 /// 读一个包目录。目录里必须正好有 [`PACKAGE_MANIFEST_FILE`]。
 pub fn load_package(dir: &Path) -> Result<LoadedPackage, PackageError> {
@@ -387,6 +416,35 @@ pub fn load_package(dir: &Path) -> Result<LoadedPackage, PackageError> {
         });
     }
 
+    let mut rules = Vec::with_capacity(manifest.rules.len());
+    let mut seen = BTreeSet::new();
+    for relative in &manifest.rules {
+        let path = resolve_data_path(dir, Path::new(relative))?;
+        let error = |message: String| PackageError::new(&path, PackageErrorKind::Data, message);
+        let canonical = path.canonicalize().map_err(|e| error(e.to_string()))?;
+        let root = dir.canonicalize().map_err(|e| error(e.to_string()))?;
+        if !canonical.starts_with(root.join("rules")) || !seen.insert(canonical.clone()) {
+            return Err(error(format!("重复规则文件或指向 rules/ 之外：{relative}")));
+        }
+        use std::io::Read;
+        let file = std::fs::File::open(canonical).map_err(|e| error(e.to_string()))?;
+        let mut text = String::new();
+        let bytes = file
+            .take(MAX_DATA_FILE_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| error(e.to_string()))? as u64;
+        total += bytes;
+        if bytes > MAX_DATA_FILE_BYTES || total > MAX_PACKAGE_BYTES {
+            return Err(error(format!("规则文件或包超过大小上限：{relative}")));
+        }
+        let file = PackageData {
+            path: relative.clone(),
+            text,
+        };
+        crate::rules::source::validate_file(&manifest.id, &file).map_err(error)?;
+        rules.push(file);
+    }
+
     let mut scripts = Vec::with_capacity(manifest.scripts.len());
     for relative in &manifest.scripts {
         let relative_path = Path::new(relative);
@@ -398,6 +456,14 @@ pub fn load_package(dir: &Path) -> Result<LoadedPackage, PackageError> {
                 format!("脚本 {} 不存在：{error}", relative_path.display()),
             )
         })?;
+        total = total.saturating_add(metadata.len());
+        if total > MAX_PACKAGE_BYTES {
+            return Err(PackageError::new(
+                &path,
+                PackageErrorKind::Data,
+                "包超过总大小上限",
+            ));
+        }
         if metadata.len() > MAX_SCRIPT_FILE_BYTES {
             return Err(PackageError::new(
                 &path,
@@ -422,6 +488,7 @@ pub fn load_package(dir: &Path) -> Result<LoadedPackage, PackageError> {
         source: dir.to_path_buf(),
         manifest,
         data,
+        rules,
         scripts,
     })
 }
@@ -518,8 +585,14 @@ struct RawManifest {
     presentation: Vec<RawPayload>,
     #[serde(default)]
     data: Vec<PathBuf>,
+    #[serde(default, deserialize_with = "present_rules")]
+    rules: Option<Vec<PathBuf>>,
     #[serde(default)]
     scripts: Vec<PathBuf>,
+}
+
+fn present_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<PathBuf>>, D::Error> {
+    <Vec<PathBuf> as serde::Deserialize>::deserialize(d).map(Some)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -650,6 +723,25 @@ fn validate_manifest(path: &Path, raw: RawManifest) -> Result<PackageManifest, P
     let params = validate_params(raw.params).map_err(&schema)?;
     let presentation = validate_payloads(raw.presentation).map_err(&schema)?;
     let data = validate_data_paths(raw.data).map_err(&schema)?;
+    if raw.rules.is_some() && (raw.engine_api < 2 || raw.id == "core") {
+        return Err(schema(
+            "rules 需要 engine_api >= 2，且 core 为保留命名空间".into(),
+        ));
+    }
+    let rules = validate_data_paths(raw.rules.unwrap_or_default()).map_err(&schema)?;
+    for path in &rules {
+        if !path.starts_with("rules/")
+            || path.contains('\\')
+            || !matches!(
+                Path::new(path).extension().and_then(|s| s.to_str()),
+                Some("json" | "jsonc")
+            )
+        {
+            return Err(schema(format!(
+                "规则路径必须是 rules/ 内的 .json 或 .jsonc：{path}"
+            )));
+        }
+    }
     let scripts = validate_script_paths(raw.scripts).map_err(&schema)?;
 
     Ok(PackageManifest {
@@ -664,6 +756,7 @@ fn validate_manifest(path: &Path, raw: RawManifest) -> Result<PackageManifest, P
         params,
         presentation,
         data,
+        rules,
         scripts,
     })
 }

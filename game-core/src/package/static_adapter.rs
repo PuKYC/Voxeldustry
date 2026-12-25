@@ -49,6 +49,7 @@ pub(super) fn adapt<S: GameSpec>(package: &LoadedPackage) -> PackageMod<S> {
     let module = PackageMod {
         manifest: entry.manifest,
         layers: entry.layers.clone(),
+        rules: package.into(),
         _spec: PhantomData,
     };
     if recent.len() == MAX_PACKAGES {

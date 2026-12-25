@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "definitions": [
+    {
+      "id": "core:starvation",
+      "enabled": true,
+      "phase": "pre_combat",
+      "priority": 0,
+      "when": { "attribute": "core:hunger", "lte": 0 },
+      "trigger": { "type": "interval", "ticks": 60 },
+      "actions": [
+        { "type": "core:damage", "amount": 1 }
+      ]
+    }
+  ],
+  "overrides": []
+}

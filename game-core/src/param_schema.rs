@@ -527,9 +527,11 @@ mod tests {
                 params,
                 presentation: Vec::new(),
                 data: Vec::new(),
+                rules: Vec::new(),
                 scripts: Vec::new(),
             },
             data: Vec::new(),
+            rules: Vec::new(),
             scripts: Vec::new(),
         }
     }

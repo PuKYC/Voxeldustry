@@ -2278,6 +2278,7 @@ dependencies = [
  "bevy",
  "bevy_mod_scripting",
  "bevy_replicon",
+ "blake3",
  "criterion",
  "crossbeam-channel",
  "fixed",
@@ -2289,6 +2290,7 @@ dependencies = [
  "rstar 0.13.0",
  "serde",
  "serde_json",
+ "serde_path_to_error",
 ]
 
 [[package]]

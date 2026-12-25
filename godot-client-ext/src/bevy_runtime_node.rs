@@ -1577,6 +1577,7 @@ mod tests {
         let pkg = LoadedPackage {
             source: "example".into(),
             data: vec![],
+            rules: vec![],
             scripts: vec![],
             manifest: PackageManifest {
                 id: "example".into(),
@@ -1589,6 +1590,7 @@ mod tests {
                 actions: vec![],
                 presentation: vec![],
                 data: vec![],
+                rules: vec![],
                 scripts: vec![],
                 params: [
                     ("public", PackageParamScope::World),
