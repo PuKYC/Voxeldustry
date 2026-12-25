@@ -35,6 +35,7 @@ pub mod presentation;
 pub mod residency;
 pub mod rng;
 pub mod rollback;
+pub mod rules;
 #[cfg(feature = "voxel")]
 pub mod save;
 pub mod sim;
