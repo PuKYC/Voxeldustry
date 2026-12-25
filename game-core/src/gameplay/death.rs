@@ -147,3 +147,6 @@ pub struct EventDeath {
 // 逻辑真值（本模块的 damage/death 系统直接读写），又作为隐私门控载体
 // 注册进 `CorePrivacyScope`。不要在这里再新建第二套 Health。
 // 类型文档见 `privacy.rs`。
+
+#[cfg(test)]
+mod tests;
