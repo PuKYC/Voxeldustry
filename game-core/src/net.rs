@@ -1,5 +1,6 @@
 //! Transport-independent Replicon protocol. Install Replicon and the normal core
 //! simulation first, then exactly one role plugin. Only Replicated entities opt in.
+mod session;
 #[cfg(feature = "physics")]
 mod player;
 #[cfg(feature = "physics")]
@@ -10,6 +11,7 @@ use crate::{
     input::ActorInputCaps,
     prediction::{move_controlled_player, HISTORY_CAPACITY},
     privacy::*,
+    rules::SimulationRole,
     static_data::prototype::{Prototype, PrototypeId},
     world::actor::ActorSpawnQueue,
 };
@@ -110,6 +112,7 @@ impl Plugin for CoreNetSharedPlugin {
         app.world_mut()
             .resource_mut::<ProtocolHasher>()
             .add_custom(("core-motion-step-v2", step.as_secs(), step.subsec_nanos()));
+        session::bind_definition(app);
         app.add_systems(First, move |mut fixed: ResMut<Time<Fixed>>| {
             if fixed.timestep() != step {
                 warn!("Restoring network fixed timestep to negotiated {step:?}");
@@ -141,6 +144,7 @@ impl Plugin for CoreNetServerAoiPlugin {
 pub struct CoreNetServerPlugin;
 impl Plugin for CoreNetServerPlugin {
     fn build(&self, app: &mut App) {
+        session::lock_role(app, SimulationRole::ServerAuthority);
         app.add_plugins((CoreNetSharedPlugin, CoreNetServerAoiPlugin))
             .add_visibility_filter::<AckRecipient>()
             .init_resource::<Incoming>()
@@ -381,6 +385,7 @@ fn publish_capture(
 pub struct CoreNetClientPlugin;
 impl Plugin for CoreNetClientPlugin {
     fn build(&self, app: &mut App) {
+        session::lock_role(app, SimulationRole::ClientReplica);
         app.add_plugins((
             CoreNetSharedPlugin,
             crate::prediction::NetPredictionPlugin,
