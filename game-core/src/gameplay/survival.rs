@@ -99,10 +99,10 @@ pub(crate) fn attach_survival_if_enabled(world: &mut World, entity: Entity) {
     let Some(&(health, hunger)) = defaults.0.get(&prototype.0) else {
         return;
     };
-    // 默认不向普通观察者公开精确生命。
+    // 沿用 demo 的精确生命感知位；普通玩家只有 0b0001。
     world
         .entity_mut(entity)
-        .insert_if_new((CoreRequiredPerception::new(u32::MAX), health, hunger));
+        .insert_if_new((CoreRequiredPerception::new(0b0100), health, hunger));
 }
 
 #[cfg(test)]
@@ -178,6 +178,10 @@ mod tests {
             Some(&ExactHealth::full(5))
         );
         assert_eq!(world.get::<Hunger>(second), Some(&hunger));
-        assert!(world.get::<CoreRequiredPerception>(second).is_some());
+        let required = world.get::<CoreRequiredPerception>(second).unwrap();
+        assert!(!game_engine::perception::perception_allows(
+            crate::privacy::PerceptionMask(0b0001),
+            required.0,
+        ));
     }
 }
