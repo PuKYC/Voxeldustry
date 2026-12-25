@@ -147,5 +147,29 @@ fn spawn_avatar(
     ));
     world.resource_mut::<StableEntityIndex>().insert(id, entity);
     attach_player_capsule(world, entity);
+    crate::gameplay::survival::attach_survival_if_enabled(world, entity);
     entity
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        gameplay::survival::{Hunger, SurvivalDefaults},
+        privacy::ExactHealth,
+    };
+
+    #[test]
+    fn admitted_avatar_gets_survival_defaults() {
+        let mut app = App::new();
+        app.add_plugins(game_engine::identity::StableIdPlugin);
+        crate::actor::ensure_actor_plugin(&mut app);
+        let world = app.world_mut();
+        world.init_resource::<SurvivalDefaults>();
+        let client = world.spawn_empty().id();
+        let id = world.allocate_stable_id();
+        let avatar = spawn_avatar(world, client, InputSourceId(1), id, Vec3::ZERO);
+        assert!(world.get::<ExactHealth>(avatar).unwrap().current > 0);
+        assert!(world.get::<Hunger>(avatar).unwrap().current() > 0);
+    }
 }

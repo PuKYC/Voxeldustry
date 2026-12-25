@@ -60,6 +60,7 @@ macro_rules! spawn_local_player {
             ),
             $($extra,)*
         ));
+        crate::gameplay::survival::attach_survival_if_enabled($world, entity);
 
         // 输入源实体：把 Godot 的输入通道指向刚建好的玩家。
         $world.spawn((
@@ -77,3 +78,34 @@ macro_rules! spawn_local_player {
 }
 
 pub(crate) use spawn_local_player;
+
+#[cfg(test)]
+mod tests {
+    use bevy::prelude::*;
+    use game_engine::identity::{StableIdPlugin, StableIdWorldExt};
+
+    use crate::{
+        gameplay::survival::{Hunger, SurvivalDefaults},
+        input::control::InputSourceId,
+        privacy::ExactHealth,
+    };
+
+    #[test]
+    fn local_player_survival_preserves_extra_health() {
+        let mut app = App::new();
+        app.add_plugins(StableIdPlugin);
+        crate::actor::ensure_actor_plugin(&mut app);
+        let world = app.world_mut();
+        world.init_resource::<SurvivalDefaults>();
+        let health = ExactHealth { current: 2, max: 5 };
+        let (player, _) = spawn_local_player!(
+            world,
+            position = Vec3::ZERO,
+            source = InputSourceId(1),
+            observer = 70.0,
+            extra = (health,),
+        );
+        assert_eq!(world.get::<ExactHealth>(player), Some(&health));
+        assert!(world.get::<Hunger>(player).unwrap().current() > 0);
+    }
+}
