@@ -26,10 +26,83 @@ impl Plugin for EngineActorPlugin {
 mod tests {
     use super::*;
     use crate::sim::EngineSetPlugin;
+    use std::time::Duration;
+
+    fn test_runtime() -> ActorRuntime {
+        ActorBuilder::new("actor")
+            .capability("heavy_attack")
+            .event("ability.request")
+            .event("ability.phase")
+            .event("ability.finish")
+            .event("actor.die")
+            .event("actor.revive")
+            .ability(
+                AbilityBuilder::new(
+                    "heavy",
+                    AbilitySpec {
+                        template: AbilityTemplate::Channel,
+                        preparation: Duration::ZERO,
+                        execution: Duration::ZERO,
+                        recovery: Duration::ZERO,
+                    },
+                )
+                .requires(["heavy_attack"]),
+            )
+            .state(StateBuilder::compound("actor", "actor.alive"))
+            .state(StateBuilder::parallel("actor.alive").parent("actor"))
+            .state(StateBuilder::atomic("actor.dead").parent("actor"))
+            .state(
+                StateBuilder::compound("actor.action", "actor.action.none").parent("actor.alive"),
+            )
+            .state(StateBuilder::atomic("actor.action.none").parent("actor.action"))
+            .state(
+                StateBuilder::atomic("actor.action.executing")
+                    .parent("actor.action")
+                    .fallback("actor.action.none")
+                    .executes_ability(true),
+            )
+            .transition(
+                TransitionBuilder::event("ability.start", "actor.action.none", "ability.request")
+                    .target("actor.action.executing"),
+            )
+            .transition(TransitionBuilder::event(
+                "ability.repeat",
+                "actor.action.executing",
+                "ability.request",
+            ))
+            .transition(TransitionBuilder::event(
+                "ability.phase",
+                "actor.action.executing",
+                "ability.phase",
+            ))
+            .transition(
+                TransitionBuilder::event(
+                    "ability.finish",
+                    "actor.action.executing",
+                    "ability.finish",
+                )
+                .target("actor.action.none"),
+            )
+            .transition(
+                TransitionBuilder::event("actor.die", "actor.alive", "actor.die")
+                    .target("actor.dead"),
+            )
+            .transition(
+                TransitionBuilder::event("actor.revive", "actor.dead", "actor.revive")
+                    .target("actor.alive"),
+            )
+            .archetype(
+                ArchetypeBuilder::new("player")
+                    .grant_capabilities(["heavy_attack"])
+                    .grant_states(["actor.action.executing"]),
+            )
+            .build()
+            .expect("test actor runtime is valid")
+    }
 
     #[test]
     fn motion_sees_decision_in_same_tick() {
-        let runtime = prototype().unwrap();
+        let runtime = test_runtime();
         let player = runtime.archetype_id("player").unwrap();
         let heavy = runtime.request_ability("heavy").unwrap();
         let mut app = App::new();
