@@ -1,8 +1,10 @@
 //! Transport-independent Replicon protocol. Install Replicon and the normal core
 //! simulation first, then exactly one role plugin. Only Replicated entities opt in.
-mod session;
 #[cfg(feature = "physics")]
 mod player;
+mod session;
+#[cfg(test)]
+mod session_tests;
 #[cfg(feature = "physics")]
 pub use player::queue_streamed_player;
 
@@ -136,7 +138,54 @@ pub struct CoreNetServerAoiPlugin;
 impl Plugin for CoreNetServerAoiPlugin {
     fn build(&self, app: &mut App) {
         register_component_visibility(app);
-        app.add_plugins(AoiReplicationBridgePlugin);
+        app.add_plugins(AoiReplicationBridgePlugin)
+            .add_visibility_filter::<MissingPrivacyPolicy>()
+            .add_systems(
+                PostUpdate,
+                guard_private_components.before(ServerSystems::Send),
+            );
+    }
+}
+
+// Replicon treats absent filters as public. A missing or removed policy must
+// withhold private components even in release builds, without hiding the pose.
+#[derive(Component)]
+#[component(immutable)]
+struct MissingPrivacyPolicy;
+
+impl VisibilityFilter for MissingPrivacyPolicy {
+    type ClientComponent = AuthorizedClient;
+    type Scope = CorePrivacyScope;
+
+    fn is_visible(&self, _: Entity, _: Option<&AuthorizedClient>) -> bool {
+        false
+    }
+}
+
+type PrivateData = Or<(
+    With<ExactHealth>,
+    With<InventoryContents>,
+    With<StealthDetail>,
+)>;
+
+fn guard_private_components(
+    mut commands: Commands,
+    missing: Query<
+        Entity,
+        (
+            With<Replicated>,
+            PrivateData,
+            Without<CoreRequiredPerception>,
+            Without<MissingPrivacyPolicy>,
+        ),
+    >,
+    restored: Query<Entity, (With<MissingPrivacyPolicy>, With<CoreRequiredPerception>)>,
+) {
+    for entity in &missing {
+        commands.entity(entity).insert(MissingPrivacyPolicy);
+    }
+    for entity in &restored {
+        commands.entity(entity).remove::<MissingPrivacyPolicy>();
     }
 }
 

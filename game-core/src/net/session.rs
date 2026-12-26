@@ -65,6 +65,11 @@ pub(super) fn bind_definition(app: &mut App) {
         app.add_observer(move |_: On<ProtocolMismatch>, protocol: Res<ProtocolHash>| {
             error!("Protocol mismatch: local {protocol:?}, rule version {RULE_PROTOCOL_VERSION}, definition {bytes:02x?}");
         });
+        app.add_observer(move |remote: On<FromClient<ProtocolHash>>, local: Res<ProtocolHash>| {
+            if **remote != *local {
+                warn!("Protocol mismatch: client {:?}, server {:?}, rule version {RULE_PROTOCOL_VERSION}, definition {bytes:02x?}", **remote, *local);
+            }
+        });
     }
     app.add_systems(
         First,
@@ -79,4 +84,28 @@ pub(super) fn bind_definition(app: &mut App) {
             }
         },
     );
+}
+
+#[test]
+fn protocol_includes_version_and_last_fingerprint_byte() {
+    let protocol = |version, last| {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            RepliconPlugins,
+        ));
+        let mut bytes = [0; 32];
+        bytes[31] = last;
+        hash_definition(
+            &mut app.world_mut().resource_mut::<ProtocolHasher>(),
+            version,
+            bytes,
+        );
+        app.finish();
+        *app.world().resource::<ProtocolHash>()
+    };
+    let base = protocol(1, 0);
+    assert_ne!(base, protocol(2, 0));
+    assert_ne!(base, protocol(1, 1));
 }
