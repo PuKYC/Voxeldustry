@@ -1,6 +1,7 @@
 //! 固定步规则：建档时冻结，按分组并行求值，在阶段边界统一提交。
 mod checkpoint;
 mod frozen;
+mod persistence;
 mod runtime;
 pub mod source;
 #[cfg(test)]
@@ -12,6 +13,7 @@ use std::sync::Arc;
 
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
+pub use persistence::RuleStateV1;
 pub use runtime::{RuleFault, RuleTick};
 
 /// 由会话入口选择。复制和只读世界不进行权威结算。
