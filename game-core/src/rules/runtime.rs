@@ -31,6 +31,26 @@ pub struct RuleTick(pub u64);
 #[derive(Resource, Default, Debug)]
 pub struct RuleFault(pub Option<String>);
 
+/// 当前权威步的计数，不进入存档和逻辑校验。耗时由调用方包围固定步测量。
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RuleMetrics {
+    pub tick: u64,
+    /// 两阶段变更查询覆盖的行数（同一行可在不同查询中出现）。
+    pub scanned: usize,
+    /// 变更查询实际返回的行数，不含移除通知。
+    pub changed: usize,
+    /// 到期项，含同时被标脏的项。
+    pub due: usize,
+    /// 各阶段去重后的候选总数。
+    pub candidates: usize,
+    /// 预算检查前的操作数。
+    pub commands: usize,
+    /// 通过整阶段校验并实际发送的操作数。
+    pub committed: usize,
+    /// 本步单个阶段排队的最大候选数。
+    pub peak_queue: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Active {
     Entered,
@@ -257,12 +277,21 @@ impl Bindings {
     }
 }
 
-fn begin(mut tick: ResMut<RuleTick>, mut state: ResMut<State>, mut fault: ResMut<RuleFault>) {
+fn begin(
+    mut tick: ResMut<RuleTick>,
+    mut state: ResMut<State>,
+    mut fault: ResMut<RuleFault>,
+    mut metrics: ResMut<RuleMetrics>,
+) {
     state.used = 0;
     match tick.0.checked_add(1) {
         Some(next) => tick.0 = next,
         None => fault.0 = Some("rule tick overflow".into()),
     }
+    *metrics = RuleMetrics {
+        tick: tick.0,
+        ..default()
+    };
 }
 
 type HealthChange = (
@@ -282,6 +311,9 @@ type Facts = (
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct Observer<'w, 's> {
+    metrics: ResMut<'w, RuleMetrics>,
+    health_rows: Query<'w, 's, (), With<ExactHealth>>,
+    hunger_rows: Query<'w, 's, (), (With<ExactHealth>, With<Hunger>)>,
     role: Option<Res<'w, super::SimulationRole>>,
     changed: Query<'w, 's, Entity, HealthChange>,
     hunger: Query<'w, 's, Entity, (With<ExactHealth>, Changed<Hunger>)>,
@@ -331,12 +363,12 @@ fn observe<const PRE: bool>(
         Phase::Reaction
     };
     frame.epoch = Some((tick.0, phase));
-    let health: BTreeSet<_> = observer
-        .changed
-        .iter()
-        .chain(observer.removed_health.read())
-        .chain(observer.removed_id.read())
-        .collect();
+    // With 过滤器的 len 按 archetype 统计，无需再逐行扫描。
+    observer.metrics.scanned += observer.health_rows.iter().len();
+    let mut health: BTreeSet<_> = observer.changed.iter().collect();
+    observer.metrics.changed += health.len();
+    health.extend(observer.removed_health.read());
+    health.extend(observer.removed_id.read());
     let mut hunger = None;
     if let Err(reason) = bindings.check(&observer, &health) {
         fault.0 = Some(reason);
@@ -351,17 +383,17 @@ fn observe<const PRE: bool>(
         let dirty = match attribute {
             Attribute::Health => &health,
             Attribute::Hunger => hunger.get_or_insert_with(|| {
-                health
-                    .iter()
-                    .copied()
-                    .chain(observer.hunger.iter())
-                    .chain(observer.removed_hunger.read())
-                    .collect::<BTreeSet<_>>()
+                observer.metrics.scanned += observer.hunger_rows.iter().len();
+                let mut dirty: BTreeSet<_> = observer.hunger.iter().collect();
+                observer.metrics.changed += dirty.len();
+                dirty.extend(health.iter().copied());
+                dirty.extend(observer.removed_hunger.read());
+                dirty
             }),
         };
-        let due = state
-            .timers
-            .get(&(tick.0, index))
+        let timers = state.timers.get(&(tick.0, index));
+        observer.metrics.due += timers.map_or(0, BTreeSet::len);
+        let due = timers
             .into_iter()
             .flatten()
             .copied()
@@ -377,6 +409,8 @@ fn observe<const PRE: bool>(
                 .push(observer.sample(entity, index, attribute, &state));
         }
     }
+    observer.metrics.candidates += count;
+    observer.metrics.peak_queue = observer.metrics.peak_queue.max(count);
 }
 
 fn evaluate(slot: &Slot, layout: &Layout, tick: u64) -> Result<Vec<Change>, String> {
@@ -403,6 +437,7 @@ fn collect(
     phase: Phase,
     tick: u64,
     used: usize,
+    metrics: &mut RuleMetrics,
 ) -> Result<Vec<Change>, String> {
     if frame.epoch.take() != Some((tick, phase)) {
         return Err("rule epoch mismatch".into());
@@ -419,6 +454,7 @@ fn collect(
         .filter(|c| c.fire)
         .map(|c| rules[c.index].actions.len())
         .sum();
+    metrics.commands += count;
     if used + count > MAX_COMMANDS {
         return Err(format!("rule commands exceed budget: {used} + {count}"));
     }
@@ -440,6 +476,7 @@ fn collect(
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct Output<'w> {
+    metrics: ResMut<'w, RuleMetrics>,
     damage: MessageWriter<'w, DamageEvent>,
     deaths: MessageWriter<'w, DeathRequest>,
 }
@@ -458,7 +495,14 @@ fn commit<const PRE: bool>(
     } else {
         Phase::Reaction
     };
-    let changes = match collect(&mut frame, &layout, phase, tick.0, state.used) {
+    let changes = match collect(
+        &mut frame,
+        &layout,
+        phase,
+        tick.0,
+        state.used,
+        &mut out.metrics,
+    ) {
         Ok(changes) => changes,
         Err(error) => {
             fault.0 = Some(error);
@@ -488,6 +532,7 @@ fn commit<const PRE: bool>(
             }
         }
     }
+    out.metrics.committed = state.used;
 }
 
 fn validate_commit(
@@ -545,6 +590,7 @@ pub(super) fn install(app: &mut App, rules: PreparedRules) {
         );
     }
     app.init_resource::<RuleTick>()
+        .init_resource::<RuleMetrics>()
         .init_resource::<Bindings>()
         .init_resource::<RuleFault>()
         .init_resource::<State>()

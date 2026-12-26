@@ -42,6 +42,13 @@ fn empty_results_are_valid_and_slots_can_be_reused() {
     world.run_schedule(FixedUpdate);
     assert!(world.resource::<RuleFault>().0.is_none());
     assert_eq!(world.get::<ExactHealth>(target).unwrap().current, 8);
+    let metrics = world.resource::<RuleMetrics>();
+    assert_eq!((metrics.candidates, metrics.peak_queue), (2, 2));
+    assert_eq!((metrics.commands, metrics.committed), (2, 2));
+    world.run_schedule(FixedUpdate);
+    let metrics = world.resource::<RuleMetrics>();
+    assert_eq!(metrics.tick, 3);
+    assert_eq!((metrics.commands, metrics.committed), (0, 0));
 }
 
 #[derive(Clone, Copy)]

@@ -15,7 +15,7 @@ pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
 pub use persistence::RuleStateV1;
-pub use runtime::{RuleFault, RuleTick};
+pub use runtime::{RuleFault, RuleMetrics, RuleTick};
 
 /// 只由显式的 v3 会话安装。已存在的档保留准备期预读的冻结状态。
 #[derive(Resource, Clone)]
