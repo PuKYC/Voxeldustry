@@ -23,6 +23,9 @@ var _home := VBoxContainer.new()
 var _draft := VBoxContainer.new()
 var _columns := BoxContainer.new()
 var _name_input := TOUCH_LINE_EDIT.new()
+var _survival := CheckBox.new()
+var _preview := Label.new()
+var _schema_valid := false
 var _options := VBoxContainer.new()
 var _empty_packages := Label.new()
 var _new := Button.new()
@@ -64,6 +67,14 @@ func _ready() -> void:
 	packages.size_flags_horizontal = SIZE_EXPAND_FILL
 	packages.add_theme_constant_override("separation", 8)
 	_columns.add_child(packages)
+	_survival.text = "启用生存玩法"
+	_survival.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_survival.mouse_filter = MOUSE_FILTER_PASS
+	_survival.custom_minimum_size.y = ROW_HEIGHT
+	_survival.toggled.connect(func(_enabled: bool): _refresh_preview(_selection()))
+	packages.add_child(_survival)
+	_preview.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	packages.add_child(_preview)
 	var title := Label.new()
 	title.text = "游戏玩法插件（可选）"
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -120,6 +131,9 @@ func _cancel() -> void:
 	_home.show()
 	_set_error("")
 	_name_input.clear()
+	_survival.set_pressed_no_signal(false)
+	_preview.hide()
+	_preview.text = ""
 	for check: CheckBox in _checks.values():
 		_options.remove_child(check)
 		check.queue_free()
@@ -209,6 +223,7 @@ func _begin_create() -> void:
 		_checks[id] = check
 		check.toggled.connect(_refresh_schema)
 	_empty_packages.visible = _checks.is_empty()
+	_survival.visible = manager.has_method(&"create_bevy_survival_world") and manager.has_method(&"preview_bevy_survival")
 	_options.visible = not _checks.is_empty()
 	_home.hide()
 	_draft.show()
@@ -245,10 +260,30 @@ func _refresh_schema(_toggled := false) -> void:
 	for key in _panel.collect_values():
 		if _draft_values.has(key):
 			_panel.set_value(key, _draft_values[key])
+	_schema_valid = not _panel.apply_button().disabled
+	_refresh_preview(selection)
+
+
+func _refresh_preview(selection: PackedStringArray) -> void:
+	_panel.apply_button().disabled = not _schema_valid
+	_preview.visible = _survival.button_pressed
+	if not _survival.button_pressed:
+		return
+	var result: Variant = manager.call(&"preview_bevy_survival", selection)
+	if not result is Dictionary or not result.get("ok", false):
+		var message := String(result.get("message", "")) if result is Dictionary else ""
+		_preview.text = tr("生存预览失败：%s") % (message if not message.is_empty() else tr("扩展没有返回有效结果。"))
+		_preview.add_theme_color_override("font_color", Color.SALMON)
+		_panel.apply_button().disabled = true
+		return
+	_preview.remove_theme_color_override("font_color")
+	_preview.text = tr("生存规则：%d 条 · %d 个批次\n调度图指纹：%s") % [
+		result.rules, result.batches, result.fingerprint]
 
 
 func _create_selected() -> void:
-	if _busy or not _draft.visible or _panel.apply_button().disabled or not _api(&"create_bevy_world"):
+	var method := &"create_bevy_survival_world" if _survival.button_pressed else &"create_bevy_world"
+	if _busy or not _draft.visible or _panel.apply_button().disabled or not _api(method):
 		return
 	var slot := _name_input.text.strip_edges()
 	if slot.is_empty() or not slot.is_valid_filename() or slot.begins_with(".") or slot.ends_with("."):
@@ -262,7 +297,7 @@ func _create_selected() -> void:
 		_set_error("无法创建存档父目录。")
 		return
 	_busy = true
-	var result: Variant = manager.call("create_bevy_world", fixed_hz, runner_hz, path, _selection(), _panel.collect_values())
+	var result: Variant = manager.call(method, fixed_hz, runner_hz, path, _selection(), _panel.collect_values())
 	_finish_launch(result)
 
 

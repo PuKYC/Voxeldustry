@@ -43,6 +43,21 @@ class FakeManager extends Node:
 		return {"ok": false, "errors": [{"code": "save.missing", "message": "missing plugin"}]}
 
 
+class SurvivalManager extends FakeManager:
+	var previews: Array = []
+	var survival_created: Array = []
+
+	func preview_bevy_survival(ids: PackedStringArray) -> Dictionary:
+		previews.append(ids)
+		if ids.has(WITHOUT_PARAMS):
+			return {"ok": false, "message": "rule conflict"}
+		return {"ok": true, "rules": 3, "batches": 2, "fingerprint": "abcdef01".repeat(8)}
+
+	func create_bevy_survival_world(f: float, r: float, path: String, ids: PackedStringArray, params: Dictionary) -> Dictionary:
+		survival_created.append([f, r, path, ids, params])
+		return {"ok": true}
+
+
 func _initialize() -> void:
 	_run.call_deferred()
 
@@ -70,6 +85,7 @@ func _run() -> void:
 	check(mgr.loaded == [existing] and mgr.schema_calls == 0, "load uses only slot, never opens editor")
 	check(ui._error.text.contains("save.missing"), "load errors are visible")
 	ui._begin_create()
+	check(not ui._survival.visible and not ui._preview.visible, "legacy bridge hides survival controls")
 	check(ui._checks.keys() == [PACKAGE] and ui._selection().is_empty(),
 		"only valid gameplay packages appear and none starts selected")
 	ui._checks[PACKAGE].button_pressed = true
@@ -105,6 +121,7 @@ func _run() -> void:
 	check(not DirAccess.dir_exists_absolute(base.path_join("New")), "only the backend may reserve the actual slot")
 	ui.free()
 	mgr.free()
+	_check_survival(base)
 	await _check_mobile(base)
 	DirAccess.remove_absolute(existing.path_join("world.meta"))
 	DirAccess.remove_absolute(existing)
@@ -113,6 +130,49 @@ func _run() -> void:
 		push_error(failure)
 	print("world_launcher_check: %d failures" % failures.size())
 	quit(0 if failures.is_empty() else 1)
+
+
+func _check_survival(base: String) -> void:
+	var mgr := SurvivalManager.new()
+	mgr.options.append({"id": WITHOUT_PARAMS, "kind": "package"})
+	var ui := LAUNCHER.new()
+	ui.manager = mgr
+	ui.fixed_hz = 30.0
+	ui.runner_hz = 45.0
+	ui.slot_root = base
+	ui.mod_root = base.path_join("no-mods")
+	root.add_child(ui)
+	ui._begin_create()
+	check(ui._survival.is_visible_in_tree() and not ui._survival.button_pressed
+		and mgr.previews.is_empty(), "survival is opt-in")
+	ui._survival.button_pressed = true
+	check(mgr.previews == [PackedStringArray()] and ui._preview.is_visible_in_tree()
+		and ui._preview.text.contains("abcdef01") and ui._preview.text.contains("3 条")
+		and ui._preview.text.contains("2 个批次"), "base survival preview shows fingerprint and counts")
+	ui._cancel()
+	ui._begin_create()
+	check(not ui._survival.button_pressed and not ui._preview.visible, "cancel resets survival")
+	ui._name_input.text = "Survival"
+	ui._checks[WITHOUT_PARAMS].button_pressed = true
+	ui._survival.button_pressed = true
+	check(ui._panel.apply_button().disabled and ui._preview.text.contains("rule conflict"),
+		"preview failure explains why creation is blocked")
+	ui._create_selected()
+	check(mgr.survival_created.is_empty() and mgr.created.is_empty(), "failed preview blocks submission")
+	ui._survival.button_pressed = false
+	check(not ui._preview.visible and not ui._panel.apply_button().disabled, "opting out clears preview failure")
+	ui._survival.button_pressed = true
+	ui._checks[WITHOUT_PARAMS].button_pressed = false
+	ui._checks[PACKAGE].button_pressed = true
+	check(mgr.previews.back() == PackedStringArray([PACKAGE]) and not ui._panel.apply_button().disabled
+		and not ui._preview.text.contains("rule conflict"), "package changes refresh preview and recover")
+	ui._panel.set_value("extra.count", 4)
+	ui._panel.apply_button().pressed.emit()
+	check(mgr.created.is_empty() and mgr.survival_created == [
+		[30.0, 45.0, base.path_join("Survival"), PackedStringArray([PACKAGE]), {"extra.count": 4}]],
+		"survival creation forwards rates, slot, packages and world parameters")
+	ui.free()
+	mgr.free()
 
 
 func _check_mobile(base: String) -> void:
@@ -128,7 +188,7 @@ func _check_mobile(base: String) -> void:
 	var menu = MENU.instantiate()
 	menu._mobile = true
 	var ui = menu.get_node("Scroll/Launcher")
-	var mgr := FakeManager.new()
+	var mgr := SurvivalManager.new()
 	for index in 12:
 		mgr.options.append({"id": "package:extra_%d" % index, "kind": "package",
 			"label": "long_gameplay_plugin_name_".repeat(3) + str(index)})
@@ -151,6 +211,9 @@ func _check_mobile(base: String) -> void:
 	await process_frame
 	await process_frame
 	check(ui._draft.visible and not ui._empty_packages.visible, "touch opens the installed-pack form")
+	_tap(viewport, ui._survival)
+	await process_frame
+	check(ui._preview.is_visible_in_tree(), "touch enables survival preview")
 	_check_form_layout(ui, scroll, false)
 	check(ui._panel._empty_label.is_visible_in_tree() and ui._panel._empty_label.text.contains("勾选"),
 		"before selection the parameter pane explains how to start")
