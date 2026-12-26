@@ -85,11 +85,11 @@ fn replay_thread_counts() {
         RuleCheckpoint::restore_frozen(&frozen, replay.world_mut()).unwrap();
         let expected = std::fs::read(dir.join("expected")).unwrap();
         assert_eq!(expected.len(), 63 * 32);
-        for (i, digest) in expected.chunks_exact(32).enumerate() {
+        for (i, digest) in expected.as_chunks::<32>().0.iter().enumerate() {
             step(&mut replay, 1);
             assert_eq!(
-                source::rules_checksum_v1(replay.world_mut()).as_slice(),
-                digest,
+                source::rules_checksum_v1(replay.world_mut()),
+                *digest,
                 "threads={threads} tick={}",
                 i + 160
             );
