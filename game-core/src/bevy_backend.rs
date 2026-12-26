@@ -250,6 +250,7 @@ fn validate_slot_assembly(
     mods: &CoreMods,
     overrides: &BTreeMap<String, i64>,
     meta: Option<&game_engine::save::WorldMeta>,
+    read_only: bool,
 ) -> Result<(), ModuleBuildFailure> {
     let entries = crate::world::resolve_plugins(selection)
         .map_err(|e| slot_error(e.code(), e.to_string()))?;
@@ -264,6 +265,10 @@ fn validate_slot_assembly(
             "save.required_plugin",
             format!("缺少必需插件：{id}"),
         ));
+    }
+    if read_only {
+        // 只读允许 mod / 插件 / 参数身份漂移；结构与必需插件仍严格校验。
+        return Ok(());
     }
     let manifests = mods.manifests();
     if let Some(m) = meta {
@@ -401,6 +406,9 @@ impl CoreGameModule {
         if self.create_rules.is_some() && self.slot_mode != WorldSlotMode::Create {
             return Err(slot_error("save.invalid_slot", "生存建档只允许显式 Create"));
         }
+        if self.read_only && self.slot_mode == WorldSlotMode::Create {
+            return Err(slot_error("save.invalid_slot", "只读模式不能创建存档"));
+        }
         let (meta, mut frozen) = match self.prepare_slot()? {
             Some((meta, frozen)) => (Some(meta), frozen),
             None => (None, None),
@@ -431,11 +439,45 @@ impl CoreGameModule {
             .as_ref()
             .map(|m| m.plugins.as_slice())
             .or(self.plugins.as_deref());
-        let selection = match plugins {
-            None if self.read_only => crate::world::readonly_plugin_selection(),
-            None => default_plugin_selection(),
-            Some(ids) => intern_plugin_selection(ids)
-                .map_err(|error| slot_error(error.code(), error.to_string()))?,
+        let selection = if self.read_only {
+            let excluded = crate::world::readonly_excluded_plugins();
+            match plugins {
+                Some(ids) => {
+                    let mut saved: Vec<&str> = ids
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|id| !excluded.contains(id))
+                        .filter(|id| {
+                            crate::world::PLUGIN_REGISTRY
+                                .iter()
+                                .any(|entry| entry.id == *id)
+                        })
+                        .collect();
+                    if saved.is_empty() {
+                        saved = crate::world::readonly_plugin_selection();
+                    } else if !saved.contains(&"streaming") {
+                        // 只读视图仍必须能流式装载世界；保留干净的基础只读 profile。
+                        let mut merged = crate::world::readonly_plugin_selection();
+                        for &id in &saved {
+                            if !merged.contains(&id) {
+                                merged.push(id);
+                            }
+                        }
+                        saved = merged;
+                    }
+                    intern_plugin_selection(
+                        &saved.iter().map(|id| (*id).to_string()).collect::<Vec<_>>(),
+                    )
+                    .map_err(|error| slot_error(error.code(), error.to_string()))?
+                }
+                None => crate::world::readonly_plugin_selection(),
+            }
+        } else {
+            match plugins {
+                None => default_plugin_selection(),
+                Some(ids) => intern_plugin_selection(ids)
+                    .map_err(|error| slot_error(error.code(), error.to_string()))?,
+            }
         };
         let packages: Vec<_> = self
             .packages
@@ -445,20 +487,36 @@ impl CoreGameModule {
                     .is_none_or(|m| m.mods.iter().any(|saved| saved.id == pkg.id()))
             })
             .collect();
-        let mut overrides = &self.param_overrides;
-        let saved_values;
-        if let Some(m) = &meta {
-            saved_values = m.params.iter().map(|p| (p.key.clone(), p.value)).collect();
-            overrides = &saved_values;
-        }
         // 目录式包追加在编译期 mod 之后：两者共享同一套拓扑排序与冲突校验。
         // `to_mod` 会 leak 清单与补丁文本（启动一次，进程生命周期）。
         let mut mods = self.mods.clone();
         for package in &packages {
             mods = mods.push(package.to_mod::<CoreSpec>());
         }
+        let mut overrides = &self.param_overrides;
+        let mut saved_values;
+        if let Some(m) = &meta {
+            saved_values = m.params.iter().map(|p| (p.key.clone(), p.value)).collect();
+            if self.read_only {
+                // 只读允许参数漂移：丢弃当前 schema 不认识的存档覆盖，剩余差异进 diff。
+                let manifests = mods.manifests();
+                saved_values.retain(|key: &String, value: &i64| {
+                    let mut single = BTreeMap::new();
+                    single.insert(key.clone(), *value);
+                    game_engine::modding::ParamTable::resolve(&manifests, &single).is_ok()
+                });
+            }
+            overrides = &saved_values;
+        }
         if self.slot_mode != WorldSlotMode::Auto || meta.is_some() {
-            validate_slot_assembly(self.slot_mode, &selection, &mods, overrides, meta.as_ref())?;
+            validate_slot_assembly(
+                self.slot_mode,
+                &selection,
+                &mods,
+                overrides,
+                meta.as_ref(),
+                self.read_only,
+            )?;
         }
         let builder = CoreGameBuilder::new(mods, overrides)
             .profile(&selection)
@@ -469,11 +527,21 @@ impl CoreGameModule {
                 .map_err(|error| slot_error("save.rule_definition", error.to_string()))?;
             // 引擎在模块安装之后按 EngineConfig 设置 Time<Fixed>。
             // 不能靠在这里插入 Time 资源覆盖启动配置。
-            if step != self.fixed_step {
+            if !self.read_only && step != self.fixed_step {
                 return Err(slot_error(
                     "save.fixed_step_mismatch",
                     format!("存档步长 {step:?} 与启动配置 {:?} 不一致", self.fixed_step),
                 ));
+            }
+            if self.read_only {
+                if let Some(saved) = &meta {
+                    crate::rules::RuleCheckpoint::preflight_read_only(
+                        archive,
+                        saved.world_tick,
+                        saved.next_stable_entity_id,
+                    )
+                    .map_err(|error| slot_error("save.payload", error))?;
+                }
             }
             prepared
         } else {
@@ -486,22 +554,25 @@ impl CoreGameModule {
                 .prepare()
                 .map_err(|error| slot_error(error.code(), error.to_string()))?
         };
-        if let Some(saved) = &meta {
-            let mut actions = prepared.definition().tables().actions().table().to_vec();
-            actions.sort_by_key(|a| a.name);
-            if actions.len() != saved.actions.len() {
-                return Err(slot_error(
-                    "save.action_count_mismatch",
-                    "存档动作数量不一致",
-                ));
-            }
-            for (a, b) in actions.iter().zip(&saved.actions) {
-                if (a.name, a.action.0, a.channel_bit) != (b.name.as_str(), b.action, b.channel_bit)
-                {
+        if !self.read_only {
+            if let Some(saved) = &meta {
+                let mut actions = prepared.definition().tables().actions().table().to_vec();
+                actions.sort_by_key(|a| a.name);
+                if actions.len() != saved.actions.len() {
                     return Err(slot_error(
-                        "save.action_table_mismatch",
-                        format!("存档动作不一致：{}", b.name),
+                        "save.action_count_mismatch",
+                        "存档动作数量不一致",
                     ));
+                }
+                for (a, b) in actions.iter().zip(&saved.actions) {
+                    if (a.name, a.action.0, a.channel_bit)
+                        != (b.name.as_str(), b.action, b.channel_bit)
+                    {
+                        return Err(slot_error(
+                            "save.action_table_mismatch",
+                            format!("存档动作不一致：{}", b.name),
+                        ));
+                    }
                 }
             }
         }
@@ -540,13 +611,23 @@ impl CoreGameModule {
     }
 
     fn prepare_slot(&self) -> Result<Option<(WorldMeta, Option<FrozenWorld>)>, ModuleBuildFailure> {
+        if self.read_only && self.slot_mode == WorldSlotMode::Create {
+            return Err(slot_error("save.invalid_slot", "只读模式不能创建存档"));
+        }
         if self.slot_mode == WorldSlotMode::Auto {
             if let Some(root) = self
                 .save_dir
                 .as_deref()
-                .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
+                .filter(|_| self.terrain_mode == TerrainMode::Streaming)
             {
                 let paths = SavePaths::read_only(root);
+                if self.read_only {
+                    // 只读 Auto：有档按 Open 预读，无档返回 None；任何解码/损坏错误都拒绝。
+                    return match read_world_meta_with_frozen(&paths) {
+                        Ok(meta) => Ok(meta),
+                        Err(err) => Err(slot_error(err.kind().code(), err.to_string())),
+                    };
+                }
                 // 保留旧档恢复策略；冻结档解码失败不能回退到可写的新世界。
                 return match read_world_meta_with_frozen(&paths) {
                     Ok(meta) => Ok(meta),
@@ -561,7 +642,7 @@ impl CoreGameModule {
         let root = self
             .save_dir
             .as_deref()
-            .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
+            .filter(|_| self.terrain_mode == TerrainMode::Streaming)
             .ok_or_else(|| slot_error("save.invalid_slot", "显式存档操作需要可写流式世界路径"))?;
         if self.slot_mode == WorldSlotMode::Open {
             read_slot(root).map(Some)
@@ -837,6 +918,254 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    fn save_tree(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).expect("读存档目录") {
+                let path = entry.expect("读目录项").path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let relative = path.strip_prefix(root).expect("在存档根下").to_path_buf();
+                    out.push((relative, std::fs::read(&path).expect("读文件")));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn readonly_v3_filters_simulation_plugins_never_advances_or_writes() {
+        use crate::input::ReadOnlySession;
+        use crate::privacy::ExactHealth;
+        use crate::rules::{Deaths, Hunger, PreparedRules, RuleTick};
+        use crate::world::streaming::WorldLoadReport;
+        use crate::world::save_plugin::{SaveNow, WorldSaveConfig, WorldSaveStatus};
+        use game_engine::backend::BackendShutdown;
+        use game_engine::identity::StableEntityId;
+        use game_engine::save::SaveStore;
+
+        let root = survival_path();
+        let mut create = module(TerrainMode::Streaming, Some(root.clone()));
+        create.slot_mode = WorldSlotMode::Create;
+        create.create_rules = Some(RuleOptions::survival(true));
+        let mut app = assembly_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        create.build(&mut app);
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        let id = app
+            .world_mut()
+            .resource_mut::<game_engine::identity::StableIdAllocator>()
+            .allocate();
+        app.world_mut().spawn((
+            id,
+            ExactHealth::full(10),
+            Hunger::new(0, 10).unwrap(),
+            Transform::default(),
+        ));
+        app.finish();
+        app.cleanup();
+        app.update();
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        let (_, frozen) = read_slot(&root).unwrap();
+        assert!(frozen.is_some(), "Create 必须写出 v3 冻结段");
+        drop(app);
+        let files_before = save_tree(&root);
+
+        for mode in [WorldSlotMode::Open, WorldSlotMode::Auto] {
+            let mut open = module(TerrainMode::Streaming, Some(root.clone()));
+            open.slot_mode = mode;
+            open.read_only = true;
+            let mut candidate = assembly_app();
+            candidate.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+            candidate.insert_resource(WorldSaveConfig {
+                autosave_interval_ticks: Some(1),
+            });
+            open.build(&mut candidate);
+            assert_eq!(candidate.world().get_resource::<ModuleBuildFailure>(), None);
+            assert!(candidate.world().contains_resource::<ReadOnlySession>());
+            let active = candidate.world().resource::<ActivePlugins>();
+            for excluded in crate::world::readonly_excluded_plugins() {
+                assert!(
+                    !active.ids().contains(excluded),
+                    "只读 profile 不得装 {excluded}"
+                );
+            }
+            assert!(
+                candidate.world().contains_resource::<PreparedRules>(),
+                "PreparedRules 可留作只读校验数据"
+            );
+            assert!(
+                !candidate.world().contains_resource::<RuleTick>(),
+                "只读不得安装规则推进运行时"
+            );
+            assert!(
+                !candidate.world().contains_resource::<Deaths>(),
+                "只读不得安装死亡系统资源"
+            );
+            candidate.finish();
+            candidate.cleanup();
+            candidate.update();
+            assert_eq!(candidate.world().get_resource::<ModuleBuildFailure>(), None);
+            assert!(
+                candidate
+                    .world()
+                    .resource::<WorldLoadReport>()
+                    .loaded_from_save
+            );
+            let entity = candidate
+                .world()
+                .resource::<game_engine::identity::StableEntityIndex>()
+                .entity(id)
+                .expect("冻结主体恢复");
+            assert_eq!(candidate.world().get::<ExactHealth>(entity).unwrap().current, 10);
+            for _ in 0..200 {
+                candidate.world_mut().run_schedule(FixedUpdate);
+                candidate.world_mut().run_schedule(FixedLast);
+            }
+            assert_eq!(
+                candidate.world().get::<ExactHealth>(entity).unwrap().current,
+                10,
+                "只读固定帧不得推进饥饿/规则/伤害"
+            );
+            assert!(!candidate.world().contains_resource::<RuleTick>());
+            {
+                let world = candidate.world_mut();
+                assert!(
+                    world
+                        .query::<&game_engine::actor::ActorInstance>()
+                        .iter(world)
+                        .next()
+                        .is_none()
+                );
+            }
+            candidate.world_mut().write_message(SaveNow);
+            candidate.world_mut().run_schedule(FixedUpdate);
+            candidate.world_mut().run_schedule(FixedLast);
+            candidate.world_mut().insert_resource(BackendShutdown);
+            candidate.update();
+            let status = candidate.world().resource::<WorldSaveStatus>();
+            assert_eq!(status.saves, 0, "只读手动/自动/退出保存都必须拒绝");
+            assert_eq!(save_tree(&root), files_before, "只读不得改档或新增文件");
+            if candidate.world().contains_resource::<SaveStore>() {
+                candidate
+                    .world_mut()
+                    .resource_mut::<SaveStore>()
+                    .shutdown_worker();
+            }
+            drop(candidate);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn readonly_auto_without_save_and_create_are_rejected_without_writes() {
+        let root = survival_path();
+        let mut auto = module(TerrainMode::Streaming, Some(root.clone()));
+        auto.slot_mode = WorldSlotMode::Auto;
+        auto.read_only = true;
+        let mut app = assembly_app();
+        auto.build(&mut app);
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        app.finish();
+        app.cleanup();
+        app.update();
+        assert!(!app.world().contains_resource::<ModuleBuildFailure>());
+        assert!(!app
+            .world()
+            .resource::<crate::world::streaming::WorldLoadReport>()
+            .loaded_from_save);
+        assert!(!root.exists(), "只读 Auto 无档不得创建目录或文件");
+        if app.world().contains_resource::<game_engine::save::SaveStore>() {
+            app.world_mut()
+                .resource_mut::<game_engine::save::SaveStore>()
+                .shutdown_worker();
+        }
+        drop(app);
+
+        let mut create = module(TerrainMode::Streaming, Some(root.clone()));
+        create.slot_mode = WorldSlotMode::Create;
+        create.read_only = true;
+        let mut app = assembly_app();
+        create.build(&mut app);
+        assert_eq!(
+            app.world().resource::<ModuleBuildFailure>().code,
+            "save.invalid_slot",
+            "显式 Create + read_only 必须拒绝"
+        );
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn readonly_open_and_auto_reject_corrupt_or_changed_slot_without_overwrite() {
+        use crate::world::save_plugin::WorldSaveStatus;
+
+        let root = survival_path();
+        let mut create = module(TerrainMode::Streaming, Some(root.clone()));
+        create.slot_mode = WorldSlotMode::Create;
+        create.create_rules = Some(RuleOptions::survival(true));
+        let mut app = assembly_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        create.build(&mut app);
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        app.finish();
+        app.cleanup();
+        app.update();
+        drop(app);
+        let meta_path = root.join("world.meta");
+        let original = std::fs::read(&meta_path).unwrap();
+        let bad = &original[..10];
+        std::fs::write(&meta_path, bad).unwrap();
+        for mode in [WorldSlotMode::Open, WorldSlotMode::Auto] {
+            let mut open = module(TerrainMode::Streaming, Some(root.clone()));
+            open.slot_mode = mode;
+            open.read_only = true;
+            let mut candidate = assembly_app();
+            open.build(&mut candidate);
+            assert!(
+                candidate.world().contains_resource::<ModuleBuildFailure>(),
+                "只读 {mode:?} 坏档必须拒绝而不是降级"
+            );
+            assert!(!candidate.world().contains_resource::<RuleSaveSession>());
+            assert_eq!(std::fs::read(&meta_path).unwrap(), bad);
+        }
+
+        std::fs::write(&meta_path, &original).unwrap();
+        let mut open = module(TerrainMode::Streaming, Some(root.clone()));
+        open.slot_mode = WorldSlotMode::Open;
+        open.read_only = true;
+        let mut candidate = assembly_app();
+        candidate.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        open.build(&mut candidate);
+        assert_eq!(candidate.world().get_resource::<ModuleBuildFailure>(), None);
+        // 预检之后外部改档：SlotRevision 必须拒绝并保留磁盘现状。
+        let (mut meta, frozen) = read_slot(&root).unwrap();
+        meta.seed ^= 1;
+        game_engine::save::write_world_meta_with_frozen(
+            &SavePaths::new(&root),
+            &meta,
+            frozen.as_ref(),
+        )
+        .unwrap();
+        let changed = save_tree(&root);
+        candidate.finish();
+        candidate.cleanup();
+        candidate.update();
+        assert!(candidate.world().contains_resource::<crate::world::save::SaveBlocked>());
+        assert!(candidate.world().contains_resource::<crate::world::WorldLoadRejection>());
+        assert_eq!(candidate.world().resource::<WorldSaveStatus>().saves, 0);
+        assert_eq!(save_tree(&root), changed, "元数据变更拒绝不得覆盖外部写入");
+        if let Some(mut store) = candidate
+            .world_mut()
+            .get_resource_mut::<game_engine::save::SaveStore>()
+        {
+            store.shutdown_worker();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

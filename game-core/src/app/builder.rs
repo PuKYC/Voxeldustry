@@ -132,19 +132,22 @@ impl CoreGameBuilder {
         self,
         archive: &game_engine::save::FrozenWorld,
     ) -> Result<(PreparedGame, std::time::Duration), WorldBuildError> {
+        let read_only = self.read_only;
         let (rules, step) =
             RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
         let rules_id = rules.fingerprint();
         let prepared = self.prepare_with_rules(Some(rules))?;
-        // 与 RuleCheckpoint 的 core.simulation.v1 编码一致；在调用任何安装钩子前
-        // 拒绝对象表、参数、Actor 版本或 profile 漂移。
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"core.simulation.v1");
-        hash.update(&rules_id);
-        hash.update(&step.as_nanos().to_le_bytes());
-        hash.update(&prepared.definition().fingerprint());
-        if hash.finalize().as_bytes() != &archive.definition_fingerprint {
-            return Err(ModError::Definition("存档模拟定义指纹不匹配".into()).into());
+        if !read_only {
+            // 与 RuleCheckpoint 的 core.simulation.v1 编码一致；在调用任何安装钩子前
+            // 拒绝对象表、参数、Actor 版本或 profile 漂移。
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"core.simulation.v1");
+            hash.update(&rules_id);
+            hash.update(&step.as_nanos().to_le_bytes());
+            hash.update(&prepared.definition().fingerprint());
+            if hash.finalize().as_bytes() != &archive.definition_fingerprint {
+                return Err(ModError::Definition("存档模拟定义指纹不匹配".into()).into());
+            }
         }
         Ok((prepared, step))
     }
@@ -156,6 +159,16 @@ impl CoreGameBuilder {
         let selection: Vec<&str> = match &self.selection {
             Some(ids) => ids.iter().map(String::as_str).collect(),
             None => default_plugin_selection(),
+        };
+        // 只读数据视图绝不装会推进模拟或结算的插件，无论调用方给出什么 profile。
+        let selection: Vec<&str> = if self.read_only {
+            let excluded = crate::world::readonly_excluded_plugins();
+            selection
+                .into_iter()
+                .filter(|id| !excluded.contains(id))
+                .collect()
+        } else {
+            selection
         };
         let entries = resolve_plugins(&selection)?;
         let profile: Vec<_> = entries.iter().map(|entry| entry.id).collect();
@@ -188,9 +201,10 @@ impl CoreGameBuilder {
             .transpose()
             .map_err(ModError::Definition)?;
         let actor = actor.filter(|_| run_actor);
-        if (saved.is_some() || self.offline_rules.is_some())
-            && (self.read_only || !profile.contains(&"death"))
-        {
+        if saved.is_some() && !self.read_only && !profile.contains(&"death") {
+            return Err(ModError::Definition("权威规则需要可模拟的 death profile".into()).into());
+        }
+        if self.offline_rules.is_some() && (self.read_only || !profile.contains(&"death")) {
             return Err(ModError::Definition("权威规则需要可模拟的 death profile".into()).into());
         }
         let rules = match (saved, self.offline_rules) {

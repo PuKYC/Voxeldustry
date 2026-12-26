@@ -24,7 +24,7 @@ pub use chunk::{
 pub use island::{Biome, Island, IslandId, IslandRegistry};
 pub use load::{
     compute_load_diff, load_world, load_world_with_mode, ActionDiff, LoadMode, LoadStats,
-    LoadedWorld, ModDiff, ParamDiff, PluginDiff, WorldLoadDiff, WorldLoadRejection,
+    LoadedWorld, ModDiff, ParamDiff, PluginDiff, RuleDiff, WorldLoadDiff, WorldLoadRejection,
     WorldLoadRejectionHandle,
 };
 pub use profile::{

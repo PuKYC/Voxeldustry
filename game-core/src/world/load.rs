@@ -28,7 +28,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use bevy::prelude::{info, warn, Entity, Resource, World};
+use bevy::prelude::{info, warn, Entity, Fixed, Resource, Time, World};
 
 use game_engine::body_key::BodyKey;
 use game_engine::identity::{StableEntityId, StableEntityIndex, StableIdAllocator};
@@ -39,7 +39,7 @@ use game_engine::residency::ChunkAnchor;
 use game_engine::save::{
     install_chunk, read_region, read_world_meta, reclaim_orphans, region_of, regions_on_disk,
     AttachTag, BodyKind, BodyRecord, OpaqueComponents, PersistRegistry, ReclaimStats, RegionFile,
-    SaveError, SaveErrorKind, SavePaths, SavedWith, WorldMeta, REGION_SIZE,
+    FrozenWorld, SaveError, SaveErrorKind, SavePaths, SavedWith, WorldMeta, REGION_SIZE,
 };
 use game_engine::streaming::EntityRecord;
 use game_engine::voxel::{
@@ -137,6 +137,38 @@ pub enum LoadMode {
 ///
 /// 只读模式跳过身份校验，但「打开了什么、和现在的装配差在哪」必须能看见：
 /// 正常读档只会返回**第一个**错误，这里收集全部差异供差异面板逐项展示。
+/// 只读打开时冻结模拟与当前装配的规则差异。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleDiff {
+    pub saved_identity: Option<String>,
+    pub current_identity: Option<String>,
+    pub saved_rules: Option<String>,
+    pub current_rules: Option<String>,
+    pub saved_step_nanos: Option<u64>,
+    pub current_step_nanos: Option<u64>,
+    pub saved_survival: Option<bool>,
+    pub current_survival: Option<bool>,
+    pub identity_changed: bool,
+    pub rules_changed: bool,
+    pub step_changed: bool,
+    pub survival_changed: bool,
+}
+
+impl RuleDiff {
+    /// 冻结值与当前值逐项一致且没有变化标志。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.identity_changed
+            && !self.rules_changed
+            && !self.step_changed
+            && !self.survival_changed
+            && self.saved_identity == self.current_identity
+            && self.saved_rules == self.current_rules
+            && self.saved_step_nanos == self.current_step_nanos
+            && self.saved_survival == self.current_survival
+    }
+}
+
 /// 只在 [LoadMode::ReadOnly] 且读档成功时写入 World；正常读档没有这个资源。
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorldLoadDiff {
@@ -148,6 +180,8 @@ pub struct WorldLoadDiff {
     pub actions: Vec<ActionDiff>,
     /// 世界参数差异（缺失 / 多余 / 值或类型变化）。
     pub params: Vec<ParamDiff>,
+    /// 冻结模拟与当前装配的规则差异。
+    pub rules: RuleDiff,
 }
 
 impl WorldLoadDiff {
@@ -158,6 +192,7 @@ impl WorldLoadDiff {
             && self.plugins.is_empty()
             && self.actions.is_empty()
             && self.params.is_empty()
+            && self.rules.is_empty()
     }
 }
 
@@ -270,7 +305,8 @@ pub fn load_world_with_mode(
 ) -> Result<Option<LoadedWorld>, SaveError> {
     let result = load_candidate(world, paths, generator_version, mode);
     if result.is_err()
-        && (world.contains_resource::<crate::rules::RuleSaveSession>()
+        && (mode == LoadMode::ReadOnly
+            || world.contains_resource::<crate::rules::RuleSaveSession>()
             || world.contains_resource::<super::save::SlotRevision>()
             || world.contains_resource::<crate::rules::PreparedRules>())
     {
@@ -295,9 +331,6 @@ fn load_candidate(
     let expected = world.get_resource::<SlotRevision>().copied();
     let check = SavePaths::read_only(paths.root().to_path_buf());
     let (meta, frozen) = if let Some(session) = world.get_resource::<RuleSaveSession>() {
-        if mode == LoadMode::ReadOnly {
-            return Err(rule_error("read-only sessions cannot restore rules"));
-        }
         match (
             &session.0,
             game_engine::save::read_world_meta_with_frozen(&check)?,
@@ -316,13 +349,23 @@ fn load_candidate(
             }
         }
     } else {
-        let Some(meta) = read_world_meta(if expected.is_some() { &check } else { paths })? else {
+        let read_paths = if expected.is_some() || mode == LoadMode::ReadOnly {
+            &check
+        } else {
+            paths
+        };
+        let loaded = if mode == LoadMode::ReadOnly {
+            game_engine::save::read_world_meta_with_frozen(read_paths)?
+        } else {
+            read_world_meta(read_paths)?.map(|meta| (meta, None))
+        };
+        let Some((meta, frozen)) = loaded else {
             if let Some(expected) = expected {
                 expected.check(SlotRevision::default())?;
             }
             return Ok(None);
         };
-        (meta, None)
+        (meta, frozen)
     };
     if expected.is_some() || frozen.is_some() {
         let revision = SlotRevision::of(&meta, frozen.as_ref())?;
@@ -334,17 +377,36 @@ fn load_candidate(
 
     // 阶段一：只读文件 + 全部校验；这一步不碰 world。
     let mut frozen = frozen;
+    let mut pending_spawn = false;
     if let Some(data) = frozen.as_mut() {
         let pending = super::save::take_viewer_spawn(data)?;
+        pending_spawn = pending;
         if pending != world.contains_resource::<super::save::PendingViewerSpawn>()
-            || world.resource::<RuleSaveSession>().0.as_ref() != Some(data)
+            || world
+                .get_resource::<RuleSaveSession>()
+                .is_some_and(|session| session.0.as_ref() != Some(data))
         {
             return Err(rule_error(
                 "preloaded rule checkpoint or spawn intent changed",
             ));
         }
     }
-    let candidate_paths = if frozen.is_some() || expected.is_some() {
+    let read_only_preflight = if mode == LoadMode::ReadOnly {
+        frozen
+            .as_ref()
+            .map(|data| {
+                RuleCheckpoint::preflight_read_only(
+                    data,
+                    meta.world_tick,
+                    meta.next_stable_entity_id,
+                )
+                .map_err(rule_error)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let candidate_paths = if frozen.is_some() || expected.is_some() || mode == LoadMode::ReadOnly {
         &check
     } else {
         paths
@@ -364,7 +426,7 @@ fn load_candidate(
         }
         // 差异在参数应用之后收集：能应用的参数已经写回，面板展示的是真正没能
         // 对上的 mod / 插件 / 动作 / 参数，而不是「存档值不等于默认值」。
-        let diff = compute_load_diff(world, &plan.meta);
+        let diff = compute_load_diff_with_frozen(world, &plan.meta, frozen.as_ref());
         world.insert_resource(diff);
     }
     let body_entities = spawn_plan_bodies(world, &plan)?;
@@ -374,8 +436,31 @@ fn load_candidate(
     world
         .resource_mut::<StableIdAllocator>()
         .restore(plan.meta.next_stable_entity_id);
-    if let Some(data) = frozen {
-        let pending_spawn = world.contains_resource::<super::save::PendingViewerSpawn>();
+    if mode == LoadMode::ReadOnly {
+        if let Some(preflight) = read_only_preflight {
+            let clock = preflight.restore_display(world).map_err(rule_error)?;
+            if clock.tick != plan.meta.world_tick
+                || clock
+                    .next_id
+                    .is_some_and(|next| next != plan.meta.next_stable_entity_id)
+                || world.resource::<StableIdAllocator>().next_id()
+                    != plan.meta.next_stable_entity_id
+            {
+                return Err(rule_error(
+                    "checkpoint clock or stable id allocator differs from world.meta",
+                ));
+            }
+            if pending_spawn
+                && world
+                    .query::<&crate::input::control::LocalPlayer>()
+                    .iter(world)
+                    .next()
+                    .is_some()
+            {
+                return Err(rule_error("pending viewer already has a local player"));
+            }
+        }
+    } else if let Some(data) = frozen {
         RuleCheckpoint::restore_frozen(&data, world).map_err(rule_error)?;
         if pending_spawn
             && world
@@ -781,11 +866,78 @@ fn validate_meta_plugins(world: &World, meta: &WorldMeta) -> Result<(), SaveErro
 /// 类型变化 / 值非法），不是「存档值本来就和默认值不同」。
 #[must_use]
 pub fn compute_load_diff(world: &World, meta: &WorldMeta) -> WorldLoadDiff {
+    let saved = world
+        .get_resource::<crate::rules::RuleSaveSession>()
+        .and_then(|session| session.0.as_ref());
+    compute_load_diff_with_frozen(world, meta, saved)
+}
+
+pub(crate) fn compute_load_diff_with_frozen(
+    world: &World,
+    meta: &WorldMeta,
+    frozen: Option<&FrozenWorld>,
+) -> WorldLoadDiff {
     WorldLoadDiff {
         mods: diff_mods(world, meta),
         plugins: diff_plugins(world, meta),
         actions: diff_actions(world, meta),
         params: diff_params(world, meta),
+        rules: diff_rules(world, frozen),
+    }
+}
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn option_diff<T: PartialEq>(saved: &Option<T>, current: &Option<T>) -> bool {
+    match (saved, current) {
+        (Some(saved), Some(current)) => saved != current,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+fn diff_rules(world: &World, frozen: Option<&FrozenWorld>) -> RuleDiff {
+    use crate::rules::{PreparedRules, RuleCheckpoint};
+    let saved = frozen.and_then(|data| RuleCheckpoint::frozen_summary(data).ok());
+    let prepared = world.get_resource::<PreparedRules>();
+    let saved_identity = saved.as_ref().map(|saved| hex32(&saved.identity));
+    let saved_rules = saved.as_ref().map(|saved| hex32(&saved.rules));
+    let saved_step_nanos = saved.as_ref().map(|saved| saved.step.as_nanos() as u64);
+    let saved_survival = saved.as_ref().map(|saved| saved.survival);
+    let current_rules_bytes = prepared.map(PreparedRules::fingerprint);
+    let current_identity_bytes = prepared.and_then(|rules| {
+        RuleCheckpoint::current_identity(world, rules)
+    });
+    let current_step_nanos = world
+        .get_resource::<Time<Fixed>>()
+        .map(|time| time.timestep().as_nanos() as u64);
+    let current_survival = prepared.map(PreparedRules::survival);
+    let current_identity = current_identity_bytes.map(|bytes| hex32(&bytes));
+    let current_rules = current_rules_bytes.map(|bytes| hex32(&bytes));
+    let identity_changed = option_diff(&saved_identity, &current_identity);
+    let rules_changed = option_diff(&saved_rules, &current_rules);
+    let step_changed = option_diff(&saved_step_nanos, &current_step_nanos);
+    let survival_changed = option_diff(&saved_survival, &current_survival);
+    RuleDiff {
+        saved_identity,
+        current_identity,
+        saved_rules,
+        current_rules,
+        saved_step_nanos,
+        current_step_nanos,
+        saved_survival,
+        current_survival,
+        identity_changed,
+        rules_changed,
+        step_changed,
+        survival_changed,
     }
 }
 

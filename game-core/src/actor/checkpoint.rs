@@ -2,10 +2,13 @@
 
 mod v1;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bevy::prelude::*;
-use game_engine::actor::{ActorInstance, ActorProducerParts, ActorRuntime, WorldParts};
+use game_engine::actor::{
+    ActorEffect, ActorInstance, ActorProducerParts, ActorRuntime, ExtensionIdAllocator, InboxParts,
+    WorldParts,
+};
 use game_engine::identity::StableEntityId;
 
 use crate::input::ActorInputProducers;
@@ -58,6 +61,163 @@ impl ActorCheckpoint {
             parts: Some(parts),
             inputs,
         })
+    }
+
+    /// 只读预检：引用、计时器、初始效果与收件箱必须指向冻结主体集合。
+    pub(crate) fn validate_subjects(&self, subjects: &BTreeSet<u64>) -> Result<(), String> {
+        let Some(parts) = &self.parts else {
+            if !self.inputs.is_empty() {
+                return Err("Actor inputs without runtime".into());
+            }
+            return Ok(());
+        };
+        ExtensionIdAllocator::from_parts(parts.runtime.allocator)
+            .map_err(|error| error.to_string())?;
+        ActorInputProducers::from_parts(&self.inputs, parts.runtime.allocator.next_producer)?;
+        if parts.runtime.fixed_timestep.is_zero() {
+            return Err("invalid Actor fixed timestep".into());
+        }
+        if parts.runtime.tick >= u64::MAX - 1 {
+            return Err("Actor tick exhausted".into());
+        }
+        let check = |id: StableEntityId| {
+            if subjects.contains(&id.0) {
+                Ok(())
+            } else {
+                Err(format!("missing Actor entity reference {}", id.0))
+            }
+        };
+        for item in &parts.entities {
+            check(item.entity)?;
+        }
+        for timer in &parts.runtime.timers.entries {
+            check(timer.target)?;
+        }
+        for (target, _) in &parts.runtime.initial {
+            check(*target)?;
+        }
+        for message in &parts.runtime.inbox {
+            match message {
+                InboxParts::Actor(target, _, _)
+                | InboxParts::Capability(target, _, _) => check(*target)?,
+            }
+        }
+        let mut owners = HashMap::new();
+        let mut expected: HashSet<(StableEntityId, game_engine::actor::TimerKey)> =
+            HashSet::new();
+        let step = parts.runtime.fixed_timestep;
+        for item in &parts.entities {
+            let Some(actor) = &item.actor else {
+                continue;
+            };
+            if owners.insert(item.entity, actor).is_some() {
+                return Err(format!("duplicate Actor entity {}", item.entity.0));
+            }
+            if actor.spawn_tick > parts.runtime.tick {
+                return Err("invalid Actor spawn tick".into());
+            }
+            for timer in &actor.machine.timers {
+                let ticks = timer.delay.as_nanos().div_ceil(step.as_nanos()).max(1);
+                let total = u64::try_from(ticks).map_err(|_| "invalid Actor timer".to_string())?;
+                if total == 0 || !expected.insert((item.entity, timer.key.clone())) {
+                    return Err("invalid Actor timer".into());
+                }
+            }
+        }
+        for timer in &parts.runtime.timers.entries {
+            let total = expected
+                .remove(&(timer.target, timer.key.clone()))
+                .ok_or("invalid Actor timer state")?;
+            if timer.remaining_ticks == 0
+                || timer.remaining_ticks > total
+                || parts.runtime.tick.checked_add(timer.remaining_ticks).is_none()
+            {
+                return Err("invalid Actor timer state".into());
+            }
+        }
+        if !expected.is_empty() {
+            return Err("invalid Actor timer state".into());
+        }
+        for (target, effect) in &parts.runtime.initial {
+            let actor = owners
+                .get(target)
+                .ok_or("invalid Actor initial target")?;
+            if actor.spawn_tick != parts.runtime.tick {
+                return Err("invalid Actor initial target".into());
+            }
+            match effect {
+                ActorEffect::ActionStarted(intent)
+                | ActorEffect::ActionPhaseChanged(intent)
+                | ActorEffect::ActionExecuted(intent)
+                | ActorEffect::ActionStopped(intent)
+                    if intent.instance.raw() == 0
+                        || intent.instance.raw() > actor.machine.context.last_action =>
+                {
+                    return Err("invalid Actor initial effect".into());
+                }
+                ActorEffect::Movement(movement)
+                    if *movement != actor.machine.context.intents.movement =>
+                {
+                    return Err("invalid Actor initial effect".into());
+                }
+                _ => {}
+            }
+        }
+        for message in &parts.runtime.inbox {
+            let target = match message {
+                InboxParts::Actor(target, _, _)
+                | InboxParts::Capability(target, _, _) => target,
+            };
+            if !owners.contains_key(target) {
+                return Err("Actor inbox target is not an actor".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// 只读静态校验：结构、计时器、引用和实体次序；不安装 Actor 运行时或资源。
+    pub(crate) fn validate_read_only(&self, world: &World) -> Result<(), String> {
+        let has_instance = world
+            .iter_entities()
+            .any(|entity| entity.get::<ActorInstance>().is_some());
+        let Some(parts) = &self.parts else {
+            if !self.inputs.is_empty() {
+                return Err("Actor inputs without runtime".into());
+            }
+            if has_instance {
+                return Err("unexpected ActorInstance in destination".into());
+            }
+            return Ok(());
+        };
+        if has_instance {
+            return Err("unexpected ActorInstance in destination".into());
+        }
+        let mut shells = HashMap::new();
+        let mut subject_ids = BTreeSet::new();
+        for entity in world.iter_entities() {
+            if let Some(id) = entity.get::<StableEntityId>() {
+                if shells.insert(*id, entity.id()).is_some() {
+                    return Err(format!("duplicate StableEntityId {}", id.0));
+                }
+                subject_ids.insert(id.0);
+            }
+        }
+        self.validate_subjects(&subject_ids)?;
+        let mapped: Vec<Entity> = parts
+            .entities
+            .iter()
+            .map(|item| {
+                shells
+                    .get(&item.entity)
+                    .copied()
+                    .ok_or_else(|| format!("missing destination StableEntityId {}", item.entity.0))
+            })
+            .collect::<Result<_, _>>()?;
+        // 上游 capture 按 Entity 升序导出。重排可能改变跨角色发布次序。
+        if !mapped.is_sorted_by_key(|entity| *entity) {
+            return Err("destination Actor entity order differs from checkpoint".into());
+        }
+        Ok(())
     }
 
     /// 目标须已安装同一运行时并按源 Entity 相对次序建壳，不能预先 attach。

@@ -44,7 +44,7 @@ impl Participant {
         })
     }
 
-    pub(super) fn install(self, target: &mut EntityWorldMut, disk: bool) -> Result<(), String> {
+    pub(super) fn validate(&self) -> Result<(), String> {
         if let Some((pos, rot, size)) = self.pose {
             let pose = Transform {
                 translation: Vec3::from_array(pos),
@@ -57,6 +57,30 @@ impl Participant {
             {
                 return Err("invalid rule subject pose".into());
             }
+        }
+        if self
+            .velocity
+            .is_some_and(|velocity| !Vec3::from_array(velocity).is_finite())
+        {
+            return Err("invalid rule subject velocity".into());
+        }
+        if self
+            .facing
+            .is_some_and(|[yaw, pitch]| !yaw.is_finite() || !pitch.is_finite())
+        {
+            return Err("invalid rule subject facing".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn install(self, target: &mut EntityWorldMut, disk: bool) -> Result<(), String> {
+        self.validate()?;
+        if let Some((pos, rot, size)) = self.pose {
+            let pose = Transform {
+                translation: Vec3::from_array(pos),
+                rotation: Quat::from_array(rot),
+                scale: Vec3::from_array(size),
+            };
             target.insert(pose);
         }
         if let Some(velocity) = self.velocity {

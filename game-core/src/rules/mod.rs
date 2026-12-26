@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
+pub(crate) use checkpoint::{PreparedRuleReadOnly, RuleClock, SavedRuleConfig};
 pub use persistence::RuleStateV1;
 pub use runtime::{RuleFault, RuleMetrics, RuleTick};
 pub use trace::{RuleTrace, TraceEntry, TraceEvent, TraceFilter, TracePhase, TraceSubject};
@@ -66,6 +67,11 @@ impl PreparedRules {
     pub fn fingerprint(&self) -> [u8; 32] {
         source::fingerprint(&self.program, &self.plan, self.survival)
     }
+
+    /// 冻结时记录的生存配置，供只读差异展示。
+    pub fn survival(&self) -> bool {
+        self.survival
+    }
 }
 
 pub(crate) fn is_authority(
@@ -88,6 +94,16 @@ pub(crate) fn is_authority(
 pub(crate) struct BuiltinDeathRules(pub [u8; 32]);
 
 pub(crate) fn install(app: &mut App) {
+    if app
+        .world()
+        .contains_resource::<crate::input::ReadOnlySession>()
+        || matches!(
+            app.world().get_resource::<SimulationRole>(),
+            Some(SimulationRole::ReadOnly)
+        )
+    {
+        return;
+    }
     let prepared = app
         .world()
         .get_resource::<PreparedRules>()

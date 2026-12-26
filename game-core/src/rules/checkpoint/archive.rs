@@ -144,6 +144,83 @@ impl RuleCheckpoint {
         Ok((rules, config.step))
     }
 
+    /// 只读查看用的冻结配置摘要；不安装任何规则运行时。
+    pub(crate) fn frozen_summary(data: &FrozenWorld) -> Result<SavedRuleConfig, String> {
+        let config = read_config(data)?;
+        Ok(SavedRuleConfig {
+            identity: data.definition_fingerprint,
+            rules: config.rules,
+            step: config.step,
+            survival: config.survival,
+        })
+    }
+
+    /// 按 `core.simulation.v1` 计算当前世界的模拟定义身份（缺时钟时为 None）。
+    pub(crate) fn current_identity(world: &World, rules: &PreparedRules) -> Option<[u8; 32]> {
+        identity(world, rules.fingerprint()).ok()
+    }
+
+    /// 只读预检全部七段、动态状态、Actor/死亡引用和计时；不碰目标世界。
+    pub(crate) fn preflight_read_only(
+        data: &FrozenWorld,
+        expected_tick: u64,
+        expected_next_id: u64,
+    ) -> Result<PreparedRuleReadOnly, String> {
+        let config = read_config(data)?;
+        let (saved_rules, _) = Self::prepare_frozen(data)?;
+        if config.tick != expected_tick {
+            return Err("checkpoint tick differs from world.meta".into());
+        }
+        if config.next_id.is_some_and(|next| next != expected_next_id) {
+            return Err("checkpoint next id differs from world.meta".into());
+        }
+        let parts = &data.sections;
+        let subjects: Vec<Subject> =
+            serde_json::from_slice(&parts[6].payload).map_err(|e| e.to_string())?;
+        let mut ids = BTreeSet::new();
+        let mut subject_map = BTreeMap::new();
+        let mut shells = Vec::new();
+        for Subject(id, health, hunger, participant) in subjects {
+            if id.0 == 0
+                || id.0 >= expected_next_id
+                || config.next_id.is_some_and(|next| id.0 >= next)
+                || !ids.insert(id.0)
+                || health.is_some_and(|h| h.max <= 0 || h.current > h.max)
+            {
+                return Err(format!("invalid subject {}", id.0));
+            }
+            if let Some(participant) = &participant {
+                participant.validate()?;
+            }
+            subject_map.insert(id.0, (health.is_some(), hunger.is_some()));
+            shells.push(Shell {
+                id,
+                health,
+                hunger,
+                participant,
+                entries: BTreeMap::new(),
+            });
+        }
+        let dynamic = RuleStateV1::decode(&parts[4].payload)?;
+        dynamic.validate_readonly(&saved_rules, RuleTick(config.tick), &subject_map)?;
+        let actors = ActorCheckpoint::decode_v1(&parts[0].payload)?;
+        actors.validate_subjects(&ids)?;
+        let deaths = DeathCheckpoint::decode(&parts[2].payload)?;
+        if deaths.tick() != config.tick {
+            return Err("inconsistent death tick".into());
+        }
+        deaths.validate_subjects(&ids)?;
+        Ok(PreparedRuleReadOnly {
+            clock: RuleClock {
+                tick: config.tick,
+                next_id: config.next_id,
+            },
+            shells,
+            actors,
+            deaths,
+        })
+    }
+
     /// 恢复到尚未发布的空候选世界；错误时须丢弃整个候选世界。
     pub fn restore_frozen(data: &FrozenWorld, world: &mut World) -> Result<(), String> {
         let config = read_config(data)?;

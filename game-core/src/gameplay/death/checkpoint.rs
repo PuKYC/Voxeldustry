@@ -1,6 +1,7 @@
 //! 固定步清理完成后捕获；恢复时宿主已经重建实体壳和 Actor 运行时。
 use super::*;
 use game_engine::actor::ActorProducerParts;
+use std::collections::BTreeSet;
 
 mod codec;
 
@@ -25,6 +26,40 @@ fn identities(world: &mut World) -> Result<BTreeMap<u64, Entity>, String> {
 impl DeathCheckpoint {
     pub(crate) fn tick(&self) -> u64 {
         self.tick
+    }
+
+    /// 只读预检：结构、交付顺序与主体引用；不安装死亡运行时资源。
+    pub(crate) fn validate_subjects(&self, subjects: &BTreeSet<u64>) -> Result<(), String> {
+        self.encode()?;
+        for &id in self.entries.keys() {
+            if !subjects.contains(&id) {
+                return Err(format!("missing pending death target {id}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_read_only(&self, world: &mut World) -> Result<(), String> {
+        if world
+            .query_filtered::<Entity, With<PendingDespawn>>()
+            .iter(world)
+            .next()
+            .is_some()
+        {
+            return Err("unexpected PendingDespawn in read-only destination".into());
+        }
+        let mut ids = BTreeSet::new();
+        let mut duplicates = Vec::new();
+        for (entity, id) in world.query::<(Entity, &StableEntityId)>().iter(world) {
+            if !ids.insert(id.0) {
+                duplicates.push(id.0);
+            }
+            let _ = entity;
+        }
+        if !duplicates.is_empty() {
+            return Err(format!("duplicate StableEntityId {}", duplicates[0]));
+        }
+        self.validate_subjects(&ids)
     }
 
     pub(crate) fn capture(world: &mut World) -> Result<Self, String> {

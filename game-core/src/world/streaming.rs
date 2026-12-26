@@ -1804,6 +1804,7 @@ mod tests {
     fn readonly_boot_rejects_unreadable_save_instead_of_building_new_world() {
         let dir = TempDir::new("readonly_boot");
         std::fs::write(dir.path().join("world.meta"), b"not a world").expect("写坏档");
+        let files_before = save_tree(dir.path());
 
         let mut app = terrain_app_with_root(Some(TerrainMode::Streaming), true, Some(dir.path()));
         // 装配完成后才插：只读路径必须看资源，而不是看 SavePlugin 有没有先建好。
@@ -1824,6 +1825,11 @@ mod tests {
             query.iter(world).count(),
             0,
             "只读会话读档失败绝不能降级新建世界"
+        );
+        assert_eq!(
+            save_tree(dir.path()),
+            files_before,
+            "只读坏档拒绝不得写 .corrupt/.recovered 或任何新文件"
         );
     }
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bevy::prelude::{Component, Entity, With};
+use bevy::prelude::{Component, Entity, FixedUpdate, With};
 use serde::{Deserialize, Serialize};
 
 use game_engine::identity::{StableEntityId, StableEntityIndex};
@@ -140,6 +140,76 @@ fn stable_ids(world: &World) -> BTreeSet<u64> {
         .iter_entities()
         .filter_map(|entity| entity.get::<StableEntityId>().map(|id| id.0))
         .collect()
+}
+
+/// 造一份包含规则冻结态、持久组件与主体展示组件的 v3 存档。
+fn build_v3_slot(
+    tag: &str,
+    survival: bool,
+    fixed_hz: f64,
+) -> (TempDir, SavePaths, WorldMeta, game_engine::save::FrozenWorld) {
+    use crate::gameplay::{DeathPlugin, GameplayPlugin};
+    use crate::privacy::ExactHealth;
+    use crate::rules::{Hunger, PreparedRules, RuleSaveSession};
+    use game_engine::save::read_world_meta_with_frozen;
+
+    let dir = TempDir::new(tag);
+    let paths = SavePaths::new(dir.path());
+    let mut app = bevy::prelude::App::new();
+    app.add_plugins(bevy::prelude::MinimalPlugins);
+    app.insert_resource(bevy::prelude::Time::<bevy::prelude::Fixed>::from_hz(fixed_hz));
+    app.insert_resource(PreparedRules::builtin(survival).unwrap());
+    app.insert_resource(RuleSaveSession(None));
+    app.add_plugins((GameplayPlugin, DeathPlugin));
+    let world = app.world_mut();
+    world.insert_resource(WorldSeed(0x5EED));
+    world.insert_resource(IslandRegistry::new());
+    world.insert_resource(StableIdAllocator::default());
+    world.insert_resource(StableEntityIndex::default());
+    world.insert_resource(VoxelInterner::new(4 * 1024 * 1024));
+    let mut registry = PersistRegistry::new();
+    registry.register::<TestMarker>().unwrap();
+    world.insert_resource(registry);
+    world.insert_resource(OpaqueComponents::default());
+    world.resource_mut::<StableIdAllocator>().restore(100);
+    let (_, body_key) = spawn_island_with_chunks(
+        world,
+        Vec3F::ZERO,
+        true,
+        BiomeId(1),
+        &[ChunkKey::new(0, 0, 0)],
+    );
+    world.spawn((
+        StableEntityId(42),
+        TestMarker {
+            value: 77,
+            label: "readonly".to_string(),
+        },
+        Persist {
+            prototype_type_id: 7,
+        },
+        ChunkAnchor::new(body_key, ChunkKey::new(0, 0, 0)),
+        ExactHealth::full(10),
+        Hunger::new(0, 10).unwrap(),
+        bevy::prelude::Transform::from_xyz(1.0, 2.0, 3.0),
+    ));
+    world.run_schedule(FixedUpdate);
+    let capture = capture_world(world, 1, 1).expect("v3 采集成功");
+    write_capture(&paths, &capture).expect("v3 落盘成功");
+    let (meta, frozen) = read_world_meta_with_frozen(&paths)
+        .expect("读 v3 meta")
+        .expect("world.meta 存在");
+    (dir, paths, meta, frozen.expect("必须包含冻结模拟"))
+}
+
+fn readonly_test_world(seed: u64) -> World {
+    let mut world = test_world(seed);
+    world
+        .resource_mut::<PersistRegistry>()
+        .register::<TestMarker>()
+        .unwrap();
+    world.insert_resource(crate::input::ReadOnlySession);
+    world
 }
 
 #[test]
@@ -1516,4 +1586,186 @@ fn load_accepts_matching_plugins() {
     load_world(&mut loaded, &paths, 1)
         .expect("一致的插件序列必须放行")
         .expect("world.meta 存在");
+}
+
+#[test]
+fn readonly_v3_restores_display_and_persistent_components_with_rule_drift() {
+    use crate::privacy::ExactHealth;
+    use crate::rules::{Hunger, PreparedRules, RuleTick};
+    use game_engine::save::read_world_meta_with_frozen;
+
+    let (dir, _paths, meta, frozen) = build_v3_slot("readonly_v3_drift", true, 60.0);
+    let files_before = sorted_file_list(dir.path());
+    let mut world = readonly_test_world(1);
+    world.insert_resource(PreparedRules::builtin(false).unwrap());
+    world.insert_resource(bevy::prelude::Time::<bevy::prelude::Fixed>::from_hz(50.0));
+    let ro_paths = SavePaths::read_only(dir.path());
+    let loaded = load_world_with_mode(&mut world, &ro_paths, 1, LoadMode::ReadOnly)
+        .expect("只读打开允许规则身份漂移")
+        .expect("world.meta 存在");
+    assert_eq!(loaded.world_tick, meta.world_tick);
+    let entity = world
+        .resource::<StableEntityIndex>()
+        .entity(StableEntityId(42))
+        .expect("冻结主体必须恢复");
+    assert_eq!(world.get::<ExactHealth>(entity).unwrap().current, 10);
+    assert_eq!(world.get::<Hunger>(entity).unwrap().current(), 0);
+    assert_eq!(world.get::<TestMarker>(entity).unwrap().value, 77);
+    assert_eq!(
+        world.get::<bevy::prelude::Transform>(entity).unwrap().translation,
+        bevy::prelude::Vec3::new(1.0, 2.0, 3.0)
+    );
+    assert!(!world.contains_resource::<RuleTick>(), "只读不得安装规则运行时");
+    assert!(
+        world
+            .query::<&game_engine::actor::ActorInstance>()
+            .iter(&world)
+            .next()
+            .is_none(),
+        "只读不得安装 Actor 实例"
+    );
+    let diff = world.resource::<WorldLoadDiff>();
+    assert_eq!(diff.rules.saved_survival, Some(true));
+    assert_eq!(diff.rules.current_survival, Some(false));
+    assert!(diff.rules.saved_step_nanos.is_some());
+    assert!(diff.rules.current_step_nanos.is_some());
+    assert_ne!(diff.rules.saved_step_nanos, diff.rules.current_step_nanos);
+    assert_ne!(diff.rules.saved_rules, diff.rules.current_rules);
+    assert_ne!(diff.rules.saved_identity, diff.rules.current_identity);
+    assert!(diff.rules.identity_changed);
+    assert!(diff.rules.rules_changed);
+    assert!(diff.rules.step_changed);
+    assert!(diff.rules.survival_changed);
+    assert!(!diff.is_empty());
+    assert_eq!(diff.mods, Vec::<ModDiff>::new());
+    assert_eq!(diff.plugins, PluginDiff::default());
+    assert_eq!(diff.actions, Vec::<ActionDiff>::new());
+    assert_eq!(diff.params, Vec::<ParamDiff>::new());    assert_eq!(sorted_file_list(dir.path()), files_before, "只读绝不能写盘");
+    // 存档中的冻结字节保持可读且未变。
+    assert_eq!(
+        read_world_meta_with_frozen(&SavePaths::read_only(dir.path()))
+            .unwrap()
+            .unwrap()
+            .1,
+        Some(frozen)
+    );
+}
+
+#[test]
+fn readonly_v3_rejects_corrupt_structures_and_states_without_writing() {
+    use game_engine::save::write_world_meta_with_frozen;
+
+    type Mutation = fn(&mut WorldMeta, &mut FrozenWorld);
+    fn section<'a>(frozen: &'a mut FrozenWorld, id: &str) -> &'a mut Vec<u8> {
+        &mut frozen
+            .sections
+            .iter_mut()
+            .find(|section| section.id == id)
+            .unwrap()
+            .payload
+    }
+    let mutations: &[(&str, Mutation)] = &[
+        ("missing-program", |_, frozen| {
+            frozen.sections.retain(|s| s.id != "core:program");
+        }),
+        ("missing-config", |_, frozen| {
+            frozen.sections.retain(|s| s.id != "core:config");
+        }),
+        ("truncated-program", |_, frozen| {
+            section(frozen, "core:program").pop();
+        }),
+        ("truncated-schedule", |_, frozen| {
+            section(frozen, "core:schedule").pop();
+        }),
+        ("dynamic-fingerprint", |_, frozen| {
+            section(frozen, "core:rules")[2] ^= 1;
+        }),
+        ("dynamic-tick", |_, frozen| {
+            section(frozen, "core:rules")[34] ^= 1;
+        }),
+        ("config-tick", |_, frozen| {
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&section(frozen, "core:config")).unwrap();
+            config["tick"] = serde_json::json!(u64::from(config["tick"].as_u64().unwrap()) + 7);
+            *section(frozen, "core:config") = serde_json::to_vec(&config).unwrap();
+        }),
+        ("bad-subject-id", |_, frozen| {
+            let mut subjects: serde_json::Value =
+                serde_json::from_slice(&section(frozen, "core:subjects")).unwrap();
+            subjects[0][0] = serde_json::json!(0);
+            *section(frozen, "core:subjects") = serde_json::to_vec(&subjects).unwrap();
+        }),
+        ("bad-subject-health", |_, frozen| {
+            let mut subjects: serde_json::Value =
+                serde_json::from_slice(&section(frozen, "core:subjects")).unwrap();
+            for subject in subjects.as_array_mut().unwrap() {
+                if subject[1].is_object() {
+                    subject[1]["max"] = serde_json::json!(0);
+                    break;
+                }
+            }
+            *section(frozen, "core:subjects") = serde_json::to_vec(&subjects).unwrap();
+        }),
+        ("bad-actors", |_, frozen| {
+            *section(frozen, "core:actors") = b"not-json".to_vec();
+        }),
+        ("bad-deaths", |_, frozen| {
+            section(frozen, "core:deaths").pop();
+        }),
+    ];
+    let (_dir, paths, meta, frozen) = build_v3_slot("readonly_v3_bad", true, 60.0);
+    let writable = SavePaths::new(paths.root());
+    for (name, mutate) in mutations {
+        let mut changed_meta = meta.clone();
+        let mut changed_frozen = frozen.clone();
+        mutate(&mut changed_meta, &mut changed_frozen);
+        write_world_meta_with_frozen(&writable, &changed_meta, Some(&changed_frozen)).unwrap();
+        let before = sorted_file_list(paths.root());
+        let mut world = readonly_test_world(1);
+        let error = load_world_with_mode(
+            &mut world,
+            &SavePaths::read_only(paths.root()),
+            1,
+            LoadMode::ReadOnly,
+        )
+        .expect_err(name);
+        assert!(
+            error.path().starts_with("world.rules") || error.path().starts_with("load."),
+            "{name}: 应走结构化拒绝，实际 {error}"
+        );
+        assert!(world.contains_resource::<crate::world::save::SaveBlocked>());
+        assert_eq!(stable_ids(&world), BTreeSet::new(), "{name}: 阶段一拒绝不得改世界");
+        assert_eq!(sorted_file_list(paths.root()), before, "{name}: 只读拒绝不得写盘");
+    }
+}
+
+#[test]
+fn normal_v3_still_rejects_identity_and_step_drift() {
+    use crate::rules::{PreparedRules, RuleSaveSession};
+
+    let (_dir, paths, _meta, frozen) = build_v3_slot("normal_v3_drift", true, 60.0);
+    let files_before = sorted_file_list(paths.root());
+    for (prepared, hz) in [
+        (PreparedRules::builtin(false).unwrap(), 60.0),
+        (PreparedRules::builtin(true).unwrap(), 50.0),
+    ] {
+        let mut world = test_world(1);
+        world
+            .resource_mut::<PersistRegistry>()
+            .register::<TestMarker>()
+            .unwrap();
+        world.insert_resource(prepared);
+        world.insert_resource(bevy::prelude::Time::<bevy::prelude::Fixed>::from_hz(hz));
+        world.insert_resource(RuleSaveSession(Some(frozen.clone())));
+        let error = load_world_with_mode(
+            &mut world,
+            &SavePaths::read_only(paths.root()),
+            1,
+            LoadMode::Normal,
+        )
+        .expect_err("正常模式必须拒绝规则/步长漂移");
+        assert_eq!(error.path(), "world.rules");
+        assert_eq!(sorted_file_list(paths.root()), files_before);
+    }
+
 }

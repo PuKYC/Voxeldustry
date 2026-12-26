@@ -126,6 +126,14 @@ pub(super) fn check_save_session(world: &World) -> Result<(), SaveError> {
             },
         ));
     }
+    if world.contains_resource::<crate::input::ReadOnlySession>()
+        || matches!(
+            world.get_resource::<SimulationRole>(),
+            Some(SimulationRole::ReadOnly)
+        )
+    {
+        return Err(rule_error("read-only worlds cannot save"));
+    }
     let rules = world.contains_resource::<PreparedRules>();
     if rules != world.contains_resource::<RuleSaveSession>() {
         return Err(SaveError::semantic(
@@ -137,11 +145,10 @@ pub(super) fn check_save_session(world: &World) -> Result<(), SaveError> {
         ));
     }
     if rules
-        && (world.contains_resource::<crate::input::ReadOnlySession>()
-            || matches!(
-                world.get_resource::<SimulationRole>(),
-                Some(SimulationRole::ClientReplica | SimulationRole::ReadOnly)
-            ))
+        && matches!(
+            world.get_resource::<SimulationRole>(),
+            Some(SimulationRole::ClientReplica)
+        )
     {
         return Err(rule_error("only authoritative worlds can save rules"));
     }

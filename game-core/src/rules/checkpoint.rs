@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{actor::ActorCheckpoint, gameplay::death::DeathCheckpoint, privacy::ExactHealth};
 use bevy::prelude::*;
-use game_engine::identity::{StableEntityId, StableIdAllocator};
+use game_engine::identity::{StableEntityId, StableEntityIndex, StableIdAllocator};
 use participant::Participant;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +17,78 @@ struct Shell {
     hunger: Option<Hunger>,
     participant: Option<Participant>,
     entries: BTreeMap<usize, Active>,
+}
+
+/// 已从 `core:config` 解码的只读规则配置摘要。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SavedRuleConfig {
+    pub identity: [u8; 32],
+    pub rules: [u8; 32],
+    pub step: std::time::Duration,
+    pub survival: bool,
+}
+
+/// 只读检查点的计时与发号边界；不安装运行时资源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RuleClock {
+    pub tick: u64,
+    pub next_id: Option<u64>,
+}
+
+/// 只读预检产物：全部结构/引用校验在改世界前完成，随后仅恢复展示组件。
+pub(crate) struct PreparedRuleReadOnly {
+    clock: RuleClock,
+    shells: Vec<Shell>,
+    actors: ActorCheckpoint,
+    deaths: DeathCheckpoint,
+}
+
+impl PreparedRuleReadOnly {
+    pub(crate) fn clock(&self) -> RuleClock {
+        self.clock
+    }
+
+    /// 在阶段一之后恢复主体壳与展示组件；不安装规则、Actor 或死亡运行时。
+    pub(crate) fn restore_display(self, world: &mut World) -> Result<RuleClock, String> {
+        let mut existing = BTreeMap::new();
+        for (entity, id) in world.query::<(Entity, &StableEntityId)>().iter(world) {
+            if existing.insert(id.0, entity).is_some() {
+                return Err("unexpected or duplicate stable subject".into());
+            }
+        }
+        let missing = self
+            .shells
+            .iter()
+            .filter(|s| !existing.contains_key(&s.id.0))
+            .count();
+        let mut entities: Vec<_> = (0..missing).map(|_| world.spawn_empty().id()).collect();
+        entities.sort_unstable();
+        let mut free = entities.into_iter();
+        for shell in self.shells {
+            let entity = existing
+                .get(&shell.id.0)
+                .copied()
+                .or_else(|| free.next())
+                .ok_or("missing entity shell")?;
+            if let Some(mut index) = world.get_resource_mut::<StableEntityIndex>() {
+                index.insert(shell.id, entity);
+            }
+            let mut target = world.entity_mut(entity);
+            target.insert(shell.id);
+            if let Some(participant) = shell.participant {
+                participant.install(&mut target, true)?;
+            }
+            if let Some(hp) = shell.health {
+                target.insert(hp);
+            }
+            if let Some(hunger) = shell.hunger {
+                target.insert(hunger);
+            }
+        }
+        self.actors.validate_read_only(world)?;
+        self.deaths.validate_read_only(world)?;
+        Ok(self.clock)
+    }
 }
 
 /// 只负责规则、角色、生产者及其稳定实体壳；地形和其他游戏组件由宿主恢复。

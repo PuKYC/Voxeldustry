@@ -232,6 +232,39 @@ impl RuleStateV1 {
         Ok(snapshot)
     }
 
+    /// 只读预检：校验定义、时钟、主体引用、规则启用与计时状态，不安装资源。
+    pub(crate) fn validate_readonly(
+        &self,
+        rules: &PreparedRules,
+        expected_tick: RuleTick,
+        subjects: &BTreeMap<u64, (bool, bool)>,
+    ) -> Result<(), String> {
+        if self.definition != rules.fingerprint() {
+            return Err("rule fingerprint mismatch".into());
+        }
+        if self.tick != expected_tick {
+            return Err("rule tick mismatch".into());
+        }
+        for entry in &self.entries {
+            let Some(&(health, hunger)) = subjects.get(&entry.id) else {
+                return Err(format!("missing rule subject {}", entry.id));
+            };
+            let index = rules
+                .program
+                .rule_id(&entry.name)
+                .ok_or_else(|| format!("unknown rule {}", entry.name))?;
+            let rule = &rules.program.rules()[index];
+            if !rule.enabled
+                || !health
+                || (rule.when.attribute == Attribute::Hunger && !hunger)
+            {
+                return Err(format!("invalid subject {} for rule {}", entry.id, rule.id));
+            }
+            entry.active(rule, self.tick)?;
+        }
+        Ok(())
+    }
+
     /// 在已建壳且尚未运行的候选世界恢复。保留上一步采样结果，不重新判断属性值。
     pub fn restore(self, world: &mut World) -> Result<(), String> {
         let subjects = subjects(world)?;
