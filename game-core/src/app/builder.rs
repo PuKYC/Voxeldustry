@@ -144,7 +144,7 @@ impl CoreGameBuilder {
         Ok((prepared, step))
     }
 
-    fn prepare_with_rules(
+    pub(crate) fn prepare_with_rules(
         self,
         saved: Option<PreparedRules>,
     ) -> Result<PreparedGame, WorldBuildError> {

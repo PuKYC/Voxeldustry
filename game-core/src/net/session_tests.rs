@@ -87,6 +87,48 @@ fn room_candidate(hz: f64) -> App {
 }
 
 #[test]
+fn room_public_plan_binds_without_planning_or_private_state() {
+    use crate::app::CoreGameBuilder;
+    use game_engine::rules::planner_calls_on_current_thread;
+    let mut server = room_candidate(60.);
+    let room = RuleRoom::host(&mut server).unwrap();
+    let original = room.public_plan(&server).unwrap();
+    server.world_mut().spawn((
+        StableEntityId(777),
+        ExactHealth::full(12),
+        Hunger::new(0, 9).unwrap(),
+    ));
+    assert_eq!(room.public_plan(&server).unwrap(), original);
+    let before = planner_calls_on_current_thread();
+    let mut damaged = original.clone();
+    damaged[1].pop();
+    assert!(room
+        .prepare_replica(CoreGameBuilder::default(), damaged)
+        .is_err());
+    assert!(room
+        .prepare_replica(
+            CoreGameBuilder::default().profile(&["death"]),
+            original.clone()
+        )
+        .is_err());
+    let candidate = room
+        .prepare_replica(CoreGameBuilder::default(), original)
+        .unwrap();
+    let mut client = App::new();
+    client
+        .add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ))
+        .insert_resource(Time::<Fixed>::from_duration(room.timestep()));
+    candidate.install(&mut client);
+    room.join(&mut client).unwrap();
+    assert_eq!(planner_calls_on_current_thread(), before);
+    assert_eq!(client.world().resource::<RuleTick>().0, 0);
+}
+
+#[test]
 fn room_checks_saved_step_and_rejects_authority_state_before_join() {
     let mut server = room_candidate(60.);
     let saved = RuleCheckpoint::freeze(server.world_mut()).unwrap();

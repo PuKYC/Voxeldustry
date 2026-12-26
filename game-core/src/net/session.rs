@@ -10,7 +10,7 @@ use crate::{
 };
 use std::time::Duration;
 
-const RULE_PROTOCOL_VERSION: u32 = 1;
+const RULE_PROTOCOL_VERSION: u32 = 2;
 
 /// Public compatibility data only. Transport this through the room directory;
 /// never send the server's checkpoint or its private entity state to a replica.
@@ -20,6 +20,7 @@ pub struct RuleRoom {
     game: [u8; 32],
     rules: [u8; 32],
     step: Duration,
+    survival: bool,
 }
 
 // A deserialized descriptor alone cannot authorize an authoritative world.
@@ -27,6 +28,65 @@ pub struct RuleRoom {
 struct VerifiedRoom(RuleRoom);
 
 impl RuleRoom {
+    /// Send only the canonical program and schedule alongside the room descriptor.
+    /// No actor, input, timer or subject data crosses the room directory.
+    pub fn public_plan(&self, server: &App) -> Result<[Vec<u8>; 2], String> {
+        let world = server.world();
+        let rules = world
+            .get_resource::<PreparedRules>()
+            .ok_or("missing room rules")?;
+        if world.get_resource::<SimulationRole>() != Some(&SimulationRole::ServerAuthority)
+            || world
+                .get_resource::<GameDefinition>()
+                .map(GameDefinition::fingerprint)
+                != Some(self.game)
+            || rules.fingerprint() != self.rules
+            || world.resource::<Time<Fixed>>().timestep() != self.step
+        {
+            return Err("server no longer matches room descriptor".into());
+        }
+        Ok(rules.frozen_sections().map(|section| section.payload))
+    }
+
+    /// Preflight the host's public plan before installing anything on a fresh replica.
+    /// Use the same profile, modules and world parameters as the authority.
+    pub fn prepare_replica(
+        &self,
+        builder: crate::app::CoreGameBuilder,
+        plan: [Vec<u8>; 2],
+    ) -> Result<crate::app::PreparedGame, String> {
+        use game_engine::save::{FrozenSection, MAX_SECTION_PAYLOAD_LEN};
+        if self.version != RULE_PROTOCOL_VERSION
+            || self.step.is_zero()
+            || plan
+                .iter()
+                .any(|p| p.len() > MAX_SECTION_PAYLOAD_LEN as usize)
+        {
+            return Err("unsupported room version, timestep or plan length".into());
+        }
+        let [program, schedule] = plan;
+        let sections = [
+            FrozenSection {
+                id: "core:program".into(),
+                schema: 1,
+                payload: program,
+            },
+            FrozenSection {
+                id: "core:schedule".into(),
+                schema: 1,
+                payload: schedule,
+            },
+        ];
+        let rules = PreparedRules::from_sections(&sections, self.survival, self.rules)?;
+        let prepared = builder
+            .prepare_with_rules(Some(rules))
+            .map_err(|e| e.to_string())?;
+        if prepared.definition().fingerprint() != self.game {
+            return Err("game definition does not match the advertised room".into());
+        }
+        Ok(prepared)
+    }
+
     /// Call after installing the prepared game (and restoring any save), before
     /// finishing Replicon or running the first frame. Installs the server role.
     pub fn host(app: &mut App) -> Result<Self, String> {
@@ -125,6 +185,7 @@ impl RuleRoom {
             game: game.fingerprint(),
             rules,
             step,
+            survival: world.contains_resource::<SurvivalDefaults>(),
         })
     }
 }
