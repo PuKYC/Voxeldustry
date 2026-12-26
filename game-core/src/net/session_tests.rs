@@ -150,6 +150,66 @@ fn room_checks_saved_step_and_rejects_authority_state_before_join() {
 }
 
 #[test]
+fn owner_snapshot_is_revoked_on_ambiguity_handoff_and_disconnect() {
+    let mut server = room_candidate(60.);
+    let room = RuleRoom::host(&mut server).unwrap();
+    let mut first = room_candidate(60.);
+    let mut second = room_candidate(60.);
+    room.join(&mut first).unwrap();
+    room.join(&mut second).unwrap();
+    for app in [&mut server, &mut first, &mut second] {
+        app.finish();
+        app.cleanup();
+    }
+    server.connect_client(&mut first);
+    server.connect_client(&mut second);
+    let a = **first.world().resource::<TestClientEntity>();
+    let b = **second.world().resource::<TestClientEntity>();
+    let entity = server
+        .world_mut()
+        .spawn((
+            Replicated,
+            StableEntityId(120),
+            Transform::default(),
+            NetworkPlayer { client: a },
+            Hunger::new(4, 10).unwrap(),
+        ))
+        .id();
+    let read = |client: &mut App| {
+        let world = client.world_mut();
+        assert_eq!(world.query::<&Hunger>().iter(world).count(), 0);
+        world
+            .query::<&OwnerHunger>()
+            .iter(world)
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let mut sync = |server: &mut App| {
+        server.update();
+        server.exchange_with_client(&mut first);
+        server.exchange_with_client(&mut second);
+        first.update();
+        second.update();
+        (read(&mut first), read(&mut second))
+    };
+    let data = OwnerHunger {
+        current: 4,
+        max: 10,
+    };
+    assert_eq!(sync(&mut server), (vec![data], vec![]));
+    let extra = server.world_mut().spawn(NetworkPlayer { client: a }).id();
+    assert_eq!(sync(&mut server), (vec![], vec![]));
+    server.world_mut().despawn(extra);
+    server
+        .world_mut()
+        .entity_mut(entity)
+        .insert(NetworkPlayer { client: b });
+    assert_eq!(sync(&mut server), (vec![], vec![data]));
+    server.disconnect_client(&mut second);
+    assert!(read(&mut second).is_empty());
+}
+
+#[test]
 fn verified_room_filters_health_keeps_hunger_private_and_stops_on_fault() {
     let mut server = room_candidate(60.);
     let room = RuleRoom::host(&mut server).unwrap();

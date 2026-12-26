@@ -3,6 +3,8 @@
 #[cfg(feature = "physics")]
 mod player;
 mod session;
+mod survival;
+pub use survival::OwnerHunger;
 #[cfg(test)]
 mod session_tests;
 #[cfg(feature = "physics")]
@@ -137,6 +139,7 @@ impl Plugin for CoreNetSharedPlugin {
         app.replicate::<StableEntityId>()
             .replicate::<AuthoritativeSnapshot>()
             .replicate::<OwnerInputAck>()
+            .replicate::<OwnerHunger>()
             .replicate_as::<Prototype, PrototypeId>()
             .replicate::<crate::presentation::payload::PresentationState>()
             .replicate::<crate::presentation::payload::InteractionHint>()
@@ -209,6 +212,13 @@ impl Plugin for CoreNetServerPlugin {
         session::lock_role(app, SimulationRole::ServerAuthority);
         app.add_plugins((CoreNetSharedPlugin, CoreNetServerAoiPlugin))
             .add_visibility_filter::<AckRecipient>()
+            .add_visibility_filter::<survival::Recipient>()
+            .add_systems(
+                PostUpdate,
+                survival::project
+                    .before(ServerSystems::Send)
+                    .run_if(session::can_publish),
+            )
             .init_resource::<Incoming>()
             .init_resource::<ServerInputStats>()
             .add_systems(PreUpdate, receive_inputs.after(ServerSystems::Receive))
