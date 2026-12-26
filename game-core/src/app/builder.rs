@@ -98,11 +98,10 @@ impl CoreGameBuilder {
     }
 
     pub fn prepare(self) -> Result<PreparedGame, WorldBuildError> {
-        let selection = self
-            .selection
-            .as_ref()
-            .map(|ids| ids.iter().map(String::as_str).collect())
-            .unwrap_or_else(default_plugin_selection);
+        let selection: Vec<&str> = match &self.selection {
+            Some(ids) => ids.iter().map(String::as_str).collect(),
+            None => default_plugin_selection(),
+        };
         let entries = resolve_plugins(&selection)?;
         let profile: Vec<_> = entries.iter().map(|entry| entry.id).collect();
         let manifests = self.mods.manifests();

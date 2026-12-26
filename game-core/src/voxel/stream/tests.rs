@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bevy::prelude::*;
 use game_engine::identity::{StableEntityId, StableIdPlugin, StableIdWorldExt};
 use game_engine::math::FixedPoint;
 use game_engine::presentation::voxel::raw_halo_has_solid_interior;
