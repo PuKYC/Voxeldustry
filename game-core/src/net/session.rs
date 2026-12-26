@@ -62,6 +62,12 @@ pub(super) fn bind_definition(app: &mut App) {
             RULE_PROTOCOL_VERSION,
             bytes,
         );
+        if let Some(definition) = app.world().get_resource::<crate::app::GameDefinition>() {
+            let identity = definition.fingerprint();
+            app.world_mut()
+                .resource_mut::<ProtocolHasher>()
+                .add_custom(("core-game-definition-v1", identity));
+        }
         app.add_observer(move |_: On<ProtocolMismatch>, protocol: Res<ProtocolHash>| {
             error!("Protocol mismatch: local {protocol:?}, rule version {RULE_PROTOCOL_VERSION}, definition {bytes:02x?}");
         });
