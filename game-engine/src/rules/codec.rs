@@ -81,8 +81,8 @@ impl<'a> Reader<'a> {
 impl Program {
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut out = PROGRAM.to_vec();
-        length(&mut out, self.rules.len());
-        for r in &self.rules {
+        length(&mut out, self.rules().len());
+        for r in self.rules() {
             name(&mut out, &r.id);
             out.extend([r.enabled as u8, r.phase as u8]);
             out.extend(r.priority.to_le_bytes());

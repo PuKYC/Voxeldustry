@@ -1,4 +1,4 @@
-use super::{Attribute, Error, Phase, Program, Rule, RuleId, Trigger, MAX_WATCHERS};
+use super::{Attribute, Error, Phase, Program, Rule, RuleId, Trigger};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// v1 每阶段只有一个观察点、依赖层和提交目标；属性决定完整 required 集合。
@@ -12,7 +12,7 @@ pub enum Kernel {
 }
 
 impl Kernel {
-    fn for_rule(r: &Rule) -> Self {
+    pub(super) fn for_rule(r: &Rule) -> Self {
         match (r.when.attribute, r.trigger) {
             (Attribute::Health, Trigger::OnEnter) => Self::HealthEnter,
             (Attribute::Health, Trigger::Interval { .. }) => Self::HealthInterval,
@@ -104,37 +104,29 @@ pub fn planner_calls_on_current_thread() -> u64 {
     PLANNER_CALLS.get()
 }
 
-pub fn plan_new(program: &Program) -> Plan {
+pub(super) fn record_planning() {
     PLANNER_CALLS.set(PLANNER_CALLS.get().wrapping_add(1));
-    let mut buckets = BTreeMap::new();
-    for (i, r) in program
-        .rules()
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.enabled)
-    {
-        buckets
-            .entry((r.phase, Kernel::for_rule(r)))
-            .or_insert_with(Vec::new)
-            .push(i);
-    }
+}
+
+pub fn plan_new(program: &Program) -> Plan {
+    plan_with_limit(program, 32)
+}
+
+pub(super) fn plan_with_limit(program: &Program, limit: usize) -> Plan {
     let mut batches = Vec::new();
     let mut kernels = BTreeMap::new();
     let mut rule_to_batch = vec![None; program.rules().len()];
-    for ((phase, kernel), members) in buckets {
-        for chunk in members.chunks(32) {
-            let id = batches.len() as u32;
-            let rules = chunk
-                .iter()
-                .map(|&i| {
-                    rule_to_batch[i] = Some(id);
-                    program.rules()[i].id.clone()
-                })
-                .collect();
-            batches.push(Batch { id, phase, rules });
-            kernels.insert(id, kernel);
-        }
-    }
+    program.plan_batches(limit.try_into().unwrap(), |id, phase, kernel, chunk| {
+        let rules = chunk
+            .iter()
+            .map(|&i| {
+                rule_to_batch[i] = Some(id);
+                program.rules()[i].id.clone()
+            })
+            .collect();
+        batches.push(Batch { id, phase, rules });
+        kernels.insert(id, kernel);
+    });
     Plan {
         planner_version: 1,
         program_fingerprint: program.fingerprint(),
@@ -159,31 +151,11 @@ pub fn validate_saved(bytes: &[u8], program: &Program) -> Result<Plan, Error> {
             plan.program_fingerprint
         )));
     }
-    plan.rule_to_batch = vec![None; program.rules().len()];
-    for b in &plan.batches {
-        if b.rules.is_empty() || b.rules.len() > MAX_WATCHERS {
-            return Err(invalid(format!("batch/{} invalid size", b.id)));
-        }
-        for name in &b.rules {
-            let err = |why: &str| invalid(format!("batch/{} {name}: {why}", b.id));
-            let i = program.rule_id(name).ok_or_else(|| err("unknown rule"))?;
-            let rule = &program.rules()[i];
-            if !rule.enabled
-                || rule.phase != b.phase
-                || plan.kernel(b.id) != Some(Kernel::for_rule(rule))
-            {
-                return Err(err("disabled or incompatible phase/kernel"));
-            }
-            if plan.rule_to_batch[i].replace(b.id).is_some() {
-                return Err(err("duplicate rule"));
-            }
-        }
-    }
-    for (i, r) in program.rules().iter().enumerate() {
-        if r.enabled && plan.rule_to_batch[i].is_none() {
-            return Err(invalid(format!("missing {}", r.id)));
-        }
-    }
+    plan.rule_to_batch = program.restore_batches(
+        plan.batches
+            .iter()
+            .map(|b| (b.id, b.phase, plan.kernels[&b.id], b.rules.as_slice())),
+    )?;
     let expected = contract(&plan.batches);
     if let Some(edge) = expected.symmetric_difference(&plan.edges).next() {
         // 仅在失败时区分环与其它非法依赖。
