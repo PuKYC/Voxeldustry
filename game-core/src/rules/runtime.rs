@@ -182,32 +182,29 @@ fn begin(mut tick: ResMut<RuleTick>, mut state: ResMut<State>, mut fault: ResMut
     }
 }
 
+type HealthChange = (
+    With<ExactHealth>,
+    Or<(
+        Changed<ExactHealth>,
+        Added<PendingDespawn>,
+        Changed<StableEntityId>,
+    )>,
+);
+
+type Facts = (
+    &'static ExactHealth,
+    Option<&'static Hunger>,
+    Option<&'static StableEntityId>,
+);
+
 #[derive(bevy::ecs::system::SystemParam)]
 struct Observer<'w, 's> {
-    changed: Query<
-        'w,
-        's,
-        Entity,
-        Or<(
-            Changed<ExactHealth>,
-            Changed<Hunger>,
-            Added<PendingDespawn>,
-            Changed<StableEntityId>,
-        )>,
-    >,
+    changed: Query<'w, 's, Entity, HealthChange>,
+    hunger: Query<'w, 's, Entity, (With<ExactHealth>, Changed<Hunger>)>,
     removed_health: RemovedComponents<'w, 's, ExactHealth>,
     removed_hunger: RemovedComponents<'w, 's, Hunger>,
     removed_id: RemovedComponents<'w, 's, StableEntityId>,
-    facts: Query<
-        'w,
-        's,
-        (
-            &'static ExactHealth,
-            Option<&'static Hunger>,
-            Option<&'static StableEntityId>,
-        ),
-        Without<PendingDespawn>,
-    >,
+    facts: Query<'w, 's, Facts, Without<PendingDespawn>>,
 }
 
 impl Observer<'_, '_> {
@@ -249,19 +246,30 @@ fn observe<const PRE: bool>(
         Phase::Reaction
     };
     frame.epoch = Some((tick.0, phase));
-    let dirty: BTreeSet<_> = observer
+    let health: BTreeSet<_> = observer
         .changed
         .iter()
         .chain(observer.removed_health.read())
-        .chain(observer.removed_hunger.read())
         .chain(observer.removed_id.read())
         .collect();
+    let mut hunger = None;
     let Some(routes) = layout.routes.get(&phase) else {
         return;
     };
     let mut count = 0;
     for &(index, slot) in routes {
         let attribute = layout.rules.program.rules()[index].when.attribute;
+        let dirty = match attribute {
+            Attribute::Health => &health,
+            Attribute::Hunger => hunger.get_or_insert_with(|| {
+                health
+                    .iter()
+                    .copied()
+                    .chain(observer.hunger.iter())
+                    .chain(observer.removed_hunger.read())
+                    .collect::<BTreeSet<_>>()
+            }),
+        };
         let due = state
             .timers
             .get(&(tick.0, index))

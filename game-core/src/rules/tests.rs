@@ -1,3 +1,5 @@
+mod performance;
+
 use super::*;
 use crate::{
     actor::ActorArchetype,
