@@ -277,6 +277,7 @@ impl std::error::Error for ParamError {}
 /// 运行期参数表：全 key → 声明 + 当前值，按 key 字典序稳定遍历。
 #[derive(Resource, Default, Clone, Debug)]
 pub struct ParamTable {
+    sealed: bool,
     entries: BTreeMap<String, ParamEntry>,
     /// 本表来自哪些 mod（id -> version），按 id 升序；随存档落盘用于诊断。
     mods: BTreeMap<String, u32>,
@@ -323,7 +324,11 @@ impl ParamTable {
             }
         }
 
-        Ok(Self { entries, mods })
+        Ok(Self {
+            entries,
+            mods,
+            sealed: false,
+        })
     }
 
     /// 本参数表覆盖的 mod（id -> version），按 id 升序。
@@ -397,6 +402,16 @@ impl ParamTable {
     /// 把已通过 [`Self::validate_saved`] 的存档值写回表。
     pub fn apply_saved(&mut self, records: &[ParamRecord]) -> Result<(), ParamError> {
         self.validate_saved(records)?;
+        if self.sealed {
+            for record in records {
+                if self.entries[&record.key].value != record.value {
+                    return Err(ParamError::Frozen {
+                        key: record.key.clone(),
+                    });
+                }
+            }
+            return Ok(());
+        }
         for record in records {
             let entry = self
                 .entries
@@ -405,6 +420,11 @@ impl ParamTable {
             entry.value = record.value;
         }
         Ok(())
+    }
+
+    /// 正式会话的世界定义一经装配便不再允许覆盖。
+    pub fn seal_world(&mut self) {
+        self.sealed = true;
     }
 
     /// 按全 key 取一项。
@@ -429,7 +449,7 @@ impl ParamTable {
             .ok_or_else(|| ParamError::UnknownKey {
                 key: key.to_string(),
             })?;
-        if frozen && spec.scope == ParamScope::World {
+        if (self.sealed || frozen) && spec.scope == ParamScope::World {
             return Err(ParamError::Frozen {
                 key: key.to_string(),
             });

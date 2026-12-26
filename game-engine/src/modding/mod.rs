@@ -136,6 +136,7 @@ pub enum ModError {
     Param(ParamError),
     Actions(ActionResolveError),
     Presentation(PresentationResolveError),
+    Definition(String),
 }
 
 impl std::fmt::Display for ModError {
@@ -155,6 +156,7 @@ impl std::fmt::Display for ModError {
             ModError::Param(error) => write!(f, "mod 参数表错误：{error}"),
             ModError::Actions(error) => write!(f, "mod 动作表解析失败：{error}"),
             ModError::Presentation(error) => write!(f, "mod 表现载荷表解析失败：{error}"),
+            ModError::Definition(error) => write!(f, "定义预检失败：{error}"),
         }
     }
 }
@@ -223,7 +225,12 @@ impl DataRegistry {
 }
 
 /// 编译期 native mod。
-pub trait Mod<S: GameSpec>: Send + Sync + 'static {
+pub trait Mod<S: GameSpec>: Send + Sync + std::any::Any {
+    /// 仅收集内容，不安装系统或执行外部 I/O。
+    fn declare(&self, _ctx: &mut ModDeclaration<'_>) {}
+
+    fn configure(&self, _ctx: &mut ModDeclaration<'_>, _params: &ParamTable) {}
+
     fn manifest(&self) -> &'static ModManifest;
 
     /// M0 / M1：注册或覆盖数据（运行期可见）。默认空实现。
@@ -342,6 +349,84 @@ impl<'a, S: GameSpec> ModContext<'a, S> {
     }
 }
 
+/// 只在构建期间可写；没有访问目标 World 的入口。
+pub struct ModDeclaration<'a> {
+    layers: &'a mut ObjectLayers,
+    order: u32,
+    id: &'static str,
+}
+
+impl ModDeclaration<'_> {
+    pub fn add_object_layer(&mut self, src: &'static str) {
+        self.layers.add(ObjectLayer {
+            mod_id: self.id,
+            load_order: self.order,
+            src,
+        });
+    }
+}
+
+/// 预检完成的一次性安装计划。
+pub struct PreparedMods<S: GameSpec> {
+    ordered: Vec<(u32, Arc<dyn Mod<S>>)>,
+    pub actions: ResolvedActions,
+    pub payloads: ResolvedModPayloads,
+    pub applied: AppliedModSet,
+}
+
+impl<S: GameSpec> PreparedMods<S> {
+    /// 仅适配仍通过旧 install 声明数据的已知纯数据类型。保留原始拓扑序号，
+    /// 并从安装计划移除，确保不会在目标世界重复执行。
+    pub fn take_data_only<M: Mod<S>>(&mut self) -> App {
+        let mut staging = App::empty();
+        let mut data = DataRegistry::new();
+        self.ordered.retain(|(order, module)| {
+            if module.as_ref().type_id() != std::any::TypeId::of::<M>() {
+                return true;
+            }
+            module.install(&mut ModContext::new(
+                &mut staging,
+                &mut data,
+                *order,
+                module.manifest().id,
+            ));
+            false
+        });
+        staging
+    }
+
+    pub fn declare(&self, data: &mut DataRegistry, params: &ParamTable) -> ObjectLayers {
+        let mut layers = ObjectLayers::default();
+        for configure in [false, true] {
+            for (order, module) in &self.ordered {
+                let mut ctx = ModDeclaration {
+                    layers: &mut layers,
+                    order: *order,
+                    id: module.manifest().id,
+                };
+                if configure {
+                    module.configure(&mut ctx, params);
+                } else {
+                    module.register_data(data);
+                    module.declare(&mut ctx);
+                }
+            }
+        }
+        layers
+    }
+
+    pub fn install(self, app: &mut App, data: &mut DataRegistry) -> u64 {
+        let hash = self.applied.mod_set_hash;
+        app.insert_resource(self.actions)
+            .insert_resource(self.payloads)
+            .insert_resource(self.applied);
+        for (order, module) in self.ordered {
+            module.install(&mut ModContext::new(app, data, order, module.manifest().id));
+        }
+        hash
+    }
+}
+
 /// M0 数据补丁：字段级覆盖（当前只演示名字覆盖）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefinitionPatch {
@@ -406,14 +491,26 @@ impl<S: GameSpec> Mods<S> {
     /// 校验 conflicts 与 exclusive_groups，依次 register_data + install，
     /// 并返回 mod_set_hash。
     pub fn apply(self, app: &mut App, data: &mut DataRegistry) -> Result<u64, ModError> {
+        let prepared = self.prepare()?;
+        let defaults = ParamTable::default();
+        let params = app
+            .world()
+            .get_resource::<ParamTable>()
+            .unwrap_or(&defaults);
+        let layers = prepared.declare(data, params);
+        for layer in layers.iter() {
+            app.init_resource::<ObjectLayers>()
+                .world_mut()
+                .resource_mut::<ObjectLayers>()
+                .add(*layer);
+        }
+        Ok(prepared.install(app, data))
+    }
+
+    /// 在任何安装钩子之前解析全部依赖、动作和表现声明。
+    pub fn prepare(self) -> Result<PreparedMods<S>, ModError> {
         let order = mod_order(&self.manifests())?;
         let count = order.len();
-        for (load_order, &position) in order.iter().enumerate() {
-            let module = &self.mods[position];
-            module.register_data(data);
-            let mut context = ModContext::new(app, data, load_order as u32, module.manifest().id);
-            module.install(&mut context);
-        }
 
         let mut mod_actions: Vec<(&'static str, &'static [&'static str])> =
             Vec::with_capacity(count);
@@ -444,14 +541,19 @@ impl<S: GameSpec> Mods<S> {
         let resolved_payloads =
             ResolvedModPayloads::resolve(&mod_payloads).map_err(ModError::Presentation)?;
         applied.sort_by(|a, b| a.id.cmp(&b.id));
-        app.insert_resource(resolved);
-        app.insert_resource(resolved_payloads);
-        app.insert_resource(AppliedModSet {
-            mod_set_hash: hash,
-            mods: applied,
-        });
-
-        Ok(hash)
+        Ok(PreparedMods {
+            ordered: order
+                .into_iter()
+                .enumerate()
+                .map(|(n, i)| (n as u32, self.mods[i].clone()))
+                .collect(),
+            actions: resolved,
+            payloads: resolved_payloads,
+            applied: AppliedModSet {
+                mod_set_hash: hash,
+                mods: applied,
+            },
+        })
     }
 }
 
