@@ -25,6 +25,7 @@ use game_engine::input::{
 
 use crate::actor::abilities::{action_capability, cap};
 pub use crate::actor::components::{LookDelta, MoveDirection};
+use crate::gameplay::death::PendingDespawn;
 use crate::input::actions::{self, CoreActions};
 
 /// 表现侧输入能力快照（由 Actor 权限派生）。
@@ -143,13 +144,17 @@ pub fn apply_input_state(
 ///
 /// 每个输入源独立 `ActorProducer`，消息按 `(source, StableEntityId)` 排序生成，
 /// 保证跨平台确定性。能力判定交给 Actor；这里只避免无意义的重复事件。
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    reason = "Bevy 分别注入生产者、控制权变更游标和互斥的输入查询"
+)]
 pub fn emit_actor_requests(
     runtime: Option<Res<ActorRuntime>>,
     mut allocator: ResMut<ExtensionIdAllocator>,
     mut producers: ResMut<ActorInputProducers>,
     ids: Query<&StableEntityId>,
-    actors: Query<(Entity, &ControlledBy, &PlayerInput, &ActorInstance)>,
+    actors: Query<(Entity, &ControlledBy, &PlayerInput, &ActorInstance), Without<PendingDespawn>>,
     mut removed: RemovedComponents<ControlledBy>,
     mut lost: Query<
         (
@@ -157,7 +162,7 @@ pub fn emit_actor_requests(
             Option<&mut MoveDirection>,
             Option<&mut LookDelta>,
         ),
-        Without<ControlledBy>,
+        (Without<ControlledBy>, Without<PendingDespawn>),
     >,
     mut messages: MessageWriter<ActorMessage>,
 ) {
@@ -398,6 +403,32 @@ mod tests {
         parts.remove(&8);
         parts.get_mut(&7).unwrap().sequence = u64::MAX;
         assert!(ActorInputProducers::from_parts(&parts, 2).is_err());
+    }
+
+    #[test]
+    fn pending_actor_emits_neither_actions_nor_control_loss_requests() {
+        let mut app = App::new();
+        app.add_plugins(crate::actor::CoreActorPlugin);
+        let world = app.world_mut();
+        let player = crate::actor::archetype_for_player(world.resource::<ActorRuntime>());
+        let entity = world
+            .spawn((
+                PendingDespawn,
+                ControlledBy {
+                    source: InputSourceId(1),
+                },
+                PlayerInput {
+                    pressed: actions::jump_mask(),
+                    ..PlayerInput::NONE
+                },
+            ))
+            .id();
+        crate::actor::attach_actor(world, entity, player).unwrap();
+        let mut cursor = world.resource::<Messages<ActorMessage>>().get_cursor();
+        world.run_schedule(FixedUpdate);
+        world.entity_mut(entity).remove::<ControlledBy>();
+        world.run_schedule(FixedUpdate);
+        assert_eq!(cursor.read(world.resource()).count(), 0);
     }
 
     #[test]

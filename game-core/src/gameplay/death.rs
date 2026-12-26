@@ -30,7 +30,7 @@ struct DeathProducer(ActorProducer);
 
 /// 已收到死亡消息、等待 Actor 进入 `actor.dead` 后再销毁的实体。
 #[derive(Component)]
-pub(crate) struct PendingDespawn;
+pub struct PendingDespawn;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Delivery {
