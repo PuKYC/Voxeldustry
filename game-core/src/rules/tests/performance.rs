@@ -1,0 +1,189 @@
+//! 离线固定步采样。运行方式见 docs/项目架构/规则性能测试.md。
+use super::*;
+use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+// 仅单元测试二进制；普通构建时编译掉计数，避免原子操作干扰计时。
+struct CountingSystem;
+
+#[global_allocator]
+static ALLOCATOR: CountingSystem = CountingSystem;
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+const COUNT: bool = option_env!("RULE_COUNT_ALLOCS").is_some();
+
+fn count() {
+    if COUNT {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: 原样转交 System，计数不分配内存，也不读写分配的区域。
+unsafe impl GlobalAlloc for CountingSystem {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count();
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count();
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn rss_kib() -> Option<usize> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Load {
+    Idle,
+    Change,
+    Churn,
+    Due,
+}
+
+fn spawn(app: &mut App, id: usize, starving: bool) -> Entity {
+    app.world_mut()
+        .spawn((
+            StableEntityId(id as u64),
+            ExactHealth::full(2),
+            Hunger::new(i32::from(!starving), 10).unwrap(),
+        ))
+        .id()
+}
+
+fn measure(rules: &PreparedRules, n: usize, load: Load, samples: usize) {
+    let reject = load == Load::Due && n == 100_000;
+    let mut times = Vec::with_capacity(samples);
+    let mut allocations = 0;
+    let mut rss = None;
+    let mut checksum = None;
+    // 故障世界不可重用；每次到期都从独立世界的第 61 步采样。
+    let repeats = if load == Load::Due { samples } else { 1 };
+    for _ in 0..repeats {
+        let mut sim = app(Some(rules.clone()), SimulationRole::OfflineAuthority);
+        let mut entities: Vec<_> = (1..=n)
+            .map(|id| spawn(&mut sim, id, load == Load::Due))
+            .collect();
+        step(&mut sim, if load == Load::Due { 60 } else { 2 });
+        for i in 0..samples / repeats {
+            match load {
+                Load::Change => {
+                    // 两步一组，先进入再退出，避免混入到期负载。
+                    let start = (i / 2 % 100) * (n / 100);
+                    for &entity in &entities[start..start + n / 100] {
+                        hungry(&mut sim, entity, (i % 2) as i32);
+                    }
+                }
+                Load::Churn => {
+                    let width = n / 10;
+                    let start = (i % 10) * width;
+                    for (j, e) in entities[start..start + width].iter_mut().enumerate() {
+                        sim.world_mut().entity_mut(*e).despawn();
+                        *e = spawn(&mut sim, n + i * width + j + 1, true);
+                    }
+                }
+                _ => {}
+            }
+            let before = ALLOCS.load(Ordering::Relaxed);
+            let start = Instant::now();
+            if reject {
+                sim.world_mut().run_schedule(FixedUpdate);
+            } else {
+                step(&mut sim, 1);
+            }
+            times.push(start.elapsed().as_nanos());
+            allocations += ALLOCS.load(Ordering::Relaxed) - before;
+            rss = rss.max(rss_kib());
+
+            if reject {
+                assert_eq!(
+                    sim.world().resource::<RuleFault>().0.as_deref(),
+                    Some("rule commands exceed budget: 0 + 100000")
+                );
+                assert!(sim.world().resource::<Messages<DamageEvent>>().is_empty());
+                assert!(RuleCheckpoint::capture(sim.world_mut()).is_err());
+            }
+            let active = &sim.world().resource::<runtime::State>().active;
+            let expected = match load {
+                Load::Idle => 0,
+                Load::Change => (1 - i % 2) * (n / 100),
+                Load::Churn => (i + 1).min(10) * (n / 10),
+                Load::Due => n,
+            };
+            assert_eq!(active.len(), expected);
+            // 单独运行 FixedUpdate 不会自动轮转组件移除记录。
+            sim.world_mut().clear_trackers();
+        }
+        let hp = if load == Load::Due && !reject { 1 } else { 2 };
+        for e in entities {
+            assert_eq!(health(&sim, e), hp);
+            let starving = sim.world().get::<Hunger>(e).unwrap().current() == 0;
+            assert_eq!(
+                sim.world()
+                    .resource::<runtime::State>()
+                    .active
+                    .contains_key(&e),
+                starving
+            );
+        }
+        if !reject {
+            let digest = source::rules_checksum_v1(sim.world_mut());
+            assert_eq!(*checksum.get_or_insert(digest), digest);
+        }
+    }
+    times.sort_unstable();
+    let percentile = |p: usize| times[(samples * p).div_ceil(100) - 1];
+    println!(
+        "{load:?} n={n} threads={} reject={reject} samples={samples} p50_ns={} p95_ns={} p99_ns={} \
+         allocs_per_step={:?} max_rss_kib={rss:?} checksum={checksum:02x?}",
+        ComputeTaskPool::get().thread_num(),
+        percentile(50),
+        percentile(95),
+        percentile(99),
+        COUNT.then_some(allocations as f64 / samples as f64)
+    );
+}
+
+#[test]
+#[ignore = "离线性能矩阵，需单独运行"]
+fn offline_matrix() {
+    let samples = std::env::var("RULE_SAMPLES").map_or(100, |v| v.parse::<usize>().unwrap());
+    assert!(samples > 0);
+    if let Ok(value) = std::env::var("RULE_THREADS") {
+        let threads = value.parse::<usize>().unwrap();
+        assert!(threads > 0);
+        let pool =
+            ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(threads).build());
+        assert_eq!(pool.thread_num(), threads);
+    }
+    let rules = PreparedRules::builtin(true).unwrap();
+    println!(
+        "fingerprint={:02x?} batches={}",
+        rules.fingerprint(),
+        rules.plan().batches().len()
+    );
+    for n in [1_000, 10_000, 100_000] {
+        for load in [Load::Idle, Load::Change, Load::Churn, Load::Due] {
+            measure(&rules, n, load, samples);
+        }
+    }
+}
