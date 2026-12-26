@@ -336,7 +336,7 @@ fn identity_faults_stop_the_phase_before_damage_and_block_checkpoints() {
 }
 
 #[test]
-fn replica_and_read_only_skip_legacy_and_compiled_damage() {
+fn replica_and_read_only_skip_default_and_survival_damage() {
     for role in [SimulationRole::ClientReplica, SimulationRole::ReadOnly] {
         for prepared in [None, Some(PreparedRules::builtin(true).unwrap())] {
             let mut app = app(prepared, role);
@@ -380,11 +380,11 @@ fn death_trace(prepared: Option<PreparedRules>) -> Vec<u64> {
 }
 
 #[test]
-fn compiled_matches_legacy_death_trace() {
-    let legacy = death_trace(None);
-    assert_eq!(legacy, [4, 7, 8]);
+fn default_and_frozen_death_preserve_the_baseline_trace() {
+    let default_trace = death_trace(None);
+    assert_eq!(default_trace, [4, 7, 8]);
     assert_eq!(
         death_trace(Some(PreparedRules::builtin(false).unwrap())),
-        legacy
+        default_trace
     );
 }

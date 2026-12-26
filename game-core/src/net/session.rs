@@ -4,8 +4,8 @@ use crate::{
     app::GameDefinition,
     input::ReadOnlySession,
     rules::{
-        Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleSaveSession, RuleTick,
-        SurvivalDefaults,
+        BuiltinDeathRules, Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleSaveSession,
+        RuleTick, SurvivalDefaults,
     },
 };
 use std::time::Duration;
@@ -188,13 +188,14 @@ pub(super) fn bind_definition(app: &mut App) {
         .world()
         .get_resource::<PreparedRules>()
         .map(PreparedRules::fingerprint);
+    let builtin = app.world().get_resource::<BuiltinDeathRules>().map(|r| r.0);
     assert!(
-        fingerprint.is_some() || !app.world().contains_resource::<RuleTick>(),
+        fingerprint.or(builtin).is_some() || !app.world().contains_resource::<RuleTick>(),
         "running network rules require a definition fingerprint"
     );
     // Keep the original motion-only protocol for sessions without a rule runtime.
-    if let Some(bytes) = fingerprint {
-        if room.is_none() {
+    if let Some(bytes) = fingerprint.or(builtin) {
+        if room.is_none() && builtin.is_none() {
             // Removing SurvivalDefaults must not turn a survival program into
             // a legacy death-only session.
             let rules = app.world().resource::<PreparedRules>();
@@ -211,6 +212,11 @@ pub(super) fn bind_definition(app: &mut App) {
             RULE_PROTOCOL_VERSION,
             bytes,
         );
+        if builtin.is_some() {
+            app.world_mut()
+                .resource_mut::<ProtocolHasher>()
+                .add_custom("core-builtin-death-v1");
+        }
         if let Some(identity) = game {
             app.world_mut()
                 .resource_mut::<ProtocolHasher>()
@@ -238,7 +244,7 @@ pub(super) fn bind_definition(app: &mut App) {
             survival,
             "network survival configuration changed"
         );
-        if fingerprint.is_some() {
+        if fingerprint.or(builtin).is_some() {
             assert_eq!(
                 definition.as_deref().map(GameDefinition::fingerprint),
                 game,

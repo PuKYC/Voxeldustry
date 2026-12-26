@@ -97,14 +97,7 @@ impl Plugin for DeathPlugin {
                         .run_if(is_authority),
                 ),
             );
-        if !crate::rules::install(app) {
-            app.add_systems(
-                FixedUpdate,
-                death_check_system
-                    .in_set(DeathDecision)
-                    .run_if(is_authority),
-            );
-        }
+        crate::rules::install(app);
     }
 }
 
@@ -115,19 +108,6 @@ fn damage_system(
     for damage in events.read() {
         if let Ok(mut health) = query.get_mut(damage.entity) {
             health.current = health.current.saturating_sub(damage.amount);
-        }
-    }
-}
-
-type ChangedLivingHealth = (Changed<ExactHealth>, Without<PendingDespawn>);
-
-fn death_check_system(
-    query: Query<(Entity, &ExactHealth), ChangedLivingHealth>,
-    mut requests: MessageWriter<DeathRequest>,
-) {
-    for (entity, health) in &query {
-        if health.current <= 0 {
-            requests.write(DeathRequest(entity));
         }
     }
 }
