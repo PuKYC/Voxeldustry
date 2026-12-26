@@ -35,7 +35,7 @@
 //!
 //! # 落盘屏障
 //!
-//! 采集前先 [SaveStore::quiesce]：把流式层攒下的脏块全部交给后台，并等在途
+//! 合并写前先 [SaveStore::quiesce]：把流式层攒下的脏块全部交给后台，并等在途
 //! 写结束。这样 SaveNow 与后台 region 写不会交叉——否则后台那条「读旧
 //! region -> 整文件覆盖」的写可能在 SaveNow 之后落地，用旧内容盖掉刚写的
 //! 快照；[write_capture] 的合并写也只有在没有并发写时才可靠。屏障失败直接
@@ -76,7 +76,7 @@ use game_engine::save::{SaveConfig, SavePaths, SaveSet, SaveStore};
 
 use crate::input::ReadOnlySession;
 use crate::voxel::stream::VoxelStreamConfig;
-use crate::world::save::{capture_world, write_capture, SaveBlocked};
+use crate::world::save::{capture_world, write_capture, SaveBlocked, SlotRevision};
 
 /// SaveNow 前落盘屏障的超时：正常 flush 是亚毫秒级，5s 已经意味着磁盘或后台
 /// 线程异常；宁可本次存档失败并报错，也不要把主线程无限卡在存档上。
@@ -200,6 +200,16 @@ impl Plugin for WorldSavePlugin {
             .add_message::<SaveNow>()
             .configure_sets(
                 FixedUpdate,
+                SaveSet::Flush.run_if(not(resource_exists::<SaveBlocked>)),
+            )
+            .add_systems(
+                FixedUpdate,
+                guard_pending_writes
+                    .before(SaveSet::Flush)
+                    .in_set(GameTickSet::Save),
+            )
+            .configure_sets(
+                FixedUpdate,
                 crate::gameplay::GameplaySet::Cleanup.before(GameTickSet::Save),
             )
             // 排在 SaveSet::Poll 之后：先让 Flush 推进 tick、Poll 回收后台结果，
@@ -224,6 +234,40 @@ fn autosave_due(config: &WorldSaveConfig, tick: u64) -> bool {
         // 0 与 1 同义：每个 tick；别让 tick % 0 变成 panic。
         Some(interval) if interval <= 1 => true,
         Some(interval) => tick.is_multiple_of(interval),
+    }
+}
+
+/// 只在确有待写块时读盘。引擎 Flush 早于手动/自动存档，不可等 perform_save 才拒绝。
+fn guard_pending_writes(world: &mut World) {
+    if world.contains_resource::<SaveBlocked>() {
+        return;
+    }
+    let Some(store) = world.get_resource::<SaveStore>() else {
+        return;
+    };
+    if store.config().read_only || store.dirty_count() == 0 {
+        return;
+    }
+    if world.contains_resource::<ReadOnlySession>()
+        || world
+            .get_resource::<SaveConfig>()
+            .is_some_and(|c| c.read_only || c.root != store.config().root)
+    {
+        world.insert_resource(SaveBlocked);
+        record_error(world, "只读会话或存档根目录不一致，已阻止后台写入");
+        return;
+    }
+    let paths = SavePaths::new(store.config().root.clone());
+    let rules = world.contains_resource::<crate::rules::RuleSaveSession>();
+    let expected = world
+        .get_resource::<SlotRevision>()
+        .copied()
+        .or_else(|| rules.then(SlotRevision::default));
+    if let Err(error) = super::save::check_save_session(world)
+        .and_then(|_| super::save::read_target(&paths, expected, rules))
+    {
+        world.insert_resource(SaveBlocked);
+        record_error(world, error.to_string());
     }
 }
 
@@ -294,13 +338,15 @@ fn save_now_system(world: &mut World, mut cursor: Local<MessageCursor<SaveNow>>)
 
 /// 真正执行一次全量存档（调用方已经把门控 / tick 判完）。
 ///
-/// 顺序固定：生成器版本检查 -> 刷新路径 -> [SaveStore::quiesce] 屏障 ->
-/// [capture_world] 采集 -> [write_capture] 落盘 -> 记账。失败只记
+/// 屏障前检查目标与身份，屏障成功后才 [write_capture] 落盘并记账。失败只记
 /// [WorldSaveStatus::last_error]，不 panic、不前进 saves / last_world_tick。
 pub(super) fn perform_save(world: &mut World, tick: u64) {
     // 只读会话：连采集都不做。SavePaths 已经在 store 层拒绝写入，这里提前
     // 返回只是省掉一次全量采集与后台任务，并给出一条明确日志。
     if world.contains_resource::<ReadOnlySession>()
+        || world
+            .get_resource::<SaveStore>()
+            .is_some_and(|s| s.config().read_only)
         || world
             .get_resource::<SaveConfig>()
             .is_some_and(|config| config.read_only)
@@ -308,7 +354,7 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
         warn!("只读会话不写存档：本次存档请求不写盘");
         return;
     }
-    if let Err(error) = super::save::check_legacy_session(world) {
+    if let Err(error) = super::save::check_save_session(world) {
         world.insert_resource(SaveBlocked);
         record_error(world, error.to_string());
         return;
@@ -335,6 +381,32 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
     };
 
     refresh_paths(world);
+    if world
+        .get_resource::<SaveStore>()
+        .is_some_and(|s| s.config().root != world.resource::<WorldSavePaths>().paths().root())
+    {
+        world.insert_resource(SaveBlocked);
+        record_error(world, "存档路径与后台写入目录不一致");
+        return;
+    }
+
+    // v3 先确认规则、Actor 和定义都可保存，避免错误会话触发后台写屏障。
+    let prepared = match capture_world(world, tick, generator_version).and_then(|capture| {
+        super::save::check_target(world.resource::<WorldSavePaths>().paths(), &capture)?;
+        let revision = SlotRevision::of(&capture.meta, capture.frozen.as_ref())?;
+        Ok((capture, revision))
+    }) {
+        Ok(value) => value,
+        Err(error) => {
+            if world.contains_resource::<crate::rules::RuleSaveSession>()
+                || world.contains_resource::<SlotRevision>()
+            {
+                world.insert_resource(SaveBlocked);
+            }
+            record_error(world, format!("采集失败：{error}"));
+            return;
+        }
+    };
 
     // 落盘屏障：先让流式层把脏块交给后台并等在途写结束，否则后台那条
     //「读旧 region -> 整文件覆盖」可能在下面的 write_capture 之后落地。
@@ -379,22 +451,24 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
         return;
     }
 
-    match capture_world(world, tick, generator_version) {
-        Ok(capture) => {
-            let written = {
-                let paths = world.resource::<WorldSavePaths>();
-                write_capture(&paths.0, &capture)
-            };
-            match written {
-                Ok(()) => {
-                    let mut owned = world.resource_mut::<super::save::EntityChunks>();
-                    owned.0.retain(|pair| !capture.deletions.contains(pair));
-                    record_success(world, tick);
-                }
-                Err(error) => record_error(world, format!("写盘失败：{error}")),
-            }
+    let (capture, revision) = prepared;
+    let written = {
+        let paths = world.resource::<WorldSavePaths>();
+        write_capture(&paths.0, &capture)
+    };
+    match written {
+        Ok(()) => {
+            world.insert_resource(revision);
+            let mut owned = world.resource_mut::<super::save::EntityChunks>();
+            owned.0.retain(|pair| !capture.deletions.contains(pair));
+            record_success(world, tick);
         }
-        Err(error) => record_error(world, format!("采集失败：{error}")),
+        Err(error) => {
+            if error.path() == "world.rules" {
+                world.insert_resource(SaveBlocked);
+            }
+            record_error(world, format!("写盘失败：{error}"));
+        }
     }
 }
 
@@ -513,12 +587,36 @@ mod tests {
 
     /// 真插件装配（不 mock）：采集 / 读档需要的资源都由插件注册。
     fn test_app(root: &Path, autosave: Option<u64>) -> App {
+        build_app(root, autosave, None)
+    }
+
+    fn build_app(
+        root: &Path,
+        autosave: Option<u64>,
+        session: Option<crate::rules::RuleSaveSession>,
+    ) -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.add_plugins(StableIdPlugin);
         app.add_plugins(PersistPlugin);
         app.add_plugins(WorldPlugin);
         app.add_plugins(GameVoxelPlugin);
+        if let Some(session) = session {
+            use crate::rules::{PreparedRules, RuleCheckpoint};
+            let rules = if let Some(data) = &session.0 {
+                let (rules, step) = RuleCheckpoint::prepare_frozen(data).unwrap();
+                app.insert_resource(Time::<Fixed>::from_duration(step));
+                rules
+            } else {
+                PreparedRules::builtin(true).unwrap()
+            };
+            app.insert_resource(rules)
+                .insert_resource(session)
+                .add_plugins((
+                    crate::gameplay::GameplayPlugin,
+                    crate::gameplay::DeathPlugin,
+                ));
+        }
         // SaveNow 的生成器版本只从流式层配置读；测试里显式给出，缺配置的用例
         // 自己 remove_resource。
         app.init_resource::<VoxelStreamConfig>();
@@ -580,6 +678,85 @@ mod tests {
             .resource_mut::<VoxelDirtySet>()
             .mark_edited_for(Some(body), chunk, VoxelBox::FULL);
         (body, chunk)
+    }
+
+    #[test]
+    fn explicit_v3_restores_existing_entities_and_continues_simulation_clock() {
+        use crate::privacy::ExactHealth;
+        use crate::rules::{RuleSaveSession, RuleTick};
+        use game_engine::save::read_world_meta_with_frozen;
+
+        let dir = TempDir::new("v3_resume");
+        let paths = SavePaths::new(dir.path());
+        let mut live = build_app(dir.path(), Some(1), Some(RuleSaveSession(None)));
+        let (body, chunk) = spawn_island_with_chunk(live.world_mut());
+        let stable = live
+            .world_mut()
+            .resource_mut::<StableIdAllocator>()
+            .allocate();
+        live.world_mut().spawn((
+            stable,
+            Persist {
+                prototype_type_id: 7,
+            },
+            ChunkAnchor::new(body, chunk),
+            ExactHealth::full(12),
+        ));
+        tick(&mut live);
+        tick(&mut live);
+        let (meta, frozen) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
+        assert_eq!(meta.world_tick, 2);
+        assert!(frozen.is_some());
+        drop(live);
+
+        let mut replay = build_app(dir.path(), Some(1), Some(RuleSaveSession(frozen)));
+        let loaded = load_world(replay.world_mut(), &paths, 1).unwrap().unwrap();
+        assert_eq!(loaded.stats.entities, 1);
+        let entity = replay
+            .world()
+            .resource::<StableEntityIndex>()
+            .entity(stable)
+            .unwrap();
+        assert_eq!(
+            replay.world().get::<ExactHealth>(entity).unwrap().current,
+            12
+        );
+        assert_eq!(
+            replay.world().get::<ChunkAnchor>(entity).unwrap().chunk,
+            chunk
+        );
+        assert_eq!(replay.world().resource::<RuleTick>().0, 2);
+        tick(&mut replay);
+        let (meta, frozen) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
+        assert_eq!(meta.world_tick, 3);
+        assert!(frozen.is_some());
+    }
+
+    #[test]
+    fn v3_rechecks_preloaded_sections_and_refuses_identity_changes_before_writes() {
+        use crate::rules::RuleSaveSession;
+        use game_engine::save::read_world_meta_with_frozen;
+
+        let dir = TempDir::new("v3_changed");
+        let paths = SavePaths::new(dir.path());
+        let mut live = build_app(dir.path(), Some(1), Some(RuleSaveSession(None)));
+        let (body, chunk) = spawn_island_with_chunk(live.world_mut());
+        tick(&mut live);
+        let (_, frozen) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
+        let mut candidate = build_app(dir.path(), None, Some(RuleSaveSession(frozen)));
+        tick(&mut live);
+        let original = fs::read(paths.world_meta()).unwrap();
+        let region = fs::read(paths.region(body, chunk)).unwrap();
+        assert!(load_world(candidate.world_mut(), &paths, 1).is_err());
+        assert!(candidate.world().contains_resource::<SaveBlocked>());
+        assert!(candidate.world().resource::<IslandRegistry>().is_empty());
+        let mut capture = capture_world(live.world_mut(), 2, 1).unwrap();
+        capture.frozen.as_mut().unwrap().definition_fingerprint[0] ^= 1;
+        capture.regions.clear();
+        capture.deletions.insert((body, chunk));
+        assert!(write_capture(&paths, &capture).is_err());
+        assert_eq!(fs::read(paths.world_meta()).unwrap(), original);
+        assert_eq!(fs::read(paths.region(body, chunk)).unwrap(), region);
     }
 
     #[test]

@@ -297,7 +297,7 @@ impl Plugin for StreamingWorldPlugin {
         // 只读会话：存档层建只读路径（写操作在 store 层直接拒绝），自动存档仍然
         // 会跑，但每次都被闸门挡下，不会产生任何磁盘写入。
         let read_only = app.world().contains_resource::<ReadOnlySession>()
-            || super::save::check_legacy_session(app.world()).is_err();
+            || super::save::check_save_session(app.world()).is_err();
         if !has_save_layer {
             app.add_plugins(SavePlugin {
                 config: SaveConfig {
@@ -358,7 +358,7 @@ fn bootstrap_streaming_world(world: &mut World) {
     let save_root = world.get_resource::<SaveRoot>().map(|root| root.0.clone());
     if let Some(root) = save_root {
         if !read_only {
-            if let Err(error) = super::save::check_legacy_session(world) {
+            if let Err(error) = super::save::check_save_session(world) {
                 reject_world_load(world, &error);
                 return;
             }
@@ -430,6 +430,7 @@ fn bootstrap_streaming_world(world: &mut World) {
             }
             Err(error)
                 if read_only
+                    || world.contains_resource::<crate::rules::RuleSaveSession>()
                     || world.contains_resource::<crate::bevy_backend::WorldSlotMode>()
                     || error.kind().is_world_rejection() =>
             {
@@ -487,12 +488,16 @@ fn persist_new_slot(world: &mut World) {
     {
         return;
     }
-    super::save_plugin::perform_save(world, 0);
-    if let Some(message) = world
+    let before = world
         .resource::<super::save_plugin::WorldSaveStatus>()
-        .last_error
-        .clone()
-    {
+        .saves;
+    super::save_plugin::perform_save(world, 0);
+    let status = world.resource::<super::save_plugin::WorldSaveStatus>();
+    if status.saves == before {
+        let message = status
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "初始快照未提交".into());
         let error = SaveError::semantic(
             "create.world.meta",
             game_engine::save::SaveErrorKind::Payload {
@@ -550,7 +555,7 @@ fn reject_world_load(world: &mut World, error: &SaveError) {
 fn block_unsafe_unloads(world: &mut World) {
     if world.contains_resource::<SaveStore>()
         && !world.contains_resource::<SaveBlocked>()
-        && super::save::check_legacy_session(world).is_err()
+        && super::save::check_save_session(world).is_err()
     {
         world.insert_resource(SaveBlocked);
     }
@@ -1205,8 +1210,7 @@ mod tests {
         assert!(app.world().contains_resource::<SaveBlocked>());
         assert!(!app.world().resource::<WorldLoadReport>().loaded_from_save);
         assert!(load_world_with_mode(app.world_mut(), &paths, 1, LoadMode::ReadOnly).is_err());
-        let capture = crate::world::save::capture_world(app.world_mut(), 0, 1).unwrap();
-        assert!(crate::world::save::write_capture(&paths, &capture).is_err());
+        assert!(crate::world::save::capture_world(app.world_mut(), 0, 1).is_err());
         assert_eq!(save_tree(dir.path()), original);
     }
 
