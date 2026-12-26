@@ -1,4 +1,6 @@
 //! 离线固定步采样。运行方式见 docs/项目架构/规则性能测试.md。
+mod comparison;
+
 use super::*;
 use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -66,7 +68,7 @@ enum Load {
 #[ignore = "需要独占运行并启动四个测试子进程"]
 fn replay_thread_counts() {
     use game_engine::save::{
-        read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,
+        SavePaths, WorldMeta, read_world_meta_with_frozen, write_world_meta_with_frozen,
     };
     const SLOT: &str = "VOXELDUSTRY_REPLAY_TEST_SLOT";
     if let Some(dir) = std::env::var_os(SLOT) {
