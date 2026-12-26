@@ -12,8 +12,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-const MAX_COMMANDS: usize = 65_536;
-const MAX_CANDIDATES: usize = 1_048_576;
+pub(super) const MAX_COMMANDS: usize = 65_536;
+pub(super) const MAX_CANDIDATES: usize = 1_048_576;
+pub(super) const MAX_ACTIVE: usize = 262_144;
 
 /// 最后执行的固定步。发生故障时不能发布当前步。
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,20 +60,25 @@ fn next_due(now: u64, ticks: u32, fire: bool) -> Result<(Option<Active>, bool), 
 pub(super) struct State {
     pub(super) active: BTreeMap<Entity, BTreeMap<usize, Active>>,
     timers: BTreeMap<(u64, usize), BTreeSet<Entity>>,
+    count: usize,
     used: usize,
 }
 
 impl State {
     pub(super) fn set(&mut self, entity: Entity, index: usize, value: Option<Active>) {
         if let Some(entries) = self.active.get_mut(&entity) {
-            if let Some(Active::Due(d)) = entries.remove(&index) {
-                Self::unschedule(&mut self.timers, d, index, entity);
+            if let Some(old) = entries.remove(&index) {
+                self.count -= 1;
+                if let Active::Due(d) = old {
+                    Self::unschedule(&mut self.timers, d, index, entity);
+                }
             }
             if entries.is_empty() {
                 self.active.remove(&entity);
             }
         }
         if let Some(active) = value {
+            self.count += 1;
             self.active.entry(entity).or_default().insert(index, active);
             if let Active::Due(d) = active {
                 self.timers.entry((d, index)).or_default().insert(entity);
@@ -96,6 +102,7 @@ impl State {
 
     fn cancel(&mut self, entity: Entity) {
         if let Some(entries) = self.active.remove(&entity) {
+            self.count -= entries.len();
             for (index, active) in entries {
                 if let Active::Due(d) = active {
                     Self::unschedule(&mut self.timers, d, index, entity);
@@ -174,6 +181,42 @@ struct Frame {
     epoch: Option<(u64, Phase)>,
 }
 
+#[derive(Default, Resource)]
+struct Bindings {
+    entities: BTreeMap<u64, Entity>,
+    ids: BTreeMap<Entity, u64>,
+}
+
+impl Bindings {
+    fn check(&mut self, observer: &Observer, changed: &BTreeSet<Entity>) -> Result<(), String> {
+        let strict = observer.role.as_deref() == Some(&super::SimulationRole::ServerAuthority);
+        for &entity in changed {
+            let Ok((_, _, id)) = observer.facts.get(entity) else {
+                if let Some(old) = self.ids.remove(&entity) {
+                    self.entities.remove(&old);
+                }
+                continue;
+            };
+            let Some(&StableEntityId(id)) = id else {
+                if strict || self.ids.contains_key(&entity) {
+                    return Err(format!("missing stable ID for {entity:?}"));
+                }
+                continue;
+            };
+            if id == 0
+                || self.ids.insert(entity, id).is_some_and(|old| old != id)
+                || self
+                    .entities
+                    .insert(id, entity)
+                    .is_some_and(|old| old != entity)
+            {
+                return Err(format!("duplicate or rebound stable ID {id}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn begin(mut tick: ResMut<RuleTick>, mut state: ResMut<State>, mut fault: ResMut<RuleFault>) {
     state.used = 0;
     match tick.0.checked_add(1) {
@@ -199,6 +242,7 @@ type Facts = (
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct Observer<'w, 's> {
+    role: Option<Res<'w, super::SimulationRole>>,
     changed: Query<'w, 's, Entity, HealthChange>,
     hunger: Query<'w, 's, Entity, (With<ExactHealth>, Changed<Hunger>)>,
     removed_health: RemovedComponents<'w, 's, ExactHealth>,
@@ -239,6 +283,7 @@ fn observe<const PRE: bool>(
     tick: Res<RuleTick>,
     mut frame: ResMut<Frame>,
     mut fault: ResMut<RuleFault>,
+    mut bindings: ResMut<Bindings>,
 ) {
     let phase = if PRE {
         Phase::PreCombat
@@ -253,6 +298,10 @@ fn observe<const PRE: bool>(
         .chain(observer.removed_id.read())
         .collect();
     let mut hunger = None;
+    if let Err(reason) = bindings.check(&observer, &health) {
+        fault.0 = Some(reason);
+        return;
+    }
     let Some(routes) = layout.routes.get(&phase) else {
         return;
     };
@@ -362,6 +411,7 @@ fn commit<const PRE: bool>(
     tick: Res<RuleTick>,
     mut fault: ResMut<RuleFault>,
     mut out: Output,
+    ids: Query<Option<&StableEntityId>, With<ExactHealth>>,
 ) {
     let phase = if PRE {
         Phase::PreCombat
@@ -375,6 +425,10 @@ fn commit<const PRE: bool>(
             return;
         }
     };
+    if let Err(reason) = validate_commit(&changes, &state, &ids) {
+        fault.0 = Some(reason);
+        return;
+    }
     for c in changes {
         let entity = c.entity;
         state.set(entity, c.index, c.next);
@@ -394,6 +448,34 @@ fn commit<const PRE: bool>(
             }
         }
     }
+}
+
+fn validate_commit(
+    changes: &[Change],
+    state: &State,
+    ids: &Query<Option<&StableEntityId>, With<ExactHealth>>,
+) -> Result<(), String> {
+    let mut count = state.count;
+    for c in changes {
+        if state
+            .active
+            .get(&c.entity)
+            .is_some_and(|a| a.contains_key(&c.index))
+        {
+            count -= 1;
+        }
+        if c.next.is_some() {
+            count += 1;
+            let id = ids.get(c.entity).map_err(|_| "rule target removed")?;
+            if id.map_or(Subject::Local(c.entity), |id| Subject::Stable(id.0)) != c.subject {
+                return Err("rule subject changed before commit".into());
+            }
+        }
+    }
+    if count > MAX_ACTIVE {
+        return Err(format!("active rules exceed budget: {count}"));
+    }
+    Ok(())
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -421,6 +503,7 @@ pub(super) fn install(app: &mut App, rules: PreparedRules) {
         );
     }
     app.init_resource::<RuleTick>()
+        .init_resource::<Bindings>()
         .init_resource::<RuleFault>()
         .init_resource::<State>()
         .insert_resource(frame)

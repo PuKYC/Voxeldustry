@@ -14,7 +14,7 @@ use game_engine::{
 use std::collections::BTreeMap;
 
 const VERSION: u16 = 1;
-const MAX_ENTRIES: usize = 262_144;
+const MAX_ENTRIES: usize = super::runtime::MAX_ACTIVE;
 const MAX_BYTES: usize = MAX_SECTION_PAYLOAD_LEN as usize;
 const MAX_NAME: usize = 64 + 1 + 64;
 

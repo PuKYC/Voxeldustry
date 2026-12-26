@@ -221,6 +221,33 @@ fn cancel_on_due_tick_and_reenter_with_custom_interval() {
 }
 
 #[test]
+fn identity_faults_stop_the_phase_before_damage_and_block_checkpoints() {
+    for role in [
+        SimulationRole::OfflineAuthority,
+        SimulationRole::ServerAuthority,
+    ] {
+        let mut sim = app(Some(PreparedRules::builtin(true).unwrap()), role);
+        sim.world_mut()
+            .spawn((StableEntityId(7), ExactHealth::full(2)));
+        step(&mut sim, 1);
+        let target = sim.world_mut().spawn(ExactHealth::full(2)).id();
+        if role == SimulationRole::OfflineAuthority {
+            sim.world_mut().entity_mut(target).insert(StableEntityId(7));
+        }
+        sim.world_mut().write_message(DamageEvent {
+            entity: target,
+            amount: 1,
+        });
+        sim.world_mut().run_schedule(FixedUpdate);
+        assert!(sim.world().resource::<RuleFault>().0.is_some());
+        assert_eq!(health(&sim, target), 2);
+        assert!(RuleCheckpoint::freeze(sim.world_mut()).is_err());
+        sim.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(sim.world().resource::<RuleTick>().0, 2);
+    }
+}
+
+#[test]
 fn replica_and_read_only_skip_legacy_and_compiled_damage() {
     for role in [SimulationRole::ClientReplica, SimulationRole::ReadOnly] {
         for prepared in [None, Some(PreparedRules::builtin(true).unwrap())] {

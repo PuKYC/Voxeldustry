@@ -71,6 +71,9 @@ pub(super) fn fingerprint(program: &Program, plan: &Plan, survival: bool) -> [u8
     out.len(MAX_RULES);
     out.len(MAX_ACTIONS);
     out.len(MAX_WATCHERS);
+    out.len(crate::rules::runtime::MAX_COMMANDS);
+    out.len(crate::rules::runtime::MAX_CANDIDATES);
+    out.len(crate::rules::runtime::MAX_ACTIVE);
     out.u32(MAX_TICKS);
     out.bytes(&[u8::from(survival)]);
     // Program::compile 已按稳定名字排序，禁用项仍在程序中。
