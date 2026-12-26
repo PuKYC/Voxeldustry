@@ -10,7 +10,14 @@ use game_engine::identity::StableEntityId;
 use game_engine::rules::{Action, Attribute, Phase, Trigger};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
+
+#[cfg(test)]
+#[path = "slot_tests.rs"]
+mod slot_tests;
 
 pub(super) const MAX_COMMANDS: usize = 65_536;
 pub(super) const MAX_CANDIDATES: usize = 1_048_576;
@@ -169,10 +176,43 @@ struct Change {
     fire: bool,
 }
 
+struct Publication {
+    epoch: (u64, Phase),
+    batch: u32,
+    result: Result<Vec<Change>, String>,
+}
+
 #[derive(Default)]
 struct Slot {
     inputs: Vec<Sample>,
-    output: OnceLock<Result<Vec<Change>, String>>,
+    output: OnceLock<Publication>,
+    duplicate: AtomicBool,
+}
+
+impl Slot {
+    fn publish(&self, publication: Publication) {
+        if self.output.set(publication).is_err() {
+            // 求值系统仅写自己的槽；提交系统取得独占访问后统一拒绝整个阶段。
+            self.duplicate.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&mut self, epoch: (u64, Phase), batch: u32) -> Result<Vec<Change>, String> {
+        if *self.duplicate.get_mut() {
+            return Err(format!("duplicate batch result {batch} at {epoch:?}"));
+        }
+        let output = self
+            .output
+            .take()
+            .ok_or_else(|| format!("missing batch result {batch} at {epoch:?}"))?;
+        if output.epoch != epoch || output.batch != batch {
+            return Err(format!(
+                "batch epoch mismatch: expected {batch} at {epoch:?}, got {} at {:?}",
+                output.batch, output.epoch
+            ));
+        }
+        output.result
+    }
 }
 
 #[derive(Resource, Default)]
@@ -371,7 +411,7 @@ fn collect(
     for &slot in layout.slots.get(&phase).into_iter().flatten() {
         let batch = &mut frame.slots[slot];
         batch.inputs.clear();
-        changes.extend(batch.output.take().ok_or("missing batch result")??);
+        changes.extend(batch.take((tick, phase), layout.rules.plan.batches()[slot].id)?);
     }
     let rules = layout.rules.program.rules();
     let count: usize = changes
@@ -488,12 +528,14 @@ pub(super) fn install(app: &mut App, rules: PreparedRules) {
     let mut frame = Frame::default();
     for (slot, batch) in rules.plan.batches().iter().enumerate() {
         frame.slots.push(Slot::default());
+        let (id, phase) = (batch.id, batch.phase);
         let run = move |frame: Res<Frame>, layout: Res<Layout>, tick: Res<RuleTick>| {
             let slot = &frame.slots[slot];
-            assert!(
-                slot.output.set(evaluate(slot, &layout, tick.0)).is_ok(),
-                "duplicate batch"
-            );
+            slot.publish(Publication {
+                epoch: (tick.0, phase),
+                batch: id,
+                result: evaluate(slot, &layout, tick.0),
+            });
         };
         app.add_systems(
             FixedUpdate,
