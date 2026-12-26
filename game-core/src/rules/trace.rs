@@ -17,6 +17,7 @@ use game_engine::{
     rules::{Action, Condition, Phase, Rule, Trigger},
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 #[path = "trace_tests.rs"]
@@ -41,7 +42,7 @@ pub enum TracePhase {
     Cleanup,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraceFilter {
     pub subject: Option<TraceSubject>,
     pub rule: Option<String>,
@@ -118,6 +119,7 @@ pub struct RuleTrace {
 
 impl RuleTrace {
     pub const MAX_ENTRIES: usize = 65_536;
+    pub const DEFAULT_LIMIT: usize = 4_096;
 
     pub fn new(limit: usize, filter: TraceFilter) -> Self {
         Self {
@@ -130,8 +132,44 @@ impl RuleTrace {
         }
     }
 
+    /// 运行期更新上限与过滤条件；保留已有记录，缩小时只淘汰最旧条目。
+    pub fn configure(&mut self, limit: usize, filter: TraceFilter) {
+        self.limit = limit.min(Self::MAX_ENTRIES);
+        self.filter = filter;
+        while self.entries.len() > self.limit {
+            self.entries.pop_front();
+        }
+        while self.sources.len() > self.limit {
+            self.sources.pop_first();
+        }
+        while self.combat.len() > self.limit {
+            self.combat.pop_front();
+        }
+        while self.pending.len() > self.limit {
+            self.pending.pop_front();
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn filter(&self) -> &TraceFilter {
+        &self.filter
+    }
+
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &TraceEntry> + ExactSizeIterator {
         self.entries.iter()
+    }
+
+    pub fn snapshot(&self, latest_tick: Option<u64>) -> RuleTraceSnapshot {
+        RuleTraceSnapshot {
+            enabled: true,
+            limit: self.limit,
+            filter: self.filter.clone(),
+            latest_tick,
+            entries: self.entries.iter().cloned().collect(),
+        }
     }
 
     fn push(&mut self, entry: TraceEntry) {
@@ -191,6 +229,168 @@ fn append<T>(buffer: &mut VecDeque<T>, limit: usize, entry: T) {
         buffer.pop_front();
     }
     buffer.push_back(entry);
+}
+
+/// 跨线程控制配置：Godot 主线程写、后台 Bevy 在同步系统读取。
+///
+/// `limit` 始终被夹到 [`RuleTrace::MAX_ENTRIES`]；默认关闭且上限为
+/// [`RuleTrace::DEFAULT_LIMIT`]。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleTraceConfig {
+    pub enabled: bool,
+    pub limit: usize,
+    pub filter: TraceFilter,
+}
+
+impl Default for RuleTraceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            limit: RuleTrace::DEFAULT_LIMIT,
+            filter: TraceFilter::default(),
+        }
+    }
+}
+
+impl RuleTraceConfig {
+    fn sanitized(mut self) -> Self {
+        self.limit = self.limit.min(RuleTrace::MAX_ENTRIES);
+        self
+    }
+}
+
+/// 可跨线程克隆的纯诊断快照，不包含任何 ECS 句柄或可变状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleTraceSnapshot {
+    pub enabled: bool,
+    pub limit: usize,
+    pub filter: TraceFilter,
+    pub latest_tick: Option<u64>,
+    pub entries: Vec<TraceEntry>,
+}
+
+impl Default for RuleTraceSnapshot {
+    fn default() -> Self {
+        let config = RuleTraceConfig::default();
+        Self::from_config(&config)
+    }
+}
+
+impl RuleTraceSnapshot {
+    fn from_config(config: &RuleTraceConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            limit: config.limit,
+            filter: config.filter.clone(),
+            latest_tick: None,
+            entries: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct RuleTraceHandleState {
+    config: RuleTraceConfig,
+    snapshot: RuleTraceSnapshot,
+}
+
+/// Godot 节点与后台 Bevy 共享的控制/快照句柄（默认关闭）。
+///
+/// 作为 Bevy `Resource` 插入 App 时，`trace::install` 的末端同步系统会在
+/// `Last` 按配置插入/更新/移除 [`RuleTrace`]，并把最新 entries 克隆发布到此
+/// 句柄。没有插入该资源时，旧路径仍可手动插入 [`RuleTrace`] 工作。
+#[derive(Resource, Clone, Debug, Default)]
+pub struct RuleTraceHandle(Arc<Mutex<RuleTraceHandleState>>);
+
+impl RuleTraceHandle {
+    pub const DEFAULT_LIMIT: usize = RuleTrace::DEFAULT_LIMIT;
+    pub const MAX_ENTRIES: usize = RuleTrace::MAX_ENTRIES;
+
+    pub fn new(config: RuleTraceConfig) -> Self {
+        let config = config.sanitized();
+        let snapshot = RuleTraceSnapshot::from_config(&config);
+        Self(Arc::new(Mutex::new(RuleTraceHandleState {
+            config,
+            snapshot,
+        })))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RuleTraceHandleState> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_config(&self, config: RuleTraceConfig) {
+        let config = config.sanitized();
+        let mut state = self.lock();
+        state.config = config.clone();
+        state.snapshot.enabled = config.enabled;
+        state.snapshot.limit = config.limit;
+        state.snapshot.filter = config.filter;
+        if !state.config.enabled {
+            state.snapshot.latest_tick = None;
+            state.snapshot.entries.clear();
+        }
+    }
+
+    pub fn config(&self) -> RuleTraceConfig {
+        self.lock().config.clone()
+    }
+
+    pub fn publish_snapshot(&self, snapshot: RuleTraceSnapshot) {
+        self.lock().snapshot = snapshot;
+    }
+
+    pub fn snapshot(&self) -> RuleTraceSnapshot {
+        self.lock().snapshot.clone()
+    }
+
+    /// 清空 entries 与最新 tick，同时保留当前控制配置的元数据。
+    pub fn clear_snapshot(&self) {
+        let mut state = self.lock();
+        let config = state.config.clone();
+        state.snapshot = RuleTraceSnapshot::from_config(&config);
+    }
+
+    /// 回到默认关闭状态并清空快照。
+    pub fn reset(&self) {
+        let mut state = self.lock();
+        state.config = RuleTraceConfig::default();
+        state.snapshot = RuleTraceSnapshot::default();
+    }
+}
+
+/// 固定步边界后的同步桥：在 `Last` 独占 World，读取共享句柄配置并
+/// 插入/更新/移除 `RuleTrace`，最后发布纯数据快照。
+///
+/// 该函数只碰诊断资源与共享句柄，不进入规则、校验和或检查点。
+fn sync_handle(world: &mut World) {
+    let Some(handle) = world.get_resource::<RuleTraceHandle>().cloned() else {
+        return;
+    };
+    let config = handle.config();
+    if config.enabled {
+        if world.contains_resource::<RuleTrace>() {
+            world
+                .resource_mut::<RuleTrace>()
+                .configure(config.limit, config.filter);
+        } else {
+            world.insert_resource(RuleTrace::new(config.limit, config.filter));
+        }
+        let latest_tick = world.get_resource::<RuleTick>().map(|tick| tick.0);
+        let snapshot = world
+            .get_resource::<RuleTrace>()
+            .map(|trace| trace.snapshot(latest_tick));
+        if let Some(snapshot) = snapshot {
+            handle.publish_snapshot(snapshot);
+        }
+    } else {
+        if world.contains_resource::<RuleTrace>() {
+            world.remove_resource::<RuleTrace>();
+        }
+        handle.clear_snapshot();
+    }
 }
 
 // 即使未开启，也推进独立消息游标，防止运行中开启时错记上一步的消息。
@@ -320,6 +520,7 @@ fn cleanup(mut trace: ResMut<RuleTrace>, tick: Res<RuleTick>, alive: Query<()>) 
 }
 
 pub(super) fn install(app: &mut App) {
+    app.add_systems(Last, sync_handle);
     app.add_systems(
         FixedUpdate,
         (

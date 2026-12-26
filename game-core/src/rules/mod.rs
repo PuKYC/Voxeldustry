@@ -13,11 +13,15 @@ use game_engine::rules::{plan_new, Plan, Program};
 use std::sync::Arc;
 
 pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
+pub use game_engine::rules::{Action, Attribute, Condition, Trigger};
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
 pub use persistence::RuleStateV1;
 pub use runtime::{RuleCommandBudget, RuleFault, RuleMetrics, RuleTick};
-pub use trace::{RuleTrace, TraceEntry, TraceEvent, TraceFilter, TracePhase, TraceSubject};
+pub use trace::{
+    RuleTrace, RuleTraceConfig, RuleTraceHandle, RuleTraceSnapshot, TraceEntry, TraceEvent,
+    TraceFilter, TracePhase, TraceSubject,
+};
 
 /// 只由显式的 v3 会话安装。已存在的档保留准备期预读的冻结状态。
 #[derive(Resource, Clone)]

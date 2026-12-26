@@ -21,7 +21,7 @@ use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::dev::demo::DemoPlugin;
 use crate::mods::{default_core_mods, CoreMods};
 use crate::package::{collect_active_mod_ui, ActiveModUi, LoadedPackage};
-use crate::rules::{source::Options as RuleOptions, RuleSaveSession};
+use crate::rules::{source::Options as RuleOptions, RuleSaveSession, RuleTraceHandle};
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::ObjectTablesHandle;
 use crate::voxel::terrain::{TerrainConfig, TerrainMode, VoxelLodHandle, VoxelLodRuntime};
@@ -181,6 +181,10 @@ pub struct BevyBackendConfig {
     /// None 时拒绝只留在 World 的 [`crate::world::WorldLoadRejection`] 资源里
     /// （headless / 单测）。
     pub world_load_rejection: Option<WorldLoadRejectionHandle>,
+    /// 运行期规则诊断的控制/快照句柄（Godot 写、Bevy 在 `Last` 同步）。
+    ///
+    /// None 时默认关闭：不插入 `RuleTrace`、不记录任何诊断条目。
+    pub rule_trace: Option<RuleTraceHandle>,
 }
 
 impl Default for BevyBackendConfig {
@@ -209,6 +213,7 @@ impl Default for BevyBackendConfig {
             active_mod_ui_tx: None,
             read_only: false,
             world_load_rejection: None,
+            rule_trace: None,
         }
     }
 }
@@ -242,6 +247,7 @@ struct CoreGameModule {
     active_mod_ui_tx: Option<Sender<Vec<ActiveModUi>>>,
     read_only: bool,
     world_load_rejection: Option<WorldLoadRejectionHandle>,
+    rule_trace: Option<RuleTraceHandle>,
 }
 
 fn validate_slot_assembly(
@@ -382,6 +388,11 @@ impl CoreGameModule {
         // 拒绝句柄必须早于 CoreGame.build：bootstrap_streaming_world 在 Startup
         // 里就要写它，晚于 build 插入就赶不上这一帧。
         if let Some(handle) = &self.world_load_rejection {
+            app.insert_resource(handle.clone());
+        }
+        // 诊断控制/快照句柄必须在 CoreGame.build 之前插入：trace::install 注册的
+        // Last 同步系统会读取它，默认关闭时不创建 RuleTrace。
+        if let Some(handle) = &self.rule_trace {
             app.insert_resource(handle.clone());
         }
         // 只读资源必须早于 CoreGame.build：InputPlugin 在 build 时看它决定是否
@@ -816,6 +827,7 @@ fn run_backend(
             active_mod_ui_tx: config.active_mod_ui_tx,
             read_only: config.read_only,
             world_load_rejection: config.world_load_rejection,
+            rule_trace: config.rule_trace,
         },
         bridge,
         ctrl_rx,
@@ -856,6 +868,7 @@ mod tests {
             active_mod_ui_tx: None,
             read_only: false,
             world_load_rejection: None,
+            rule_trace: None,
         }
     }
 
