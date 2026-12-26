@@ -14,7 +14,7 @@ use super::{add_resolved_plugins, WorldBuildError};
 use crate::{
     mods::CoreMods,
     package::{PackageMod, RulePackages},
-    rules::{PreparedRules, RuleCheckpoint},
+    rules::{source, PreparedRules, RuleCheckpoint},
     spec::{CoreSpec, SessionTables},
     static_data::{self, ObjectTableSources, ObjectTables},
     world::{default_plugin_selection, resolve_plugins, PluginEntry},
@@ -64,7 +64,7 @@ pub struct CoreGameBuilder {
     selection: Option<Vec<String>>,
     sources: ObjectTableSources,
     read_only: bool,
-    offline_rules: Option<bool>,
+    offline_rules: Option<source::Options>,
 }
 
 impl CoreGameBuilder {
@@ -92,8 +92,12 @@ impl CoreGameBuilder {
     }
 
     /// 离线新世界显式选择。false 只启用死亡规则。持久化另由会话入口授权。
-    pub fn offline_rules(mut self, survival: bool) -> Self {
-        self.offline_rules = Some(survival);
+    pub fn offline_rules(self, survival: bool) -> Self {
+        self.offline_rule_options(source::Options::survival(survival))
+    }
+
+    pub fn offline_rule_options(mut self, options: source::Options) -> Self {
+        self.offline_rules = Some(options);
         self
     }
 
@@ -179,11 +183,11 @@ impl CoreGameBuilder {
                 return Err(ModError::Definition("读档不能覆盖已冻结规则".into()).into())
             }
             (Some(rules), None) => Some(rules),
-            (None, Some(survival)) => {
-                let program = crate::rules::source::installed(packages.world(), survival)
-                    .map_err(ModError::Definition)?;
-                Some(PreparedRules::new(program, survival))
-            }
+            (None, Some(options)) => Some(
+                source::installed_with_options(packages.world(), options)
+                    .map_err(ModError::Definition)?
+                    .into_prepared(),
+            ),
             _ => None,
         };
         let mut core = FrozenCore {

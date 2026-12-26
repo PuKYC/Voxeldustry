@@ -21,7 +21,7 @@ use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::dev::demo::DemoPlugin;
 use crate::mods::{default_core_mods, CoreMods};
 use crate::package::{collect_active_mod_ui, ActiveModUi, LoadedPackage};
-use crate::rules::RuleSaveSession;
+use crate::rules::{source::Options as RuleOptions, RuleSaveSession};
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::ObjectTablesHandle;
 use crate::voxel::terrain::{TerrainConfig, TerrainMode, VoxelLodHandle, VoxelLodRuntime};
@@ -220,7 +220,7 @@ impl Default for BevyBackendConfig {
 /// StreamingWorldPlugin 在同一遍 build 里读 SaveRoot 决定是否接存档层；
 /// 顺序反了两个资源都还是默认值（Eager / 不落盘），而且不会有任何报错。
 struct CoreGameModule {
-    create_survival: bool,
+    create_rules: Option<RuleOptions>,
     fixed_step: Duration,
     session_tables_tx: Option<Sender<SessionTables>>,
     enable_demo: bool,
@@ -398,7 +398,7 @@ impl CoreGameModule {
     }
 
     fn assemble_world(&self, app: &mut App) -> Result<(), ModuleBuildFailure> {
-        if self.create_survival && self.slot_mode != WorldSlotMode::Create {
+        if self.create_rules.is_some() && self.slot_mode != WorldSlotMode::Create {
             return Err(slot_error("save.invalid_slot", "生存建档只允许显式 Create"));
         }
         let (meta, mut frozen) = match self.prepare_slot()? {
@@ -477,8 +477,8 @@ impl CoreGameModule {
             }
             prepared
         } else {
-            let builder = if self.create_survival {
-                builder.offline_rules(true)
+            let builder = if let Some(options) = self.create_rules {
+                builder.offline_rule_options(options)
             } else {
                 builder
             };
@@ -516,11 +516,12 @@ impl CoreGameModule {
         if let Some(revision) = revision {
             app.insert_resource(revision);
         }
-        if resume_spawn || (self.create_survival && self.voxel_viewer && cfg!(feature = "physics"))
+        if resume_spawn
+            || (self.create_rules.is_some() && self.voxel_viewer && cfg!(feature = "physics"))
         {
             app.insert_resource(crate::world::save::PendingViewerSpawn);
         }
-        if self.create_survival || frozen.is_some() {
+        if self.create_rules.is_some() || frozen.is_some() {
             app.insert_resource(RuleSaveSession(frozen));
         }
         if let Some(saved) = &meta {
@@ -638,7 +639,7 @@ pub fn run_bevy_backend(
     config: BevyBackendConfig,
     bridge: ClientBridge,
 ) {
-    run_backend(ctrl_rx, life_tx, session, config, bridge, false);
+    run_backend(ctrl_rx, life_tx, session, config, bridge, None);
 }
 
 /// Rust 宿主显式创建生存规则档。要求可写的 Streaming + Create；
@@ -650,7 +651,26 @@ pub fn run_bevy_backend_with_survival(
     config: BevyBackendConfig,
     bridge: ClientBridge,
 ) {
-    run_backend(ctrl_rx, life_tx, session, config, bridge, true);
+    run_bevy_backend_with_rule_options(
+        ctrl_rx,
+        life_tx,
+        session,
+        config,
+        bridge,
+        RuleOptions::survival(true),
+    );
+}
+
+/// 只接受新建档选项；重开世界时由冻结程序恢复，禁止追加覆盖。
+pub fn run_bevy_backend_with_rule_options(
+    ctrl_rx: Receiver<BevyControlMsg>,
+    life_tx: Sender<FromBevy>,
+    session: u64,
+    config: BevyBackendConfig,
+    bridge: ClientBridge,
+    options: RuleOptions,
+) {
+    run_backend(ctrl_rx, life_tx, session, config, bridge, Some(options));
 }
 
 fn run_backend(
@@ -659,7 +679,7 @@ fn run_backend(
     session: u64,
     config: BevyBackendConfig,
     bridge: ClientBridge,
-    create_survival: bool,
+    create_rules: Option<RuleOptions>,
 ) {
     let Some(fixed_step) = Duration::try_from_secs_f64(config.fixed_hz.recip())
         .ok()
@@ -682,7 +702,7 @@ fn run_backend(
             fixed_hz: config.fixed_hz,
         },
         CoreGameModule {
-            create_survival,
+            create_rules,
             fixed_step,
             session_tables_tx: config.session_tables_tx,
             enable_demo: config.enable_demo,
@@ -722,7 +742,7 @@ mod tests {
     /// 只关心装配顺序：其它装饰字段全关，避免把 demo / perf / 观察者一起拉起来。
     fn module(terrain_mode: TerrainMode, save_dir: Option<PathBuf>) -> CoreGameModule {
         CoreGameModule {
-            create_survival: false,
+            create_rules: None,
             fixed_step: Time::<Fixed>::from_hz(60.0).timestep(),
             session_tables_tx: None,
             enable_demo: false,
@@ -855,7 +875,7 @@ mod tests {
     fn survival_creation_requires_explicit_writable_slot_and_death_before_install() {
         let path = survival_path();
         let mut create = module(TerrainMode::Streaming, Some(path.clone()));
-        create.create_survival = true;
+        create.create_rules = Some(RuleOptions::survival(true));
         create.plugins = Some(
             REQUIRED_WORLD_PLUGINS
                 .iter()
@@ -886,13 +906,21 @@ mod tests {
         let root = survival_path();
         let mut create = module(TerrainMode::Streaming, Some(root.clone()));
         create.slot_mode = WorldSlotMode::Create;
-        create.create_survival = true;
+        let options = RuleOptions {
+            survival: Some(true),
+            interval_ticks: Some(31),
+            damage_amount: Some(7),
+        };
+        create.create_rules = Some(options);
         let mut app = assembly_app();
         create.build(&mut app);
         assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
         assert!(app.world().resource::<RuleSaveSession>().0.is_none());
         assert!(app.world().contains_resource::<SurvivalDefaults>());
         let rules = app.world().resource::<PreparedRules>().fingerprint();
+        let preview = crate::rules::source::with_options(&[], options).unwrap();
+        assert_eq!(rules, preview.into_prepared().fingerprint());
+        assert_ne!(rules, PreparedRules::builtin(true).unwrap().fingerprint());
         app.finish();
         app.cleanup();
         app.update();
