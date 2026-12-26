@@ -76,7 +76,7 @@ use game_engine::save::{SaveConfig, SaveError, SaveErrorKind, SavePaths, SaveSet
 
 use crate::input::ReadOnlySession;
 use crate::voxel::stream::VoxelStreamConfig;
-use crate::world::save::{capture_world, write_capture, SaveBlocked, SlotRevision};
+use crate::world::save::{capture_world, write_capture, SaveBlocked, SlotRevision, WorldCapture};
 
 /// SaveNow 前落盘屏障的超时：正常 flush 是亚毫秒级，5s 已经意味着磁盘或后台
 /// 线程异常；宁可本次存档失败并报错，也不要把主线程无限卡在存档上。
@@ -511,15 +511,19 @@ fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
         return;
     }
 
+    let expected_step = world
+        .get_resource::<bevy::time::Time<bevy::time::Fixed>>()
+        .map(|time| time.timestep());
     let (capture, revision) = prepared;
     let written = {
         let paths = world.resource::<WorldSavePaths>();
-        if capture.frozen.is_some()
-            && world.get_resource::<crate::bevy_backend::WorldSlotMode>()
-                == Some(&crate::bevy_backend::WorldSlotMode::Create)
+        if world.get_resource::<crate::bevy_backend::WorldSlotMode>()
+            == Some(&crate::bevy_backend::WorldSlotMode::Create)
             && world.resource::<WorldSaveStatus>().saves == 0
         {
-            publish_initial_slot(&paths.0, |stage| write_capture(stage, &capture))
+            publish_initial_slot(&paths.0, &capture, expected_step, |stage| {
+                write_capture(stage, &capture)
+            })
         } else {
             write_capture(&paths.0, &capture)
         }
@@ -542,13 +546,20 @@ fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
     }
 }
 
-/// Create 已独占空目录。所有 region 和 meta 写完后才发布；只递归清理本次创建的暂存目录。
+/// Create 初次快照：写入 sibling 临时槽 -> 正式只读路径校验 -> rename 发布。
+///
+/// 全部 region 与 meta 成功写完并通过 `validate_captured_slot` 之后才 rename
+/// 到最终 root；校验前最终槽目录里没有任何文件。失败只递归清理本次暂存目录，
+/// 并清掉仍为空的 Create 占位目录（非空已有槽保持原状，绝不覆盖/触碰）。
 fn publish_initial_slot(
     paths: &SavePaths,
+    capture: &WorldCapture,
+    expected_step: Option<std::time::Duration>,
     write: impl FnOnce(&SavePaths) -> Result<(), SaveError>,
 ) -> Result<(), SaveError> {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let root = paths.root();
     let io = |error: std::io::Error| {
@@ -561,23 +572,48 @@ fn publish_initial_slot(
             },
         )
     };
+    let cleanup_empty_root = || {
+        if root.is_dir() {
+            match fs::remove_dir(root) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(error) => warn!("清理初始存档空槽失败 {}：{error}", root.display()),
+            }
+        }
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |delta| delta.as_nanos());
     let stage = root.with_file_name(format!(
-        ".creating-{}-{}",
+        ".creating-{}-{}-{}",
         std::process::id(),
+        nanos,
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::create_dir(&stage).map_err(io)?;
-    let result = write(&SavePaths::new(&stage)).and_then(|()| {
-        // Windows 不支持直接用目录覆盖目录。remove_dir 只会删除空占位。
+    if let Err(error) = fs::create_dir(&stage) {
+        cleanup_empty_root();
+        return Err(io(error));
+    }
+    let result = (|| {
+        let stage_paths = SavePaths::new(&stage);
+        write(&stage_paths)?;
+        super::save::validate_captured_slot(&stage_paths, capture, expected_step)?;
+        // 只移除空的 Create 占位目录；非空目录/已有槽让 remove_dir 直接失败，
+        // 保持原状并把错误交给调用方。Windows 不支持目录覆盖目录。
         if root.try_exists().map_err(io)? {
             fs::remove_dir(root).map_err(io)?;
         }
         fs::rename(&stage, root).map_err(io)
-    });
+    })();
     if result.is_err() {
         if let Err(error) = fs::remove_dir_all(&stage) {
             warn!("清理初始存档暂存目录失败 {}：{error}", stage.display());
         }
+        cleanup_empty_root();
     }
     result
 }
@@ -792,6 +828,41 @@ mod tests {
         (body, chunk)
     }
 
+    fn frozen_section_bytes(
+        frozen: &game_engine::save::FrozenWorld,
+    ) -> Vec<(String, u16, Vec<u8>)> {
+        frozen
+            .sections
+            .iter()
+            .map(|section| (section.id.clone(), section.schema, section.payload.clone()))
+            .collect()
+    }
+
+    fn section_bytes<'a>(sections: &'a [(String, u16, Vec<u8>)], id: &str) -> &'a [u8] {
+        sections
+            .iter()
+            .find(|entry| entry.0.as_str() == id)
+            .map_or(&[][..], |entry| entry.2.as_slice())
+    }
+
+    fn save_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).expect("读存档目录") {
+                let path = entry.expect("读目录项").path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let relative = path.strip_prefix(root).expect("在存档根下").to_path_buf();
+                    out.push((relative, fs::read(&path).expect("读文件")));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     #[test]
     fn initial_v3_failure_discards_stage_and_retry_preserves_frozen_sections() {
         use crate::bevy_backend::WorldSlotMode;
@@ -806,7 +877,24 @@ mod tests {
             .insert_resource(SaveRoot(root.clone()));
         let (body, key) = spawn_island_with_chunk(app.world_mut());
         let capture = capture_world(app.world_mut(), 0, GENERATOR_VERSION).unwrap();
-        let error = publish_initial_slot(&paths, |stage| {
+        let expected_frozen = capture.frozen.as_ref().expect("规则世界必须冻结").clone();
+        assert_eq!(
+            expected_frozen
+                .sections
+                .iter()
+                .map(|section| section.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "core:actors",
+                "core:config",
+                "core:deaths",
+                "core:program",
+                "core:rules",
+                "core:schedule",
+                "core:subjects",
+            ]
+        );
+        let error = publish_initial_slot(&paths, &capture, None, |stage| {
             let mut tmp = stage.world_meta().into_os_string();
             tmp.push(".tmp");
             fs::create_dir(PathBuf::from(tmp)).unwrap();
@@ -815,6 +903,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind().code(), "save.io");
         assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+        assert!(!root.exists(), "发布失败不能留下最终槽或空槽");
 
         fs::create_dir(&root).unwrap();
         super::super::streaming::persist_new_slot(app.world_mut());
@@ -822,36 +911,276 @@ mod tests {
         assert!(paths.region(body, key).exists());
         let read = || {
             let (meta, frozen) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
-            let sections = frozen.unwrap().sections;
-            let bytes = |id: &str| {
-                sections
-                    .iter()
-                    .find(|s| s.id == id)
-                    .unwrap()
-                    .payload
-                    .clone()
-            };
+            let frozen = frozen.expect("v3 档必须带冻结段");
             (
                 meta.world_tick,
-                [bytes("core:program"), bytes("core:schedule")],
-                bytes("core:config"),
+                frozen.definition_version,
+                frozen.definition_fingerprint,
+                frozen_section_bytes(&frozen),
             )
         };
         let initial = read();
         assert_eq!(initial.0, 0);
+        assert_eq!(initial.1, expected_frozen.definition_version);
+        assert_eq!(initial.2, expected_frozen.definition_fingerprint);
+        assert_eq!(initial.3, frozen_section_bytes(&expected_frozen));
         tick(&mut app);
         tick(&mut app);
         let auto = read();
         assert_eq!(auto.0, 2);
         assert_eq!(auto.1, initial.1);
-        assert_ne!(auto.2, initial.2);
+        assert_eq!(auto.2, initial.2, "定义指纹在后续保存中保持不变");
+        assert_eq!(
+            section_bytes(&auto.3, "core:program"),
+            section_bytes(&initial.3, "core:program")
+        );
+        assert_eq!(
+            section_bytes(&auto.3, "core:schedule"),
+            section_bytes(&initial.3, "core:schedule")
+        );
+        assert_ne!(
+            section_bytes(&auto.3, "core:config"),
+            section_bytes(&initial.3, "core:config")
+        );
         tick(&mut app);
         app.insert_resource(BackendShutdown);
         save_on_shutdown(app.world_mut());
         let exit = read();
         assert_eq!(exit.0, 3);
-        assert_eq!(exit.1, initial.1);
-        assert_ne!(exit.2, auto.2);
+        assert_eq!(exit.2, initial.2, "退出保存也保持定义指纹不变");
+        assert_eq!(
+            section_bytes(&exit.3, "core:program"),
+            section_bytes(&initial.3, "core:program")
+        );
+        assert_eq!(
+            section_bytes(&exit.3, "core:schedule"),
+            section_bytes(&initial.3, "core:schedule")
+        );
+        assert_ne!(
+            section_bytes(&exit.3, "core:config"),
+            section_bytes(&auto.3, "core:config")
+        );
+    }
+
+    #[test]
+    fn initial_stage_corruption_rejects_publish() {
+        use crate::bevy_backend::WorldSlotMode;
+        use crate::rules::RuleSaveSession;
+
+        for corruption in ["truncate_meta", "truncate_region", "flip_meta_digest"] {
+            let parent = TempDir::new("v3_readback");
+            let root = parent.path().join("slot");
+            let paths = SavePaths::new(&root);
+            let mut app = build_app(&root, None, Some(RuleSaveSession(None)));
+            app.insert_resource(WorldSlotMode::Create)
+                .insert_resource(SaveRoot(root.clone()));
+            let (body, key) = spawn_island_with_chunk(app.world_mut());
+            let capture = capture_world(app.world_mut(), 0, GENERATOR_VERSION).unwrap();
+            let error = publish_initial_slot(&paths, &capture, None, |stage| {
+                write_capture(stage, &capture)?;
+                match corruption {
+                    "truncate_meta" => {
+                        let meta_path = stage.world_meta();
+                        let mut bytes = fs::read(&meta_path).unwrap();
+                        bytes.truncate(10);
+                        fs::write(&meta_path, bytes).unwrap();
+                    }
+                    "truncate_region" => {
+                        let region_path = stage.region(body, key);
+                        let mut bytes = fs::read(&region_path).unwrap();
+                        bytes.truncate(8);
+                        fs::write(&region_path, bytes).unwrap();
+                    }
+                    "flip_meta_digest" => {
+                        let meta_path = stage.world_meta();
+                        let mut bytes = fs::read(&meta_path).unwrap();
+                        let last = bytes.len() - 1;
+                        bytes[last] ^= 0xff;
+                        fs::write(&meta_path, bytes).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            let expected_code = if corruption == "flip_meta_digest" {
+                "save.digest_mismatch"
+            } else {
+                "save.truncated"
+            };
+            assert_eq!(error.kind().code(), expected_code, "{corruption}");
+            assert!(!root.exists(), "{corruption}: 校验失败不得发布最终槽");
+            assert!(
+                fs::read_dir(parent.path()).unwrap().next().is_none(),
+                "{corruption}: 不得残留暂存目录或 .corrupt/.recovered"
+            );
+            assert!(!paths.world_meta().exists(), "{corruption}: 不得残留 meta");
+        }
+    }
+
+    #[test]
+    fn readback_validation_is_read_only_and_creates_no_recovery_files() {
+        use crate::rules::RuleSaveSession;
+
+        let parent = TempDir::new("v3_readback_only");
+        let root = parent.path().join("slot");
+        let mut app = build_app(&root, None, Some(RuleSaveSession(None)));
+        spawn_island_with_chunk(app.world_mut());
+        let capture = capture_world(app.world_mut(), 0, GENERATOR_VERSION).unwrap();
+        let stage = parent.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let stage_paths = SavePaths::new(&stage);
+        write_capture(&stage_paths, &capture).unwrap();
+        let meta_path = stage_paths.world_meta();
+        let mut bytes = fs::read(&meta_path).unwrap();
+        bytes.truncate(10);
+        fs::write(&meta_path, bytes).unwrap();
+        let corrupt = stage_paths.corrupt(&meta_path);
+        let recovered = stage_paths.recovered(&meta_path);
+        let before = save_tree(&stage);
+        let error = super::super::save::validate_captured_slot(&stage_paths, &capture, None)
+            .unwrap_err();
+        assert_eq!(error.kind().code(), "save.truncated");
+        assert_eq!(save_tree(&stage), before, "只读回验不得改写或新增任何文件");
+        assert!(!corrupt.exists(), "回验不得生成 .corrupt");
+        assert!(!recovered.exists(), "回验不得生成 .recovered");
+        assert!(!stage_paths.corrupt(&stage_paths.region(
+            BodyKey::new(StableEntityId(1)),
+            ChunkKey::ZERO,
+        ))
+        .exists());
+    }
+
+    #[test]
+    fn no_rules_create_publishes_through_stage_and_reads_back() {
+        use crate::bevy_backend::WorldSlotMode;
+        use game_engine::save::read_world_meta_with_frozen;
+
+        let parent = TempDir::new("no_rules_create");
+        let root = parent.path().join("slot");
+        let paths = SavePaths::new(&root);
+        let mut app = build_app(&root, None, None);
+        app.insert_resource(WorldSlotMode::Create)
+            .insert_resource(SaveRoot(root.clone()));
+        let (body, key) = spawn_island_with_chunk(app.world_mut());
+        super::super::streaming::persist_new_slot(app.world_mut());
+        let status = app.world().resource::<WorldSaveStatus>();
+        assert_eq!(status.saves, 1);
+        assert_eq!(status.last_error, None);
+        assert!(!app.world().contains_resource::<SaveBlocked>());
+        assert!(root.is_dir());
+        let (meta, frozen) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
+        assert_eq!(meta.world_tick, 0);
+        assert!(frozen.is_none(), "无规则 Create 不得写 v3 冻结段");
+        let region = read_region(&paths, body, key).unwrap().unwrap();
+        assert!(region.chunks.contains_key(&key));
+        let names: Vec<_> = fs::read_dir(parent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("slot")],
+            "发布成功后不得残留 .creating-* 暂存槽"
+        );
+    }
+
+    #[test]
+    fn no_rules_create_write_failure_leaves_no_slot_or_stage() {
+        use crate::bevy_backend::WorldSlotMode;
+
+        let parent = TempDir::new("no_rules_write_fail");
+        let root = parent.path().join("slot");
+        let paths = SavePaths::new(&root);
+        let mut app = build_app(&root, None, None);
+        app.insert_resource(WorldSlotMode::Create)
+            .insert_resource(SaveRoot(root.clone()));
+        spawn_island_with_chunk(app.world_mut());
+        let capture = capture_world(app.world_mut(), 0, GENERATOR_VERSION).unwrap();
+        let error = publish_initial_slot(&paths, &capture, None, |stage| {
+            let mut tmp = stage.world_meta().into_os_string();
+            tmp.push(".tmp");
+            fs::create_dir(PathBuf::from(tmp)).unwrap();
+            write_capture(stage, &capture)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind().code(), "save.io");
+        assert!(!root.exists(), "首次写失败不得留下最终槽或空槽");
+        assert!(!paths.world_meta().exists());
+        assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn no_rules_create_failure_cleans_placeholder_and_blocks_start() {
+        use crate::bevy_backend::WorldSlotMode;
+
+        let parent = TempDir::new("no_rules_placeholder");
+        let root = parent.path().join("slot");
+        let mut app = build_app(&root, None, None);
+        app.world_mut().init_resource::<Messages<AppExit>>();
+        app.insert_resource(WorldSlotMode::Create)
+            .insert_resource(SaveRoot(root.clone()));
+        fs::create_dir(&root).unwrap();
+        spawn_island_with_chunk(app.world_mut());
+        app.world_mut().remove_resource::<PersistRegistry>();
+        super::super::streaming::persist_new_slot(app.world_mut());
+        assert!(!root.exists(), "失败必须清理 Create 占位空槽");
+        assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
+        assert!(app.world().contains_resource::<SaveBlocked>());
+        assert!(
+            app.world()
+                .get_resource::<crate::world::WorldLoadRejection>()
+                .is_some()
+        );
+        let status = app.world().resource::<WorldSaveStatus>();
+        assert_eq!(status.saves, 0);
+        assert!(status
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("PersistRegistry")));
+        let exits: Vec<AppExit> = app
+            .world_mut()
+            .resource_mut::<Messages<AppExit>>()
+            .drain()
+            .collect();
+        assert_eq!(exits, vec![AppExit::error()], "首帧失败必须请求退出且不 Started");
+    }
+
+    #[test]
+    fn create_failure_does_not_touch_existing_slot() {
+        use crate::bevy_backend::WorldSlotMode;
+        use crate::rules::RuleSaveSession;
+
+        let parent = TempDir::new("create_existing_slot");
+        let root = parent.path().join("slot");
+        let paths = SavePaths::new(&root);
+        let mut live = build_app(&root, None, Some(RuleSaveSession(None)));
+        spawn_island_with_chunk(live.world_mut());
+        live.world_mut().write_message(SaveNow);
+        tick(&mut live);
+        assert!(paths.world_meta().exists());
+        let original = save_tree(&root);
+
+        let mut app = build_app(&root, None, Some(RuleSaveSession(None)));
+        app.world_mut().init_resource::<Messages<AppExit>>();
+        app.insert_resource(WorldSlotMode::Create)
+            .insert_resource(SaveRoot(root.clone()));
+        spawn_island_with_chunk(app.world_mut());
+        super::super::streaming::persist_new_slot(app.world_mut());
+        assert!(app.world().contains_resource::<SaveBlocked>());
+        assert_eq!(app.world().resource::<WorldSaveStatus>().saves, 0);
+        let exits: Vec<AppExit> = app
+            .world_mut()
+            .resource_mut::<Messages<AppExit>>()
+            .drain()
+            .collect();
+        assert_eq!(exits, vec![AppExit::error()]);
+        assert_eq!(save_tree(&root), original, "已有槽不得被覆盖或触碰");
+        let names: Vec<_> = fs::read_dir(parent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("slot")]);
     }
 
     #[test]

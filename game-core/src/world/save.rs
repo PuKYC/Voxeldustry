@@ -543,6 +543,73 @@ pub(super) fn read_target(
     Ok(existing)
 }
 
+/// 初次创建发布前的只读回验：在临时槽上走正式只读解码路径，核对刚写入的
+/// 元数据摘要、完整 region 文件与 v3 冻结段；绝不修改/备份/回收任何文件。
+///
+/// `SavePaths::read_only` 保证读失败不会产生 `.corrupt` / `.recovered` /
+/// quarantine 落盘。冻结段先与 capture 逐字节比对（含定义版本和指纹），再用
+/// 现有规则预检接口验证七段结构、固定步配置与引用一致性。
+pub(super) fn validate_captured_slot(
+    paths: &SavePaths,
+    capture: &WorldCapture,
+    expected_step: Option<std::time::Duration>,
+) -> Result<(), SaveError> {
+    let readback = |detail: &str| {
+        SaveError::semantic(
+            "publish.initial.readback",
+            SaveErrorKind::Payload {
+                what: "initial slot readback",
+                detail: detail.to_string(),
+            },
+        )
+    };
+    let check = SavePaths::read_only(paths.root().to_path_buf());
+    let Some((meta, frozen)) = read_world_meta_with_frozen(&check)? else {
+        return Err(readback("world.meta missing after write"));
+    };
+    if meta != capture.meta {
+        return Err(readback("world.meta differs from capture"));
+    }
+    match (&frozen, &capture.frozen) {
+        (None, None) => {}
+        (Some(saved), Some(expected)) => {
+            check_identity(saved, expected)?;
+            if saved.sections != expected.sections {
+                return Err(rule_error("initial slot frozen sections differ from capture"));
+            }
+            let mut checked = saved.clone();
+            // 初始检查点可能带未完成的观察者出生意图；移除后按规范七段预检。
+            let _ = take_viewer_spawn(&mut checked)?;
+            crate::rules::RuleCheckpoint::preflight_read_only(
+                &checked,
+                meta.world_tick,
+                meta.next_stable_entity_id,
+            )
+            .map_err(|reason| rule_error(format!("initial slot frozen structure: {reason}")))?;
+            if let Some(expected_step) = expected_step {
+                let config = crate::rules::RuleCheckpoint::frozen_summary(&checked)
+                    .map_err(|reason| rule_error(format!("initial slot frozen config: {reason}")))?;
+                if config.step != expected_step {
+                    return Err(rule_error(format!(
+                        "initial slot fixed step {:?} differs from running {:?}",
+                        config.step, expected_step
+                    )));
+                }
+            }
+        }
+        _ => return Err(rule_error("initial slot frozen presence differs from capture")),
+    }
+    for (&(body, region_key), expected) in &capture.regions {
+        let anchor = region_anchor_of(body, region_key, expected)?;
+        let actual = read_region(&check, body, anchor)?
+            .ok_or_else(|| readback("region missing after write"))?;
+        if actual != *expected {
+            return Err(readback("region differs from capture"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_target(paths: &SavePaths, capture: &WorldCapture) -> Result<(), SaveError> {
     let existing = read_target(paths, capture.expected, capture.frozen.is_some())?;
     if let Some((meta, saved)) = existing {

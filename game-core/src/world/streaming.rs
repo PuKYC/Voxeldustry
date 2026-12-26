@@ -488,10 +488,23 @@ pub(super) fn persist_new_slot(world: &mut World) {
         return;
     }
     let release_reservation = |world: &World| {
-        if world.contains_resource::<crate::rules::RuleSaveSession>() {
-            if let Some(root) = world.get_resource::<SaveRoot>() {
-                // 只释放 Create 预留的空目录，绝不递归删除目标槽。
-                let _ = std::fs::remove_dir(&root.0);
+        if let Some(root) = world.get_resource::<SaveRoot>() {
+            // 只释放本次 Create 预留的空目录：remove_dir 对非空目录会失败，
+            // 因而绝不触碰已有用户数据；对不存在路径也是无害 no-op。
+            if root.0.is_dir() {
+                match std::fs::remove_dir(&root.0) {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound
+                                | std::io::ErrorKind::DirectoryNotEmpty
+                        ) => {}
+                    Err(error) => warn!(
+                        "清理 Create 预留空槽失败 {}：{error}",
+                        root.0.display()
+                    ),
+                }
             }
         }
     };

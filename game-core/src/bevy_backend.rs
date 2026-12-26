@@ -697,18 +697,29 @@ fn insert_script_sources(app: &mut App, packages: &[&LoadedPackage]) {
     app.insert_resource(sources);
 }
 
+/// 校验 Create 目标尚不存在并准备父目录；最终 root 由首次发布阶段的 rename
+/// 原子创建。这样首次保存失败不会提前留下空槽，也不会碰已有槽。
 fn create_slot_dir(root: &std::path::Path) -> Result<(), ModuleBuildFailure> {
-    let result = match root.parent() {
-        Some(parent) => std::fs::create_dir_all(parent).and_then(|_| std::fs::create_dir(root)),
-        None => Err(std::io::Error::other("无效的存档路径")),
+    let exists = root.try_exists().map_err(|err| {
+        slot_error(
+            "save.io",
+            format!("无法检查存档路径 {}：{err}", root.display()),
+        )
+    })?;
+    if exists {
+        return Err(slot_error(
+            "save.slot_exists",
+            format!("存档已存在：{}", root.display()),
+        ));
+    }
+    let Some(parent) = root.parent() else {
+        return Err(slot_error("save.io", "无效的存档路径"));
     };
-    result.map_err(|err| {
-        let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
-            "save.slot_exists"
-        } else {
-            "save.io"
-        };
-        slot_error(code, format!("无法新建存档 {}：{err}", root.display()))
+    std::fs::create_dir_all(parent).map_err(|err| {
+        slot_error(
+            "save.io",
+            format!("无法准备存档父目录 {}：{err}", parent.display()),
+        )
     })
 }
 
@@ -1370,9 +1381,14 @@ mod tests {
             assert!(!app
                 .world()
                 .contains_resource::<crate::rules::PreparedRules>());
+            assert!(
+                !path.exists(),
+                "Create 装配只校验并准备父目录，最终槽由首次发布原子创建"
+            );
             app.finish();
             app.cleanup();
             app.update();
+            assert!(path.is_dir());
             let meta = read_slot_meta(&path).unwrap();
             assert!(read_slot(&path).unwrap().1.is_none());
             assert!(!meta.bodies.is_empty());
