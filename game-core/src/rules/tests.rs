@@ -136,6 +136,47 @@ fn disk_restore_reuses_host_shells_and_restores_player_without_replaying_input()
 }
 
 #[test]
+fn disk_subjects_ignore_local_spawn_order() {
+    let freeze = |ids: [u64; 2]| {
+        let mut live = app(
+            Some(PreparedRules::builtin(true).unwrap()),
+            SimulationRole::OfflineAuthority,
+        );
+        for id in ids {
+            live.world_mut().spawn((
+                StableEntityId(id),
+                ExactHealth::full(3),
+                Hunger::new(0, 10).unwrap(),
+            ));
+        }
+        step(&mut live, 1);
+        RuleCheckpoint::freeze(live.world_mut()).unwrap()
+    };
+    assert_eq!(freeze([1, 2]), freeze([2, 1]));
+}
+
+#[test]
+fn disk_restore_preserves_actor_order_with_descending_stable_ids() {
+    let make = || {
+        app(
+            Some(PreparedRules::builtin(true).unwrap()),
+            SimulationRole::OfflineAuthority,
+        )
+    };
+    let mut live = make();
+    player(&mut live);
+    let second = player(&mut live);
+    live.world_mut()
+        .entity_mut(second)
+        .insert(StableEntityId(1));
+    step(&mut live, 1);
+    let data = RuleCheckpoint::freeze(live.world_mut()).unwrap();
+    let mut replay = make();
+    RuleCheckpoint::restore_frozen(&data, replay.world_mut()).unwrap();
+    assert_eq!(RuleCheckpoint::freeze(replay.world_mut()).unwrap(), data);
+}
+
+#[test]
 fn v3_disk_replay_uses_the_saved_graph_and_delivery_state() {
     use game_engine::save::{
         read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,

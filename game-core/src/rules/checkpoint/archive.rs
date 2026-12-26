@@ -101,11 +101,18 @@ impl RuleCheckpoint {
             next_id: saved.next_id,
             rules: saved.definition,
         };
-        let subjects: Vec<_> = saved
+        // Actor 的相对次序决定跨角色发布顺序，建壳时要保留；其他主体按稳定 ID 写出。
+        let actors: BTreeSet<_> = world
+            .query_filtered::<&StableEntityId, With<game_engine::actor::ActorInstance>>()
+            .iter(world)
+            .map(|id| id.0)
+            .collect();
+        let mut subjects: Vec<_> = saved
             .shells
             .into_iter()
             .map(|s| Subject(s.id, s.health, s.hunger, s.participant))
             .collect();
+        subjects.sort_by_key(|Subject(id, ..)| (!actors.contains(&id.0)).then_some(id.0));
         let sections = vec![
             section("core:actors", saved.actors.encode_v1()?)?,
             section(
