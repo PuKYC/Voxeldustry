@@ -34,6 +34,8 @@ impl ModUiSession {
 
 #[derive(Default)]
 pub(super) struct BackendSession {
+    candidate: Option<Box<BackendSession>>,
+    save_dir: Option<std::path::PathBuf>,
     tables: SessionTables,
     pending: Option<Receiver<SessionTables>>,
     accepting_input: bool,
@@ -87,13 +89,59 @@ impl BackendSession {
         self.mod_ui.rows()
     }
 
-    /// 调用方必须先停旧会话，才能清空两代共用的读档拒绝句柄。
-    pub(super) fn launch(&mut self, mut config: BevyBackendConfig, semantics: SemanticRegistry) {
+    /// 不让候选线程覆盖现有会话的表和输入桥，也不允许两个写者打开同一个目录。
+    pub(super) fn launch(
+        &mut self,
+        config: BevyBackendConfig,
+        semantics: SemanticRegistry,
+        survival: bool,
+    ) {
+        self.candidate.take();
+        if self.is_running() {
+            let mut candidate = Box::<Self>::default();
+            candidate.id = self.id;
+            if self
+                .save_dir
+                .as_ref()
+                .zip(config.save_dir.as_ref())
+                .is_some_and(|(a, b)| {
+                    a == b
+                        || a.canonicalize()
+                            .ok()
+                            .zip(b.canonicalize().ok())
+                            .is_some_and(|(a, b)| a == b)
+                })
+            {
+                let (tx, rx) = unbounded();
+                candidate.from_bevy = Some(rx);
+                let _ = tx.send(FromBevy {
+                    session: self.id,
+                    payload: BevyLifecycleMsg::Error {
+                        code: "save.slot_in_use".into(),
+                        message: "请先停止当前世界再打开同一存档".into(),
+                    },
+                });
+            } else {
+                candidate.spawn(config, semantics, survival);
+            }
+            self.candidate = Some(candidate);
+        } else {
+            self.spawn(config, semantics, survival);
+        }
+    }
+
+    fn spawn(
+        &mut self,
+        mut config: BevyBackendConfig,
+        semantics: SemanticRegistry,
+        survival: bool,
+    ) {
         assert!(
             !self.is_running(),
             "previous backend still owns shared handles"
         );
         self.id = self.id.wrapping_add(1);
+        self.save_dir.clone_from(&config.save_dir);
         let session = self.id;
 
         let (ctrl_tx, ctrl_rx) = unbounded();
@@ -124,12 +172,36 @@ impl BackendSession {
         self.bridge = Some(bridge);
 
         self.worker = Some(thread::spawn(move || {
-            run_bevy_backend(ctrl_rx, life_tx, session, config, thread_bridge);
+            let run = if survival {
+                game_core::bevy_backend::run_bevy_backend_with_survival
+            } else {
+                run_bevy_backend
+            };
+            run(ctrl_rx, life_tx, session, config, thread_bridge);
         }));
     }
 
     /// 仅取一条，先更新资源状态，再由节点发信号。
     pub(super) fn poll(&mut self) -> Option<BevyLifecycleMsg> {
+        if let Some(candidate) = &mut self.candidate {
+            if let Some(event) = candidate.poll_one() {
+                match &event {
+                    BevyLifecycleMsg::Started => {
+                        let ready = self.candidate.take().unwrap();
+                        *self = *ready;
+                    }
+                    BevyLifecycleMsg::Error { .. } | BevyLifecycleMsg::Stopped(_) => {
+                        self.candidate.take();
+                    }
+                    _ => {}
+                }
+                return Some(event);
+            }
+        }
+        self.poll_one()
+    }
+
+    fn poll_one(&mut self) -> Option<BevyLifecycleMsg> {
         let msg = self
             .from_bevy
             .as_ref()?
@@ -164,6 +236,7 @@ impl BackendSession {
     }
 
     pub(super) fn request_shutdown(&mut self) {
+        self.candidate.take();
         self.deactivate();
         if let Some(tx) = self.to_bevy.take() {
             let _ = tx.send(BevyControlMsg::Shutdown);
@@ -195,6 +268,35 @@ impl Drop for BackendSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_failure_keeps_the_current_input_and_session() {
+        let mut current = BackendSession::default();
+        current.id = 7;
+        current.accepting_input = true;
+        current.bridge = Some(ClientBridge::with_semantics(7, SemanticRegistry::new()));
+        let (events, incoming) = unbounded();
+        let mut candidate = Box::<BackendSession>::default();
+        candidate.id = 8;
+        candidate.from_bevy = Some(incoming);
+        current.candidate = Some(candidate);
+        events
+            .send(FromBevy {
+                session: 8,
+                payload: BevyLifecycleMsg::Error {
+                    code: "save.invalid".into(),
+                    message: "invalid slot".into(),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            current.poll(),
+            Some(BevyLifecycleMsg::Error { .. })
+        ));
+        assert!(current.candidate.is_none());
+        assert!(current.input().is_some());
+        assert_eq!(current.id(), 7);
+    }
 
     #[test]
     fn mod_ui_session_only_reveals_rows_after_started() {
@@ -240,6 +342,8 @@ mod tests {
         });
         let mut session = BackendSession {
             id: 7,
+            candidate: None,
+            save_dir: None,
             worker: Some(worker),
             to_bevy: Some(tx),
             from_bevy: Some(incoming),
@@ -265,6 +369,8 @@ mod tests {
         let (events, incoming) = unbounded();
         let mut session = BackendSession {
             id: 1,
+            candidate: None,
+            save_dir: None,
             worker: Some(thread::spawn(|| {})),
             from_bevy: Some(incoming),
             bridge: Some(ClientBridge::with_semantics(1, SemanticRegistry::new())),

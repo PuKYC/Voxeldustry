@@ -128,7 +128,10 @@ impl INode for BevyAppManager {
                 break;
             };
             match payload {
-                BevyLifecycleMsg::Started => self.emit_started(),
+                BevyLifecycleMsg::Started => {
+                    self.input_seq = 0;
+                    self.emit_started();
+                }
                 BevyLifecycleMsg::Paused => self.emit_paused(),
                 BevyLifecycleMsg::Resumed => self.emit_resumed(),
                 BevyLifecycleMsg::Error { code, message } => {
@@ -514,6 +517,40 @@ impl BevyAppManager {
         )
     }
 
+    /// 仅编译规则与系统图，不安装插件，也不创建存档目录。
+    #[func]
+    fn preview_bevy_survival(&self, selection: PackedStringArray) -> VarDictionary {
+        use game_core::rules::{source, PreparedRules};
+        use std::fmt::Write;
+        let ids = presentation_bridge::packed_strings_to_vec(&selection);
+        let result = selected_world_packages(&ids, &self.packages)
+            .map_err(|(_, message)| message)
+            .and_then(|packages| source::from_packages(&packages, true));
+        let mut response = VarDictionary::new();
+        response.set("ok", result.is_ok());
+        match result {
+            Ok(program) => {
+                let count = program.rules().iter().filter(|rule| rule.enabled).count();
+                let prepared = PreparedRules::new(program, true);
+                let mut fingerprint = String::with_capacity(64);
+                for byte in prepared.fingerprint() {
+                    write!(fingerprint, "{byte:02x}").expect("writing to String");
+                }
+                response.set("fingerprint", fingerprint);
+                response.set("rules", count as i64);
+                response.set("batches", prepared.plan().batches().len() as i64);
+                response.set("message", "");
+            }
+            Err(message) => {
+                response.set("message", message);
+                response.set("rules", 0);
+                response.set("batches", 0);
+                response.set("fingerprint", "");
+            }
+        }
+        response
+    }
+
     /// ok 表示请求已提交；后台装配 / I/O 的最终结果沿用 bev_* 信号。
     #[func]
     fn create_bevy_world(
@@ -523,6 +560,31 @@ impl BevyAppManager {
         save_dir: GString,
         selection: PackedStringArray,
         params: VarDictionary,
+    ) -> VarDictionary {
+        self.create_world_request(fixed_hz, runner_hz, save_dir, selection, params, false)
+    }
+
+    /// 显式选择 v3 生存世界；已有档统一走 load_bevy_world。
+    #[func]
+    fn create_bevy_survival_world(
+        &mut self,
+        fixed_hz: f64,
+        runner_hz: f64,
+        save_dir: GString,
+        selection: PackedStringArray,
+        params: VarDictionary,
+    ) -> VarDictionary {
+        self.create_world_request(fixed_hz, runner_hz, save_dir, selection, params, true)
+    }
+
+    fn create_world_request(
+        &mut self,
+        fixed_hz: f64,
+        runner_hz: f64,
+        save_dir: GString,
+        selection: PackedStringArray,
+        params: VarDictionary,
+        survival: bool,
     ) -> VarDictionary {
         let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
             return failed_request(("save.invalid_path", "建档目录不能为空".into()));
@@ -544,11 +606,19 @@ impl BevyAppManager {
             return failed_request((param_error_code(&e), e.to_string()));
         }
         // 新世界沿用游戏的默认 profile；玩家只决定启用哪些玩法包。
-        self.start_configured_backend(BevyBackendConfig {
-            packages,
-            param_overrides: overrides,
-            ..slot_config(fixed_hz, runner_hz, dir, WorldSlotMode::Create)
-        });
+        if survival {
+            if let Err(message) = game_core::rules::source::from_packages(&packages, true) {
+                return failed_request(("world.rules", message));
+            }
+        }
+        self.launch_backend(
+            BevyBackendConfig {
+                packages,
+                param_overrides: overrides,
+                ..slot_config(fixed_hz, runner_hz, dir, WorldSlotMode::Create)
+            },
+            survival,
+        );
         request_result(true, Array::new())
     }
 
@@ -1486,8 +1556,11 @@ impl BevyAppManager {
         self.start_configured_backend(config);
     }
 
-    fn start_configured_backend(&mut self, mut config: BevyBackendConfig) {
-        self.session.shutdown_blocking();
+    fn start_configured_backend(&mut self, config: BevyBackendConfig) {
+        self.launch_backend(config, false);
+    }
+
+    fn launch_backend(&mut self, mut config: BevyBackendConfig, survival: bool) {
         config.voxel_lod = Some(self.voxel_lod.clone());
         config.memory_soft_limit = Some(self.memory_soft_limit.clone());
         // 新会话从零开始：上一次的拒绝不能冒充这一次的。
@@ -1495,8 +1568,8 @@ impl BevyAppManager {
         self.last_error = None;
         config.world_load_rejection = Some(self.world_load_rejection.clone());
 
-        self.input_seq = 0;
-        self.session.launch(config, self.semantics.clone());
+        self.session
+            .launch(config, self.semantics.clone(), survival);
     }
 
     /// 读取当前生效的 LOD 配置（未设置则默认 32/64/128），已 sanitized。
