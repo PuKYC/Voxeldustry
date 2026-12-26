@@ -84,6 +84,9 @@ impl RuleCheckpoint {
             return Err("only authoritative worlds can save rules".into());
         }
         let saved = Self::capture(world)?;
+        if saved.deaths.tick() != saved.tick.0 {
+            return Err("inconsistent death tick".into());
+        }
         let rules = world.resource::<PreparedRules>();
         let [program, schedule] = rules.frozen_sections();
         let config = Config {
@@ -132,7 +135,9 @@ impl RuleCheckpoint {
     /// 恢复到尚未发布的空候选世界；错误时须丢弃整个候选世界。
     pub fn restore_frozen(data: &FrozenWorld, world: &mut World) -> Result<(), String> {
         let config = read_config(data)?;
-        if identity(world, definition(world)?)? != data.definition_fingerprint
+        let (saved_rules, _) = Self::prepare_frozen(data)?;
+        if saved_rules.fingerprint() != definition(world)?
+            || identity(world, definition(world)?)? != data.definition_fingerprint
             || config.step != fixed_step(world)?
             || config.rules != definition(world)?
         {
@@ -167,6 +172,9 @@ impl RuleCheckpoint {
             actors: ActorCheckpoint::decode_v1(&parts[0].payload)?,
             deaths: DeathCheckpoint::decode(&parts[2].payload)?,
         };
+        if snapshot.deaths.tick() != config.tick {
+            return Err("inconsistent death tick".into());
+        }
         snapshot.restore(world)?;
         dynamic.restore(world)?;
         if world.resource::<RuleTick>().0 != config.tick {

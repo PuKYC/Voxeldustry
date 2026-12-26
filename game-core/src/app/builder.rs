@@ -14,7 +14,7 @@ use super::{add_resolved_plugins, WorldBuildError};
 use crate::{
     mods::CoreMods,
     package::{PackageMod, RulePackages},
-    rules::PreparedRules,
+    rules::{PreparedRules, RuleCheckpoint},
     spec::{CoreSpec, SessionTables},
     static_data::{self, ObjectTableSources, ObjectTables},
     world::{default_plugin_selection, resolve_plugins, PluginEntry},
@@ -98,6 +98,32 @@ impl CoreGameBuilder {
     }
 
     pub fn prepare(self) -> Result<PreparedGame, WorldBuildError> {
+        self.prepare_with_rules(None)
+    }
+
+    /// 恢复独立的权威模拟。仅在所有定义和检查点都匹配后返回候选 App。
+    /// 不负责载入地形、网络连接、输入设备或渲染资源。
+    pub fn restore_simulation(
+        self,
+        archive: &game_engine::save::FrozenWorld,
+    ) -> Result<App, WorldBuildError> {
+        let (rules, step) =
+            RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
+        let prepared = self.prepare_with_rules(Some(rules))?;
+        let mut candidate = App::new();
+        candidate
+            .add_plugins(MinimalPlugins)
+            .insert_resource(Time::<Fixed>::from_duration(step));
+        prepared.install(&mut candidate);
+        RuleCheckpoint::restore_frozen(archive, candidate.world_mut())
+            .map_err(ModError::Definition)?;
+        Ok(candidate)
+    }
+
+    fn prepare_with_rules(
+        self,
+        saved: Option<PreparedRules>,
+    ) -> Result<PreparedGame, WorldBuildError> {
         let selection: Vec<&str> = match &self.selection {
             Some(ids) => ids.iter().map(String::as_str).collect(),
             None => default_plugin_selection(),
@@ -123,16 +149,20 @@ impl CoreGameBuilder {
             .then(crate::actor::build_runtime)
             .transpose()
             .map_err(|error| ModError::Definition(format!("Actor: {error:?}")))?;
-        let rules = match self.offline_rules {
-            Some(survival) if !self.read_only && profile.contains(&"death") => {
-                let prepared = if packages.world().contains_resource::<RulePackages>() {
-                    let program = crate::rules::source::installed(packages.world(), survival)
-                        .map_err(ModError::Definition)?;
-                    PreparedRules::new(program, survival)
-                } else {
-                    PreparedRules::builtin(survival).map_err(ModError::Definition)?
-                };
-                Some(prepared)
+        if (saved.is_some() || self.offline_rules.is_some())
+            && (self.read_only || !profile.contains(&"death"))
+        {
+            return Err(ModError::Definition("权威规则需要可模拟的 death profile".into()).into());
+        }
+        let rules = match (saved, self.offline_rules) {
+            (Some(_), Some(_)) => {
+                return Err(ModError::Definition("读档不能覆盖已冻结规则".into()).into())
+            }
+            (Some(rules), None) => Some(rules),
+            (None, Some(survival)) => {
+                let program = crate::rules::source::installed(packages.world(), survival)
+                    .map_err(ModError::Definition)?;
+                Some(PreparedRules::new(program, survival))
             }
             _ => None,
         };

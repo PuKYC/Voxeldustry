@@ -23,6 +23,10 @@ fn identities(world: &mut World) -> Result<BTreeMap<u64, Entity>, String> {
 }
 
 impl DeathCheckpoint {
+    pub(crate) fn tick(&self) -> u64 {
+        self.tick
+    }
+
     pub(crate) fn capture(world: &mut World) -> Result<Self, String> {
         let ids = identities(world)?;
         let markers = world
