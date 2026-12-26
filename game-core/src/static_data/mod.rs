@@ -22,8 +22,8 @@ use serde_json::{Map, Value};
 
 use game_engine::ids::mod_hash_id;
 use game_engine::modding::{ObjectLayer, ObjectLayers};
-use game_engine::sim::EngineSet;
-use game_engine::voxel::VoxelSet;
+#[cfg(any(test, debug_assertions))]
+use game_engine::{sim::EngineSet, voxel::VoxelSet};
 
 use item::{
     ItemDef, ItemDefFile, ItemTableRow, ItemTagId, ItemTagIndex, ItemTypeId, PlacedObject,
@@ -1013,7 +1013,7 @@ impl Default for ObjectTablesHandle {
     fn default() -> Self {
         Self(Arc::new(ObjectTablesHandleInner {
             // 只有 dev 构建默认允许热重载；联网会话可由外部随时关掉。
-            reload_enabled: AtomicBool::new(cfg!(debug_assertions)),
+            reload_enabled: AtomicBool::new(cfg!(any(test, debug_assertions))),
             ..ObjectTablesHandleInner::default()
         }))
     }
@@ -1062,7 +1062,9 @@ impl ObjectTablesHandle {
     }
 
     pub fn reload_enabled(&self) -> bool {
-        !self.0.frozen.load(Ordering::Acquire) && self.0.reload_enabled.load(Ordering::Acquire)
+        cfg!(any(test, debug_assertions))
+            && !self.0.frozen.load(Ordering::Acquire)
+            && self.0.reload_enabled.load(Ordering::Acquire)
     }
 
     /// 只有开关打开时才登记请求；关闭时写入 last_error 并返回 false。
@@ -1108,9 +1110,7 @@ impl Plugin for StaticDataPlugin {
             .init_resource::<ObjectLayers>()
             .init_resource::<LastReloadError>()
             .init_resource::<ItemTagIndex>()
-            .init_resource::<voxel::WorldTables>()
-            .add_message::<ReloadObjectTables>()
-            .add_message::<ObjectTablesReloaded>();
+            .init_resource::<voxel::WorldTables>();
         #[cfg(feature = "physics")]
         app.init_resource::<game_engine::voxel::VoxelSolidity>();
         app.add_systems(
@@ -1121,16 +1121,19 @@ impl Plugin for StaticDataPlugin {
                 build_item_tag_index,
             )
                 .chain(),
-        )
+        );
         // 重载必须在本次 tick 的所有逻辑系统之前落地，否则同一 tick 里
         // 有的系统读到旧表、有的读到新表。
-        .add_systems(
-            FixedUpdate,
-            (apply_object_tables_reload, sync_voxel_solidity)
-                .chain()
-                .before(EngineSet::Input)
-                .before(VoxelSet::Apply),
-        );
+        #[cfg(any(test, debug_assertions))]
+        app.add_message::<ReloadObjectTables>()
+            .add_message::<ObjectTablesReloaded>()
+            .add_systems(
+                FixedUpdate,
+                (apply_object_tables_reload, sync_voxel_solidity)
+                    .chain()
+                    .before(EngineSet::Input)
+                    .before(VoxelSet::Apply),
+            );
     }
 }
 
@@ -1179,6 +1182,7 @@ fn build_item_tag_index(mut index: ResMut<ItemTagIndex>, tables: Res<ObjectTable
 }
 
 /// 只在 FixedUpdate（tick 边界）消费重载请求；失败保留旧表。
+#[cfg(any(test, debug_assertions))]
 fn apply_object_tables_reload(
     handle: Res<ObjectTablesHandle>,
     layers: Res<ObjectLayers>,
