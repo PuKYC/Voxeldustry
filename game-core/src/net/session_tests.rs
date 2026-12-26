@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     app::CoreGame,
     gameplay::death::{DamageEvent, Deaths},
-    rules::{Hunger, PreparedRules, RuleTick},
+    rules::{Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleSaveSession, RuleTick},
 };
 use bevy::{state::app::StatesPlugin, time::TimeUpdateStrategy};
 use bevy_replicon::test_app::{ServerTestAppExt, TestClientEntity};
@@ -59,12 +59,114 @@ fn incompatible_or_absent_definitions_are_rejected_before_authorization() {
 }
 
 #[test]
-#[should_panic(expected = "network survival requires save support")]
+#[should_panic(expected = "network survival requires a verified RuleRoom")]
 fn refuses_network_survival() {
     let _ = endpoint(
         CoreNetServerPlugin,
         Some(PreparedRules::builtin(true).unwrap()),
     );
+}
+
+fn room_candidate(hz: f64) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        StatesPlugin,
+        RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+    ))
+    .insert_resource(Time::<Fixed>::from_hz(hz))
+    .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+        20,
+    )));
+    crate::app::CoreGameBuilder::default()
+        .offline_rules(true)
+        .prepare()
+        .unwrap()
+        .install(&mut app);
+    app
+}
+
+#[test]
+fn room_checks_saved_step_and_rejects_authority_state_before_join() {
+    let mut server = room_candidate(60.);
+    let saved = RuleCheckpoint::freeze(server.world_mut()).unwrap();
+    server.insert_resource(RuleSaveSession(Some(saved.clone())));
+    server.insert_resource(Time::<Fixed>::from_hz(30.));
+    assert!(RuleRoom::host(&mut server).is_err());
+    assert!(!server.is_plugin_added::<CoreNetServerPlugin>());
+    server.insert_resource(Time::<Fixed>::from_hz(60.));
+    let room = RuleRoom::host(&mut server).unwrap();
+    let mut client = room_candidate(30.);
+    assert!(room.join(&mut client).is_err());
+    client.insert_resource(Time::<Fixed>::from_duration(room.timestep()));
+    client.insert_resource(RuleSaveSession(Some(saved)));
+    assert!(room.join(&mut client).is_err());
+    client.world_mut().remove_resource::<RuleSaveSession>();
+    client.world_mut().spawn(Hunger::new(1, 5).unwrap());
+    assert!(room.join(&mut client).is_err());
+    assert!(!client.is_plugin_added::<CoreNetClientPlugin>());
+}
+
+#[test]
+fn verified_room_filters_health_keeps_hunger_private_and_stops_on_fault() {
+    let mut server = room_candidate(60.);
+    let room = RuleRoom::host(&mut server).unwrap();
+    let mut client = room_candidate(60.);
+    room.join(&mut client).unwrap();
+    for app in [&mut server, &mut client] {
+        app.finish();
+        app.cleanup();
+    }
+    server.connect_client(&mut client);
+    let connection = **client.world().resource::<TestClientEntity>();
+    assert!(server.world().get::<AuthorizedClient>(connection).is_some());
+    let before = client.world().resource::<RuleTick>().0;
+    client.world_mut().run_schedule(FixedUpdate);
+    assert_eq!(client.world().resource::<RuleTick>().0, before);
+    let id = StableEntityId(902);
+    let entity = server
+        .world_mut()
+        .spawn((
+            Replicated,
+            id,
+            NetworkPlayer { client: connection },
+            Transform::default(),
+            CoreRequiredPerception::new(4),
+            ExactHealth::full(12),
+            Hunger::new(4, 8).unwrap(),
+        ))
+        .id();
+    let mut sync = |mask| {
+        server
+            .world_mut()
+            .entity_mut(connection)
+            .insert(PerceptionMask(mask));
+        server.update();
+        server.exchange_with_client(&mut client);
+        client.update();
+        let world = client.world_mut();
+        let replica = world
+            .query::<(Entity, &StableEntityId)>()
+            .iter(world)
+            .find_map(|(e, value)| (*value == id).then_some(e))
+            .unwrap();
+        assert!(world.get::<Hunger>(replica).is_none());
+        world.get::<ExactHealth>(replica).copied()
+    };
+    assert_eq!(sync(1), None);
+    assert_eq!(sync(4), Some(ExactHealth::full(12)));
+    assert_eq!(sync(1), None);
+
+    server.insert_resource(RuleFault(Some("failed step".into())));
+    server
+        .world_mut()
+        .entity_mut(entity)
+        .insert(CoreRequiredPerception::PUBLIC);
+    server.update();
+    server.exchange_with_client(&mut client);
+    client.update();
+    let world = client.world_mut();
+    assert_eq!(world.query::<&ExactHealth>().iter(world).count(), 0);
 }
 
 #[test]

@@ -1,11 +1,144 @@
 //! Session configuration is selected before Replicon finalizes its protocol.
 use super::*;
 use crate::{
+    app::GameDefinition,
     input::ReadOnlySession,
-    rules::{PreparedRules, RuleTick, SurvivalDefaults},
+    rules::{
+        Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleSaveSession, RuleTick,
+        SurvivalDefaults,
+    },
 };
+use std::time::Duration;
 
 const RULE_PROTOCOL_VERSION: u32 = 1;
+
+/// Public compatibility data only. Transport this through the room directory;
+/// never send the server's checkpoint or its private entity state to a replica.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleRoom {
+    version: u32,
+    game: [u8; 32],
+    rules: [u8; 32],
+    step: Duration,
+}
+
+// A deserialized descriptor alone cannot authorize an authoritative world.
+#[derive(Resource)]
+struct VerifiedRoom(RuleRoom);
+
+impl RuleRoom {
+    /// Call after installing the prepared game (and restoring any save), before
+    /// finishing Replicon or running the first frame. Installs the server role.
+    pub fn host(app: &mut App) -> Result<Self, String> {
+        let room = Self::inspect(app, SimulationRole::ServerAuthority)?;
+        let checkpoint = RuleCheckpoint::freeze(app.world_mut())?;
+        let (frozen, step) = RuleCheckpoint::prepare_frozen(&checkpoint)?;
+        if frozen.fingerprint() != room.rules || step != room.step {
+            return Err("checkpoint does not match the room definition".into());
+        }
+        if let Some(RuleSaveSession(Some(saved))) = app.world().get_resource::<RuleSaveSession>() {
+            let (saved_rules, saved_step) = RuleCheckpoint::prepare_frozen(saved)?;
+            if saved.definition_fingerprint != checkpoint.definition_fingerprint
+                || saved_rules.fingerprint() != room.rules
+                || saved_step != room.step
+            {
+                return Err("opened save does not match the room definition or timestep".into());
+            }
+        }
+        app.insert_resource(VerifiedRoom(room))
+            .add_plugins(CoreNetServerPlugin);
+        Ok(room)
+    }
+
+    /// Check the candidate game before installing the replica role. Replicon
+    /// independently verifies the same values against the actual server.
+    pub fn join(&self, app: &mut App) -> Result<(), String> {
+        let local = Self::inspect(app, SimulationRole::ClientReplica)?;
+        if local != *self {
+            return Err(format!(
+                "rule room mismatch: advertised {self:?}, local {local:?}"
+            ));
+        }
+        app.insert_resource(VerifiedRoom(local))
+            .add_plugins(CoreNetClientPlugin);
+        Ok(())
+    }
+
+    pub fn timestep(&self) -> Duration {
+        self.step
+    }
+
+    fn inspect(app: &App, role: SimulationRole) -> Result<Self, String> {
+        let world = app.world();
+        let current = world
+            .get_resource::<SimulationRole>()
+            .copied()
+            .unwrap_or_default();
+        if app.is_plugin_added::<CoreNetSharedPlugin>()
+            || world.contains_resource::<ReadOnlySession>()
+            || (current != SimulationRole::OfflineAuthority && current != role)
+            || world.contains_resource::<VerifiedRoom>()
+            || world.get_resource::<AuthMethod>() != Some(&AuthMethod::ProtocolCheck)
+            || !world.contains_resource::<ProtocolHasher>()
+        {
+            return Err("rule room requires a fresh, writable ProtocolCheck candidate".into());
+        }
+        let game = world
+            .get_resource::<GameDefinition>()
+            .ok_or("missing game definition")?;
+        let prepared = game.rules().ok_or("game definition has no frozen rules")?;
+        let rules = prepared.fingerprint();
+        if world
+            .get_resource::<PreparedRules>()
+            .map(PreparedRules::fingerprint)
+            != Some(rules)
+            || !world.contains_resource::<RuleTick>()
+            || !world
+                .get_resource::<RuleFault>()
+                .is_some_and(|fault| fault.0.is_none())
+        {
+            return Err("missing, mismatched or faulted rule runtime".into());
+        }
+        // A newly created or restored authority can still be at tick zero.
+        if role == SimulationRole::ClientReplica
+            && (world.resource::<RuleTick>().0 != 0
+                || world.contains_resource::<RuleSaveSession>()
+                || world.iter_entities().any(|e| {
+                    e.contains::<ActorInstance>()
+                        || e.contains::<ExactHealth>()
+                        || e.contains::<Hunger>()
+                }))
+        {
+            return Err("replicas must start without authoritative simulation state".into());
+        }
+        PreparedRules::from_sections(
+            &prepared.frozen_sections(),
+            world.contains_resource::<SurvivalDefaults>(),
+            rules,
+        )?;
+        let step = world
+            .get_resource::<Time<Fixed>>()
+            .ok_or("missing fixed clock")?
+            .timestep();
+        Ok(Self {
+            version: RULE_PROTOCOL_VERSION,
+            game: game.fingerprint(),
+            rules,
+            step,
+        })
+    }
+}
+
+pub(super) fn can_publish(
+    role: Option<Res<SimulationRole>>,
+    read_only: Option<Res<ReadOnlySession>>,
+    rules: Option<Res<PreparedRules>>,
+    fault: Option<Res<RuleFault>>,
+) -> bool {
+    role.as_deref() == Some(&SimulationRole::ServerAuthority)
+        && read_only.is_none()
+        && fault.as_ref().map_or(rules.is_none(), |f| f.0.is_none())
+}
 
 pub(super) fn lock_role(app: &mut App, expected: SimulationRole) {
     let current = app
@@ -38,10 +171,19 @@ fn hash_definition(hasher: &mut ProtocolHasher, version: u32, fingerprint: [u8; 
 }
 
 pub(super) fn bind_definition(app: &mut App) {
+    let room = app
+        .world_mut()
+        .remove_resource::<VerifiedRoom>()
+        .map(|r| r.0);
+    let survival = app.world().contains_resource::<SurvivalDefaults>();
     assert!(
-        !app.world().contains_resource::<SurvivalDefaults>(),
-        "network survival requires save support"
+        !survival || room.is_some(),
+        "network survival requires a verified RuleRoom"
     );
+    let game = app
+        .world()
+        .get_resource::<GameDefinition>()
+        .map(GameDefinition::fingerprint);
     let fingerprint = app
         .world()
         .get_resource::<PreparedRules>()
@@ -52,6 +194,13 @@ pub(super) fn bind_definition(app: &mut App) {
     );
     // Keep the original motion-only protocol for sessions without a rule runtime.
     if let Some(bytes) = fingerprint {
+        if room.is_none() {
+            // Removing SurvivalDefaults must not turn a survival program into
+            // a legacy death-only session.
+            let rules = app.world().resource::<PreparedRules>();
+            PreparedRules::from_sections(&rules.frozen_sections(), false, bytes)
+                .expect("network survival requires a verified RuleRoom");
+        }
         assert_eq!(
             *app.world().resource::<AuthMethod>(),
             AuthMethod::ProtocolCheck,
@@ -62,11 +211,15 @@ pub(super) fn bind_definition(app: &mut App) {
             RULE_PROTOCOL_VERSION,
             bytes,
         );
-        if let Some(definition) = app.world().get_resource::<crate::app::GameDefinition>() {
-            let identity = definition.fingerprint();
+        if let Some(identity) = game {
             app.world_mut()
                 .resource_mut::<ProtocolHasher>()
                 .add_custom(("core-game-definition-v1", identity));
+        }
+        if let Some(room) = room {
+            app.world_mut()
+                .resource_mut::<ProtocolHasher>()
+                .add_custom(("core-rule-room-v1", room.version));
         }
         app.add_observer(move |_: On<ProtocolMismatch>, protocol: Res<ProtocolHash>| {
             error!("Protocol mismatch: local {protocol:?}, rule version {RULE_PROTOCOL_VERSION}, definition {bytes:02x?}");
@@ -77,19 +230,32 @@ pub(super) fn bind_definition(app: &mut App) {
             }
         });
     }
-    app.add_systems(
-        First,
-        move |rules: Option<Res<PreparedRules>>, survival: Option<Res<SurvivalDefaults>>| {
-            assert!(survival.is_none(), "network survival requires save support");
-            if rules.as_ref().is_none_or(|r| r.is_changed()) {
-                assert_eq!(
-                    rules.as_deref().map(PreparedRules::fingerprint),
-                    fingerprint,
-                    "network definition changed; rebuild the app"
-                );
-            }
-        },
-    );
+    let verify = move |rules: Option<Res<PreparedRules>>,
+                       defaults: Option<Res<SurvivalDefaults>>,
+                       definition: Option<Res<GameDefinition>>| {
+        assert_eq!(
+            defaults.is_some(),
+            survival,
+            "network survival configuration changed"
+        );
+        if fingerprint.is_some() {
+            assert_eq!(
+                definition.as_deref().map(GameDefinition::fingerprint),
+                game,
+                "network game definition changed; rebuild the app"
+            );
+        }
+        if rules.as_ref().is_none_or(|r| r.is_changed()) {
+            assert_eq!(
+                rules.as_deref().map(PreparedRules::fingerprint),
+                fingerprint,
+                "network definition changed; rebuild the app"
+            );
+        }
+    };
+    app.add_systems(First, verify)
+        .add_systems(FixedPreUpdate, verify.before(InputSet::Availability))
+        .add_systems(PostUpdate, verify.before(ServerSystems::Send));
 }
 
 #[test]

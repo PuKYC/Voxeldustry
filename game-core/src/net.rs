@@ -7,6 +7,7 @@ mod session;
 mod session_tests;
 #[cfg(feature = "physics")]
 pub use player::queue_streamed_player;
+pub use session::RuleRoom;
 
 use crate::{
     gameplay::GameplaySet,
@@ -115,12 +116,24 @@ impl Plugin for CoreNetSharedPlugin {
             .resource_mut::<ProtocolHasher>()
             .add_custom(("core-motion-step-v2", step.as_secs(), step.subsec_nanos()));
         session::bind_definition(app);
-        app.add_systems(First, move |mut fixed: ResMut<Time<Fixed>>| {
+        let lock_step = move |mut fixed: ResMut<Time<Fixed>>| {
             if fixed.timestep() != step {
                 warn!("Restoring network fixed timestep to negotiated {step:?}");
                 fixed.set_timestep(step);
             }
-        });
+        };
+        app.add_systems(First, lock_step)
+            .add_systems(PreUpdate, lock_step)
+            .add_systems(FixedPreUpdate, lock_step.before(InputSet::Availability))
+            // RepliconPlugins may install both transports even in a replica.
+            // Only the authority installs the component privacy filters.
+            .configure_sets(
+                PostUpdate,
+                (
+                    ServerSystems::Send.run_if(session::can_publish),
+                    ServerSystems::SendPackets.run_if(session::can_publish),
+                ),
+            );
         app.replicate::<StableEntityId>()
             .replicate::<AuthoritativeSnapshot>()
             .replicate::<OwnerInputAck>()
@@ -218,7 +231,7 @@ impl Plugin for CoreNetServerPlugin {
         let capture = capture;
         #[cfg(feature = "physics")]
         let capture = capture.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
-        app.add_systems(FixedPostUpdate, capture);
+        app.add_systems(FixedPostUpdate, capture.run_if(session::can_publish));
     }
 }
 
