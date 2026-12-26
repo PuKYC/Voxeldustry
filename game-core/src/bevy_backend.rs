@@ -494,13 +494,13 @@ impl CoreGameModule {
             mods = mods.push(package.to_mod::<CoreSpec>());
         }
         let mut overrides = &self.param_overrides;
-        let mut saved_values;
+        let mut saved_values: BTreeMap<String, i64>;
         if let Some(m) = &meta {
             saved_values = m.params.iter().map(|p| (p.key.clone(), p.value)).collect();
             if self.read_only {
                 // 只读允许参数漂移：丢弃当前 schema 不认识的存档覆盖，剩余差异进 diff。
                 let manifests = mods.manifests();
-                saved_values.retain(|key: &String, value: &i64| {
+                saved_values.retain(|key: &String, value: &mut i64| {
                     let mut single = BTreeMap::new();
                     single.insert(key.clone(), *value);
                     game_engine::modding::ParamTable::resolve(&manifests, &single).is_ok()
@@ -921,7 +921,7 @@ mod tests {
     }
 
     fn save_tree(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
-        fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
             for entry in std::fs::read_dir(dir).expect("读存档目录") {
                 let path = entry.expect("读目录项").path();
                 if path.is_dir() {
@@ -943,10 +943,9 @@ mod tests {
         use crate::input::ReadOnlySession;
         use crate::privacy::ExactHealth;
         use crate::rules::{Deaths, Hunger, PreparedRules, RuleTick};
-        use crate::world::streaming::WorldLoadReport;
         use crate::world::save_plugin::{SaveNow, WorldSaveConfig, WorldSaveStatus};
+        use crate::world::streaming::WorldLoadReport;
         use game_engine::backend::BackendShutdown;
-        use game_engine::identity::StableEntityId;
         use game_engine::save::SaveStore;
 
         let root = survival_path();
@@ -954,7 +953,9 @@ mod tests {
         create.slot_mode = WorldSlotMode::Create;
         create.create_rules = Some(RuleOptions::survival(true));
         let mut app = assembly_app();
-        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
         create.build(&mut app);
         assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
         let id = app
@@ -981,7 +982,9 @@ mod tests {
             open.slot_mode = mode;
             open.read_only = true;
             let mut candidate = assembly_app();
-            candidate.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+            candidate.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                Duration::ZERO,
+            ));
             candidate.insert_resource(WorldSaveConfig {
                 autosave_interval_ticks: Some(1),
             });
@@ -1022,26 +1025,35 @@ mod tests {
                 .resource::<game_engine::identity::StableEntityIndex>()
                 .entity(id)
                 .expect("冻结主体恢复");
-            assert_eq!(candidate.world().get::<ExactHealth>(entity).unwrap().current, 10);
+            assert_eq!(
+                candidate
+                    .world()
+                    .get::<ExactHealth>(entity)
+                    .unwrap()
+                    .current,
+                10
+            );
             for _ in 0..200 {
                 candidate.world_mut().run_schedule(FixedUpdate);
                 candidate.world_mut().run_schedule(FixedLast);
             }
             assert_eq!(
-                candidate.world().get::<ExactHealth>(entity).unwrap().current,
+                candidate
+                    .world()
+                    .get::<ExactHealth>(entity)
+                    .unwrap()
+                    .current,
                 10,
                 "只读固定帧不得推进饥饿/规则/伤害"
             );
             assert!(!candidate.world().contains_resource::<RuleTick>());
             {
                 let world = candidate.world_mut();
-                assert!(
-                    world
-                        .query::<&game_engine::actor::ActorInstance>()
-                        .iter(world)
-                        .next()
-                        .is_none()
-                );
+                assert!(world
+                    .query::<&game_engine::actor::ActorInstance>()
+                    .iter(world)
+                    .next()
+                    .is_none());
             }
             candidate.world_mut().write_message(SaveNow);
             candidate.world_mut().run_schedule(FixedUpdate);
@@ -1075,12 +1087,16 @@ mod tests {
         app.cleanup();
         app.update();
         assert!(!app.world().contains_resource::<ModuleBuildFailure>());
-        assert!(!app
-            .world()
-            .resource::<crate::world::streaming::WorldLoadReport>()
-            .loaded_from_save);
+        assert!(
+            !app.world()
+                .resource::<crate::world::streaming::WorldLoadReport>()
+                .loaded_from_save
+        );
         assert!(!root.exists(), "只读 Auto 无档不得创建目录或文件");
-        if app.world().contains_resource::<game_engine::save::SaveStore>() {
+        if app
+            .world()
+            .contains_resource::<game_engine::save::SaveStore>()
+        {
             app.world_mut()
                 .resource_mut::<game_engine::save::SaveStore>()
                 .shutdown_worker();
@@ -1109,7 +1125,9 @@ mod tests {
         create.slot_mode = WorldSlotMode::Create;
         create.create_rules = Some(RuleOptions::survival(true));
         let mut app = assembly_app();
-        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
         create.build(&mut app);
         assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
         app.finish();
@@ -1139,7 +1157,9 @@ mod tests {
         open.slot_mode = WorldSlotMode::Open;
         open.read_only = true;
         let mut candidate = assembly_app();
-        candidate.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        candidate.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
         open.build(&mut candidate);
         assert_eq!(candidate.world().get_resource::<ModuleBuildFailure>(), None);
         // 预检之后外部改档：SlotRevision 必须拒绝并保留磁盘现状。
@@ -1155,8 +1175,12 @@ mod tests {
         candidate.finish();
         candidate.cleanup();
         candidate.update();
-        assert!(candidate.world().contains_resource::<crate::world::save::SaveBlocked>());
-        assert!(candidate.world().contains_resource::<crate::world::WorldLoadRejection>());
+        assert!(candidate
+            .world()
+            .contains_resource::<crate::world::save::SaveBlocked>());
+        assert!(candidate
+            .world()
+            .contains_resource::<crate::world::WorldLoadRejection>());
         assert_eq!(candidate.world().resource::<WorldSaveStatus>().saves, 0);
         assert_eq!(save_tree(&root), changed, "元数据变更拒绝不得覆盖外部写入");
         if let Some(mut store) = candidate

@@ -15,7 +15,6 @@ use std::sync::Arc;
 pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
-pub(crate) use checkpoint::{PreparedRuleReadOnly, RuleClock, SavedRuleConfig};
 pub use persistence::RuleStateV1;
 pub use runtime::{RuleFault, RuleMetrics, RuleTick};
 pub use trace::{RuleTrace, TraceEntry, TraceEvent, TraceFilter, TracePhase, TraceSubject};

@@ -44,10 +44,6 @@ pub(crate) struct PreparedRuleReadOnly {
 }
 
 impl PreparedRuleReadOnly {
-    pub(crate) fn clock(&self) -> RuleClock {
-        self.clock
-    }
-
     /// 在阶段一之后恢复主体壳与展示组件；不安装规则、Actor 或死亡运行时。
     pub(crate) fn restore_display(self, world: &mut World) -> Result<RuleClock, String> {
         let mut existing = BTreeMap::new();

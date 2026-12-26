@@ -254,10 +254,7 @@ impl RuleStateV1 {
                 .rule_id(&entry.name)
                 .ok_or_else(|| format!("unknown rule {}", entry.name))?;
             let rule = &rules.program.rules()[index];
-            if !rule.enabled
-                || !health
-                || (rule.when.attribute == Attribute::Hunger && !hunger)
-            {
+            if !rule.enabled || !health || (rule.when.attribute == Attribute::Hunger && !hunger) {
                 return Err(format!("invalid subject {} for rule {}", entry.id, rule.id));
             }
             entry.active(rule, self.tick)?;

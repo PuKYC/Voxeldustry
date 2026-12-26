@@ -2,7 +2,7 @@
 
 mod v1;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bevy::prelude::*;
 use game_engine::actor::{
@@ -98,13 +98,14 @@ impl ActorCheckpoint {
         }
         for message in &parts.runtime.inbox {
             match message {
-                InboxParts::Actor(target, _, _)
-                | InboxParts::Capability(target, _, _) => check(*target)?,
+                InboxParts::Actor(target, _, _) | InboxParts::Capability(target, _, _) => {
+                    check(*target)?
+                }
             }
         }
         let mut owners = HashMap::new();
-        let mut expected: HashSet<(StableEntityId, game_engine::actor::TimerKey)> =
-            HashSet::new();
+        let mut expected: HashMap<(StableEntityId, game_engine::actor::TimerKey), u64> =
+            HashMap::new();
         let step = parts.runtime.fixed_timestep;
         for item in &parts.entities {
             let Some(actor) = &item.actor else {
@@ -119,7 +120,11 @@ impl ActorCheckpoint {
             for timer in &actor.machine.timers {
                 let ticks = timer.delay.as_nanos().div_ceil(step.as_nanos()).max(1);
                 let total = u64::try_from(ticks).map_err(|_| "invalid Actor timer".to_string())?;
-                if total == 0 || !expected.insert((item.entity, timer.key.clone())) {
+                if total == 0
+                    || expected
+                        .insert((item.entity, timer.key.clone()), total)
+                        .is_some()
+                {
                     return Err("invalid Actor timer".into());
                 }
             }
@@ -130,7 +135,11 @@ impl ActorCheckpoint {
                 .ok_or("invalid Actor timer state")?;
             if timer.remaining_ticks == 0
                 || timer.remaining_ticks > total
-                || parts.runtime.tick.checked_add(timer.remaining_ticks).is_none()
+                || parts
+                    .runtime
+                    .tick
+                    .checked_add(timer.remaining_ticks)
+                    .is_none()
             {
                 return Err("invalid Actor timer state".into());
             }
@@ -139,9 +148,7 @@ impl ActorCheckpoint {
             return Err("invalid Actor timer state".into());
         }
         for (target, effect) in &parts.runtime.initial {
-            let actor = owners
-                .get(target)
-                .ok_or("invalid Actor initial target")?;
+            let actor = owners.get(target).ok_or("invalid Actor initial target")?;
             if actor.spawn_tick != parts.runtime.tick {
                 return Err("invalid Actor initial target".into());
             }
@@ -165,8 +172,7 @@ impl ActorCheckpoint {
         }
         for message in &parts.runtime.inbox {
             let target = match message {
-                InboxParts::Actor(target, _, _)
-                | InboxParts::Capability(target, _, _) => target,
+                InboxParts::Actor(target, _, _) | InboxParts::Capability(target, _, _) => target,
             };
             if !owners.contains_key(target) {
                 return Err("Actor inbox target is not an actor".into());

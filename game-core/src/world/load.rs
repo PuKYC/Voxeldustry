@@ -38,8 +38,8 @@ use game_engine::modding::{AppliedModSet, ParamRecord, ParamTable};
 use game_engine::residency::ChunkAnchor;
 use game_engine::save::{
     install_chunk, read_region, read_world_meta, reclaim_orphans, region_of, regions_on_disk,
-    AttachTag, BodyKind, BodyRecord, OpaqueComponents, PersistRegistry, ReclaimStats, RegionFile,
-    FrozenWorld, SaveError, SaveErrorKind, SavePaths, SavedWith, WorldMeta, REGION_SIZE,
+    AttachTag, BodyKind, BodyRecord, FrozenWorld, OpaqueComponents, PersistRegistry, ReclaimStats,
+    RegionFile, SaveError, SaveErrorKind, SavePaths, SavedWith, WorldMeta, REGION_SIZE,
 };
 use game_engine::streaming::EntityRecord;
 use game_engine::voxel::{
@@ -912,9 +912,8 @@ fn diff_rules(world: &World, frozen: Option<&FrozenWorld>) -> RuleDiff {
     let saved_step_nanos = saved.as_ref().map(|saved| saved.step.as_nanos() as u64);
     let saved_survival = saved.as_ref().map(|saved| saved.survival);
     let current_rules_bytes = prepared.map(PreparedRules::fingerprint);
-    let current_identity_bytes = prepared.and_then(|rules| {
-        RuleCheckpoint::current_identity(world, rules)
-    });
+    let current_identity_bytes =
+        prepared.and_then(|rules| RuleCheckpoint::current_identity(world, rules));
     let current_step_nanos = world
         .get_resource::<Time<Fixed>>()
         .map(|time| time.timestep().as_nanos() as u64);

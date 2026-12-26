@@ -263,6 +263,7 @@ fn actor_messages(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn accepted(
     trace: Option<ResMut<RuleTrace>>,
     tick: Res<RuleTick>,

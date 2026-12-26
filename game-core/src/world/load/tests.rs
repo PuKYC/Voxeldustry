@@ -147,7 +147,12 @@ fn build_v3_slot(
     tag: &str,
     survival: bool,
     fixed_hz: f64,
-) -> (TempDir, SavePaths, WorldMeta, game_engine::save::FrozenWorld) {
+) -> (
+    TempDir,
+    SavePaths,
+    WorldMeta,
+    game_engine::save::FrozenWorld,
+) {
     use crate::gameplay::{DeathPlugin, GameplayPlugin};
     use crate::privacy::ExactHealth;
     use crate::rules::{Hunger, PreparedRules, RuleSaveSession};
@@ -157,7 +162,9 @@ fn build_v3_slot(
     let paths = SavePaths::new(dir.path());
     let mut app = bevy::prelude::App::new();
     app.add_plugins(bevy::prelude::MinimalPlugins);
-    app.insert_resource(bevy::prelude::Time::<bevy::prelude::Fixed>::from_hz(fixed_hz));
+    app.insert_resource(bevy::prelude::Time::<bevy::prelude::Fixed>::from_hz(
+        fixed_hz,
+    ));
     app.insert_resource(PreparedRules::builtin(survival).unwrap());
     app.insert_resource(RuleSaveSession(None));
     app.add_plugins((GameplayPlugin, DeathPlugin));
@@ -1612,10 +1619,16 @@ fn readonly_v3_restores_display_and_persistent_components_with_rule_drift() {
     assert_eq!(world.get::<Hunger>(entity).unwrap().current(), 0);
     assert_eq!(world.get::<TestMarker>(entity).unwrap().value, 77);
     assert_eq!(
-        world.get::<bevy::prelude::Transform>(entity).unwrap().translation,
+        world
+            .get::<bevy::prelude::Transform>(entity)
+            .unwrap()
+            .translation,
         bevy::prelude::Vec3::new(1.0, 2.0, 3.0)
     );
-    assert!(!world.contains_resource::<RuleTick>(), "只读不得安装规则运行时");
+    assert!(
+        !world.contains_resource::<RuleTick>(),
+        "只读不得安装规则运行时"
+    );
     assert!(
         world
             .query::<&game_engine::actor::ActorInstance>()
@@ -1640,7 +1653,8 @@ fn readonly_v3_restores_display_and_persistent_components_with_rule_drift() {
     assert_eq!(diff.mods, Vec::<ModDiff>::new());
     assert_eq!(diff.plugins, PluginDiff::default());
     assert_eq!(diff.actions, Vec::<ActionDiff>::new());
-    assert_eq!(diff.params, Vec::<ParamDiff>::new());    assert_eq!(sorted_file_list(dir.path()), files_before, "只读绝不能写盘");
+    assert_eq!(diff.params, Vec::<ParamDiff>::new());
+    assert_eq!(sorted_file_list(dir.path()), files_before, "只读绝不能写盘");
     // 存档中的冻结字节保持可读且未变。
     assert_eq!(
         read_world_meta_with_frozen(&SavePaths::read_only(dir.path()))
@@ -1685,19 +1699,19 @@ fn readonly_v3_rejects_corrupt_structures_and_states_without_writing() {
         }),
         ("config-tick", |_, frozen| {
             let mut config: serde_json::Value =
-                serde_json::from_slice(&section(frozen, "core:config")).unwrap();
-            config["tick"] = serde_json::json!(u64::from(config["tick"].as_u64().unwrap()) + 7);
+                serde_json::from_slice(section(frozen, "core:config")).unwrap();
+            config["tick"] = serde_json::json!(config["tick"].as_u64().unwrap() + 7);
             *section(frozen, "core:config") = serde_json::to_vec(&config).unwrap();
         }),
         ("bad-subject-id", |_, frozen| {
             let mut subjects: serde_json::Value =
-                serde_json::from_slice(&section(frozen, "core:subjects")).unwrap();
+                serde_json::from_slice(section(frozen, "core:subjects")).unwrap();
             subjects[0][0] = serde_json::json!(0);
             *section(frozen, "core:subjects") = serde_json::to_vec(&subjects).unwrap();
         }),
         ("bad-subject-health", |_, frozen| {
             let mut subjects: serde_json::Value =
-                serde_json::from_slice(&section(frozen, "core:subjects")).unwrap();
+                serde_json::from_slice(section(frozen, "core:subjects")).unwrap();
             for subject in subjects.as_array_mut().unwrap() {
                 if subject[1].is_object() {
                     subject[1]["max"] = serde_json::json!(0);
@@ -1734,8 +1748,16 @@ fn readonly_v3_rejects_corrupt_structures_and_states_without_writing() {
             "{name}: 应走结构化拒绝，实际 {error}"
         );
         assert!(world.contains_resource::<crate::world::save::SaveBlocked>());
-        assert_eq!(stable_ids(&world), BTreeSet::new(), "{name}: 阶段一拒绝不得改世界");
-        assert_eq!(sorted_file_list(paths.root()), before, "{name}: 只读拒绝不得写盘");
+        assert_eq!(
+            stable_ids(&world),
+            BTreeSet::new(),
+            "{name}: 阶段一拒绝不得改世界"
+        );
+        assert_eq!(
+            sorted_file_list(paths.root()),
+            before,
+            "{name}: 只读拒绝不得写盘"
+        );
     }
 }
 
@@ -1767,5 +1789,4 @@ fn normal_v3_still_rejects_identity_and_step_drift() {
         assert_eq!(error.path(), "world.rules");
         assert_eq!(sorted_file_list(paths.root()), files_before);
     }
-
 }
