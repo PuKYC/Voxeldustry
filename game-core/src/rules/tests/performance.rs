@@ -150,7 +150,7 @@ fn spawn(app: &mut App, id: usize, starving: bool) -> Entity {
 }
 
 fn measure(rules: &PreparedRules, n: usize, load: Load, samples: usize) {
-    let reject = load == Load::Due && n == 100_000;
+    let reject = load == Load::Due && n > runtime::MAX_COMMANDS;
     let mut times = Vec::with_capacity(samples);
     let mut allocations = 0;
     let mut rss = None;
@@ -195,8 +195,8 @@ fn measure(rules: &PreparedRules, n: usize, load: Load, samples: usize) {
 
             if reject {
                 assert_eq!(
-                    sim.world().resource::<RuleFault>().0.as_deref(),
-                    Some("rule commands exceed budget: 0 + 100000")
+                    sim.world().resource::<RuleFault>().0,
+                    Some(format!("rule commands exceed budget: 0 + {n}"))
                 );
                 assert!(sim.world().resource::<Messages<DamageEvent>>().is_empty());
                 assert!(RuleCheckpoint::capture(sim.world_mut()).is_err());
@@ -242,9 +242,7 @@ fn measure(rules: &PreparedRules, n: usize, load: Load, samples: usize) {
     );
 }
 
-#[test]
-#[ignore = "离线性能矩阵，需单独运行"]
-fn offline_matrix() {
+fn settings() -> (usize, Vec<usize>) {
     let samples = std::env::var("RULE_SAMPLES").map_or(100, |v| v.parse::<usize>().unwrap());
     assert!(samples > 0);
     if let Ok(value) = std::env::var("RULE_THREADS") {
@@ -254,13 +252,28 @@ fn offline_matrix() {
             ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(threads).build());
         assert_eq!(pool.thread_num(), threads);
     }
+    let sizes = std::env::var("RULE_SIZE").map_or_else(
+        |_| vec![1_000, 10_000, 100_000],
+        |v| {
+            let n = v.parse::<usize>().unwrap();
+            assert!((100..=100_000).contains(&n) && n.is_multiple_of(100));
+            vec![n]
+        },
+    );
+    (samples, sizes)
+}
+
+#[test]
+#[ignore = "离线性能矩阵，需单独运行"]
+fn offline_matrix() {
+    let (samples, sizes) = settings();
     let rules = PreparedRules::builtin(true).unwrap();
     println!(
         "fingerprint={:02x?} batches={}",
         rules.fingerprint(),
         rules.plan().batches().len()
     );
-    for n in [1_000, 10_000, 100_000] {
+    for n in sizes {
         for load in [Load::Idle, Load::Change, Load::Churn, Load::Due] {
             measure(&rules, n, load, samples);
         }
