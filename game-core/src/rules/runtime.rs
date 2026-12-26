@@ -1,5 +1,5 @@
 //! 每个阶段独立观察变更。分组只读快照，所有写入推迟到提交点。
-use super::{is_authority, Hunger, PreparedRules};
+use super::{is_authority, trace, Hunger, PreparedRules, RuleTrace, TraceSubject as Subject};
 use crate::gameplay::{
     death::{DamageEvent, DeathDecision, DeathRequest, PendingDespawn},
     GameplaySet,
@@ -174,12 +174,6 @@ impl Layout {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Subject {
-    Stable(u64),
-    Local(Entity),
-}
-
 struct Sample {
     entity: Entity,
     subject: Subject,
@@ -192,6 +186,7 @@ struct Change {
     entity: Entity,
     subject: Subject,
     index: usize,
+    value: Option<i32>,
     next: Option<Active>,
     fire: bool,
 }
@@ -424,6 +419,7 @@ fn evaluate(slot: &Slot, layout: &Layout, tick: u64) -> Result<Vec<Change>, Stri
                 entity: sample.entity,
                 subject: sample.subject,
                 index: sample.index,
+                value: sample.value,
                 next,
                 fire,
             })
@@ -476,6 +472,7 @@ fn collect(
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct Output<'w> {
+    trace: Option<ResMut<'w, RuleTrace>>,
     metrics: ResMut<'w, RuleMetrics>,
     damage: MessageWriter<'w, DamageEvent>,
     deaths: MessageWriter<'w, DeathRequest>,
@@ -515,20 +512,37 @@ fn commit<const PRE: bool>(
     }
     for c in changes {
         let entity = c.entity;
+        let rule = &layout.rules.program.rules()[c.index];
+        let evaluation = out.trace.as_ref().map(|_| trace::Evaluation {
+            tick: tick.0,
+            subject: c.subject,
+            rule,
+            value: c.value,
+            old: state
+                .active
+                .get(&entity)
+                .and_then(|a| a.get(&c.index))
+                .copied(),
+            next: c.next,
+        });
         state.set(entity, c.index, c.next);
         if !c.fire {
+            if let (Some(trace), Some(evaluation)) = (&mut out.trace, evaluation) {
+                trace.record(evaluation, None);
+            }
             continue;
         }
-        for &action in &layout.rules.program.rules()[c.index].actions {
+        for (index, &action) in rule.actions.iter().enumerate() {
             state.used += 1;
-            match action {
-                Action::Damage { amount } => {
-                    out.damage.write(DamageEvent { entity, amount });
-                }
+            let message = match action {
+                Action::Damage { amount } => out.damage.write(DamageEvent { entity, amount }).id,
                 Action::RequestDeath => {
                     state.cancel(entity);
-                    out.deaths.write(DeathRequest(entity));
+                    out.deaths.write(DeathRequest(entity)).id
                 }
+            };
+            if let (Some(trace), Some(evaluation)) = (&mut out.trace, evaluation) {
+                trace.record(evaluation, Some((index, message)));
             }
         }
     }
@@ -602,11 +616,13 @@ pub(super) fn install(app: &mut App, rules: PreparedRules) {
         );
     stages::<true>(app, Phase::PreCombat);
     stages::<false>(app, Phase::Reaction);
+    trace::install(app);
 }
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Stage(pub(super) Phase);
+
 fn stages<const PRE: bool>(app: &mut App, phase: Phase) {
-    #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    struct Stage(Phase);
     let stage = Stage(phase);
     if PRE {
         app.configure_sets(
