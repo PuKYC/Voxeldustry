@@ -20,7 +20,9 @@ pub const REGION_MAGIC: [u8; 8] = *b"VXREGION";
 ///
 /// v2 在 body 表之后追加「mod 清单 + 世界参数 + 动作表 + 插件清单」段；
 /// v1 存档仍可读（扩展段解为空）；v2 缺任一扩展段按坏档拒绝。
-pub const WORLD_FORMAT_VERSION: u16 = 2;
+/// v3 在 saved_with 后追加定义身份与模块表。
+pub const WORLD_FORMAT_VERSION: u16 = 3;
+pub(crate) const LEGACY_WORLD_VERSION: u16 = 2;
 /// region 独立版本，世界扩展不改变区块格式。
 pub const REGION_FORMAT_VERSION: u16 = 2;
 /// 最早支持的世界文件。
@@ -28,7 +30,7 @@ pub const MIN_SUPPORTED_WORLD_FORMAT_VERSION: u16 = 1;
 /// 最早支持的区块文件。
 pub const MIN_SUPPORTED_REGION_FORMAT_VERSION: u16 = 1;
 /// 兼容旧调用方：最后共用的线格式版本。下次破坏性 API 升级时移除。
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = LEGACY_WORLD_VERSION;
 /// 组件负载编码；v1 = 1 = postcard 1.1.3（§2 偏移 12 / §4.3）。
 pub const CODEC_ID: u16 = 1;
 /// world.meta 头长（§2 偏移 10）。
@@ -72,10 +74,24 @@ const MAX_V2_EXTENSION_LEN: u64 = 4 * 4
     + 2
     + MAX_GAME_VERSION_LEN as u64
     + 4;
+/// v3 模块数上限，至少一段。
+pub const MAX_SECTION_COUNT: u16 = 64;
+/// 模块名称 UTF-8 字节数上限。
+pub const MAX_SECTION_ID_LEN: u16 = 128;
+/// 单个模块的负载上限。
+pub const MAX_SECTION_PAYLOAD_LEN: u32 = 8 * 1024 * 1024;
+/// 全部模块的负载合计上限。
+pub const MAX_TOTAL_SECTION_PAYLOAD_LEN: u32 = 16 * 1024 * 1024;
+const MAX_V3_EXTENSION_LEN: u64 = 2
+    + 32
+    + 2
+    + MAX_SECTION_COUNT as u64 * (2 + MAX_SECTION_ID_LEN as u64 + 2 + 4)
+    + MAX_TOTAL_SECTION_PAYLOAD_LEN as u64;
 /// 编解码与文件 IO 共用的 world.meta 上限。
 pub const MAX_WORLD_META_FILE_LEN: u64 = WORLD_HEADER_LEN as u64
     + MAX_BODY_COUNT as u64 * BODY_RECORD_LEN as u64
     + MAX_V2_EXTENSION_LEN
+    + MAX_V3_EXTENSION_LEN
     + DIGEST_LEN as u64;
 /// 单 region 区块数上限（§3 偏移 12）。
 pub const MAX_CHUNK_COUNT: u32 = 64;
@@ -228,6 +244,28 @@ pub struct ActionRecord {
     pub action: u32,
     /// 通道位（< MAX_INPUT_CHANNELS）。
     pub channel_bit: u32,
+}
+
+/// v3 扩展独立于 WorldMeta，保留旧结构体字面量。宿主负责核对必需模块和版本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenWorld {
+    /// 宿主定义版本，非零。
+    pub definition_version: u16,
+    /// 宿主计算并核对的定义指纹。
+    pub definition_fingerprint: [u8; 32],
+    /// 按 id 严格升序，保存时不重新规划或序列化模块内部数据。
+    pub sections: Vec<FrozenSection>,
+}
+
+/// v3 模块：容器只解释外层长度和标识。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenSection {
+    /// 非空 UTF-8 标识，不含控制字符。
+    pub id: String,
+    /// 宿主模块版本，非零。
+    pub schema: u16,
+    /// 原样往返的模块字节。
+    pub payload: Vec<u8>,
 }
 
 /// world.meta 的内存形态（§2）。

@@ -21,6 +21,7 @@ use crate::save::format::{
     MAX_GAME_VERSION_LEN, MAX_PLUGIN_COUNT, MAX_PLUGIN_ID_LEN, MAX_RECORD_LEN, PROPOSAL_RECORD_LEN,
     REGION_FORMAT_VERSION, REGION_HEADER_LEN, REGION_MAGIC, WORLD_HEADER_LEN,
 };
+use crate::save::{FrozenSection, FrozenWorld, SaveErrorKind, MAX_SECTION_PAYLOAD_LEN};
 
 /// region 索引项内 record_len 的偏移（§3 索引项 32 B 布局）。
 const I_RECORD_LEN: usize = 24;
@@ -752,7 +753,7 @@ fn world_meta_header_corruption_is_rejected() {
 
     let cases: [(usize, u8, &str); 10] = [
         (0, 0x01, "magic"),
-        (W_FORMAT_VERSION, 0x01, "format_version"),
+        (W_FORMAT_VERSION, 0x04, "format_version"),
         (W_FORMAT_VERSION, 0x02, "format_version"),
         (W_HEADER_LEN, 0x01, "header_len"),
         (W_CODEC_ID, 0x01, "codec_id"),
@@ -998,6 +999,133 @@ fn world_meta_encode_rejects_inconsistent_keys_and_attach() {
     };
     let err = encode_world_meta(&meta).expect_err("attach_to = 0 必须拒绝");
     assert!(err.to_string().contains("attach_to"), "{err}");
+}
+
+fn frozen_fixture() -> FrozenWorld {
+    FrozenWorld {
+        definition_version: 1,
+        definition_fingerprint: [0x55; 32],
+        sections: ["a", "b"]
+            .map(|id| FrozenSection {
+                id: id.into(),
+                schema: 1,
+                payload: vec![0, 0xff],
+            })
+            .into(),
+    }
+}
+
+#[test]
+fn frozen_api_preserves_legacy_samples_and_v3_wire_layout() {
+    let meta = golden_world_meta();
+    for sample in [GOLDEN_WORLD_META_HEX, GOLDEN_WORLD_META_V2_HEX] {
+        assert_eq!(
+            decode_world_meta_with_frozen(&hex_bytes(sample)).unwrap(),
+            (meta.clone(), None)
+        );
+    }
+    let mut expected = hex_bytes(GOLDEN_WORLD_META_V2_HEX);
+    assert_eq!(
+        encode_world_meta_with_frozen(&meta, None).unwrap(),
+        expected
+    );
+    expected.truncate(expected.len() - DIGEST_LEN);
+    expected[8] = 3;
+    expected.extend([1, 0]);
+    expected.extend([0x55; 32]);
+    expected.extend(hex_bytes(
+        "020001006101000200000000ff01006201000200000000ff",
+    ));
+    expected.extend(digest(&expected).to_le_bytes());
+    let frozen = frozen_fixture();
+    assert_eq!(
+        encode_world_meta_with_frozen(&meta, Some(&frozen)).unwrap(),
+        expected
+    );
+    assert_eq!(
+        decode_world_meta_with_frozen(&expected).unwrap(),
+        (meta, Some(frozen))
+    );
+    assert!(decode_world_meta(&expected)
+        .unwrap_err()
+        .kind()
+        .is_world_rejection());
+}
+
+#[test]
+fn frozen_bad_fields_fail_even_with_recomputed_digest() {
+    let meta = golden_world_meta();
+    let start = encode_world_meta(&meta).unwrap().len() - DIGEST_LEN;
+    let bytes = encode_world_meta_with_frozen(&meta, Some(&frozen_fixture())).unwrap();
+    for len in start..bytes.len() {
+        assert!(decode_world_meta_with_frozen(&bytes[..len]).is_err());
+    }
+    for (offset, value, marker) in [
+        (0, 0, "definition_version"),
+        (34, 65, "section_count"),
+        (34, 0, "section_count"),
+        (36, 129, "id_len"),
+        (36, 0, "id"),
+        (38, 255, "id"),
+        (38, 0, "id"),
+        (39, 0, "schema"),
+        (44, 255, "payload_len"),
+        (41, 90, "payload"),
+        (49, b'a', "id"),
+        (49, b'A', "id"),
+    ] {
+        let mut bad = bytes[..bytes.len() - DIGEST_LEN].to_vec();
+        bad[start + offset] = value;
+        bad.extend(digest(&bad).to_le_bytes());
+        let err = decode_world_meta_with_frozen(&bad).unwrap_err();
+        assert!(err.path().ends_with(marker), "{err}");
+    }
+    let mut bad = bytes.clone();
+    bad[start + 45] ^= 1;
+    assert!(matches!(
+        decode_world_meta_with_frozen(&bad).unwrap_err().kind(),
+        SaveErrorKind::DigestMismatch { .. }
+    ));
+    bad.insert(bytes.len() - DIGEST_LEN, 0);
+    assert!(matches!(
+        decode_world_meta_with_frozen(&bad).unwrap_err().kind(),
+        SaveErrorKind::TrailingBytes { .. }
+    ));
+}
+
+#[test]
+fn frozen_enforces_payload_limits_in_both_directions() {
+    let meta = WorldMeta::default();
+    let mut frozen = frozen_fixture();
+    for section in &mut frozen.sections {
+        section.payload.resize(MAX_SECTION_PAYLOAD_LEN as usize, 0);
+    }
+    let mut bytes = encode_world_meta_with_frozen(&meta, Some(&frozen)).unwrap();
+    assert_eq!(
+        decode_world_meta_with_frozen(&bytes).unwrap().1.as_ref(),
+        Some(&frozen)
+    );
+    frozen.sections.push(FrozenSection {
+        id: "c".into(),
+        schema: 1,
+        payload: vec![0],
+    });
+    assert!(encode_world_meta_with_frozen(&meta, Some(&frozen)).is_err());
+    let count = encode_world_meta(&meta).unwrap().len() - DIGEST_LEN + 34;
+    bytes[count] = 3;
+    bytes.truncate(bytes.len() - DIGEST_LEN);
+    bytes.extend(hex_bytes("01006301000100000000"));
+    bytes.extend(digest(&bytes).to_le_bytes());
+    assert!(matches!(
+        decode_world_meta_with_frozen(&bytes).unwrap_err().kind(),
+        SaveErrorKind::TooLarge {
+            what: "total section payload",
+            ..
+        }
+    ));
+    frozen.sections.truncate(1);
+    frozen.sections[0].payload.push(0);
+    assert!(encode_world_meta_with_frozen(&meta, Some(&frozen)).is_err());
 }
 
 fn raw_region(entries: &[(ChunkKey, u32, Vec<u8>)], max_id: u64) -> Vec<u8> {

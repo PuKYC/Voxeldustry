@@ -4,7 +4,8 @@
 //!
 //! 本模块只做**字节容器**：
 //!
-//! - world.meta：48 B 头 + body_count × 54 B body 记录 + 8 B 尾摘要（§2）；
+//! - world.meta：48 B 头 + body_count × 54 B body 记录 + 版本扩展 + 8 B 尾摘要；
+//!   旧接口读 v1/v2、写 v2。使用 `*_world_meta_with_frozen` 读写 v3，旧档返回 None 扩展。
 //! - <body>/region_x_y_z：32 B 头 + 记录区 + chunk_count × 32 B 索引 + 8 B 尾摘要（§3）；
 //! - 记录体：ChunkRecord（复用 crate::streaming::ChunkRecord）的线格式（§3.1–§3.3、§4）；
 //! - 摘要：§1.1 的 splitmix64 / digest，逐字节照抄，不用 DefaultHasher。
@@ -43,15 +44,17 @@ pub mod store;
 
 pub use codec::{
     decode_chunk_record, decode_component_table, decode_region, decode_world_meta,
-    encode_chunk_record, encode_component_table, encode_region, encode_world_meta,
+    decode_world_meta_with_frozen, encode_chunk_record, encode_component_table, encode_region,
+    encode_world_meta, encode_world_meta_with_frozen,
 };
 pub use content::{export_chunk, install_chunk};
 pub use format::{
     digest, region_of, splitmix64, ActionRecord, AttachTag, BodyKind, BodyRecord, ComponentRecord,
-    ModRecord, RegionFile, SavedWith, WorldMeta, BODY_RECORD_LEN, CODEC_ID, DIGEST_LEN,
-    FORMAT_VERSION, MAX_ACTION_COUNT, MAX_ACTION_NAME_LEN, MAX_BODY_COUNT, MAX_CHUNK_COUNT,
-    MAX_COMPONENT_PAYLOAD_LEN, MAX_GAME_VERSION_LEN, MAX_RECORD_LEN, MAX_REGION_FILE_LEN,
-    MAX_WORLD_META_FILE_LEN, MIN_SUPPORTED_REGION_FORMAT_VERSION,
+    FrozenSection, FrozenWorld, ModRecord, RegionFile, SavedWith, WorldMeta, BODY_RECORD_LEN,
+    CODEC_ID, DIGEST_LEN, FORMAT_VERSION, MAX_ACTION_COUNT, MAX_ACTION_NAME_LEN, MAX_BODY_COUNT,
+    MAX_CHUNK_COUNT, MAX_COMPONENT_PAYLOAD_LEN, MAX_GAME_VERSION_LEN, MAX_RECORD_LEN,
+    MAX_REGION_FILE_LEN, MAX_SECTION_COUNT, MAX_SECTION_ID_LEN, MAX_SECTION_PAYLOAD_LEN,
+    MAX_TOTAL_SECTION_PAYLOAD_LEN, MAX_WORLD_META_FILE_LEN, MIN_SUPPORTED_REGION_FORMAT_VERSION,
     MIN_SUPPORTED_WORLD_FORMAT_VERSION, PROPOSAL_RECORD_LEN, REGION_FORMAT_VERSION,
     REGION_HEADER_LEN, REGION_INDEX_ENTRY_LEN, REGION_MAGIC, REGION_SIZE, WORLD_FORMAT_VERSION,
     WORLD_HEADER_LEN, WORLD_MAGIC,
@@ -75,8 +78,9 @@ pub use snapshot::{capture, EntitySnapshot, Persist};
 
 /// 文件 IO 层（§1 目录命名、§5 原子写与崩溃一致性）。
 pub use store::{
-    orphan_bodies, read_region, read_world_meta, reclaim_body, reclaim_orphans, region_origin,
-    regions_on_disk, write_atomic, write_region, write_world_meta, ReclaimStats, SavePaths,
+    orphan_bodies, read_region, read_world_meta, read_world_meta_with_frozen, reclaim_body,
+    reclaim_orphans, region_origin, regions_on_disk, write_atomic, write_region, write_world_meta,
+    write_world_meta_with_frozen, ReclaimStats, SavePaths,
 };
 
 use std::fmt;

@@ -1,5 +1,7 @@
 //! world.meta 文件（§2）的编解码：头字段、体表与摘要校验。
 
+mod frozen;
+
 use super::reader::{field_path, indexed_path, read_u64_at, u32_len, Reader, Writer};
 use crate::body_key::BodyKey;
 use crate::identity::StableEntityId;
@@ -12,6 +14,7 @@ use crate::save::format::{
     MAX_PLUGIN_COUNT, MAX_PLUGIN_ID_LEN, MAX_WORLD_META_FILE_LEN,
     MIN_SUPPORTED_WORLD_FORMAT_VERSION, WORLD_FORMAT_VERSION, WORLD_HEADER_LEN, WORLD_MAGIC,
 };
+use crate::save::format::{FrozenWorld, LEGACY_WORLD_VERSION};
 use crate::save::{SaveError, SaveErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +38,7 @@ pub(crate) const B_ATTACH_TO: usize = 46;
 // world.meta（§2）
 // ---------------------------------------------------------------------------
 
-/// 编码 world.meta：48 B 头 + 54 B × body_count + 8 B 摘要（§2）。
+/// 编码 world.meta：48 B 头 + 54 B × body_count + v2 扩展 + 8 B 摘要。
 ///
 /// 编码侧同时校验：body 键与记录 id 一致、voxel_size > 0、attach_to 只在
 /// attach_tag = 1 时非 0 且必须指向表中另一个 body、body_count ≤ 65536；
@@ -45,6 +48,14 @@ pub(crate) const B_ATTACH_TO: usize = 46;
 /// 的组合判损坏）；编码则把非岛 kind 的 biome/anchored/drift 一律写 0，并在归零前
 /// debug_assert 它们本来就是 0，避免写方传脏值后被静默丢弃。
 pub fn encode_world_meta(meta: &WorldMeta) -> Result<Vec<u8>, SaveError> {
+    encode_world_meta_with_frozen(meta, None)
+}
+
+/// 有冻结数据时写 v3，否则保持 v2 的逐字节输出。
+pub fn encode_world_meta_with_frozen(
+    meta: &WorldMeta,
+    frozen: Option<&FrozenWorld>,
+) -> Result<Vec<u8>, SaveError> {
     let body_count = meta.body_count();
     if body_count > MAX_BODY_COUNT {
         return Err(SaveError::new(
@@ -60,7 +71,11 @@ pub fn encode_world_meta(meta: &WorldMeta) -> Result<Vec<u8>, SaveError> {
 
     let mut writer = Writer::new();
     writer.bytes(&WORLD_MAGIC);
-    writer.u16(WORLD_FORMAT_VERSION);
+    writer.u16(if frozen.is_some() {
+        WORLD_FORMAT_VERSION
+    } else {
+        LEGACY_WORLD_VERSION
+    });
     writer.u16(WORLD_HEADER_LEN);
     writer.u16(CODEC_ID);
     writer.u16(0);
@@ -183,6 +198,9 @@ pub fn encode_world_meta(meta: &WorldMeta) -> Result<Vec<u8>, SaveError> {
     }
 
     encode_extension(&mut writer, meta)?;
+    if let Some(data) = frozen {
+        frozen::encode(&mut writer, data)?;
+    }
     let digest_value = digest(&writer.buf);
     writer.u64(digest_value);
     check_file_len(writer.len())?;
@@ -535,9 +553,33 @@ fn encode_param_record(
 
 /// 解码 world.meta（§2）。
 ///
-/// 未知 kind_tag / attach_tag、非 0 flags / reserved、版本/头长不符、body 表非严格升序、
+/// v3 请用 [`decode_world_meta_with_frozen`]。未知 kind_tag / attach_tag、非 0 flags / reserved、版本/头长不符、body 表非严格升序、
 /// voxel_size <= 0、attach_to 悬空、长度不符、摘要不符都返回 Err；不跳过任何 body。
 pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
+    legacy_meta(decode_world_meta_with_frozen(bytes)?)
+}
+
+/// 旧调用方不能无意丢弃冻结数据再写回 v2。
+pub(crate) fn legacy_meta(
+    (meta, frozen): (WorldMeta, Option<FrozenWorld>),
+) -> Result<WorldMeta, SaveError> {
+    if frozen.is_some() {
+        return Err(SaveError::new(
+            "world.meta.format_version",
+            W_FORMAT_VERSION,
+            SaveErrorKind::Unsupported {
+                what: "format_version (use frozen API)",
+                value: u64::from(WORLD_FORMAT_VERSION),
+            },
+        ));
+    }
+    Ok(meta)
+}
+
+/// 解码 v1/v2/v3，旧档返回 None 扩展。
+pub fn decode_world_meta_with_frozen(
+    bytes: &[u8],
+) -> Result<(WorldMeta, Option<FrozenWorld>), SaveError> {
     check_file_len(bytes.len())?;
     let header = usize::from(WORLD_HEADER_LEN);
     let min_len = header + DIGEST_LEN;
@@ -570,7 +612,8 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
         plugins: Vec::new(),
         saved_with: SavedWith::default(),
     };
-    let digest_offset = read_world_tail(bytes, reader.offset(), format_version, &mut meta)?;
+    let frozen = read_world_tail(bytes, reader.offset(), format_version, &mut meta)?;
+    let digest_offset = bytes.len() - DIGEST_LEN;
     let stored = read_u64_at(bytes, digest_offset);
     let computed = digest(&bytes[..digest_offset]);
     if stored != computed {
@@ -580,7 +623,7 @@ pub fn decode_world_meta(bytes: &[u8]) -> Result<WorldMeta, SaveError> {
             SaveErrorKind::DigestMismatch { stored, computed },
         ));
     }
-    Ok(meta)
+    Ok((meta, frozen))
 }
 
 fn read_world_version(reader: &mut Reader) -> Result<u16, SaveError> {
@@ -878,8 +921,8 @@ fn read_world_tail(
     body_end: usize,
     format_version: u16,
     meta: &mut WorldMeta,
-) -> Result<usize, SaveError> {
-    if format_version >= 2 {
+) -> Result<Option<FrozenWorld>, SaveError> {
+    if format_version >= LEGACY_WORLD_VERSION {
         let payload_end = bytes.len() - DIGEST_LEN;
         let mut extension = Reader::new(&bytes[body_end..payload_end], body_end);
         decode_extension(
@@ -890,6 +933,11 @@ fn read_world_tail(
             &mut meta.plugins,
             &mut meta.saved_with,
         )?;
+        let frozen = if format_version >= 3 {
+            Some(frozen::decode(&mut extension)?)
+        } else {
+            None
+        };
         if extension.remaining() != 0 {
             return Err(SaveError::new(
                 "world.meta.file_len",
@@ -899,7 +947,7 @@ fn read_world_tail(
                 },
             ));
         }
-        Ok(payload_end)
+        Ok(frozen)
     } else {
         let expected_len = body_end + DIGEST_LEN;
         if bytes.len() != expected_len {
@@ -913,7 +961,7 @@ fn read_world_tail(
                 },
             ));
         }
-        Ok(body_end)
+        Ok(None)
     }
 }
 

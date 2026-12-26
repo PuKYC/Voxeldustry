@@ -9,7 +9,11 @@ mod reader;
 mod record;
 mod region;
 
-pub use header::{decode_world_meta, encode_world_meta};
+pub(crate) use header::legacy_meta;
+pub use header::{
+    decode_world_meta, decode_world_meta_with_frozen, encode_world_meta,
+    encode_world_meta_with_frozen,
+};
 pub use record::{
     decode_chunk_record, decode_component_table, encode_chunk_record, encode_component_table,
 };

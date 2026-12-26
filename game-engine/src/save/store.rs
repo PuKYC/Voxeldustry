@@ -48,11 +48,15 @@ use std::sync::Mutex;
 
 use ::voxel::ChunkKey;
 
-use super::codec::{decode_region, decode_world_meta, encode_region, encode_world_meta};
+use super::codec::{
+    decode_region, decode_world_meta_with_frozen, encode_region, encode_world_meta_with_frozen,
+    legacy_meta,
+};
 use super::format::{
     region_of, RegionFile, WorldMeta, MAX_REGION_FILE_LEN, MAX_WORLD_META_FILE_LEN,
 };
 use super::fs_atomic::{self, io_error};
+use super::FrozenWorld;
 use super::{SaveError, SaveErrorKind};
 use crate::body_key::BodyKey;
 use crate::identity::StableEntityId;
@@ -376,15 +380,26 @@ fn read_with_recovery<T>(
 }
 
 /// 读 `world.meta`：`Ok(None)` 只表示文件不存在（新世界）。
+/// v3 返回 Unsupported；读取冻结模块请用 [`read_world_meta_with_frozen`]。
 ///
 /// 解码失败**不降级**（§2：唯一不能降级为 `Miss` 的文件）：先按 §5.3 备份
 /// `.corrupt`，然后返回 `Err`，由调用方拒绝打开世界。
 pub fn read_world_meta(paths: &SavePaths) -> Result<Option<WorldMeta>, SaveError> {
+    // 在恢复逻辑外拒绝 v3，避免将有效文件标记为损坏。
+    read_world_meta_with_frozen(paths)?
+        .map(legacy_meta)
+        .transpose()
+}
+
+/// 外层 None 表示文件不存在，内层 None 表示 v1/v2。
+pub fn read_world_meta_with_frozen(
+    paths: &SavePaths,
+) -> Result<Option<(WorldMeta, Option<FrozenWorld>)>, SaveError> {
     read_with_recovery(
         paths,
         &paths.world_meta(),
         MAX_WORLD_META_FILE_LEN,
-        decode_world_meta,
+        decode_world_meta_with_frozen,
     )
 }
 
@@ -704,7 +719,16 @@ pub(crate) fn prune_empty_body_dir(paths: &SavePaths, body: BodyKey) -> Result<b
 
 /// 原子写 `world.meta`，返回实际写到的路径（§5.1 的世界级顺序：meta 最后写）。
 pub fn write_world_meta(paths: &SavePaths, meta: &WorldMeta) -> Result<PathBuf, SaveError> {
-    let bytes = encode_world_meta(meta)?;
+    write_world_meta_with_frozen(paths, meta, None)
+}
+
+/// 写 v3 或兼容 v2；完成全部编码校验后才提交文件。
+pub fn write_world_meta_with_frozen(
+    paths: &SavePaths,
+    meta: &WorldMeta,
+    frozen: Option<&FrozenWorld>,
+) -> Result<PathBuf, SaveError> {
+    let bytes = encode_world_meta_with_frozen(meta, frozen)?;
     write_encoded(paths, &paths.world_meta(), &bytes)
 }
 
@@ -792,7 +816,7 @@ mod tests {
                 BodyRecord {
                     id: *body,
                     kind: BodyKind::Island,
-                    attach: AttachTag::World,
+                    attach: AttachTag::Free,
                     biome: 0,
                     anchored: 0,
                     voxel_size: 1,
@@ -1214,6 +1238,47 @@ mod tests {
         assert_eq!(target, paths.world_meta());
         assert_eq!(read_world_meta(&paths).expect("读回").expect("命中"), meta);
         assert!(!paths.tmp(&target).exists());
+    }
+
+    #[test]
+    fn frozen_world_disk_round_trip_and_failed_writes_preserve_original() {
+        let dir = TempDir::new("world-meta-v3");
+        let paths = dir.paths();
+        let ro = SavePaths::read_only(dir.path());
+        let meta = WorldMeta::default();
+        let mut frozen = FrozenWorld {
+            definition_version: 1,
+            definition_fingerprint: [42; 32],
+            sections: ["core:program", "core:schedule"]
+                .map(|id| crate::save::FrozenSection {
+                    id: id.into(),
+                    schema: 1,
+                    payload: id.as_bytes().to_vec(),
+                })
+                .into(),
+        };
+        assert_eq!(read_world_meta_with_frozen(&paths).unwrap(), None);
+        write_world_meta(&paths, &meta).unwrap();
+        assert_eq!(
+            read_world_meta_with_frozen(&paths).unwrap(),
+            Some((meta.clone(), None))
+        );
+        let main = write_world_meta_with_frozen(&paths, &meta, Some(&frozen)).unwrap();
+        let original = fs::read(&main).unwrap();
+        assert_eq!(
+            read_world_meta_with_frozen(&ro).unwrap(),
+            Some((meta.clone(), Some(frozen.clone())))
+        );
+        assert!(read_world_meta(&paths)
+            .unwrap_err()
+            .kind()
+            .is_world_rejection());
+        assert!(!paths.corrupt(&main).exists());
+        frozen.definition_fingerprint[0] ^= 1;
+        assert!(write_world_meta_with_frozen(&ro, &meta, Some(&frozen)).is_err());
+        frozen.sections.swap(0, 1);
+        assert!(write_world_meta_with_frozen(&paths, &meta, Some(&frozen)).is_err());
+        assert_eq!(fs::read(main).unwrap(), original);
     }
 
     #[test]
