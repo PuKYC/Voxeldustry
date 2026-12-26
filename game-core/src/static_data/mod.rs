@@ -1653,4 +1653,257 @@ mod tests {
         assert!(app.world().resource::<LastReloadError>().0.is_some());
         assert!(handle.last_error().is_some());
     }
+
+    fn block_snapshot(tables: &ObjectTables) -> Vec<(u32, u8, String, bool, bool, bool, bool)> {
+        tables
+            .blocks()
+            .iter()
+            .map(|b| {
+                (
+                    b.id,
+                    b.slot,
+                    b.name.clone(),
+                    b.solid,
+                    b.replaceable,
+                    b.support,
+                    b.collision,
+                )
+            })
+            .collect()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn item_snapshot(
+        tables: &ObjectTables,
+    ) -> Vec<(u32, String, u8, u32, Vec<u32>, u16, u32, u32, u32, u32)> {
+        tables
+            .item_table_rows()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.item_id,
+                    r.name.to_string(),
+                    r.category,
+                    r.sub_category,
+                    r.tags,
+                    r.max_stack,
+                    r.mass_grams,
+                    r.stack_capacity_grams,
+                    r.prototype_id,
+                    r.version,
+                )
+            })
+            .collect()
+    }
+
+    fn prototype_snapshot(tables: &ObjectTables) -> Vec<(u32, String, u32)> {
+        tables
+            .prototype_table_rows()
+            .into_iter()
+            .map(|(id, name, version)| (id, name.to_string(), version))
+            .collect()
+    }
+
+    fn tag_snapshot(index: &ItemTagIndex) -> (usize, Vec<ItemTypeId>, Vec<ItemTypeId>) {
+        (
+            index.tag_count(),
+            index.items_with(item::ITEM_TAG_STACKABLE).to_vec(),
+            index.items_with(item::ITEM_TAG_PLACEABLE).to_vec(),
+        )
+    }
+
+    #[cfg(feature = "physics")]
+    fn solidity_snapshot(app: &App) -> Vec<bool> {
+        let solidity = app.world().resource::<game_engine::voxel::VoxelSolidity>();
+        (0u8..=255).map(|slot| solidity.is_solid(slot)).collect()
+    }
+
+    /// B04：正式会话安装的冻结表不接受句柄入队或消息重载；对象表、碰撞、
+    /// UI 标签索引与规则结果都必须保持原样。
+    #[test]
+    fn b04_frozen_prepared_game_rejects_reload_and_preserves_runtime_tables() {
+        use crate::app::{CoreGameBuilder, GameDefinition};
+        use crate::privacy::ExactHealth;
+        use crate::rules::{
+            source::{rules_checksum_v1, Options},
+            Hunger, PreparedRules, RuleFault, RuleTick,
+        };
+        use game_engine::identity::StableEntityId;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(Time::<Fixed>::from_hz(60.0));
+        let handle = ObjectTablesHandle::default();
+        app.insert_resource(handle.clone());
+        CoreGameBuilder::default()
+            .profile(&["death"])
+            .offline_rule_options(Options {
+                survival: Some(true),
+                interval_ticks: Some(5),
+                damage_amount: None,
+            })
+            .prepare()
+            .unwrap()
+            .install(&mut app);
+        if app
+            .world()
+            .get_resource::<Messages<ReloadObjectTables>>()
+            .is_none()
+        {
+            // 正式会话不注册重载入口；测试手动装入消息资源来模拟游戏内系统发请求。
+            app.add_message::<ReloadObjectTables>();
+        }
+        app.finish();
+        app.cleanup();
+        app.world_mut().run_schedule(Startup);
+
+        let entity = app
+            .world_mut()
+            .spawn((
+                StableEntityId(7),
+                ExactHealth::full(3),
+                Hunger::new(0, 10).unwrap(),
+            ))
+            .id();
+        app.world_mut().run_schedule(FixedUpdate); // tick 1，计时到 tick 6 到期
+        assert_eq!(app.world().resource::<RuleFault>().0, None);
+        assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 3);
+
+        let tables_before = app.world().resource::<ObjectTables>().clone();
+        let blocks_before = block_snapshot(&tables_before);
+        let items_before = item_snapshot(&tables_before);
+        let prototypes_before = prototype_snapshot(&tables_before);
+        let generation_before = tables_before.generation();
+        let handle_generation_before = handle.generation();
+        let ui_before = handle.current().expect("冻结表必须已发布到句柄");
+        assert_eq!(ui_before.generation(), generation_before);
+        let tags_before = tag_snapshot(app.world().resource::<ItemTagIndex>());
+        #[cfg(feature = "physics")]
+        let solidity_before = solidity_snapshot(&app);
+        let fingerprint_before = app.world().resource::<PreparedRules>().fingerprint();
+        let definition_before = app.world().resource::<GameDefinition>().fingerprint();
+        let checksum_before = rules_checksum_v1(app.world_mut());
+        let tick_before = app.world().resource::<RuleTick>().0;
+
+        let request = ReloadObjectTables {
+            voxel_src: Some(VOXEL_OBJECTS_JSONC.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            !handle.queue_reload(request.clone()),
+            "冻结句柄必须拒绝入队"
+        );
+        assert!(handle
+            .last_error()
+            .is_some_and(|error| error.contains("禁用")));
+        assert!(handle.take_reload().is_none(), "拒绝后不能留下 pending");
+        assert_eq!(handle.generation(), handle_generation_before);
+
+        app.world_mut().write_message(request);
+        app.world_mut().run_schedule(FixedUpdate); // tick 2，尚未到扣血步
+        assert_eq!(app.world().resource::<RuleFault>().0, None);
+        assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 3);
+        for _ in 0..4 {
+            app.world_mut().run_schedule(FixedUpdate); // tick 3..=6
+        }
+        assert_eq!(app.world().resource::<RuleFault>().0, None);
+        assert_eq!(app.world().resource::<RuleTick>().0, 6);
+        assert_eq!(
+            app.world().get::<ExactHealth>(entity).unwrap().current,
+            2,
+            "重载尝试不能破坏原有规则计时与伤害"
+        );
+
+        let tables_after = app.world().resource::<ObjectTables>();
+        assert_eq!(tables_after.generation(), generation_before);
+        assert_eq!(block_snapshot(tables_after), blocks_before);
+        assert_eq!(item_snapshot(tables_after), items_before);
+        assert_eq!(prototype_snapshot(tables_after), prototypes_before);
+        assert_eq!(handle.generation(), handle_generation_before);
+        assert_eq!(
+            handle.current().expect("句柄仍有冻结表").generation(),
+            generation_before
+        );
+        assert_eq!(
+            tag_snapshot(app.world().resource::<ItemTagIndex>()),
+            tags_before
+        );
+        #[cfg(feature = "physics")]
+        assert_eq!(solidity_snapshot(&app), solidity_before);
+        assert_eq!(
+            app.world().resource::<PreparedRules>().fingerprint(),
+            fingerprint_before
+        );
+        assert_eq!(
+            app.world().resource::<GameDefinition>().fingerprint(),
+            definition_before
+        );
+        assert_ne!(
+            rules_checksum_v1(app.world_mut()),
+            checksum_before,
+            "规则应正常推进到下一步而不是被重载冻结"
+        );
+        assert_eq!(tick_before, 1);
+        assert!(handle.take_reload().is_none());
+        assert!(handle.last_error().is_some());
+    }
+
+    /// B04：冻结标志打开后，即使开发重载系统仍存在，句柄与消息两条入口都必须
+    /// 被拒绝并记录 `LastReloadError`，同时保持各派生表不变。
+    #[test]
+    fn b04_frozen_dev_reload_systems_record_errors_and_preserve_tables() {
+        use std::sync::atomic::Ordering;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(StaticDataPlugin);
+        app.world_mut().run_schedule(Startup);
+
+        let handle = app.world().resource::<ObjectTablesHandle>().clone();
+        handle.0.frozen.store(true, Ordering::Release);
+        let tables_before = app.world().resource::<ObjectTables>().clone();
+        let blocks_before = block_snapshot(&tables_before);
+        let items_before = item_snapshot(&tables_before);
+        let prototypes_before = prototype_snapshot(&tables_before);
+        let generation_before = tables_before.generation();
+        let handle_generation_before = handle.generation();
+        let tags_before = tag_snapshot(app.world().resource::<ItemTagIndex>());
+        #[cfg(feature = "physics")]
+        let solidity_before = solidity_snapshot(&app);
+
+        let request = ReloadObjectTables {
+            voxel_src: Some(VOXEL_OBJECTS_JSONC.to_string()),
+            ..Default::default()
+        };
+        assert!(!handle.queue_reload(request.clone()));
+        assert!(handle
+            .last_error()
+            .is_some_and(|error| error.contains("禁用")));
+        assert!(handle.take_reload().is_none());
+
+        app.world_mut().write_message(request);
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(
+            app.world().resource::<LastReloadError>().0.as_deref(),
+            Some("对象表热重载已在运行期禁用")
+        );
+        assert!(handle
+            .last_error()
+            .is_some_and(|error| error.contains("禁用")));
+        assert!(handle.take_reload().is_none());
+        assert_eq!(handle.generation(), handle_generation_before);
+        assert!(app.world().resource::<Messages<ObjectTablesReloaded>>().is_empty());
+
+        let tables_after = app.world().resource::<ObjectTables>();
+        assert_eq!(tables_after.generation(), generation_before);
+        assert_eq!(block_snapshot(tables_after), blocks_before);
+        assert_eq!(item_snapshot(tables_after), items_before);
+        assert_eq!(prototype_snapshot(tables_after), prototypes_before);
+        assert_eq!(
+            tag_snapshot(app.world().resource::<ItemTagIndex>()),
+            tags_before
+        );
+        #[cfg(feature = "physics")]
+        assert_eq!(solidity_snapshot(&app), solidity_before);
+    }
 }

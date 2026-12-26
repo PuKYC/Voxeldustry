@@ -388,3 +388,294 @@ fn default_and_frozen_death_preserve_the_baseline_trace() {
         default_trace
     );
 }
+
+#[test]
+fn r01_initial_health_one_zero_minus_one_death_requests() {
+    use crate::gameplay::death::DeathRequest;
+
+    for (current, expected) in [(1, 0u32), (0, 1), (-1, 1)] {
+        let mut sim = app(
+            Some(PreparedRules::builtin(true).unwrap()),
+            SimulationRole::OfflineAuthority,
+        );
+        let entity = sim
+            .world_mut()
+            .spawn((StableEntityId(42), ExactHealth { current, max: 3 }))
+            .id();
+        let mut accepted = 0;
+        let mut requests = 0;
+        for step_index in 0..2 {
+            step(&mut sim, 1);
+            let world = sim.world_mut();
+            accepted += world
+                .resource_mut::<Messages<EventDeath>>()
+                .drain()
+                .count() as u32;
+            requests += world
+                .resource_mut::<Messages<DeathRequest>>()
+                .drain()
+                .count() as u32;
+            assert_eq!(
+                world.resource::<Deaths>().count,
+                if current > 0 { 0 } else { 1 },
+                "health={current}, step={step_index}"
+            );
+        }
+        assert_eq!(accepted, expected, "health={current} Death events");
+        assert_eq!(requests, expected, "health={current} DeathRequest messages");
+        assert_eq!(
+            sim.world().resource::<Deaths>().count,
+            expected,
+            "health={current} deaths"
+        );
+        if current == 1 {
+            assert_eq!(health(&sim, entity), 1);
+            assert!(sim.world().get_entity(entity).is_ok());
+        } else {
+            assert!(
+                sim.world().get_entity(entity).is_err(),
+                "health={current} 无 Actor 应在当步清理"
+            );
+        }
+    }
+}
+
+#[test]
+fn r07_on_enter_does_not_refire_on_repeated_writes() {
+    use game_engine::rules::{Action, Attribute, Condition, Phase, Program, Rule, Trigger};
+
+    let mut rules = source::builtin(false).unwrap().rules().to_vec();
+    rules.push(Rule {
+        id: "test:enter".into(),
+        enabled: true,
+        phase: Phase::PreCombat,
+        priority: 0,
+        when: Condition {
+            attribute: Attribute::Hunger,
+            lte: 0,
+        },
+        trigger: Trigger::OnEnter,
+        actions: vec![Action::Damage { amount: 1 }],
+    });
+    let program = Program::compile(rules).unwrap();
+    let mut sim = app(
+        Some(PreparedRules::new(program, false)),
+        SimulationRole::OfflineAuthority,
+    );
+    let entity = player(&mut sim);
+    hungry(&mut sim, entity, 0);
+    step(&mut sim, 1);
+    assert_eq!(health(&sim, entity), 1);
+    for _ in 0..5 {
+        // 重复写同一个仍满足条件的值：Changed 会触发观察，但 on_enter 已进入不能重发。
+        hungry(&mut sim, entity, 0);
+        step(&mut sim, 1);
+        assert_eq!(health(&sim, entity), 1);
+    }
+    assert_eq!(sim.world().resource::<RuleTick>().0, 6);
+}
+
+#[test]
+fn r07_interval_preserves_due_tick_on_repeated_writes() {
+    let resolved = source::with_options(
+        &[],
+        source::Options {
+            survival: Some(true),
+            interval_ticks: Some(5),
+            damage_amount: None,
+        },
+    )
+    .unwrap();
+    let mut sim = app(
+        Some(resolved.into_prepared()),
+        SimulationRole::OfflineAuthority,
+    );
+    let entity = player(&mut sim);
+    hungry(&mut sim, entity, 0);
+    step(&mut sim, 1);
+    assert_eq!(sim.world().resource::<RuleTick>().0, 1);
+    for _ in 0..4 {
+        // tick 2..=5 持续满足条件并反复重写：截止步保持 tick 6。
+        hungry(&mut sim, entity, 0);
+        step(&mut sim, 1);
+        assert_eq!(health(&sim, entity), 2);
+    }
+    assert_eq!(sim.world().resource::<RuleTick>().0, 5);
+    hungry(&mut sim, entity, 0);
+    step(&mut sim, 1);
+    assert_eq!(sim.world().resource::<RuleTick>().0, 6);
+    assert_eq!(health(&sim, entity), 1, "应在原截止步 6 扣血");
+}
+
+#[derive(Clone, Copy)]
+enum P02Mutation {
+    UnknownRule,
+    MissingSubject,
+    DuplicateKey,
+    RemainingBeyondPeriod,
+}
+
+fn rules_payload_mut(data: &mut game_engine::save::FrozenWorld) -> &mut Vec<u8> {
+    &mut data
+        .sections
+        .iter_mut()
+        .find(|section| section.id == "core:rules")
+        .expect("core:rules section")
+        .payload
+}
+
+/// 返回 (条目起点, 条目终点, 剩余步数 4 字节在 payload 中的偏移)。
+fn parse_rule_entries(payload: &[u8]) -> Vec<(usize, usize, Option<usize>)> {
+    assert_eq!(u16::from_le_bytes([payload[0], payload[1]]), 1);
+    let mut pos = 2 + 32 + 8;
+    let count = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let start = pos;
+        pos += 8; // 稳定实体 ID
+        let name_len = payload[pos] as usize;
+        pos += 1 + name_len;
+        let tag = payload[pos];
+        pos += 1;
+        let remaining = if tag == 1 {
+            let offset = pos;
+            pos += 4;
+            Some(offset)
+        } else {
+            assert_eq!(tag, 0);
+            None
+        };
+        entries.push((start, pos, remaining));
+    }
+    assert_eq!(pos, payload.len());
+    entries
+}
+
+#[test]
+fn p02_tampered_frozen_rules_are_rejected_without_touching_old_world_or_archive() {
+    use game_engine::save::{
+        read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,
+    };
+
+    let mut live = app(
+        Some(PreparedRules::builtin(true).unwrap()),
+        SimulationRole::OfflineAuthority,
+    );
+    let entity = player(&mut live);
+    step(&mut live, 99);
+    hungry(&mut live, entity, 0);
+    step(&mut live, 91); // tick 190：starvation 在下一次 220 到期，剩余 30 步
+    assert_eq!(live.world().resource::<RuleTick>().0, 190);
+    assert_eq!(health(&live, entity), 1);
+    let checksum = source::rules_checksum_v1(live.world_mut());
+    let original = RuleCheckpoint::freeze(live.world_mut()).unwrap();
+    {
+        let payload = original
+            .sections
+            .iter()
+            .find(|section| section.id == "core:rules")
+            .unwrap()
+            .payload
+            .clone();
+        let entries = parse_rule_entries(&payload);
+        assert_eq!(entries.len(), 1);
+        let (start, _, remaining) = entries[0];
+        assert_eq!(
+            &payload[start + 9..start + 9 + payload[start + 8] as usize],
+            b"core:starvation"
+        );
+        let remaining = remaining.expect("interval timer has remaining ticks");
+        assert_eq!(
+            u32::from_le_bytes(payload[remaining..remaining + 4].try_into().unwrap()),
+            30
+        );
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "voxeldustry-rules-p02-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = SavePaths::new(&dir);
+    let meta = WorldMeta {
+        world_tick: 190,
+        next_stable_entity_id: 43,
+        ..default()
+    };
+    write_world_meta_with_frozen(&paths, &meta, Some(&original)).unwrap();
+    let original_bytes = std::fs::read(paths.world_meta()).unwrap();
+    let (_, stored) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
+    assert_eq!(stored, Some(original.clone()));
+
+    let cases = [
+        (P02Mutation::UnknownRule, "unknown rule"),
+        (P02Mutation::MissingSubject, "missing rule subject"),
+        (
+            P02Mutation::DuplicateKey,
+            "invalid or unordered active rule key",
+        ),
+        (P02Mutation::RemainingBeyondPeriod, "invalid active state"),
+    ];
+    for (mutation, expected_error) in cases {
+        let mut tampered = original.clone();
+        let payload = rules_payload_mut(&mut tampered);
+        let entries = parse_rule_entries(payload);
+        match mutation {
+            P02Mutation::UnknownRule => {
+                let (start, _, _) = entries[0];
+                let len = payload[start + 8] as usize;
+                let name_start = start + 9;
+                let replacement = b"core:missingrul";
+                assert_eq!(len, replacement.len());
+                payload[name_start..name_start + len].copy_from_slice(replacement);
+            }
+            P02Mutation::MissingSubject => {
+                let (start, _, _) = entries[0];
+                payload[start..start + 8].copy_from_slice(&999u64.to_le_bytes());
+            }
+            P02Mutation::DuplicateKey => {
+                let (start, end, _) = entries[0];
+                let mut bytes = Vec::new();
+                bytes.extend_from_slice(&payload[..2 + 32 + 8]);
+                bytes.extend_from_slice(&2u32.to_le_bytes());
+                bytes.extend_from_slice(&payload[start..end]);
+                bytes.extend_from_slice(&payload[start..end]);
+                *payload = bytes;
+            }
+            P02Mutation::RemainingBeyondPeriod => {
+                let (_, _, remaining) = entries[0];
+                let offset = remaining.expect("remaining field");
+                payload[offset..offset + 4].copy_from_slice(&61u32.to_le_bytes());
+            }
+        }
+        let mut candidate = app(
+            Some(PreparedRules::builtin(true).unwrap()),
+            SimulationRole::OfflineAuthority,
+        );
+        let error = RuleCheckpoint::restore_frozen(&tampered, candidate.world_mut())
+            .expect_err("篡改冻结段必须拒绝恢复");
+        assert!(
+            error.contains(expected_error),
+            "case {expected_error:?}: {error}"
+        );
+        assert_eq!(
+            source::rules_checksum_v1(live.world_mut()),
+            checksum,
+            "旧世界不得被恢复尝试改动"
+        );
+        assert_eq!(live.world().resource::<RuleTick>().0, 190);
+        assert_eq!(health(&live, entity), 1);
+        assert_eq!(live.world().resource::<Deaths>().count, 0);
+        assert_eq!(
+            std::fs::read(paths.world_meta()).unwrap(),
+            original_bytes,
+            "原档字节不得被恢复失败改写"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

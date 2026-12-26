@@ -225,3 +225,82 @@ fn overflow_locks_the_world_before_damage() {
         assert!(RuleCheckpoint::freeze(app.world_mut()).is_err());
     }
 }
+
+#[test]
+fn r04_missing_health_does_not_tick_and_timer_starts_when_health_is_added() {
+    let mut app = simulation(2);
+    let entity = app
+        .world_mut()
+        .spawn((StableEntityId(1), Hunger::new(0, 10).unwrap()))
+        .id();
+    for _ in 0..5 {
+        advance(&mut app);
+    }
+    assert_eq!(app.world().resource::<RuleTick>().0, 5);
+    assert!(app.world().get::<ExactHealth>(entity).is_none());
+    assert!(app
+        .world_mut()
+        .resource_mut::<Messages<DamageEvent>>()
+        .drain()
+        .next()
+        .is_none());
+
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(ExactHealth::full(3));
+    advance(&mut app); // tick 6：补齐生命后才开始计时，截止 tick 8
+    assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 3);
+    advance(&mut app); // tick 7
+    assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 3);
+    assert!(app
+        .world_mut()
+        .resource_mut::<Messages<DamageEvent>>()
+        .drain()
+        .next()
+        .is_none());
+    advance(&mut app); // tick 8：到期扣 1
+    assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 2);
+}
+
+#[test]
+fn r05_removed_and_despawned_timers_do_not_leak_to_new_entities() {
+    let mut app = simulation(5);
+    let starving = Hunger::new(0, 10).unwrap();
+    let first = app
+        .world_mut()
+        .spawn((StableEntityId(1), ExactHealth::full(3), starving))
+        .id();
+    advance(&mut app); // tick 1，截止 tick 6
+    app.world_mut().entity_mut(first).remove::<Hunger>();
+    for _ in 0..5 {
+        advance(&mut app); // tick 2..=6：原截止步不得伤害
+    }
+    assert_eq!(app.world().get::<ExactHealth>(first).unwrap().current, 3);
+
+    app.world_mut().entity_mut(first).insert(starving);
+    advance(&mut app); // tick 7 重新开始计时，截止 tick 12
+    for _ in 0..4 {
+        advance(&mut app); // tick 8..=11
+        assert_eq!(app.world().get::<ExactHealth>(first).unwrap().current, 3);
+    }
+    advance(&mut app); // tick 12 扣血
+    assert_eq!(app.world().get::<ExactHealth>(first).unwrap().current, 2);
+
+    app.world_mut().despawn(first);
+    advance(&mut app); // tick 13：观察移除并清空原索引
+    // 原索引必须随销毁清空，否则检查点采集会报未观察到的规则主体移除。
+    RuleCheckpoint::freeze(app.world_mut()).expect("despawned subject timer must be cleared");
+
+    let second = app
+        .world_mut()
+        .spawn((StableEntityId(2), ExactHealth::full(3), starving))
+        .id();
+    advance(&mut app); // tick 14，新实体从此刻开始计时，截止 tick 19
+    for _ in 0..4 {
+        advance(&mut app); // tick 15..=18：旧截止 tick 17 不得触发
+        assert_eq!(app.world().get::<ExactHealth>(second).unwrap().current, 3);
+    }
+    assert_eq!(app.world().resource::<RuleTick>().0, 18);
+    advance(&mut app); // tick 19 新实体自己的到期
+    assert_eq!(app.world().get::<ExactHealth>(second).unwrap().current, 2);
+}
