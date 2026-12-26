@@ -403,6 +403,42 @@ mod tests {
     }
 
     #[test]
+    fn capture_rejects_bad_timers_and_missing_subjects() {
+        let mut source = app();
+        let world = source.world_mut();
+        let index = world
+            .resource::<PreparedRules>()
+            .program
+            .rule_id("core:starvation")
+            .unwrap();
+        world.insert_resource(RuleTick(190));
+        let entity = spawn(world, 7);
+        for value in [
+            Active::Due(189),
+            Active::Due(190),
+            Active::Due(251),
+            Active::Due(u64::MAX),
+            Active::Entered,
+        ] {
+            world
+                .resource_mut::<State>()
+                .set(entity, index, Some(value));
+            assert!(RuleStateV1::capture(world).is_err(), "{value:?}");
+        }
+        for due in [191, 250] {
+            world
+                .resource_mut::<State>()
+                .set(entity, index, Some(Active::Due(due)));
+            let saved = RuleStateV1::capture(world).unwrap();
+            assert_eq!(saved.entries[0].remaining, Some((due - 190) as u32));
+        }
+        world.entity_mut(entity).remove::<StableEntityId>();
+        assert!(RuleStateV1::capture(world).is_err());
+        world.despawn(entity);
+        assert!(RuleStateV1::capture(world).is_err());
+    }
+
+    #[test]
     fn invalid_bindings_do_not_publish_partial_state() {
         let mut target = app();
         let world = target.world_mut();
