@@ -16,7 +16,7 @@ pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
 pub use persistence::RuleStateV1;
-pub use runtime::{RuleFault, RuleMetrics, RuleTick};
+pub use runtime::{RuleCommandBudget, RuleFault, RuleMetrics, RuleTick};
 pub use trace::{RuleTrace, TraceEntry, TraceEvent, TraceFilter, TracePhase, TraceSubject};
 
 /// 只由显式的 v3 会话安装。已存在的档保留准备期预读的冻结状态。
@@ -33,28 +33,51 @@ pub enum SimulationRole {
     ReadOnly,
 }
 
+/// 规则定义的运行期来源；不进入冻结字节或指纹。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleOrigin {
+    pub package: String,
+    pub file: String,
+    pub location: String,
+}
+
 /// 在装配 DeathPlugin 前插入。插件捕获不可变的程序与计划。
 #[derive(Resource, Clone)]
 pub struct PreparedRules {
     program: Arc<Program>,
     plan: Arc<Plan>,
     survival: bool,
+    origins: Arc<std::collections::BTreeMap<String, RuleOrigin>>,
 }
 
 impl PreparedRules {
     /// 构建内嵌规则；关闭生存时仍保留死亡规则。
     pub fn builtin(survival: bool) -> Result<Self, String> {
-        Ok(Self::new(source::builtin(survival)?, survival))
+        Ok(source::with_options(&[], source::Options::survival(survival))?.into_prepared())
     }
 
     /// 仅在新建世界时规划。
     pub fn new(program: Program, survival: bool) -> Self {
+        Self::new_with_origins(program, survival, Default::default())
+    }
+
+    pub(super) fn new_with_origins(
+        program: Program,
+        survival: bool,
+        origins: std::collections::BTreeMap<String, RuleOrigin>,
+    ) -> Self {
         let plan = plan_new(&program);
         Self {
             program: Arc::new(program),
             plan: Arc::new(plan),
             survival,
+            origins: Arc::new(origins),
         }
+    }
+
+    /// 规则定义来源；从冻结字节恢复或测试直接构造的程序可能没有来源。
+    pub fn origin(&self, rule_id: &str) -> Option<&RuleOrigin> {
+        self.origins.get(rule_id)
     }
 
     /// 返回实际安装的系统图。

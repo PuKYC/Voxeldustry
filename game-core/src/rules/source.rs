@@ -73,6 +73,7 @@ pub struct PreviewField<'a> {
 pub struct Resolved {
     pub program: Program,
     pub origins: BTreeMap<(String, &'static str), String>,
+    rule_origins: BTreeMap<String, super::RuleOrigin>,
 }
 
 impl Resolved {
@@ -117,7 +118,7 @@ impl Resolved {
             .rules()
             .iter()
             .any(|r| r.id == "core:starvation" && r.enabled);
-        super::PreparedRules::new(self.program, enabled)
+        super::PreparedRules::new_with_origins(self.program, enabled, self.rule_origins)
     }
 }
 
@@ -228,6 +229,7 @@ pub fn with_options(packages: &[LoadedPackage], options: Options) -> Result<Reso
 struct Builder {
     rules: BTreeMap<String, Rule>,
     origins: BTreeMap<(String, &'static str), String>,
+    rule_origins: BTreeMap<String, super::RuleOrigin>,
     writers: BTreeMap<(String, &'static str), String>,
     patches: Vec<(String, String, Override)>,
 }
@@ -246,6 +248,14 @@ impl Builder {
             if self.rules.contains_key(&id) {
                 return Err(format!("{location}: 重复规则 {id}"));
             }
+            self.rule_origins.insert(
+                id.clone(),
+                super::RuleOrigin {
+                    package: owner.into(),
+                    file: path.into(),
+                    location: location.clone(),
+                },
+            );
             for name in ["enabled", "interval_ticks", "damage_amount"] {
                 match name {
                     "interval_ticks" if rule.trigger == Trigger::OnEnter => continue,
@@ -369,5 +379,6 @@ fn resolve(packages: &[RulePackage], options: Options) -> Result<Resolved, Strin
         program: Program::compile(builder.rules.into_values().collect())
             .map_err(|e| e.to_string())?,
         origins: builder.origins,
+        rule_origins: builder.rule_origins,
     })
 }

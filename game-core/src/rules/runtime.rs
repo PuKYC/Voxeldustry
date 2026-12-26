@@ -19,9 +19,23 @@ use std::sync::{
 #[path = "slot_tests.rs"]
 mod slot_tests;
 
+#[cfg(test)]
+#[path = "budget_tests.rs"]
+mod budget_tests;
+
 pub(super) const MAX_COMMANDS: usize = 65_536;
 pub(super) const MAX_CANDIDATES: usize = 1_048_576;
 pub(super) const MAX_ACTIVE: usize = 262_144;
+
+/// 每步规则命令预算。缺省为 [`MAX_COMMANDS`]，可在装配前显式注入更低值。
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleCommandBudget(pub usize);
+
+impl Default for RuleCommandBudget {
+    fn default() -> Self {
+        Self(MAX_COMMANDS)
+    }
+}
 
 /// 最后执行的固定步。发生故障时不能发布当前步。
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +447,7 @@ fn collect(
     phase: Phase,
     tick: u64,
     used: usize,
+    budget: usize,
     metrics: &mut RuleMetrics,
 ) -> Result<Vec<Change>, String> {
     if frame.epoch.take() != Some((tick, phase)) {
@@ -451,8 +466,47 @@ fn collect(
         .map(|c| rules[c.index].actions.len())
         .sum();
     metrics.commands += count;
-    if used + count > MAX_COMMANDS {
-        return Err(format!("rule commands exceed budget: {used} + {count}"));
+    if used + count > budget {
+        let key = |c: &Change| {
+            let r = &rules[c.index];
+            (Reverse(r.priority), &r.id, c.subject)
+        };
+        let mut ordered: Vec<&Change> = changes.iter().filter(|c| c.fire).collect();
+        ordered.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+        let mut running = used;
+        let culprit = ordered.into_iter().find(|c| {
+            let cost = rules[c.index].actions.len();
+            if running + cost > budget {
+                true
+            } else {
+                running += cost;
+                false
+            }
+        });
+        let Some(culprit) = culprit else {
+            return Err(format!(
+                "rule commands exceed budget: {used} + {count} > {budget}; phase {phase:?}"
+            ));
+        };
+        let rule = &rules[culprit.index];
+        let batch = layout
+            .rules
+            .plan
+            .batches()
+            .iter()
+            .find(|b| b.phase == rule.phase && b.rules.iter().any(|id| id == &rule.id))
+            .map_or(u32::MAX, |b| b.id);
+        let origin = match layout.rules.origin(&rule.id) {
+            Some(origin) => format!(
+                "package={} file={} location={}",
+                origin.package, origin.file, origin.location
+            ),
+            None => "package=unknown file=unknown".into(),
+        };
+        return Err(format!(
+            "rule commands exceed budget: {used} + {count} > {budget}; rule {} (index {}, phase {:?}, batch {}): {origin}",
+            rule.id, culprit.index, rule.phase, batch
+        ));
     }
     changes.sort_unstable_by(|a, b| {
         let key = |c: &Change| {
@@ -485,6 +539,7 @@ fn commit<const PRE: bool>(
     tick: Res<RuleTick>,
     mut fault: ResMut<RuleFault>,
     mut out: Output,
+    budget: Option<Res<RuleCommandBudget>>,
     ids: Query<Option<&StableEntityId>, With<ExactHealth>>,
 ) {
     let phase = if PRE {
@@ -492,12 +547,14 @@ fn commit<const PRE: bool>(
     } else {
         Phase::Reaction
     };
+    let budget = budget.map_or(MAX_COMMANDS, |budget| budget.0);
     let changes = match collect(
         &mut frame,
         &layout,
         phase,
         tick.0,
         state.used,
+        budget,
         &mut out.metrics,
     ) {
         Ok(changes) => changes,
@@ -608,6 +665,7 @@ pub(super) fn install(app: &mut App, rules: PreparedRules) {
         .init_resource::<Bindings>()
         .init_resource::<RuleFault>()
         .init_resource::<State>()
+        .init_resource::<RuleCommandBudget>()
         .insert_resource(frame)
         .insert_resource(Layout::new(rules))
         .add_systems(

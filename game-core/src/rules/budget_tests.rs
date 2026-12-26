@@ -1,0 +1,221 @@
+//! C03：可下调步预算、整批拒绝、故障可定位与故障步不可保存。
+use super::{Active, RuleCommandBudget, RuleFault, State, MAX_COMMANDS};
+use crate::gameplay::{
+    death::{DamageEvent, DeathPlugin},
+    GameplayPlugin,
+};
+use crate::package::{LoadedPackage, PackageData, PackageManifest};
+use crate::privacy::ExactHealth;
+use crate::rules::{
+    source, Hunger, PreparedRules, RuleCheckpoint, RuleMetrics, SimulationRole,
+};
+use bevy::prelude::*;
+use game_engine::identity::StableEntityId;
+
+fn package(id: &str, path: &str, text: &str) -> LoadedPackage {
+    LoadedPackage {
+        source: id.into(),
+        manifest: PackageManifest {
+            id: id.into(),
+            version: 1,
+            engine_api: 2,
+            load_after: vec![],
+            load_after_optional: vec![],
+            conflicts: vec![],
+            exclusive_groups: vec![],
+            actions: vec![],
+            input_bindings: vec![],
+            params: vec![],
+            presentation: vec![],
+            data: vec![],
+            rules: vec![path.to_owned()],
+            scripts: vec![],
+        },
+        data: vec![],
+        rules: vec![PackageData {
+            path: path.to_owned(),
+            text: text.to_owned(),
+        }],
+        scripts: vec![],
+    }
+}
+
+fn burn_rules() -> PreparedRules {
+    let text = r#"{
+        "schema": 1,
+        "definitions": [
+            {
+                "id": "modpack:burn_a",
+                "enabled": true,
+                "phase": "pre_combat",
+                "priority": 0,
+                "when": { "attribute": "core:hunger", "lte": 10 },
+                "trigger": { "type": "on_enter" },
+                "actions": [{ "type": "core:damage", "amount": 1 }]
+            },
+            {
+                "id": "modpack:burn_b",
+                "enabled": true,
+                "phase": "pre_combat",
+                "priority": 0,
+                "when": { "attribute": "core:hunger", "lte": 10 },
+                "trigger": { "type": "on_enter" },
+                "actions": [{ "type": "core:damage", "amount": 1 }]
+            }
+        ],
+        "overrides": []
+    }"#;
+    let packages = [package("modpack", "rules/probe.jsonc", text)];
+    source::with_options(&packages, source::Options::survival(false))
+        .unwrap()
+        .into_prepared()
+}
+
+fn app(prepared: PreparedRules, budget: Option<usize>) -> App {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(SimulationRole::OfflineAuthority)
+        .insert_resource(prepared);
+    if let Some(budget) = budget {
+        app.insert_resource(RuleCommandBudget(budget));
+    }
+    app.add_plugins((GameplayPlugin, DeathPlugin));
+    app
+}
+
+fn spawn_subject(app: &mut App, id: u64, hunger: i32) -> Entity {
+    app.world_mut()
+        .spawn((
+            StableEntityId(id),
+            ExactHealth::full(10),
+            Hunger::new(hunger, 10).unwrap(),
+        ))
+        .id()
+}
+
+#[test]
+fn lowered_budget_rejects_whole_batch_and_locates_rule_origin() {
+    let mut app = app(burn_rules(), Some(1));
+    let target = spawn_subject(&mut app, 1, 10);
+    app.world_mut().run_schedule(FixedUpdate);
+
+    let fault = app
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("over-budget phase must fault");
+    assert!(
+        fault.contains("rule commands exceed budget: 0 + 2 > 1"),
+        "{fault}"
+    );
+    assert!(fault.contains("modpack:burn_b"), "{fault}");
+    assert!(fault.contains("package=modpack"), "{fault}");
+    assert!(fault.contains("file=rules/probe.jsonc"), "{fault}");
+    assert!(fault.contains("location=modpack/rules/probe.jsonc"), "{fault}");
+    assert!(fault.contains("index 3"), "{fault}");
+    assert!(fault.contains("phase PreCombat"), "{fault}");
+    assert!(fault.contains("batch 0"), "{fault}");
+
+    let world = app.world();
+    assert_eq!(world.get::<ExactHealth>(target).unwrap().current, 10);
+    assert!(world.resource::<Messages<DamageEvent>>().is_empty());
+    assert!(world.resource::<State>().active.is_empty());
+    let metrics = world.resource::<RuleMetrics>();
+    assert_eq!((metrics.commands, metrics.committed), (2, 0));
+
+    let error = RuleCheckpoint::freeze(app.world_mut()).unwrap_err();
+    assert!(error.contains("faulted rules"), "{error}");
+    assert!(RuleCheckpoint::capture(app.world_mut()).is_err());
+}
+
+#[test]
+fn default_budget_and_missing_resource_allow_small_batch() {
+    let mut app = app(burn_rules(), None);
+    assert_eq!(
+        app.world().resource::<RuleCommandBudget>().0,
+        MAX_COMMANDS
+    );
+    let target = spawn_subject(&mut app, 1, 10);
+    app.world_mut().run_schedule(FixedUpdate);
+    assert!(app.world().resource::<RuleFault>().0.is_none());
+    assert_eq!(
+        app.world().get::<ExactHealth>(target).unwrap().current,
+        8
+    );
+
+    let mut app = app(burn_rules(), None);
+    app.world_mut().remove_resource::<RuleCommandBudget>();
+    let target = spawn_subject(&mut app, 1, 10);
+    app.world_mut().run_schedule(FixedUpdate);
+    assert!(app.world().resource::<RuleFault>().0.is_none());
+    assert_eq!(
+        app.world().get::<ExactHealth>(target).unwrap().current,
+        8
+    );
+}
+
+#[test]
+fn single_rule_100k_due_still_faults_at_default_budget() {
+    let prepared = PreparedRules::builtin(true).unwrap();
+    let starvation = prepared
+        .program
+        .rules()
+        .iter()
+        .position(|rule| rule.id == "core:starvation")
+        .unwrap();
+    let mut app = app(prepared, None);
+    let mut sample = None;
+    {
+        let world = app.world_mut();
+        for i in 0..100_000u64 {
+            let entity = world
+                .spawn((
+                    StableEntityId(i + 1),
+                    ExactHealth::full(2),
+                    Hunger::new(0, 10).unwrap(),
+                ))
+                .id();
+            sample.get_or_insert(entity);
+        }
+        for _ in 0..59 {
+            world.run_schedule(FixedUpdate);
+            assert!(world.resource::<RuleFault>().0.is_none());
+        }
+        world.run_schedule(FixedUpdate);
+    }
+    let sample = sample.unwrap();
+    let fault = app
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("100k due commands must exceed default budget");
+    assert!(
+        fault.contains("rule commands exceed budget: 0 + 100000 > 65536"),
+        "{fault}"
+    );
+    assert!(fault.contains("core:starvation"), "{fault}");
+    assert!(fault.contains("package=core"), "{fault}");
+    assert!(fault.contains("file=rules/starvation.jsonc"), "{fault}");
+    assert!(fault.contains("phase PreCombat"), "{fault}");
+    assert!(fault.contains("batch 0"), "{fault}");
+    assert_eq!(
+        app.world().get::<ExactHealth>(sample).unwrap().current,
+        2
+    );
+    assert!(app
+        .world()
+        .resource::<Messages<DamageEvent>>()
+        .is_empty());
+    {
+        let state = app.world().resource::<State>();
+        assert_eq!(state.active.len(), 100_000);
+        assert!(state
+            .active
+            .values()
+            .all(|entries| entries.get(&starvation) == Some(&Active::Due(60))));
+    }
+    let error = RuleCheckpoint::freeze(app.world_mut()).unwrap_err();
+    assert!(error.contains("faulted rules"), "{error}");
+}
