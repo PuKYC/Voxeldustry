@@ -1,10 +1,19 @@
 //! 收集本体和目录包的声明，在完整名字表上应用覆盖，最后冻结。
 mod file;
+mod identity;
+#[cfg(test)]
+mod tests;
+pub use identity::{rules_checksum_v1, world_identity};
+
+/// 规则模块的定义子指纹，使用调用者传入的实际调度图。
+pub fn fingerprint(program: &Program, plan: &game_engine::rules::Plan, survival: bool) -> [u8; 32] {
+    identity::fingerprint(program, plan, survival)
+}
 
 use crate::package::{LoadedPackage, PackageData, RulePackage, RulePackages};
 use bevy::prelude::World;
 use file::{Fields, Override};
-use game_engine::rules::{Action, Program, Rule, Trigger};
+use game_engine::rules::{Action, Program, Rule, Trigger, MAX_RULES};
 use std::collections::{BTreeMap, BTreeSet};
 
 const DEATH: &str = include_str!("../static_data/data/rules/death.jsonc");
@@ -102,6 +111,11 @@ struct Builder {
 impl Builder {
     fn collect(&mut self, owner: &str, path: &str, text: &str) -> Result<(), String> {
         let doc = file::parse(owner, path, text)?;
+        if self.rules.len() + doc.definitions.len() > MAX_RULES {
+            return Err(format!(
+                "{owner}/{path}: R007_BUDGET 规则数量超过 {MAX_RULES}"
+            ));
+        }
         for (i, rule) in doc.definitions.into_iter().enumerate() {
             let location = format!("{owner}/{path}: $.definitions[{i}]");
             let id = rule.id.clone();

@@ -50,7 +50,7 @@ pub const CURRENT_ENGINE_API: u32 = 2;
 pub const MIN_SUPPORTED_ENGINE_API: u32 = 1;
 /// 单次扫描的包数量上限。
 pub const MAX_PACKAGES: usize = 64;
-/// 每个包的数据补丁文件数量上限。
+/// 数据补丁和规则文件各自的数量上限。
 pub const MAX_DATA_FILES: usize = 64;
 /// 每个包的 Lua 脚本数量上限。
 pub const MAX_SCRIPT_FILES: usize = 64;
@@ -203,7 +203,7 @@ pub struct PackageScript {
 pub struct PackageData {
     /// 相对包根目录的路径（清单里写的原样）。
     pub path: String,
-    /// 原始 JSONC 文本，装配时原样登记为 `ObjectLayer`。
+    /// 原始 JSON/JSONC 文本。只有 data 路径会登记为 `ObjectLayer`。
     pub text: String,
 }
 
@@ -423,7 +423,10 @@ pub fn load_package(dir: &Path) -> Result<LoadedPackage, PackageError> {
         let error = |message: String| PackageError::new(&path, PackageErrorKind::Data, message);
         let canonical = path.canonicalize().map_err(|e| error(e.to_string()))?;
         let root = dir.canonicalize().map_err(|e| error(e.to_string()))?;
-        if !canonical.starts_with(root.join("rules")) || !seen.insert(canonical.clone()) {
+        if !canonical.is_file()
+            || !canonical.starts_with(root.join("rules"))
+            || !seen.insert(canonical.clone())
+        {
             return Err(error(format!("重复规则文件或指向 rules/ 之外：{relative}")));
         }
         use std::io::Read;

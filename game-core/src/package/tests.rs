@@ -7,6 +7,77 @@ use game_engine::input::ResolvedActions;
 use game_engine::modding::{DataRegistry, Mods, ObjectLayers, ResolvedModPayloads};
 use game_engine::spec::DefaultSpec;
 
+#[test]
+fn rules_require_api_two_and_a_unique_confined_path() {
+    let dir = TempDir::new("rule_paths");
+    let root = dir.path();
+    let text = r#"{"schema":1,"definitions":[],"overrides":[]}"#;
+    write_file(&root.join("rules/test.json"), text);
+    let load = |api: u32, paths: &[&str]| {
+        write_file(
+            &root.join("mod.json"),
+            &serde_json::json!({
+                "id": "test", "version": 1, "engine_api": api, "rules": paths
+            })
+            .to_string(),
+        );
+        load_package(root)
+    };
+    assert!(load(1, &[]).is_err());
+    assert!(load(1, &["rules/test.json"]).is_err());
+    assert!(load(2, &["rules/test.json"]).is_ok());
+    for path in [
+        "../rules/test.json",
+        "/rules/test.json",
+        "rules/../test.json",
+        "test.json",
+        "rules/test.lua",
+    ] {
+        assert!(load(2, &[path]).is_err());
+    }
+    assert!(load(2, &["rules/test.json", "rules/./test.json"]).is_err());
+    #[cfg(unix)]
+    {
+        write_file(&root.join("outside.json"), text);
+        std::os::unix::fs::symlink("../outside.json", root.join("rules/link.json")).unwrap();
+        assert!(load(2, &["rules/link.json"]).is_err());
+    }
+    write_file(
+        &root.join("rules/test.json"),
+        &" ".repeat(MAX_DATA_FILE_BYTES as usize + 1),
+    );
+    assert!(load(2, &["rules/test.json"])
+        .unwrap_err()
+        .message()
+        .contains("上限"));
+}
+
+#[test]
+fn rule_text_affects_cache_but_comments_do_not_change_definitions() {
+    use crate::rules::source::{from_packages, installed};
+    use crate::verify_mod::package_hash;
+    let dir = TempDir::new("rule_cache");
+    write_file(
+        &dir.path().join("mod.json"),
+        r#"{"id":"hardmode","version":1,"engine_api":2,"rules":["rules/test.jsonc"]}"#,
+    );
+    let path = dir.path().join("rules/test.jsonc");
+    let text = r#"{"schema":1,"definitions":[],"overrides":[{"target":"core:starvation","set":{"interval_ticks":30}}]}"#;
+    write_file(&path, text);
+    let first = load_package(dir.path()).unwrap();
+    write_file(&path, &format!("// comment\n{text}"));
+    let second = load_package(dir.path()).unwrap();
+    assert_ne!(package_hash(&first), package_hash(&second));
+    let expected = from_packages(&[first], true).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let mut app = App::new();
+    Mods::<DefaultSpec>::new()
+        .push(second.to_mod())
+        .apply(&mut app, &mut DataRegistry::new())
+        .unwrap();
+    assert_eq!(installed(app.world(), true).unwrap(), expected);
+}
+
 struct TempDir {
     path: PathBuf,
 }

@@ -390,6 +390,8 @@ fn verify_package_with_mods(
         }
     };
     if let Err(message) = crate::rules::source::installed(app_a.world(), true) {
+        report.deterministic = false;
+        report.rollback_equivalent = false;
         report.errors.push(VerificationError {
             code: "mod.package.rules".into(),
             message,
