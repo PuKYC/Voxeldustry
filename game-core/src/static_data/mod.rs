@@ -1892,7 +1892,10 @@ mod tests {
             .is_some_and(|error| error.contains("禁用")));
         assert!(handle.take_reload().is_none());
         assert_eq!(handle.generation(), handle_generation_before);
-        assert!(app.world().resource::<Messages<ObjectTablesReloaded>>().is_empty());
+        assert!(app
+            .world()
+            .resource::<Messages<ObjectTablesReloaded>>()
+            .is_empty());
 
         let tables_after = app.world().resource::<ObjectTables>();
         assert_eq!(tables_after.generation(), generation_before);

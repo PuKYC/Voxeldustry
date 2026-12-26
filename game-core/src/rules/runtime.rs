@@ -532,6 +532,7 @@ struct Output<'w> {
     deaths: MessageWriter<'w, DeathRequest>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit<const PRE: bool>(
     mut frame: ResMut<Frame>,
     mut state: ResMut<State>,

@@ -497,13 +497,9 @@ pub(super) fn persist_new_slot(world: &mut World) {
                     Err(error)
                         if matches!(
                             error.kind(),
-                            std::io::ErrorKind::NotFound
-                                | std::io::ErrorKind::DirectoryNotEmpty
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
                         ) => {}
-                    Err(error) => warn!(
-                        "清理 Create 预留空槽失败 {}：{error}",
-                        root.0.display()
-                    ),
+                    Err(error) => warn!("清理 Create 预留空槽失败 {}：{error}", root.0.display()),
                 }
             }
         }

@@ -25,25 +25,23 @@ use game_core::{
         Deaths, Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleTick,
     },
     spec::{ClientBridge, CoreSpec},
-    world::{
-        readonly_excluded_plugins, resolve_plugins, ActivePlugins, ReadOnlySession,
-    },
+    world::{readonly_excluded_plugins, resolve_plugins, ActivePlugins, ReadOnlySession},
 };
 use game_engine::{
     actor::ActorRuntime,
     identity::{StableEntityId, StableEntityIndex},
     input::{events::InputActionPressed, ResolvedActions},
     modding::{Mod, ModManifest},
-    save::{
-        read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,
-    },
+    save::{read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta},
 };
 
 fn base_app() -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     app.insert_resource(Time::<Fixed>::from_hz(60.0));
-    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(20)));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+        20,
+    )));
     app
 }
 
@@ -101,17 +99,12 @@ fn d02_profile_matrix_starts_and_ticks_with_only_selected_modules() {
         .prepare()
         .unwrap()
         .install(&mut app);
-    let expected: Vec<&str> = resolve_plugins(
-        &game_core::world::default_plugin_selection(),
-    )
-    .unwrap()
-    .iter()
-    .map(|entry| entry.id)
-    .collect();
-    assert_eq!(
-        app.world().resource::<ActivePlugins>().ids(),
-        &expected[..]
-    );
+    let expected: Vec<&str> = resolve_plugins(&game_core::world::default_plugin_selection())
+        .unwrap()
+        .iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(app.world().resource::<ActivePlugins>().ids(), &expected[..]);
     assert!(app.world().get_resource::<PreparedRules>().is_some());
     run_frames(app, 3);
 
@@ -172,12 +165,7 @@ fn d02_profiles_start_and_tick_without_physics_feature() {
     }
 }
 
-fn rule_package(
-    id: &str,
-    version: u32,
-    file: &str,
-    text: &str,
-) -> LoadedPackage {
+fn rule_package(id: &str, version: u32, file: &str, text: &str) -> LoadedPackage {
     LoadedPackage {
         source: PathBuf::from(format!("/tmp/{id}")),
         manifest: PackageManifest {
@@ -272,16 +260,16 @@ fn b02_last_package_unknown_attribute_reports_location_and_installs_nothing() {
         .offline_rules(true)
         .prepare()
         .is_err());
-    assert_eq!(existing.world().resource::<ActivePlugins>().ids(), active_before);
+    assert_eq!(
+        existing.world().resource::<ActivePlugins>().ids(),
+        active_before
+    );
     assert_eq!(
         existing.world().resource::<PreparedRules>().fingerprint(),
         rules_before
     );
     assert_eq!(
-        existing
-            .world()
-            .resource::<GameDefinition>()
-            .fingerprint(),
+        existing.world().resource::<GameDefinition>().fingerprint(),
         definition_before
     );
     assert_eq!(
@@ -309,16 +297,16 @@ fn b02_last_package_unknown_attribute_reports_location_and_installs_nothing() {
         .build_with_mods(&mut existing, conflict_mods(), &BTreeMap::new())
         .expect_err("失败构建不得写入旧会话");
     assert!(error.to_string().contains("lastpkg"), "{error}");
-    assert_eq!(existing.world().resource::<ActivePlugins>().ids(), active_before);
+    assert_eq!(
+        existing.world().resource::<ActivePlugins>().ids(),
+        active_before
+    );
     assert_eq!(
         existing.world().resource::<PreparedRules>().fingerprint(),
         rules_before
     );
     assert_eq!(
-        existing
-            .world()
-            .resource::<GameDefinition>()
-            .fingerprint(),
+        existing.world().resource::<GameDefinition>().fingerprint(),
         definition_before
     );
     assert_eq!(
@@ -467,7 +455,11 @@ fn p06_package_identity_and_disk_restore_preserve_frozen_rules() {
     tick(&mut old_world, 61); // tick 61 第一次饥饿扣血
     assert_eq!(old_world.world().resource::<RuleTick>().0, 61);
     assert_eq!(
-        old_world.world().get::<ExactHealth>(entity).unwrap().current,
+        old_world
+            .world()
+            .get::<ExactHealth>(entity)
+            .unwrap()
+            .current,
         4,
         "旧世界每次扣 1"
     );
@@ -498,10 +490,7 @@ fn p06_package_identity_and_disk_restore_preserve_frozen_rules() {
     restored.finish();
     restored.cleanup();
     assert_eq!(
-        restored
-            .world()
-            .resource::<GameDefinition>()
-            .fingerprint(),
+        restored.world().resource::<GameDefinition>().fingerprint(),
         old_definition,
         "旧档定义身份保留旧冻结程序"
     );
@@ -631,11 +620,7 @@ fn input_session_app<M: Mod<CoreSpec>>(module: M) -> App {
 }
 
 fn submit_action(app: &mut App, action: &str, seq: u64) {
-    let table = app
-        .world()
-        .resource::<ResolvedActions>()
-        .table()
-        .to_vec();
+    let table = app.world().resource::<ResolvedActions>().table().to_vec();
     let (frame, unknown) = RawInputFrame::from_names_with_table(
         &table,
         [] as [&str; 0],

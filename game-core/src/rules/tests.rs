@@ -407,10 +407,7 @@ fn r01_initial_health_one_zero_minus_one_death_requests() {
         for step_index in 0..2 {
             step(&mut sim, 1);
             let world = sim.world_mut();
-            accepted += world
-                .resource_mut::<Messages<EventDeath>>()
-                .drain()
-                .count() as u32;
+            accepted += world.resource_mut::<Messages<EventDeath>>().drain().count() as u32;
             requests += world
                 .resource_mut::<Messages<DeathRequest>>()
                 .drain()

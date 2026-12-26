@@ -6,9 +6,7 @@ use crate::gameplay::{
 };
 use crate::package::{LoadedPackage, PackageData, PackageManifest};
 use crate::privacy::ExactHealth;
-use crate::rules::{
-    source, Hunger, PreparedRules, RuleCheckpoint, RuleMetrics, SimulationRole,
-};
+use crate::rules::{source, Hunger, PreparedRules, RuleCheckpoint, RuleMetrics, SimulationRole};
 use bevy::prelude::*;
 use game_engine::identity::StableEntityId;
 
@@ -112,7 +110,10 @@ fn lowered_budget_rejects_whole_batch_and_locates_rule_origin() {
     assert!(fault.contains("modpack:burn_b"), "{fault}");
     assert!(fault.contains("package=modpack"), "{fault}");
     assert!(fault.contains("file=rules/probe.jsonc"), "{fault}");
-    assert!(fault.contains("location=modpack/rules/probe.jsonc"), "{fault}");
+    assert!(
+        fault.contains("location=modpack/rules/probe.jsonc"),
+        "{fault}"
+    );
     assert!(fault.contains("index 3"), "{fault}");
     assert!(fault.contains("phase PreCombat"), "{fault}");
     assert!(fault.contains("batch 0"), "{fault}");
@@ -131,26 +132,36 @@ fn lowered_budget_rejects_whole_batch_and_locates_rule_origin() {
 
 #[test]
 fn default_budget_and_missing_resource_allow_small_batch() {
-    let mut app = app(burn_rules(), None);
+    let mut default_app = app(burn_rules(), None);
     assert_eq!(
-        app.world().resource::<RuleCommandBudget>().0,
+        default_app.world().resource::<RuleCommandBudget>().0,
         MAX_COMMANDS
     );
-    let target = spawn_subject(&mut app, 1, 10);
-    app.world_mut().run_schedule(FixedUpdate);
-    assert!(app.world().resource::<RuleFault>().0.is_none());
+    let target = spawn_subject(&mut default_app, 1, 10);
+    default_app.world_mut().run_schedule(FixedUpdate);
+    assert!(default_app.world().resource::<RuleFault>().0.is_none());
     assert_eq!(
-        app.world().get::<ExactHealth>(target).unwrap().current,
+        default_app
+            .world()
+            .get::<ExactHealth>(target)
+            .unwrap()
+            .current,
         8
     );
 
-    let mut app = app(burn_rules(), None);
-    app.world_mut().remove_resource::<RuleCommandBudget>();
-    let target = spawn_subject(&mut app, 1, 10);
-    app.world_mut().run_schedule(FixedUpdate);
-    assert!(app.world().resource::<RuleFault>().0.is_none());
+    let mut missing_app = app(burn_rules(), None);
+    missing_app
+        .world_mut()
+        .remove_resource::<RuleCommandBudget>();
+    let target = spawn_subject(&mut missing_app, 1, 10);
+    missing_app.world_mut().run_schedule(FixedUpdate);
+    assert!(missing_app.world().resource::<RuleFault>().0.is_none());
     assert_eq!(
-        app.world().get::<ExactHealth>(target).unwrap().current,
+        missing_app
+            .world()
+            .get::<ExactHealth>(target)
+            .unwrap()
+            .current,
         8
     );
 }
@@ -200,14 +211,8 @@ fn single_rule_100k_due_still_faults_at_default_budget() {
     assert!(fault.contains("file=rules/starvation.jsonc"), "{fault}");
     assert!(fault.contains("phase PreCombat"), "{fault}");
     assert!(fault.contains("batch 0"), "{fault}");
-    assert_eq!(
-        app.world().get::<ExactHealth>(sample).unwrap().current,
-        2
-    );
-    assert!(app
-        .world()
-        .resource::<Messages<DamageEvent>>()
-        .is_empty());
+    assert_eq!(app.world().get::<ExactHealth>(sample).unwrap().current, 2);
+    assert!(app.world().resource::<Messages<DamageEvent>>().is_empty());
     {
         let state = app.world().resource::<State>();
         assert_eq!(state.active.len(), 100_000);

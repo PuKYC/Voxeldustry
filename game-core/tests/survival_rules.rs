@@ -288,7 +288,7 @@ fn r05_removed_and_despawned_timers_do_not_leak_to_new_entities() {
 
     app.world_mut().despawn(first);
     advance(&mut app); // tick 13：观察移除并清空原索引
-    // 原索引必须随销毁清空，否则检查点采集会报未观察到的规则主体移除。
+                       // 原索引必须随销毁清空，否则检查点采集会报未观察到的规则主体移除。
     RuleCheckpoint::freeze(app.world_mut()).expect("despawned subject timer must be cleared");
 
     let second = app

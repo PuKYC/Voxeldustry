@@ -575,7 +575,9 @@ pub(super) fn validate_captured_slot(
         (Some(saved), Some(expected)) => {
             check_identity(saved, expected)?;
             if saved.sections != expected.sections {
-                return Err(rule_error("initial slot frozen sections differ from capture"));
+                return Err(rule_error(
+                    "initial slot frozen sections differ from capture",
+                ));
             }
             let mut checked = saved.clone();
             // 初始检查点可能带未完成的观察者出生意图；移除后按规范七段预检。
@@ -587,8 +589,10 @@ pub(super) fn validate_captured_slot(
             )
             .map_err(|reason| rule_error(format!("initial slot frozen structure: {reason}")))?;
             if let Some(expected_step) = expected_step {
-                let config = crate::rules::RuleCheckpoint::frozen_summary(&checked)
-                    .map_err(|reason| rule_error(format!("initial slot frozen config: {reason}")))?;
+                let config =
+                    crate::rules::RuleCheckpoint::frozen_summary(&checked).map_err(|reason| {
+                        rule_error(format!("initial slot frozen config: {reason}"))
+                    })?;
                 if config.step != expected_step {
                     return Err(rule_error(format!(
                         "initial slot fixed step {:?} differs from running {:?}",
@@ -597,7 +601,11 @@ pub(super) fn validate_captured_slot(
                 }
             }
         }
-        _ => return Err(rule_error("initial slot frozen presence differs from capture")),
+        _ => {
+            return Err(rule_error(
+                "initial slot frozen presence differs from capture",
+            ))
+        }
     }
     for (&(body, region_key), expected) in &capture.regions {
         let anchor = region_anchor_of(body, region_key, expected)?;

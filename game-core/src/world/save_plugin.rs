@@ -1038,17 +1038,15 @@ mod tests {
         let corrupt = stage_paths.corrupt(&meta_path);
         let recovered = stage_paths.recovered(&meta_path);
         let before = save_tree(&stage);
-        let error = super::super::save::validate_captured_slot(&stage_paths, &capture, None)
-            .unwrap_err();
+        let error =
+            super::super::save::validate_captured_slot(&stage_paths, &capture, None).unwrap_err();
         assert_eq!(error.kind().code(), "save.truncated");
         assert_eq!(save_tree(&stage), before, "只读回验不得改写或新增任何文件");
         assert!(!corrupt.exists(), "回验不得生成 .corrupt");
         assert!(!recovered.exists(), "回验不得生成 .recovered");
-        assert!(!stage_paths.corrupt(&stage_paths.region(
-            BodyKey::new(StableEntityId(1)),
-            ChunkKey::ZERO,
-        ))
-        .exists());
+        assert!(!stage_paths
+            .corrupt(&stage_paths.region(BodyKey::new(StableEntityId(1)), ChunkKey::ZERO,))
+            .exists());
     }
 
     #[test]
@@ -1127,11 +1125,10 @@ mod tests {
         assert!(!root.exists(), "失败必须清理 Create 占位空槽");
         assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
         assert!(app.world().contains_resource::<SaveBlocked>());
-        assert!(
-            app.world()
-                .get_resource::<crate::world::WorldLoadRejection>()
-                .is_some()
-        );
+        assert!(app
+            .world()
+            .get_resource::<crate::world::WorldLoadRejection>()
+            .is_some());
         let status = app.world().resource::<WorldSaveStatus>();
         assert_eq!(status.saves, 0);
         assert!(status
@@ -1143,7 +1140,11 @@ mod tests {
             .resource_mut::<Messages<AppExit>>()
             .drain()
             .collect();
-        assert_eq!(exits, vec![AppExit::error()], "首帧失败必须请求退出且不 Started");
+        assert_eq!(
+            exits,
+            vec![AppExit::error()],
+            "首帧失败必须请求退出且不 Started"
+        );
     }
 
     #[test]

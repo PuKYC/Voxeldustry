@@ -31,14 +31,14 @@ use game_core::presentation::packed;
 use game_core::presentation::payload::{ExtField, ExtValue, ModFieldVis, SyncPayload};
 use game_core::presentation::semantics;
 use game_core::presentation::{PresentationCommand, PresentationFrame};
+use game_core::rules::{
+    Action, Attribute, RuleTraceSnapshot, TraceEntry, TraceEvent, TracePhase, TraceSubject, Trigger,
+};
 use game_core::spec::SessionTables;
 use game_core::static_data::item;
 use game_core::static_data::ObjectTables;
 use game_core::voxel::StreamStats;
 use game_core::world::streaming::WorldLoadReport;
-use game_core::rules::{
-    Action, Attribute, RuleTraceSnapshot, TraceEntry, TraceEvent, TracePhase, TraceSubject, Trigger,
-};
 use game_core::world::{ActionDiff, ModDiff, ParamDiff, RuleDiff, WorldLoadDiff};
 
 /// 动作表 → `Array[Dictionary]`，每项 `{ name, bit, channel? }`。
@@ -1198,11 +1198,7 @@ fn rule_trace_action_code(action: Action) -> (&'static str, Option<i64>) {
 
 fn rule_trace_subject_parts(subject: TraceSubject) -> (&'static str, i64, String) {
     match subject {
-        TraceSubject::Stable(id) => (
-            "stable",
-            rule_trace_u64_to_i64(id),
-            format!("stable:{id}"),
-        ),
+        TraceSubject::Stable(id) => ("stable", rule_trace_u64_to_i64(id), format!("stable:{id}")),
         TraceSubject::Local(entity) => ("local", -1, format!("local:{}", entity.to_bits())),
     }
 }
@@ -1650,7 +1646,10 @@ mod tests {
             }
         );
         assert_eq!(contract.entries[3].phase, "collect");
-        assert_eq!(contract.entries[3].event, RuleTraceEventContract::ActorDieSent);
+        assert_eq!(
+            contract.entries[3].event,
+            RuleTraceEventContract::ActorDieSent
+        );
         assert_eq!(contract.entries[4].phase, "cleanup");
         assert_eq!(contract.entries[4].event, RuleTraceEventContract::Despawned);
 
