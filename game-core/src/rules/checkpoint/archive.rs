@@ -1,0 +1,177 @@
+//! 独立模拟检查点。宿主负责保存地形、其他组件与完整游戏定义。
+use super::*;
+use crate::rules::{RuleStateV1, SimulationRole};
+use game_engine::save::{FrozenSection, FrozenWorld, MAX_SECTION_PAYLOAD_LEN};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    survival: bool,
+    tick: u64,
+    step: std::time::Duration,
+    next_id: Option<u64>,
+    rules: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct Subject(StableEntityId, Option<ExactHealth>, Option<Hunger>);
+
+fn section(name: &str, payload: Vec<u8>) -> Result<FrozenSection, String> {
+    if payload.len() > MAX_SECTION_PAYLOAD_LEN as usize {
+        return Err(format!("{name} exceeds section limit"));
+    }
+    Ok(FrozenSection {
+        id: name.into(),
+        schema: 1,
+        payload,
+    })
+}
+
+fn read_config(data: &FrozenWorld) -> Result<Config, String> {
+    let names = [
+        "core:actors",
+        "core:config",
+        "core:deaths",
+        "core:program",
+        "core:rules",
+        "core:schedule",
+        "core:subjects",
+    ];
+    if data.definition_version != 1
+        || data.sections.len() != names.len()
+        || data.sections.iter().zip(names).any(|(s, n)| {
+            s.id != n || s.schema != 1 || s.payload.len() > MAX_SECTION_PAYLOAD_LEN as usize
+        })
+    {
+        return Err("unsupported simulation sections".into());
+    }
+    let config: Config =
+        serde_json::from_slice(&data.sections[1].payload).map_err(|e| e.to_string())?;
+    if config.step.is_zero() || config.next_id == Some(0) {
+        return Err("invalid simulation configuration".into());
+    }
+    Ok(config)
+}
+
+fn fixed_step(world: &World) -> Result<std::time::Duration, String> {
+    world
+        .get_resource::<Time<Fixed>>()
+        .map(Time::timestep)
+        .ok_or_else(|| "missing Fixed time".into())
+}
+
+fn identity(world: &World, rules: [u8; 32]) -> Result<[u8; 32], String> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"core.simulation.v1");
+    hash.update(&rules);
+    hash.update(&fixed_step(world)?.as_nanos().to_le_bytes());
+    if let Some(game) = world.get_resource::<crate::app::GameDefinition>() {
+        hash.update(&game.fingerprint());
+    }
+    Ok(*hash.finalize().as_bytes())
+}
+
+impl RuleCheckpoint {
+    /// 打包固定步边界的模拟状态，供 v3 容器编码。复制端、只读端和故障世界拒绝采集。
+    pub fn freeze(world: &mut World) -> Result<FrozenWorld, String> {
+        if world.contains_resource::<crate::input::ReadOnlySession>()
+            || matches!(
+                world.get_resource::<SimulationRole>(),
+                Some(SimulationRole::ClientReplica | SimulationRole::ReadOnly)
+            )
+        {
+            return Err("only authoritative worlds can save rules".into());
+        }
+        let saved = Self::capture(world)?;
+        let rules = world.resource::<PreparedRules>();
+        let [program, schedule] = rules.frozen_sections();
+        let config = Config {
+            survival: rules.survival,
+            step: fixed_step(world)?,
+            tick: saved.tick.0,
+            next_id: saved.next_id,
+            rules: saved.definition,
+        };
+        let subjects: Vec<_> = saved
+            .shells
+            .iter()
+            .map(|s| Subject(s.id, s.health, s.hunger))
+            .collect();
+        let sections = vec![
+            section("core:actors", saved.actors.encode_v1()?)?,
+            section(
+                "core:config",
+                serde_json::to_vec(&config).map_err(|e| e.to_string())?,
+            )?,
+            section("core:deaths", saved.deaths.encode()?)?,
+            program,
+            section("core:rules", RuleStateV1::capture(world)?.encode()?)?,
+            schedule,
+            section(
+                "core:subjects",
+                serde_json::to_vec(&subjects).map_err(|e| e.to_string())?,
+            )?,
+        ];
+        Ok(FrozenWorld {
+            definition_version: 1,
+            definition_fingerprint: identity(world, saved.definition)?,
+            sections,
+        })
+    }
+
+    /// 在插件安装之前读取冻结程序和图，调用者须使用返回的固定步长。
+    pub fn prepare_frozen(
+        data: &FrozenWorld,
+    ) -> Result<(PreparedRules, std::time::Duration), String> {
+        let config = read_config(data)?;
+        let rules = PreparedRules::from_sections(&data.sections, config.survival, config.rules)?;
+        Ok((rules, config.step))
+    }
+
+    /// 恢复到尚未发布的空候选世界；错误时须丢弃整个候选世界。
+    pub fn restore_frozen(data: &FrozenWorld, world: &mut World) -> Result<(), String> {
+        let config = read_config(data)?;
+        if identity(world, definition(world)?)? != data.definition_fingerprint
+            || config.step != fixed_step(world)?
+            || config.rules != definition(world)?
+        {
+            return Err("simulation definition mismatch".into());
+        }
+        let parts = &data.sections;
+        let subjects: Vec<Subject> =
+            serde_json::from_slice(&parts[6].payload).map_err(|e| e.to_string())?;
+        let mut ids = BTreeSet::new();
+        let mut shells = Vec::new();
+        for Subject(id, health, hunger) in subjects {
+            if id.0 == 0
+                || !ids.insert(id.0)
+                || config.next_id.is_some_and(|next| id.0 >= next)
+                || health.is_some_and(|h| h.max <= 0 || h.current > h.max)
+            {
+                return Err(format!("invalid subject {}", id.0));
+            }
+            shells.push(Shell {
+                id,
+                health,
+                hunger,
+                entries: BTreeMap::new(),
+            });
+        }
+        let dynamic = RuleStateV1::decode(&parts[4].payload)?;
+        let snapshot = Self {
+            definition: config.rules,
+            tick: RuleTick(0),
+            shells,
+            next_id: config.next_id,
+            actors: ActorCheckpoint::decode_v1(&parts[0].payload)?,
+            deaths: DeathCheckpoint::decode(&parts[2].payload)?,
+        };
+        snapshot.restore(world)?;
+        dynamic.restore(world)?;
+        if world.resource::<RuleTick>().0 != config.tick {
+            return Err("inconsistent checkpoint tick".into());
+        }
+        Ok(())
+    }
+}

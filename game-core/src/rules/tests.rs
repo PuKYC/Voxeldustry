@@ -60,6 +60,54 @@ fn health(app: &App, entity: Entity) -> i32 {
 }
 
 #[test]
+fn v3_disk_replay_uses_the_saved_graph_and_delivery_state() {
+    use game_engine::save::{
+        read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "voxeldustry-rules-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let paths = SavePaths::new(&dir);
+    let mut live = app(
+        Some(PreparedRules::builtin(true).unwrap()),
+        SimulationRole::OfflineAuthority,
+    );
+    let entity = player(&mut live);
+    step(&mut live, 99);
+    hungry(&mut live, entity, 0);
+    step(&mut live, 60);
+    for cut in [159, 190, 220] {
+        let now = live.world().resource::<RuleTick>().0;
+        step(&mut live, (cut - now) as usize);
+        let frozen = RuleCheckpoint::freeze(live.world_mut()).unwrap();
+        let meta = WorldMeta {
+            world_tick: cut,
+            next_stable_entity_id: 43,
+            ..default()
+        };
+        write_world_meta_with_frozen(&paths, &meta, Some(&frozen)).unwrap();
+        let (_, Some(data)) = read_world_meta_with_frozen(&paths).unwrap().unwrap() else {
+            panic!("missing v3")
+        };
+        assert_eq!(frozen, data);
+        let (rules, dt) = RuleCheckpoint::prepare_frozen(&data).unwrap();
+        let mut replay = app(Some(rules), SimulationRole::OfflineAuthority);
+        replay.insert_resource(Time::<Fixed>::from_duration(dt));
+        RuleCheckpoint::restore_frozen(&data, replay.world_mut()).unwrap();
+        assert_eq!(
+            source::rules_checksum_v1(live.world_mut()),
+            source::rules_checksum_v1(replay.world_mut())
+        );
+        step(&mut replay, (221 - cut) as usize);
+        assert_eq!(replay.world().resource::<Deaths>().count, 1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn fresh_world_continues_before_damage_between_hits_and_after_death_request() {
     let rules = PreparedRules::builtin(true).unwrap();
     for cut in [159, 190, 220] {

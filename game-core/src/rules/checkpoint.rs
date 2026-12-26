@@ -1,4 +1,5 @@
 //! 固定步结束后的内存检查点。恢复目标是独立、尚未推进的候选 World。
+mod archive;
 use super::{
     runtime::{Active, State},
     Hunger, PreparedRules, RuleFault, RuleTick,
