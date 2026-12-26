@@ -481,11 +481,22 @@ fn bootstrap_streaming_world(world: &mut World) {
 }
 
 /// 在第一个模拟 tick 前提交新存档，成功后才确认启动。
-fn persist_new_slot(world: &mut World) {
+pub(super) fn persist_new_slot(world: &mut World) {
     if world.get_resource::<crate::bevy_backend::WorldSlotMode>()
         != Some(&crate::bevy_backend::WorldSlotMode::Create)
-        || world.contains_resource::<SaveBlocked>()
     {
+        return;
+    }
+    let release_reservation = |world: &World| {
+        if world.contains_resource::<crate::rules::RuleSaveSession>() {
+            if let Some(root) = world.get_resource::<SaveRoot>() {
+                // 只释放 Create 预留的空目录，绝不递归删除目标槽。
+                let _ = std::fs::remove_dir(&root.0);
+            }
+        }
+    };
+    if world.contains_resource::<SaveBlocked>() {
+        release_reservation(world);
         return;
     }
     let before = world
@@ -494,6 +505,7 @@ fn persist_new_slot(world: &mut World) {
     super::save_plugin::perform_save(world, 0);
     let status = world.resource::<super::save_plugin::WorldSaveStatus>();
     if status.saves == before {
+        release_reservation(world);
         let message = status
             .last_error
             .clone()

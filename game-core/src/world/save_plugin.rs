@@ -72,7 +72,7 @@ use bevy::prelude::*;
 
 use game_engine::backend::BackendShutdown;
 use game_engine::residency::GameTickSet;
-use game_engine::save::{SaveConfig, SavePaths, SaveSet, SaveStore};
+use game_engine::save::{SaveConfig, SaveError, SaveErrorKind, SavePaths, SaveSet, SaveStore};
 
 use crate::input::ReadOnlySession;
 use crate::voxel::stream::VoxelStreamConfig;
@@ -514,7 +514,15 @@ fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
     let (capture, revision) = prepared;
     let written = {
         let paths = world.resource::<WorldSavePaths>();
-        write_capture(&paths.0, &capture)
+        if capture.frozen.is_some()
+            && world.get_resource::<crate::bevy_backend::WorldSlotMode>()
+                == Some(&crate::bevy_backend::WorldSlotMode::Create)
+            && world.resource::<WorldSaveStatus>().saves == 0
+        {
+            publish_initial_slot(&paths.0, |stage| write_capture(stage, &capture))
+        } else {
+            write_capture(&paths.0, &capture)
+        }
     };
     match written {
         Ok(()) => {
@@ -532,6 +540,46 @@ fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
             }
         }
     }
+}
+
+/// Create 已独占空目录。所有 region 和 meta 写完后才发布；只递归清理本次创建的暂存目录。
+fn publish_initial_slot(
+    paths: &SavePaths,
+    write: impl FnOnce(&SavePaths) -> Result<(), SaveError>,
+) -> Result<(), SaveError> {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = paths.root();
+    let io = |error: std::io::Error| {
+        SaveError::semantic(
+            root.display().to_string(),
+            SaveErrorKind::Io {
+                stage: "publish initial slot",
+                kind: error.kind(),
+                raw: error.raw_os_error(),
+            },
+        )
+    };
+    let stage = root.with_file_name(format!(
+        ".creating-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&stage).map_err(io)?;
+    let result = write(&SavePaths::new(&stage)).and_then(|()| {
+        // Windows 不支持直接用目录覆盖目录。remove_dir 只会删除空占位。
+        if root.try_exists().map_err(io)? {
+            fs::remove_dir(root).map_err(io)?;
+        }
+        fs::rename(&stage, root).map_err(io)
+    });
+    if result.is_err() {
+        if let Err(error) = fs::remove_dir_all(&stage) {
+            warn!("清理初始存档暂存目录失败 {}：{error}", stage.display());
+        }
+    }
+    result
 }
 
 /// exclusive 退出存档系统：消费 [BackendShutdown] 并做一次全量快照。
@@ -742,6 +790,68 @@ mod tests {
             .resource_mut::<VoxelDirtySet>()
             .mark_edited_for(Some(body), chunk, VoxelBox::FULL);
         (body, chunk)
+    }
+
+    #[test]
+    fn initial_v3_failure_discards_stage_and_retry_preserves_frozen_sections() {
+        use crate::bevy_backend::WorldSlotMode;
+        use crate::rules::RuleSaveSession;
+        use game_engine::save::read_world_meta_with_frozen;
+
+        let parent = TempDir::new("v3_publish");
+        let root = parent.path().join("slot");
+        let paths = SavePaths::new(&root);
+        let mut app = build_app(&root, Some(2), Some(RuleSaveSession(None)));
+        app.insert_resource(WorldSlotMode::Create)
+            .insert_resource(SaveRoot(root.clone()));
+        let (body, key) = spawn_island_with_chunk(app.world_mut());
+        let capture = capture_world(app.world_mut(), 0, GENERATOR_VERSION).unwrap();
+        let error = publish_initial_slot(&paths, |stage| {
+            let mut tmp = stage.world_meta().into_os_string();
+            tmp.push(".tmp");
+            fs::create_dir(PathBuf::from(tmp)).unwrap();
+            write_capture(stage, &capture)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind().code(), "save.io");
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        fs::create_dir(&root).unwrap();
+        super::super::streaming::persist_new_slot(app.world_mut());
+        assert_eq!(app.world().resource::<WorldSaveStatus>().saves, 1);
+        assert!(paths.region(body, key).exists());
+        let read = || {
+            let (meta, frozen) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
+            let sections = frozen.unwrap().sections;
+            let bytes = |id: &str| {
+                sections
+                    .iter()
+                    .find(|s| s.id == id)
+                    .unwrap()
+                    .payload
+                    .clone()
+            };
+            (
+                meta.world_tick,
+                [bytes("core:program"), bytes("core:schedule")],
+                bytes("core:config"),
+            )
+        };
+        let initial = read();
+        assert_eq!(initial.0, 0);
+        tick(&mut app);
+        tick(&mut app);
+        let auto = read();
+        assert_eq!(auto.0, 2);
+        assert_eq!(auto.1, initial.1);
+        assert_ne!(auto.2, initial.2);
+        tick(&mut app);
+        app.insert_resource(BackendShutdown);
+        save_on_shutdown(app.world_mut());
+        let exit = read();
+        assert_eq!(exit.0, 3);
+        assert_eq!(exit.1, initial.1);
+        assert_ne!(exit.2, auto.2);
     }
 
     #[test]
