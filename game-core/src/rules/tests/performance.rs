@@ -60,6 +60,85 @@ enum Load {
     Due,
 }
 
+// Bevy 全局线程池只初始化一次。每个子进程读取同一份第 159 步的存档，
+// 对照父进程连续运行至第 222 步的逐步摘要。
+#[test]
+#[ignore = "需要独占运行并启动四个测试子进程"]
+fn replay_thread_counts() {
+    use game_engine::save::{
+        read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,
+    };
+    const SLOT: &str = "VOXELDUSTRY_REPLAY_TEST_SLOT";
+    if let Some(dir) = std::env::var_os(SLOT) {
+        let threads = std::env::var("RULE_THREADS").unwrap().parse().unwrap();
+        let pool =
+            ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(threads).build());
+        assert_eq!(pool.thread_num(), threads);
+        let dir = std::path::PathBuf::from(dir);
+        let (_, frozen) = read_world_meta_with_frozen(&SavePaths::new(&dir))
+            .unwrap()
+            .unwrap();
+        let frozen = frozen.unwrap();
+        let (rules, dt) = RuleCheckpoint::prepare_frozen(&frozen).unwrap();
+        let mut replay = app(Some(rules), SimulationRole::OfflineAuthority);
+        replay.insert_resource(Time::<Fixed>::from_duration(dt));
+        RuleCheckpoint::restore_frozen(&frozen, replay.world_mut()).unwrap();
+        let expected = std::fs::read(dir.join("expected")).unwrap();
+        assert_eq!(expected.len(), 63 * 32);
+        for (i, digest) in expected.chunks_exact(32).enumerate() {
+            step(&mut replay, 1);
+            assert_eq!(
+                source::rules_checksum_v1(replay.world_mut()).as_slice(),
+                digest,
+                "threads={threads} tick={}",
+                i + 160
+            );
+        }
+        assert_eq!(replay.world().resource::<Deaths>().count, 1);
+        std::fs::write(dir.join(format!("passed-{threads}")), []).unwrap();
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("voxeldustry-replay-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut live = app(
+        Some(PreparedRules::builtin(true).unwrap()),
+        SimulationRole::OfflineAuthority,
+    );
+    let entity = player(&mut live);
+    step(&mut live, 99);
+    hungry(&mut live, entity, 0);
+    step(&mut live, 60);
+    let frozen = RuleCheckpoint::freeze(live.world_mut()).unwrap();
+    let meta = WorldMeta {
+        world_tick: 159,
+        next_stable_entity_id: 43,
+        ..default()
+    };
+    write_world_meta_with_frozen(&SavePaths::new(&dir), &meta, Some(&frozen)).unwrap();
+    let mut expected = Vec::new();
+    for _ in 160..=222 {
+        step(&mut live, 1);
+        expected.extend_from_slice(&source::rules_checksum_v1(live.world_mut()));
+    }
+    std::fs::write(dir.join("expected"), expected).unwrap();
+    for threads in ["1", "2", "4", "8"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "rules::tests::performance::replay_thread_counts",
+            ])
+            .env(SLOT, &dir)
+            .env("RULE_THREADS", threads)
+            .status()
+            .unwrap();
+        assert!(status.success(), "threads={threads}");
+        assert!(dir.join(format!("passed-{threads}")).is_file());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn spawn(app: &mut App, id: usize, starving: bool) -> Entity {
     app.world_mut()
         .spawn((
