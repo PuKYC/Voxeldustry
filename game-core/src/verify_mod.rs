@@ -10,7 +10,9 @@
 //! - 只证明**本机、这组固定输入**下一致；不证明跨平台（浮点 / 哈希实现差异）一致。
 //! - **不执行 Lua 脚本**：BMS 脚本层不参与本轮验证（scripting feature 默认关闭，
 //!   即使开启本模块也不会触发脚本加载）。
-//! - 回滚快照只覆盖带 [StableEntityId] 的实体的 [Transform] / [Velocity] 与
+//! - 独立的生存探针逐步比较规则校验值和命令，使用规则检查点恢复。报告中的
+//!   `hashes` 仍是原有位姿探针的校验和。
+//! - 位姿回滚快照只覆盖带 [StableEntityId] 的实体的 [Transform] / [Velocity] 与
 //!   [WorldRng] 资源。mod 自定义资源、命令队列、事件、调度器内部状态都不在快照
 //!   里；因此“回滚窗内修改了自定义资源”的包会被判为不等价——这是刻意的保守策略，
 //!   因为本模块无法知道第三方资源的语义。
@@ -29,6 +31,8 @@
 //! # first_divergence_tick
 //!
 //! 采用 **1-based** tick 编号（第 1 个记录 tick 为 1）；None 表示未分叉。
+
+mod survival;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -389,16 +393,6 @@ fn verify_package_with_mods(
             return report;
         }
     };
-    if let Err(message) = crate::rules::source::installed(app_a.world(), true) {
-        report.deterministic = false;
-        report.rollback_equivalent = false;
-        report.errors.push(VerificationError {
-            code: "mod.package.rules".into(),
-            message,
-            tick: None,
-        });
-        return report;
-    }
     let mut app_b = match build_verification_app(mods, options.seed) {
         Ok(app) => app,
         Err(error) => {
@@ -411,6 +405,19 @@ fn verify_package_with_mods(
     let run_ticks = options
         .ticks
         .max(options.rollback_at.saturating_add(options.rollback_ticks));
+    let probes = match survival::Probes::new(app_a.world(), app_b.world()) {
+        Ok(probes) => probes,
+        Err(message) => {
+            report.deterministic = false;
+            report.rollback_equivalent = false;
+            report.errors.push(VerificationError {
+                code: "mod.package.rules".into(),
+                message,
+                tick: None,
+            });
+            return report;
+        }
+    };
     let mut hashes_a = Vec::with_capacity(run_ticks as usize);
     let mut hashes_b = Vec::with_capacity(options.ticks as usize);
 
@@ -460,6 +467,8 @@ fn verify_package_with_mods(
             break;
         }
     }
+
+    probes.verify(options, run_ticks, &mut report);
 
     if let Some(snapshot) = snapshot {
         // future checksum：第一个 App 在未回滚情况下跑到回滚窗末尾的校验和。
@@ -939,6 +948,37 @@ mod tests {
         fn install(&self, ctx: &mut ModContext<'_, CoreSpec>) {
             ctx.add_system(EngineSet::Reaction, cache_counting_system);
         }
+    }
+
+    #[test]
+    fn package_rules_replay_beyond_report_window_without_changing_pose_hashes() {
+        let dir = TempDir::new("survival");
+        write_file(
+            &dir.path().join("mod.json"),
+            r#"{"id":"probe","version":1,"engine_api":2,"rules":["rules/test.jsonc"]}"#,
+        );
+        write_file(
+            &dir.path().join("rules/test.jsonc"),
+            r#"{"schema":1,"definitions":[],"overrides":[{"target":"core:starvation","set":{"interval_ticks":3,"damage_amount":2}}]}"#,
+        );
+        let package = crate::package::load_package(dir.path()).unwrap();
+        let options = VerifyOptions {
+            ticks: 3,
+            rollback_at: 2,
+            rollback_ticks: 6,
+            ..default()
+        };
+        let report = verify_package(&package, &[], options);
+        assert!(report.ok, "{report:#?}");
+        let mut pose = build_verification_app(package_mods(&package, &[]), options.seed).unwrap();
+        pose.update();
+        let expected: Vec<_> = (0..options.ticks)
+            .map(|_| {
+                pose.update();
+                simulation_checksum(pose.world_mut())
+            })
+            .collect();
+        assert_eq!(report.hashes, expected);
     }
 
     #[test]
