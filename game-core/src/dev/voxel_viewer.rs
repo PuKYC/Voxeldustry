@@ -19,6 +19,7 @@ use crate::static_data::voxel::{DEFAULT_BIOME, DEFAULT_VOXEL_SIZE};
 use crate::voxel::terrain::generation::WorldGenerator;
 use crate::voxel::terrain::TerrainConfig;
 use crate::world::actor::{ActorSpawnQueue, ActorSpawnRequest};
+use crate::world::save::{PendingViewerSpawn, SaveBlocked};
 use crate::world::streaming::{
     logic_pos_for_transform, single_terrain_body, PassiveStreamingView, StreamingPlayerConfig,
 };
@@ -72,10 +73,14 @@ fn surface_estimate(
 }
 
 fn request_streaming_viewer(world: &mut World, config: TerrainConfig) {
+    if world.contains_resource::<SaveBlocked>() {
+        return;
+    }
     let Some(body) = single_terrain_body(world.resource::<IslandRegistry>()) else {
         return;
     };
     if !world.contains_resource::<ReadOnlySession>()
+        && !world.contains_resource::<PendingViewerSpawn>()
         && world
             .get_resource::<RuleSaveSession>()
             .is_some_and(|session| session.0.is_some())
@@ -158,6 +163,7 @@ fn spawn_viewer_at(world: &mut World, feet: Vec3) -> Entity {
         extra = (),
     );
     finish_viewer(world, player);
+    world.remove_resource::<PendingViewerSpawn>();
     player
 }
 
@@ -202,6 +208,17 @@ mod tests {
         world.insert_resource(islands);
         world.clear_trackers();
         app
+    }
+
+    #[test]
+    fn pending_spawn_resumes_without_discarding_the_preloaded_archive() {
+        let mut app = opened_stream();
+        let world = app.world_mut();
+        world.insert_resource(PendingViewerSpawn);
+        spawn_voxel_viewer(world);
+        assert!(world.is_resource_changed::<ActorSpawnQueue>());
+        assert!(world.contains_resource::<PendingViewerSpawn>());
+        assert!(world.resource::<RuleSaveSession>().0.is_some());
     }
 
     #[test]

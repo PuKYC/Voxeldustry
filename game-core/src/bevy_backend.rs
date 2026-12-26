@@ -85,7 +85,7 @@ fn read_slot(
 }
 
 /// 仅用于 Auto 解码失败时区分旧档恢复与 v3 拒绝，不在这里解析模块。
-fn has_frozen_header(paths: &SavePaths) -> bool {
+pub(crate) fn has_frozen_header(paths: &SavePaths) -> bool {
     use std::io::Read;
     let main = paths.world_meta();
     [paths.recovered(&main), main].iter().any(|path| {
@@ -401,10 +401,32 @@ impl CoreGameModule {
         if self.create_survival && self.slot_mode != WorldSlotMode::Create {
             return Err(slot_error("save.invalid_slot", "生存建档只允许显式 Create"));
         }
-        let (meta, frozen) = match self.prepare_slot()? {
+        let (meta, mut frozen) = match self.prepare_slot()? {
             Some((meta, frozen)) => (Some(meta), frozen),
             None => (None, None),
         };
+        let revision = match &meta {
+            Some(meta) => Some(
+                crate::world::save::SlotRevision::of(meta, frozen.as_ref())
+                    .map_err(|error| slot_error(error.kind().code(), error.to_string()))?,
+            ),
+            None if self.slot_mode == WorldSlotMode::Create => {
+                Some(crate::world::save::SlotRevision::default())
+            }
+            None => None,
+        };
+        let resume_spawn = frozen
+            .as_mut()
+            .map(crate::world::save::take_viewer_spawn)
+            .transpose()
+            .map_err(|e| slot_error("save.viewer_spawn", e.to_string()))?
+            .unwrap_or(false);
+        if resume_spawn && (!self.voxel_viewer || !cfg!(feature = "physics")) {
+            return Err(slot_error(
+                "save.viewer_spawn",
+                "未完成的玩家出生请求需要体素视图和物理支持",
+            ));
+        }
         let plugins = meta
             .as_ref()
             .map(|m| m.plugins.as_slice())
@@ -491,6 +513,13 @@ impl CoreGameModule {
             create_slot_dir(root)?;
         }
         self.insert_startup_resources(app);
+        if let Some(revision) = revision {
+            app.insert_resource(revision);
+        }
+        if resume_spawn || (self.create_survival && self.voxel_viewer && cfg!(feature = "physics"))
+        {
+            app.insert_resource(crate::world::save::PendingViewerSpawn);
+        }
         if self.create_survival || frozen.is_some() {
             app.insert_resource(RuleSaveSession(frozen));
         }

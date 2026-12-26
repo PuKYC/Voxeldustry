@@ -268,15 +268,88 @@ pub fn load_world_with_mode(
     generator_version: u32,
     mode: LoadMode,
 ) -> Result<Option<LoadedWorld>, SaveError> {
-    if mode == LoadMode::Normal {
-        super::save::check_legacy_session(world)?;
+    let result = load_candidate(world, paths, generator_version, mode);
+    if result.is_err()
+        && (world.contains_resource::<crate::rules::RuleSaveSession>()
+            || world.contains_resource::<super::save::SlotRevision>()
+            || world.contains_resource::<crate::rules::PreparedRules>())
+    {
+        // 恢复可能已经创建了部分主体，候选世界不可再写回。
+        world.insert_resource(super::save::SaveBlocked);
     }
-    let Some(meta) = read_world_meta(paths)? else {
-        return Ok(None);
+    result
+}
+
+fn load_candidate(
+    world: &mut World,
+    paths: &SavePaths,
+    generator_version: u32,
+    mode: LoadMode,
+) -> Result<Option<LoadedWorld>, SaveError> {
+    use super::save::{rule_error, SlotRevision};
+    use crate::rules::{RuleCheckpoint, RuleSaveSession, RuleTick};
+
+    if mode == LoadMode::Normal {
+        super::save::check_save_session(world)?;
+    }
+    let expected = world.get_resource::<SlotRevision>().copied();
+    let check = SavePaths::read_only(paths.root().to_path_buf());
+    let (meta, frozen) = if let Some(session) = world.get_resource::<RuleSaveSession>() {
+        if mode == LoadMode::ReadOnly {
+            return Err(rule_error("read-only sessions cannot restore rules"));
+        }
+        match (
+            &session.0,
+            game_engine::save::read_world_meta_with_frozen(&check)?,
+        ) {
+            (None, None) => {
+                if let Some(expected) = expected {
+                    expected.check(SlotRevision::default())?;
+                }
+                return Ok(None);
+            }
+            (Some(_), Some((meta, Some(data)))) => (meta, Some(data)),
+            _ => {
+                return Err(rule_error(
+                    "world.meta does not match the preloaded rule checkpoint",
+                ))
+            }
+        }
+    } else {
+        let Some(meta) = read_world_meta(if expected.is_some() { &check } else { paths })? else {
+            if let Some(expected) = expected {
+                expected.check(SlotRevision::default())?;
+            }
+            return Ok(None);
+        };
+        (meta, None)
     };
+    if expected.is_some() || frozen.is_some() {
+        let revision = SlotRevision::of(&meta, frozen.as_ref())?;
+        if let Some(expected) = expected {
+            expected.check(revision)?;
+        }
+        world.insert_resource(revision);
+    }
 
     // 阶段一：只读文件 + 全部校验；这一步不碰 world。
-    let plan = build_plan(world, paths, meta, generator_version, mode)?;
+    let mut frozen = frozen;
+    if let Some(data) = frozen.as_mut() {
+        let pending = super::save::take_viewer_spawn(data)?;
+        if pending != world.contains_resource::<super::save::PendingViewerSpawn>()
+            || world.resource::<RuleSaveSession>().0.as_ref() != Some(data)
+        {
+            return Err(rule_error(
+                "preloaded rule checkpoint or spawn intent changed",
+            ));
+        }
+    }
+    let candidate_paths = if frozen.is_some() || expected.is_some() {
+        &check
+    } else {
+        paths
+    };
+    let plan = build_plan(world, candidate_paths, meta, generator_version, mode)?;
     log_saved_with(&plan.meta.saved_with);
 
     // 阶段二：先确认所有必需资源都在，再开始写世界。
@@ -301,6 +374,26 @@ pub fn load_world_with_mode(
     world
         .resource_mut::<StableIdAllocator>()
         .restore(plan.meta.next_stable_entity_id);
+    if let Some(data) = frozen {
+        let pending_spawn = world.contains_resource::<super::save::PendingViewerSpawn>();
+        RuleCheckpoint::restore_frozen(&data, world).map_err(rule_error)?;
+        if pending_spawn
+            && world
+                .query::<&crate::input::control::LocalPlayer>()
+                .iter(world)
+                .next()
+                .is_some()
+        {
+            return Err(rule_error("pending viewer already has a local player"));
+        }
+        if world.resource::<RuleTick>().0 != plan.meta.world_tick
+            || world.resource::<StableIdAllocator>().next_id() != plan.meta.next_stable_entity_id
+        {
+            return Err(rule_error(
+                "checkpoint clock or stable id allocator differs from world.meta",
+            ));
+        }
+    }
     world.resource_mut::<WorldSeed>().0 = plan.meta.seed;
 
     Ok(Some(LoadedWorld {

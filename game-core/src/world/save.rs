@@ -38,13 +38,14 @@ use game_engine::identity::{StableEntityId, StableIdAllocator};
 use game_engine::input::ResolvedActions;
 use game_engine::modding::ParamTable;
 use game_engine::save::{
-    capture as capture_snapshot, export_chunk, read_region, region_of, write_region,
-    write_world_meta, ActionRecord, AttachTag, BodyKind as SaveBodyKind, BodyRecord, ChunkRecord,
-    EntitySnapshot, ModRecord, OpaqueComponents, PersistRegistry, RegionFile, SaveError,
-    SaveErrorKind, SavePaths, SavedWith, WorldMeta,
+    capture as capture_snapshot, export_chunk, read_region, read_world_meta_with_frozen, region_of,
+    write_region, write_world_meta_with_frozen, ActionRecord, AttachTag, BodyKind as SaveBodyKind,
+    BodyRecord, ChunkRecord, EntitySnapshot, FrozenWorld, ModRecord, OpaqueComponents,
+    PersistRegistry, RegionFile, SaveError, SaveErrorKind, SavePaths, SavedWith, WorldMeta,
 };
 use game_engine::voxel::{Attachment, ChunkKey, VoxVolume, VoxelDirtySet, VoxelInterner};
 
+use crate::rules::{PreparedRules, RuleCheckpoint, RuleSaveSession, RuleTick, SimulationRole};
 use crate::voxel::body::{Body, BodyKind};
 use crate::world::{IslandId, IslandRegistry, WorldSeed};
 
@@ -61,8 +62,58 @@ use crate::world::{IslandId, IslandRegistry, WorldSeed};
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SaveBlocked;
 
-/// Actor 及规则时钟尚无完整的磁盘恢复路径，禁止降级成旧格式。
-pub(super) fn check_legacy_session(world: &World) -> Result<(), SaveError> {
+/// 只读预检看到的完整元数据版本。None 表示目标必须仍为空。
+/// 每次成功提交后替换，避免下一次保存把外部写入或删除当作自己的结果。
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlotRevision(Option<blake3::Hash>);
+
+/// 初次落地需要等待流式地形。仅保存本地观察者的确定性出生意图，
+/// 不序列化 ActorSpawnQueue 中的闭包，也不由玩家缺席反推出生。
+#[derive(Resource)]
+pub(crate) struct PendingViewerSpawn;
+
+const VIEWER_SPAWN: &str = "core:viewer_spawn";
+
+/// 宿主扩展独立于 RuleCheckpoint 的七个必需段。
+pub(crate) fn take_viewer_spawn(data: &mut FrozenWorld) -> Result<bool, SaveError> {
+    let Some(section) = data.sections.last().filter(|s| s.id == VIEWER_SPAWN) else {
+        return Ok(false);
+    };
+    if section.schema != 1 || section.payload != [1] {
+        return Err(rule_error("invalid viewer spawn intent"));
+    }
+    data.sections.pop();
+    Ok(true)
+}
+
+impl SlotRevision {
+    pub(crate) fn of(meta: &WorldMeta, frozen: Option<&FrozenWorld>) -> Result<Self, SaveError> {
+        let bytes = game_engine::save::encode_world_meta_with_frozen(meta, frozen)?;
+        Ok(Self(Some(blake3::hash(&bytes))))
+    }
+
+    pub(super) fn check(self, current: Self) -> Result<(), SaveError> {
+        if self != current {
+            return Err(rule_error(
+                "world.meta changed since preflight or last commit",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn rule_error(detail: impl Into<String>) -> SaveError {
+    SaveError::semantic(
+        "world.rules",
+        SaveErrorKind::Payload {
+            what: "rule checkpoint",
+            detail: detail.into(),
+        },
+    )
+}
+
+/// 规则和 v3 会话必须同时存在。未显式选择 v3 的旧世界继续用原格式。
+pub(super) fn check_save_session(world: &World) -> Result<(), SaveError> {
     if let Some(detail) = world
         .get_resource::<crate::rules::RuleFault>()
         .and_then(|fault| fault.0.as_ref())
@@ -75,14 +126,33 @@ pub(super) fn check_legacy_session(world: &World) -> Result<(), SaveError> {
             },
         ));
     }
-    if world.contains_resource::<crate::rules::PreparedRules>() {
+    let rules = world.contains_resource::<PreparedRules>();
+    if rules != world.contains_resource::<RuleSaveSession>() {
         return Err(SaveError::semantic(
             "world.rules",
             SaveErrorKind::Unsupported {
-                what: "rule world without Actor restore",
+                what: "PreparedRules and RuleSaveSession must be installed together",
                 value: 3,
             },
         ));
+    }
+    if rules
+        && (world.contains_resource::<crate::input::ReadOnlySession>()
+            || matches!(
+                world.get_resource::<SimulationRole>(),
+                Some(SimulationRole::ClientReplica | SimulationRole::ReadOnly)
+            ))
+    {
+        return Err(rule_error("only authoritative worlds can save rules"));
+    }
+    Ok(())
+}
+
+fn check_identity(saved: &FrozenWorld, current: &FrozenWorld) -> Result<(), SaveError> {
+    if saved.definition_version != current.definition_version
+        || saved.definition_fingerprint != current.definition_fingerprint
+    {
+        return Err(rule_error("simulation definition mismatch"));
     }
     Ok(())
 }
@@ -98,8 +168,11 @@ pub(super) struct EntityChunks(pub BTreeSet<(BodyKey, ChunkKey)>);
 /// 的所有块合并在一个 [`RegionFile::chunks`] 里（§3 一个文件一个 region）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldCapture {
+    expected: Option<SlotRevision>,
     /// 世界元数据（body 表按 `BodyKey` 升序）。
     pub meta: WorldMeta,
+    /// 仅显式 v3 会话携带规则、主体、Actor 与死亡时钟。
+    pub frozen: Option<FrozenWorld>,
     /// 本次对实体列表有完整所有权的块（含空块）。
     pub captured_chunks: BTreeSet<(BodyKey, ChunkKey)>,
     /// 无新记录的已采集块：清空旧实体，合并后仍为空才删除。
@@ -131,7 +204,27 @@ pub fn capture_world(
     world_tick: u64,
     generator_version: u32,
 ) -> Result<WorldCapture, SaveError> {
-    check_legacy_session(world)?;
+    check_save_session(world)?;
+    if world.contains_resource::<SaveBlocked>() {
+        return Err(rule_error("save session blocked"));
+    }
+    let (world_tick, frozen) = if world.contains_resource::<RuleSaveSession>() {
+        let mut data = RuleCheckpoint::freeze(world).map_err(rule_error)?;
+        if world.contains_resource::<PendingViewerSpawn>() {
+            data.sections.push(game_engine::save::FrozenSection {
+                id: VIEWER_SPAWN.into(),
+                schema: 1,
+                payload: vec![1],
+            });
+        }
+        if let Some(saved) = &world.resource::<RuleSaveSession>().0 {
+            check_identity(saved, &data)?;
+        }
+        // SaveStore::tick 从本次会话开始计数，不能覆盖已恢复的模拟时钟。
+        (world.resource::<RuleTick>().0, Some(data))
+    } else {
+        (world_tick, None)
+    };
     // 查询状态要在 `&mut World` 上建；校验通过后再登记实体归属。
     let mut query =
         world.query_filtered::<(Entity, &StableEntityId, &VoxVolume, Option<&Body>), ()>();
@@ -201,7 +294,12 @@ pub fn capture_world(
         })
         .collect();
     Ok(WorldCapture {
+        expected: world
+            .get_resource::<SlotRevision>()
+            .copied()
+            .or_else(|| frozen.as_ref().map(|_| SlotRevision::default())),
         meta,
+        frozen,
         regions,
         captured_chunks,
         deletions,
@@ -397,6 +495,69 @@ fn capture_actions(world: &World) -> Vec<ActionRecord> {
     }
 }
 
+/// 屏障、后台卸载、直接写入共用只读预检。不能触发 .corrupt 备份。
+pub(super) fn read_target(
+    paths: &SavePaths,
+    expected: Option<SlotRevision>,
+    rules: bool,
+) -> Result<Option<(WorldMeta, Option<FrozenWorld>)>, SaveError> {
+    if paths.is_read_only() || paths.is_quarantined(&paths.world_meta()) {
+        return Err(rule_error("save target is read-only or quarantined"));
+    }
+    let check = SavePaths::read_only(paths.root().to_path_buf());
+    let existing = match read_world_meta_with_frozen(&check) {
+        // 保留旧 Auto 入口对损坏档的恢复策略。v3 始终要求预检成功。
+        Err(error)
+            if expected.is_none()
+                && !rules
+                && !error.kind().is_world_rejection()
+                && !crate::bevy_backend::has_frozen_header(&check) =>
+        {
+            None
+        }
+        result => result?,
+    };
+    if check.is_quarantined(&check.world_meta()) {
+        return Err(rule_error("recovery file is quarantined"));
+    }
+    if let Some(expected) = expected {
+        let current = match &existing {
+            Some((meta, frozen)) => SlotRevision::of(meta, frozen.as_ref())?,
+            None => SlotRevision::default(),
+        };
+        expected.check(current)?;
+    }
+    if existing
+        .as_ref()
+        .is_some_and(|(_, data)| data.is_some() != rules)
+    {
+        return Err(rule_error("cannot switch save format in place"));
+    }
+    Ok(existing)
+}
+
+pub(super) fn check_target(paths: &SavePaths, capture: &WorldCapture) -> Result<(), SaveError> {
+    let existing = read_target(paths, capture.expected, capture.frozen.is_some())?;
+    if let Some((meta, saved)) = existing {
+        match (&saved, &capture.frozen) {
+            (None, None) => {}
+            (Some(old), Some(new)) => {
+                check_identity(old, new)?;
+                if meta.seed != capture.meta.seed
+                    || meta.mods != capture.meta.mods
+                    || meta.plugins != capture.meta.plugins
+                    || meta.actions != capture.meta.actions
+                    || meta.params != capture.meta.params
+                {
+                    return Err(rule_error("target world identity mismatch"));
+                }
+            }
+            _ => return Err(rule_error("cannot switch save format in place")),
+        }
+    }
+    Ok(())
+}
+
 /// 落盘：**先**按 `BTreeMap` 顺序写完所有 region，**全部成功**后才写 `world.meta`。
 ///
 /// 崩溃一致性（§5）：region 先落、meta 后落，所以磁盘上永远不会出现「meta 指向
@@ -423,13 +584,7 @@ fn capture_actions(world: &World) -> Vec<ActionRecord> {
 /// 的 `save_now_system`），否则在途的「读旧 region -> 整文件覆盖」写会与本函数
 /// 竞争：后台那条写可能在 SaveNow 之后落地，用旧内容盖掉这里刚写下的块。
 pub fn write_capture(paths: &SavePaths, capture: &WorldCapture) -> Result<(), SaveError> {
-    // 离线调用也不能用旧快照覆盖 v3。预检不生成 .corrupt 或改动恢复状态。
-    let check = SavePaths::read_only(paths.root().to_path_buf());
-    if let Err(error) = game_engine::save::read_world_meta(&check) {
-        if error.kind().is_world_rejection() {
-            return Err(error);
-        }
-    }
+    check_target(paths, capture)?;
     // 删除也可能是该 region 唯一的变更。回滚和写入都要用块键，不能再除一次。
     let mut anchors = BTreeMap::new();
     for (&(body, region), file) in &capture.regions {
@@ -468,11 +623,17 @@ pub fn write_capture(paths: &SavePaths, capture: &WorldCapture) -> Result<(), Sa
     }
     let mut written = 0usize;
     let result = (|| -> Result<(), SaveError> {
+        if capture.expected.is_some() {
+            check_target(paths, capture)?;
+        }
         for ((body, anchor, _), file) in prior.iter().zip(&updates) {
             write_region(paths, *body, *anchor, file)?;
             written += 1;
         }
-        write_world_meta(paths, &capture.meta)?;
+        if written != 0 && capture.expected.is_some() {
+            check_target(paths, capture)?;
+        }
+        write_world_meta_with_frozen(paths, &capture.meta, capture.frozen.as_ref())?;
         Ok(())
     })();
 
