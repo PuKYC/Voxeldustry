@@ -11,6 +11,7 @@ use bevy::prelude::*;
 use game_engine::rules::{plan_new, Plan, Program};
 use std::sync::Arc;
 
+pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
 pub use persistence::RuleStateV1;

@@ -119,8 +119,10 @@ fn damage_system(
     }
 }
 
+type ChangedLivingHealth = (Changed<ExactHealth>, Without<PendingDespawn>);
+
 fn death_check_system(
-    query: Query<(Entity, &ExactHealth), (Changed<ExactHealth>, Without<PendingDespawn>)>,
+    query: Query<(Entity, &ExactHealth), ChangedLivingHealth>,
     mut requests: MessageWriter<DeathRequest>,
 ) {
     for (entity, health) in &query {
