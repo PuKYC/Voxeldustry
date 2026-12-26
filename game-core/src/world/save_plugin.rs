@@ -150,6 +150,10 @@ pub enum OrphanPolicy {
 #[derive(Resource, Debug)]
 pub struct WorldSavePaths(pub SavePaths);
 
+/// ActorRuntime 只允许在 FixedUpdate 调度退出后采集。
+#[derive(Resource)]
+struct PendingRuleSave(u64);
+
 impl WorldSavePaths {
     /// 底层路径对象。
     #[must_use]
@@ -223,7 +227,8 @@ impl Plugin for WorldSavePlugin {
 
         // 退出存档与 FixedUpdate 无关：runner 退出前只补跑一帧 update，
         // FixedUpdate 可能一步都不走，所以必须挂在每帧必跑的 Last 上。
-        app.add_systems(Last, save_on_shutdown);
+        app.add_systems(FixedPostUpdate, save_rules_at_boundary)
+            .add_systems(Last, save_on_shutdown);
     }
 }
 
@@ -333,7 +338,17 @@ fn save_now_system(world: &mut World, mut cursor: Local<MessageCursor<SaveNow>>)
         return;
     }
 
-    perform_save(world, tick);
+    if world.contains_resource::<crate::rules::RuleSaveSession>() {
+        world.insert_resource(PendingRuleSave(tick));
+    } else {
+        perform_save(world, tick);
+    }
+}
+
+fn save_rules_at_boundary(world: &mut World) {
+    if let Some(PendingRuleSave(tick)) = world.remove_resource::<PendingRuleSave>() {
+        perform_save(world, tick);
+    }
 }
 
 /// 真正执行一次全量存档（调用方已经把门控 / tick 判完）。
@@ -653,6 +668,7 @@ mod tests {
     /// 跑一个 FixedUpdate（等同于一个存档 tick）；SaveSet::Flush 会先推进 tick。
     fn tick(app: &mut App) {
         app.world_mut().run_schedule(FixedUpdate);
+        app.world_mut().run_schedule(FixedPostUpdate);
     }
 
     fn insert_filled_chunk(world: &mut World, volume: &mut VoxVolume, key: ChunkKey, value: u8) {
@@ -703,7 +719,9 @@ mod tests {
             ExactHealth::full(12),
         ));
         tick(&mut live);
+        assert_eq!(live.world().resource::<WorldSaveStatus>().last_error, None);
         tick(&mut live);
+        assert_eq!(live.world().resource::<WorldSaveStatus>().last_error, None);
         let (meta, frozen) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
         assert_eq!(meta.world_tick, 2);
         assert!(frozen.is_some());
@@ -742,6 +760,7 @@ mod tests {
         let mut live = build_app(dir.path(), Some(1), Some(RuleSaveSession(None)));
         let (body, chunk) = spawn_island_with_chunk(live.world_mut());
         tick(&mut live);
+        assert_eq!(live.world().resource::<WorldSaveStatus>().last_error, None);
         let (_, frozen) = read_world_meta_with_frozen(&paths).unwrap().unwrap();
         let mut candidate = build_app(dir.path(), None, Some(RuleSaveSession(frozen)));
         tick(&mut live);
