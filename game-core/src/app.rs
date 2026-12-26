@@ -7,14 +7,13 @@ use std::collections::BTreeMap;
 use bevy::prelude::*;
 
 use game_engine::backend::GameModule;
-use game_engine::modding::{DataRegistry, ModError, ModParamsPlugin, ParamTable};
+use game_engine::modding::ModError;
 
 use crate::mods::{default_core_mods, CoreMods};
 use crate::spec::CoreSpec;
-use crate::static_data::StaticDataPlugin;
-use crate::world::{
-    default_plugin_selection, resolve_plugins, ActivePlugins, PluginEntry, ProfileError,
-};
+mod builder;
+use crate::world::{ActivePlugins, PluginEntry, ProfileError};
+pub use builder::{CoreGameBuilder, GameDefinition, PreparedGame};
 
 /// 本游戏的默认插件组合。
 pub struct CoreGame;
@@ -46,6 +45,7 @@ fn mod_error_code(error: &ModError) -> &'static str {
         ModError::Param(_) => "mod.param",
         ModError::Actions(_) => "mod.actions",
         ModError::Presentation(_) => "mod.presentation",
+        ModError::Definition(_) => "mod.definition",
     }
 }
 
@@ -80,19 +80,32 @@ impl From<ProfileError> for WorldBuildError {
 }
 
 impl CoreGame {
+    pub fn prepare(&self, builder: CoreGameBuilder) -> Result<PreparedGame, WorldBuildError> {
+        builder.prepare()
+    }
+
     /// 装配默认插件，并应用 mod 集合与参数覆盖。
     ///
     /// 参数表在 mod `install` 之前插入，因此 mod 可以读取自己的参数；
-    /// 世界参数在 `PostStartup` 冻结。返回 mod_set_hash。
+    /// 世界参数在安装前冻结。返回 mod_set_hash。
     pub fn build_with_mods(
         &self,
         app: &mut App,
         mods: CoreMods,
         overrides: &BTreeMap<String, i64>,
     ) -> Result<u64, ModError> {
-        let mod_set_hash = self.apply_mods(app, mods, overrides)?;
-        add_default_plugins(app);
-        Ok(mod_set_hash)
+        let prepared = self
+            .prepare(
+                CoreGameBuilder::new(mods, overrides).read_only(
+                    app.world()
+                        .contains_resource::<crate::input::ReadOnlySession>(),
+                ),
+            )
+            .map_err(|error| match error {
+                WorldBuildError::Mod(error) => error,
+                WorldBuildError::Profile(error) => ModError::Definition(error.to_string()),
+            })?;
+        Ok(prepared.install(app))
     }
 
     /// 按显式 profile 装配：先解析插件 id（依赖自动补齐），再应用 mod，
@@ -107,41 +120,14 @@ impl CoreGame {
         overrides: &BTreeMap<String, i64>,
         selection: &[&str],
     ) -> Result<u64, WorldBuildError> {
-        let entries = resolve_plugins(selection)?;
-        let mod_set_hash = self.apply_mods(app, mods, overrides)?;
-        add_resolved_plugins(app, &entries);
-        Ok(mod_set_hash)
+        let builder = CoreGameBuilder::new(mods, overrides)
+            .profile(selection)
+            .read_only(
+                app.world()
+                    .contains_resource::<crate::input::ReadOnlySession>(),
+            );
+        Ok(self.prepare(builder)?.install(app))
     }
-
-    /// 原有装配顺序：静态数据 → 参数表 → mod apply → 插件。
-    /// 插件装配由调用方负责，保证「插件必须最后」不被破坏。
-    fn apply_mods(
-        &self,
-        app: &mut App,
-        mods: CoreMods,
-        overrides: &BTreeMap<String, i64>,
-    ) -> Result<u64, ModError> {
-        app.add_plugins(StaticDataPlugin);
-
-        let manifests = mods.manifests();
-        let params = ParamTable::resolve(&manifests, overrides)?;
-        drop(manifests);
-        app.insert_resource(params);
-        app.add_plugins(ModParamsPlugin);
-
-        let mut data = DataRegistry::new();
-        let mod_set_hash = mods.apply(app, &mut data)?;
-        app.insert_resource(data);
-
-        Ok(mod_set_hash)
-    }
-}
-
-/// 默认插件列表（不含 [StaticDataPlugin] 与 mod 应用）。
-fn add_default_plugins(app: &mut App) {
-    let entries = resolve_plugins(&default_plugin_selection())
-        .expect("内置插件注册表必须满足依赖与默认 profile");
-    add_resolved_plugins(app, &entries);
 }
 
 fn add_resolved_plugins(app: &mut App, entries: &[&PluginEntry]) {
@@ -166,7 +152,8 @@ mod tests {
     use super::*;
     use crate::gameplay::BlockEditConfig;
     use game_engine::modding::{
-        Mod, ModManifest, ParamError, ParamScope, ParamSpec, ParamType, WorldParamsFrozen,
+        Mod, ModManifest, ParamError, ParamScope, ParamSpec, ParamTable, ParamType,
+        WorldParamsFrozen,
     };
     use game_engine::voxel::{VoxelDirtySet, VoxelInterner};
     use std::time::Duration;

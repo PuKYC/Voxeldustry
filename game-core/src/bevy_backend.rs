@@ -11,15 +11,15 @@ use bevy::prelude::*;
 use crossbeam_channel::{Receiver, Sender};
 
 use game_engine::backend::{self, EngineConfig, GameModule, ModuleBuildFailure};
+#[cfg(test)]
 use game_engine::input::ResolvedActions;
-use game_engine::modding::ResolvedModPayloads;
 use game_engine::residency::MemorySoftLimitHandle;
 
-use crate::app::CoreGame;
+use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::dev::demo::DemoPlugin;
 use crate::mods::{default_core_mods, CoreMods};
 use crate::package::{collect_active_mod_ui, ActiveModUi, LoadedPackage};
-use crate::spec::{ClientBridge, CoreSpec};
+use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::ObjectTablesHandle;
 use crate::voxel::terrain::{TerrainConfig, TerrainMode, VoxelLodHandle, VoxelLodRuntime};
 use crate::world::streaming::ObserverDrivenStreamingPlayer;
@@ -80,6 +80,8 @@ pub fn read_slot_meta(
 /// 后台 Bevy 实例的配置参数。
 #[derive(Debug, Clone)]
 pub struct BevyBackendConfig {
+    /// 候选快照；客户端必须等到同会话 Started 后才可读取。
+    pub session_tables_tx: Option<Sender<SessionTables>>,
     pub runner_hz: f64,
     pub fixed_hz: f64,
     /// 是否挂载演示插件（crate::dev::demo）。
@@ -163,6 +165,7 @@ pub struct BevyBackendConfig {
 impl Default for BevyBackendConfig {
     fn default() -> Self {
         Self {
+            session_tables_tx: None,
             runner_hz: 60.0,
             fixed_hz: 60.0,
             enable_demo: true,
@@ -196,6 +199,7 @@ impl Default for BevyBackendConfig {
 /// StreamingWorldPlugin 在同一遍 build 里读 SaveRoot 决定是否接存档层；
 /// 顺序反了两个资源都还是默认值（Eager / 不落盘），而且不会有任何报错。
 struct CoreGameModule {
+    session_tables_tx: Option<Sender<SessionTables>>,
     enable_demo: bool,
     perf_entity_count: Option<usize>,
     terrain: Option<TerrainConfig>,
@@ -297,9 +301,17 @@ fn validate_slot_assembly(
 
 impl GameModule<CoreSpec> for CoreGameModule {
     fn build(&self, app: &mut App) {
-        self.insert_startup_resources(app);
         // runner 在 Started 前拦截失败资源，不能向 Godot 发布半装配的世界。
         if let Err(failure) = self.assemble_world(app) {
+            if self.slot_mode != WorldSlotMode::Create && failure.code.starts_with("save.") {
+                if let Some(handle) = &self.world_load_rejection {
+                    handle.set(crate::world::WorldLoadRejection {
+                        code: failure.code.clone(),
+                        path: "load.meta".into(),
+                        message: failure.message.clone(),
+                    });
+                }
+            }
             app.insert_resource(failure);
         }
     }
@@ -363,7 +375,7 @@ impl CoreGameModule {
     }
 
     fn assemble_world(&self, app: &mut App) -> Result<(), ModuleBuildFailure> {
-        let meta = self.prepare_slot(app)?;
+        let meta = self.prepare_slot()?;
         let plugins = meta
             .as_ref()
             .map(|m| m.plugins.as_slice())
@@ -388,20 +400,39 @@ impl CoreGameModule {
             saved_values = m.params.iter().map(|p| (p.key.clone(), p.value)).collect();
             overrides = &saved_values;
         }
-        #[cfg(feature = "scripting")]
-        insert_script_sources(app, &packages);
         // 目录式包追加在编译期 mod 之后：两者共享同一套拓扑排序与冲突校验。
         // `to_mod` 会 leak 清单与补丁文本（启动一次，进程生命周期）。
         let mut mods = self.mods.clone();
         for package in &packages {
             mods = mods.push(package.to_mod::<CoreSpec>());
         }
-        if self.slot_mode != WorldSlotMode::Auto {
+        if self.slot_mode != WorldSlotMode::Auto || meta.is_some() {
             validate_slot_assembly(self.slot_mode, &selection, &mods, overrides, meta.as_ref())?;
         }
-        CoreGame
-            .build_with_profile(app, mods, overrides, &selection)
+        let prepared = CoreGameBuilder::new(mods, overrides)
+            .profile(&selection)
+            .read_only(self.read_only)
+            .prepare()
             .map_err(|error| slot_error(error.code(), error.to_string()))?;
+        if let Some(saved) = &meta {
+            let mut actions = prepared.definition().tables().actions().table().to_vec();
+            actions.sort_by_key(|a| a.name);
+            if actions.len() != saved.actions.len() {
+                return Err(slot_error(
+                    "save.action_count_mismatch",
+                    "存档动作数量不一致",
+                ));
+            }
+            for (a, b) in actions.iter().zip(&saved.actions) {
+                if (a.name, a.action.0, a.channel_bit) != (b.name.as_str(), b.action, b.channel_bit)
+                {
+                    return Err(slot_error(
+                        "save.action_table_mismatch",
+                        format!("存档动作不一致：{}", b.name),
+                    ));
+                }
+            }
+        }
         if self.slot_mode == WorldSlotMode::Create {
             let root = self
                 .save_dir
@@ -409,15 +440,40 @@ impl CoreGameModule {
                 .expect("explicit mode checked above");
             create_slot_dir(root)?;
         }
+        self.insert_startup_resources(app);
+        if let Some(saved) = &meta {
+            app.insert_resource(WorldSlotMode::Open);
+            if let Some(mut config) = app.world_mut().get_resource_mut::<TerrainConfig>() {
+                config.seed = saved.seed;
+            }
+        } else if self.slot_mode == WorldSlotMode::Create {
+            app.insert_resource(self.slot_mode);
+        }
+        #[cfg(feature = "scripting")]
+        insert_script_sources(app, &packages);
+        prepared.install(app);
         self.publish_and_install_extras(app, &packages);
         Ok(())
     }
 
-    fn prepare_slot(
-        &self,
-        app: &mut App,
-    ) -> Result<Option<game_engine::save::WorldMeta>, ModuleBuildFailure> {
+    fn prepare_slot(&self) -> Result<Option<game_engine::save::WorldMeta>, ModuleBuildFailure> {
         if self.slot_mode == WorldSlotMode::Auto {
+            if let Some(root) = self
+                .save_dir
+                .as_deref()
+                .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
+            {
+                // 坏档仍交给原有 Startup 恢复策略；有效档一律走严格 Open。
+                return match game_engine::save::read_world_meta(
+                    &game_engine::save::SavePaths::read_only(root),
+                ) {
+                    Ok(meta) => Ok(meta),
+                    Err(err) if err.kind().is_world_rejection() => {
+                        Err(slot_error(err.kind().code(), err.to_string()))
+                    }
+                    Err(_) => Ok(None),
+                };
+            }
             return Ok(None);
         }
         let root = self
@@ -425,7 +481,6 @@ impl CoreGameModule {
             .as_deref()
             .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
             .ok_or_else(|| slot_error("save.invalid_slot", "显式存档操作需要可写流式世界路径"))?;
-        app.insert_resource(self.slot_mode);
         if self.slot_mode == WorldSlotMode::Open {
             read_slot_meta(root).map(Some)
         } else {
@@ -434,15 +489,8 @@ impl CoreGameModule {
     }
 
     fn publish_and_install_extras(&self, app: &mut App, packages: &[&LoadedPackage]) {
-        // 发布全局动作表：Godot 线程拿不到 `World`，动作名翻译与动作表查询
-        // 都从这里取，否则 mod 动作在客户端永远「查无此名」。
-        if let Some(resolved) = app.world().get_resource::<ResolvedActions>() {
-            crate::input::publish_active_actions(resolved);
-        }
-        // 发布 mod 表现子种类表：Godot 侧按 sub_kind 查表才能把自定义载荷翻译成可读结构。
-        // 这张表是装配期派生的，不进存档（表现不跨模拟 / 回放边界，mod 清单已由存档冻结）。
-        if let Some(resolved) = app.world().get_resource::<ResolvedModPayloads>() {
-            crate::presentation::publish_mod_payloads(resolved);
+        if let Some(tx) = &self.session_tables_tx {
+            let _ = tx.try_send(app.world().resource::<GameDefinition>().tables().clone());
         }
         if self.terrain_perf {
             let config = *app.world().resource::<TerrainConfig>();
@@ -515,6 +563,7 @@ pub fn run_bevy_backend(
             fixed_hz: config.fixed_hz,
         },
         CoreGameModule {
+            session_tables_tx: config.session_tables_tx,
             enable_demo: config.enable_demo,
             perf_entity_count: config.perf_entity_count,
             terrain: config.terrain,
@@ -552,6 +601,7 @@ mod tests {
     /// 只关心装配顺序：其它装饰字段全关，避免把 demo / perf / 观察者一起拉起来。
     fn module(terrain_mode: TerrainMode, save_dir: Option<PathBuf>) -> CoreGameModule {
         CoreGameModule {
+            session_tables_tx: None,
             enable_demo: false,
             perf_entity_count: None,
             terrain: Some(TerrainConfig::default()),

@@ -46,6 +46,7 @@ fn spawn_voxel_viewer(world: &mut World) {
         request_streaming_viewer(world, config);
     } else {
         let surface = surface_estimate(
+            world,
             WorldSeed(config.seed),
             DEFAULT_BIOME,
             DEFAULT_VOXEL_SIZE.to_num::<f32>(),
@@ -54,8 +55,16 @@ fn spawn_voxel_viewer(world: &mut World) {
     }
 }
 
-fn surface_estimate(seed: WorldSeed, biome: crate::world::BiomeId, voxel: f32) -> Vec3 {
-    let surface = WorldGenerator::new(seed, biome).column_surface(0, 0).max(1);
+fn surface_estimate(
+    world: &World,
+    seed: WorldSeed,
+    biome: crate::world::BiomeId,
+    voxel: f32,
+) -> Vec3 {
+    let surface = WorldGenerator::new(seed, biome)
+        .with_tables(world.get_resource())
+        .column_surface(0, 0)
+        .max(1);
     Vec3::new(0.5 * voxel, surface as f32 * voxel, 0.5 * voxel)
 }
 
@@ -71,7 +80,7 @@ fn request_streaming_viewer(world: &mut World, config: TerrainConfig) {
     else {
         return;
     };
-    let surface = surface_estimate(*world.resource::<WorldSeed>(), config.biome, voxel);
+    let surface = surface_estimate(world, *world.resource::<WorldSeed>(), config.biome, voxel);
     if world.contains_resource::<ReadOnlySession>() {
         let radius = world
             .resource::<StreamingPlayerConfig>()

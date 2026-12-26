@@ -42,11 +42,16 @@ pub fn new_interner() -> VoxInterner<u8> {
 pub struct WorldGenerator {
     pub seed: WorldSeed,
     pub biome: BiomeId,
+    shape: Option<BiomeShape>,
 }
 
 impl WorldGenerator {
     pub fn new(seed: WorldSeed, biome: BiomeId) -> Self {
-        Self { seed, biome }
+        Self {
+            seed,
+            biome,
+            shape: None,
+        }
     }
 
     pub fn from_seed(seed: u64) -> Self {
@@ -58,9 +63,16 @@ impl WorldGenerator {
         self
     }
 
-    /// 当前生物群系形状。每次读取全局形状表，所以热重载后新生成的块立即用新参数。
+    pub fn with_tables(mut self, tables: Option<&crate::static_data::ObjectTables>) -> Self {
+        self.shape = tables.and_then(|t| t.biome(self.biome)).map(|b| b.shape());
+        self
+    }
+
     pub fn shape(&self) -> BiomeShape {
-        biome_shape(self.biome).unwrap_or(BiomeShape::FALLBACK)
+        self.shape
+            .filter(|s| s.id == self.biome)
+            .or_else(|| biome_shape(self.biome))
+            .unwrap_or(BiomeShape::FALLBACK)
     }
 
     /// 生成一个子块。

@@ -1,0 +1,294 @@
+//! 内容预检与一次性安装。准备阶段不持有目标 App。
+use std::{collections::BTreeMap, sync::Arc};
+
+use bevy::prelude::*;
+use game_engine::{
+    actor::ActorRuntime,
+    modding::{
+        DataRegistry, ModError, ModParamsPlugin, ObjectLayers, ParamRecord, ParamTable,
+        PreparedMods, WorldParamsFrozen,
+    },
+};
+
+use super::{add_resolved_plugins, WorldBuildError};
+use crate::{
+    mods::CoreMods,
+    package::{PackageMod, RulePackages},
+    rules::PreparedRules,
+    spec::{CoreSpec, SessionTables},
+    static_data::{self, ObjectTableSources, ObjectTables},
+    world::{default_plugin_selection, resolve_plugins, PluginEntry},
+};
+
+#[derive(Resource, Clone)]
+pub struct GameDefinition(Arc<FrozenCore>);
+
+struct FrozenCore {
+    profile: Vec<&'static str>,
+    objects: ObjectTables,
+    params: Vec<ParamRecord>,
+    tables: SessionTables,
+    rules: Option<PreparedRules>,
+    data: DataRegistry,
+    fingerprint: [u8; 32],
+}
+
+impl GameDefinition {
+    pub fn profile(&self) -> &[&'static str] {
+        &self.0.profile
+    }
+    pub fn objects(&self) -> &ObjectTables {
+        &self.0.objects
+    }
+    pub fn world_params(&self) -> &[ParamRecord] {
+        &self.0.params
+    }
+    pub fn tables(&self) -> &SessionTables {
+        &self.0.tables
+    }
+    pub fn rules(&self) -> Option<&PreparedRules> {
+        self.0.rules.as_ref()
+    }
+    pub fn data(&self) -> &DataRegistry {
+        &self.0.data
+    }
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.0.fingerprint
+    }
+}
+
+#[derive(Default)]
+pub struct CoreGameBuilder {
+    mods: CoreMods,
+    overrides: BTreeMap<String, i64>,
+    selection: Option<Vec<String>>,
+    sources: ObjectTableSources,
+    read_only: bool,
+    offline_rules: Option<bool>,
+}
+
+impl CoreGameBuilder {
+    pub fn new(mods: CoreMods, overrides: &BTreeMap<String, i64>) -> Self {
+        Self {
+            mods,
+            overrides: overrides.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn profile(mut self, selection: &[&str]) -> Self {
+        self.selection = Some(selection.iter().map(|id| id.to_string()).collect());
+        self
+    }
+
+    pub fn sources(mut self, sources: ObjectTableSources) -> Self {
+        self.sources = sources;
+        self
+    }
+
+    pub fn read_only(mut self, enabled: bool) -> Self {
+        self.read_only = enabled;
+        self
+    }
+
+    /// 仅供无存档的离线世界显式选择。false 只启用死亡规则。
+    pub fn offline_rules(mut self, survival: bool) -> Self {
+        self.offline_rules = Some(survival);
+        self
+    }
+
+    pub fn prepare(self) -> Result<PreparedGame, WorldBuildError> {
+        let selection = self
+            .selection
+            .as_ref()
+            .map(|ids| ids.iter().map(String::as_str).collect())
+            .unwrap_or_else(default_plugin_selection);
+        let entries = resolve_plugins(&selection)?;
+        let profile: Vec<_> = entries.iter().map(|entry| entry.id).collect();
+        let manifests = self.mods.manifests();
+        let mut mods = self.mods.prepare()?;
+        let mut params =
+            ParamTable::resolve(&manifests, &self.overrides).map_err(ModError::from)?;
+        params.seal_world();
+        let mut data = DataRegistry::new();
+        let mut packages = mods.take_data_only::<PackageMod<CoreSpec>>();
+        let mut layers = mods.declare(&mut data, &params);
+        if let Some(extra) = packages.world().get_resource::<ObjectLayers>() {
+            for layer in extra.iter() {
+                layers.add(*layer);
+            }
+        }
+        let objects = static_data::load_object_tables(&self.sources, &layers, 1)
+            .map_err(ModError::Definition)?;
+        let actor = (!self.read_only && profile.contains(&"gameplay"))
+            .then(crate::actor::build_runtime)
+            .transpose()
+            .map_err(|error| ModError::Definition(format!("Actor: {error:?}")))?;
+        let rules = match self.offline_rules {
+            Some(survival) if !self.read_only && profile.contains(&"death") => {
+                let prepared = if packages.world().contains_resource::<RulePackages>() {
+                    let program = crate::rules::source::installed(packages.world(), survival)
+                        .map_err(ModError::Definition)?;
+                    PreparedRules::new(program, survival)
+                } else {
+                    PreparedRules::builtin(survival).map_err(ModError::Definition)?
+                };
+                Some(prepared)
+            }
+            _ => None,
+        };
+        let mut core = FrozenCore {
+            profile,
+            objects,
+            data,
+            rules,
+            params: params.world_values(),
+            tables: SessionTables::new(mods.actions.clone(), mods.payloads.clone()),
+            fingerprint: [0; 32],
+        };
+        core.fingerprint = core.identity(&mods, actor.is_some())?;
+        Ok(PreparedGame {
+            definition: GameDefinition(Arc::new(core)),
+            entries,
+            mods,
+            params,
+            actor,
+            packages: packages.world_mut().remove_resource::<RulePackages>(),
+            read_only: self.read_only,
+        })
+    }
+}
+
+impl FrozenCore {
+    // 仅编码有序的模拟输入；排除 Debug 参数、哈希索引、表现和运行期句柄。
+    fn identity(&self, mods: &PreparedMods<CoreSpec>, actor: bool) -> Result<[u8; 32], ModError> {
+        use static_data::item::PlacedObject;
+        let objects = &self.objects;
+        let blocks: Vec<_> = objects.blocks().iter().map(|b| (b.slot, b)).collect();
+        let biomes: Vec<_> = objects
+            .biomes()
+            .iter()
+            .map(|b| {
+                (
+                    b.id.0,
+                    &b.name,
+                    b.base_height,
+                    b.amplitude,
+                    b.surface_block,
+                    b.subsurface_block,
+                    b.stone_block,
+                )
+            })
+            .collect();
+        let items: Vec<_> = objects
+            .items()
+            .iter()
+            .map(|i| {
+                let places = i.places.map(|p| match p {
+                    PlacedObject::Block(id) => (0, u32::from(id)),
+                    PlacedObject::VoxelObject(id) => (1, id),
+                    PlacedObject::Entity(id) => (2, id.0),
+                });
+                (
+                    i.id,
+                    &i.name,
+                    i.category.as_u8(),
+                    i.sub_category.0,
+                    i.tags.iter().map(|t| t.0).collect::<Vec<_>>(),
+                    i.mass_grams,
+                    i.stack_capacity_grams,
+                    i.world_prototype.0,
+                    i.version,
+                    places,
+                )
+            })
+            .collect();
+        let actions: Vec<_> = mods
+            .actions
+            .table()
+            .iter()
+            .map(|a| (a.name, a.action.0, a.channel_bit))
+            .collect();
+        let params: Vec<_> = self
+            .params
+            .iter()
+            .map(|p| (&p.key, p.ty, p.scale, p.value))
+            .collect();
+        let modules: Vec<_> = mods
+            .applied
+            .mods
+            .iter()
+            .map(|m| (&m.id, m.version))
+            .collect();
+        let domains: Vec<_> = self
+            .data
+            .domains()
+            .into_iter()
+            .map(|domain| {
+                (
+                    domain,
+                    self.data
+                        .sorted(domain)
+                        .into_iter()
+                        .map(|e| (e.id, &e.name))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&(
+            "core-definition-v1",
+            &self.profile,
+            modules,
+            domains,
+            actor.then_some("actor-v1"),
+            actions,
+            params,
+            blocks,
+            biomes,
+            objects.entities(),
+            items,
+            self.rules.as_ref().map(PreparedRules::fingerprint),
+        ))
+        .map_err(|e| ModError::Definition(e.to_string()))?;
+        Ok(*blake3::hash(&bytes).as_bytes())
+    }
+}
+
+pub struct PreparedGame {
+    definition: GameDefinition,
+    entries: Vec<&'static PluginEntry>,
+    mods: PreparedMods<CoreSpec>,
+    params: ParamTable,
+    actor: Option<ActorRuntime>,
+    packages: Option<RulePackages>,
+    read_only: bool,
+}
+
+impl PreparedGame {
+    pub fn definition(&self) -> &GameDefinition {
+        &self.definition
+    }
+
+    pub fn install(self, app: &mut App) -> u64 {
+        if self.read_only {
+            app.insert_resource(crate::input::ReadOnlySession);
+        }
+        if let Some(actor) = self.actor {
+            app.insert_resource(actor);
+        }
+        if let Some(rules) = self.definition.rules() {
+            app.insert_resource(rules.clone());
+        }
+        if let Some(packages) = self.packages {
+            app.insert_resource(packages);
+        }
+        static_data::install_frozen(app, self.definition.objects().clone());
+        app.insert_resource(self.definition)
+            .insert_resource(self.params)
+            .insert_resource(WorldParamsFrozen(true))
+            .add_plugins(ModParamsPlugin);
+        let hash = self.mods.install(app, &mut DataRegistry::new());
+        add_resolved_plugins(app, &self.entries);
+        hash
+    }
+}

@@ -32,6 +32,7 @@ use super::resources::{
 /// 一次地形重建需要的四份块缓存（[SystemParam] 聚合，避免系统参数超过 clippy 阈值）。
 #[derive(SystemParam)]
 pub(crate) struct TerrainCacheParams<'w> {
+    tables: Option<Res<'w, crate::static_data::ObjectTables>>,
     /// 节点 interner。
     pub(crate) interner: ResMut<'w, VoxelInterner>,
     /// LOD0 包装缓存（本块）。
@@ -102,6 +103,7 @@ pub(crate) fn build_terrain(
         max_lod,
         config.seed,
         config.biome,
+        caches.tables.as_deref(),
     );
     group.stats.chunks = volume.chunk_count();
 
@@ -182,9 +184,10 @@ fn generate_terrain_volume(
     max_lod: u8,
     seed: u64,
     biome: BiomeId,
+    tables: Option<&crate::static_data::ObjectTables>,
 ) -> (VoxVolume, WorldGenerator) {
     let mut volume = VoxVolume::new(DEFAULT_VOXEL_SIZE);
-    let generator = WorldGenerator::new(WorldSeed(seed), biome);
+    let generator = WorldGenerator::new(WorldSeed(seed), biome).with_tables(tables);
     for key in chunk_keys_to_generate(radius_blocks, max_lod) {
         let tree = generator.generate_chunk(interner.inner_mut(), key);
         volume.insert_chunk(key, tree);
@@ -334,7 +337,8 @@ fn apply_stream_diff(
     desired: &[TerrainBlock],
     partition: &TerrainPartition,
 ) {
-    let generator = WorldGenerator::new(WorldSeed(content.config.seed), content.config.biome);
+    let generator = WorldGenerator::new(WorldSeed(content.config.seed), content.config.biome)
+        .with_tables(caches.tables.as_deref());
     let voxel_size_f32 = DEFAULT_VOXEL_SIZE.to_num::<f32>();
     let mut cache_bundle = TerrainCaches {
         interner: &mut caches.interner,

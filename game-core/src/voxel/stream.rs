@@ -386,6 +386,7 @@ pub struct Staging<'w> {
 /// 空——这也是本轮不注册任何具体 feature 的装配方式。
 #[derive(SystemParam)]
 pub struct WorldInputs<'w> {
+    pub tables: Option<Res<'w, crate::static_data::ObjectTables>>,
     /// 世界种子（区块内容与提案都从它派生）。
     pub seed: Option<Res<'w, WorldSeed>>,
     /// 地形配置（只有 `biome` 参与生成）。
@@ -1393,7 +1394,9 @@ fn stage_chunk(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), world: &WorldIn
         .terrain
         .as_deref()
         .map_or(DEFAULT_BIOME, |config| config.biome);
-    let tree = WorldGenerator::new(*seed, biome).generate_chunk(w.interner.inner_mut(), key);
+    let tree = WorldGenerator::new(*seed, biome)
+        .with_tables(world.tables.as_deref())
+        .generate_chunk(w.interner.inner_mut(), key);
     w.stats.generated += 1;
 
     let proposals = match world.registry.as_deref() {

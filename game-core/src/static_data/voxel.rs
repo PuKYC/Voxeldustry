@@ -11,7 +11,6 @@
 //! Game 数值一律以 FixedPoint（I40F24）或整数表达，避免 f32 进入逻辑层。
 
 use std::borrow::Cow;
-use std::sync::RwLock;
 
 use bevy::prelude::*;
 use game_engine::math::FixedPoint;
@@ -363,21 +362,8 @@ pub fn biome_def(id: BiomeId) -> Option<&'static BiomeDef> {
     BIOME_TABLE.iter().find(|b| b.id == id)
 }
 
-/// 运行期已加载的生物群系形状；生成器在 const 表之外优先读这里。
-static BIOME_SHAPES: RwLock<Vec<BiomeShape>> = RwLock::new(Vec::new());
-
-/// 成功加载/重载后安装生物群系形状；失败时保留旧值。
-pub fn install_biome_shapes(shapes: Vec<BiomeShape>) {
-    *BIOME_SHAPES.write().expect("biome shapes lock") = shapes;
-}
-
-/// 按 id 取运行期形状；尚未加载时回退 const 表。
+/// 独立生成器的内置形状。会话覆盖由 WorldGenerator 从本世界的对象表取得。
 pub fn biome_shape(id: BiomeId) -> Option<BiomeShape> {
-    if let Ok(shapes) = BIOME_SHAPES.read() {
-        if let Some(shape) = shapes.iter().find(|shape| shape.id == id) {
-            return Some(*shape);
-        }
-    }
     biome_def(id).map(BiomeShape::from)
 }
 

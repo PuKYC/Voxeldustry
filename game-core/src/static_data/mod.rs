@@ -144,6 +144,7 @@ fn parse_root_array(label: &str, text: &str, kind: ObjectTableKind) -> Result<Va
         .ok_or_else(|| format!("{label}: 顶层必须是对象"))?;
     object
         .get(kind.root_key())
+        .filter(|root| root.is_array())
         .cloned()
         .ok_or_else(|| format!("{label}: 缺少根数组 {}", kind.root_key()))
 }
@@ -696,8 +697,6 @@ impl ObjectTables {
             }
         }
 
-        let shapes = biomes.iter().map(BiomeDef::shape).collect();
-
         Ok(Self {
             inner: Arc::new(ObjectTablesInner {
                 generation,
@@ -716,7 +715,6 @@ impl ObjectTables {
                 item_by_name,
             }),
         })
-        .inspect(|_| voxel::install_biome_shapes(shapes))
     }
 
     pub fn generation(&self) -> u32 {
@@ -1023,6 +1021,7 @@ impl Default for ObjectTablesHandle {
 
 #[derive(Debug, Default)]
 struct ObjectTablesHandleInner {
+    frozen: AtomicBool,
     current: RwLock<Option<ObjectTables>>,
     pending: Mutex<Option<ReloadObjectTables>>,
     last_error: RwLock<Option<String>>,
@@ -1040,7 +1039,7 @@ impl ObjectTablesHandle {
             .unwrap_or(0)
     }
 
-    pub fn publish(&self, tables: ObjectTables) {
+    fn publish(&self, tables: ObjectTables) {
         *self.0.current.write().expect("object tables lock") = Some(tables);
         *self.0.last_error.write().expect("object tables lock") = None;
     }
@@ -1063,7 +1062,7 @@ impl ObjectTablesHandle {
     }
 
     pub fn reload_enabled(&self) -> bool {
-        self.0.reload_enabled.load(Ordering::Acquire)
+        !self.0.frozen.load(Ordering::Acquire) && self.0.reload_enabled.load(Ordering::Acquire)
     }
 
     /// 只有开关打开时才登记请求；关闭时写入 last_error 并返回 false。
@@ -1084,6 +1083,24 @@ impl ObjectTablesHandle {
 
 /// 静态数据插件：Startup 构建对象表与反查索引；FixedUpdate 在 tick 边界应用重载。
 pub struct StaticDataPlugin;
+
+/// 正式会话只安装冻结表及其派生索引，不注册两种热重载入口。
+pub(crate) fn install_frozen(app: &mut App, tables: ObjectTables) {
+    app.init_resource::<ObjectTablesHandle>();
+    let handle = app.world().resource::<ObjectTablesHandle>();
+    handle.0.frozen.store(true, Ordering::Release);
+    handle.take_reload();
+    app.insert_resource(ItemTagIndex::build(tables.items()))
+        .insert_resource(tables)
+        .init_resource::<voxel::WorldTables>()
+        .add_systems(Startup, (publish_frozen, sync_voxel_solidity));
+    #[cfg(feature = "physics")]
+    app.init_resource::<game_engine::voxel::VoxelSolidity>();
+}
+
+fn publish_frozen(handle: Res<ObjectTablesHandle>, tables: Res<ObjectTables>) {
+    handle.publish(tables.clone());
+}
 
 impl Plugin for StaticDataPlugin {
     fn build(&self, app: &mut App) {
