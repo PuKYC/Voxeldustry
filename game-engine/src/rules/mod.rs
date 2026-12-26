@@ -2,6 +2,8 @@
 mod codec;
 mod planner;
 mod schema;
+mod trigger;
+pub use trigger::{advance, Active, Comparison};
 pub use planner::{
     plan_new, planner_calls_on_current_thread, validate_saved, Batch, Kernel, Node, Plan,
 };
