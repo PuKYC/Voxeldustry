@@ -31,6 +31,7 @@ use game_core::presentation::packed;
 use game_core::presentation::payload::{ExtField, ExtValue, ModFieldVis, SyncPayload};
 use game_core::presentation::semantics;
 use game_core::presentation::{PresentationCommand, PresentationFrame};
+use game_core::spec::SessionTables;
 use game_core::static_data::item;
 use game_core::static_data::ObjectTables;
 use game_core::voxel::StreamStats;
@@ -41,9 +42,9 @@ use game_core::world::{ActionDiff, ModDiff, ParamDiff, WorldLoadDiff};
 ///
 /// 按键（默认绑定 / 改键）由 Godot 侧配置，game-core 不持有物理键。
 /// `channel` 是可选键（只有归属某个输入通道的动作才有）：老脚本会忽略它。
-pub fn action_table_to_variant() -> Array<VarDictionary> {
+pub fn action_table_to_variant(tables: &SessionTables) -> Array<VarDictionary> {
     let mut out: Array<VarDictionary> = Array::new();
-    for (name, bit) in game_core::input::action_table_snapshot_active() {
+    for (name, bit) in tables.actions().snapshot() {
         let mut row = VarDictionary::new();
         row.set("name", name);
         row.set("bit", i64::from(bit));
@@ -59,11 +60,11 @@ pub fn action_table_to_variant() -> Array<VarDictionary> {
 /// `{ sub_kind, mod_id, name, fields: [{ key, name, vis, required_bits }] }`。
 ///
 /// - `vis`：0 = 所有观察者可见、1 = Required（需命中 `required_bits`）、2 = 仅服务器；
-/// - 数据源是装配期发布的全局快照（`publish_mod_payloads`），Godot 线程只读；
+/// - 数据源与当前输入共用同一会话快照；
 /// - 这张表不进存档：读档时按冻结的 mod 清单重建，结果确定。
-pub fn mod_payload_table_to_variant() -> Array<VarDictionary> {
+pub fn mod_payload_table_to_variant(tables: &SessionTables) -> Array<VarDictionary> {
     let mut out: Array<VarDictionary> = Array::new();
-    for kind in game_core::presentation::mod_payload_table().iter() {
+    for kind in tables.payloads().kinds() {
         let mut row = VarDictionary::new();
         row.set("sub_kind", i64::from(kind.sub_kind));
         row.set("mod_id", kind.mod_id);
@@ -371,7 +372,9 @@ fn as_strs(items: &[String]) -> Vec<&str> {
 ///
 /// 名字查表、未知名字收集、轴值量化全部由
 /// [`RawInputFrame::from_names`]（`game_core`）完成。
+#[allow(clippy::too_many_arguments)]
 pub fn build_raw_input_frame(
+    tables: &SessionTables,
     held: &PackedStringArray,
     pressed: &PackedStringArray,
     released: &PackedStringArray,
@@ -384,11 +387,8 @@ pub fn build_raw_input_frame(
     let pressed = packed_strings_to_vec(pressed);
     let released = packed_strings_to_vec(released);
 
-    // 用运行期全局表：装配了 mod 的会话才能翻译 mod 动作名。未发布时
-    // `active_actions()` 退回核心表，与旧行为一致。
-    let table = game_core::input::active_actions();
     RawInputFrame::from_names_with_table(
-        &table,
+        tables.actions().table(),
         as_strs(&held),
         as_strs(&pressed),
         as_strs(&released),

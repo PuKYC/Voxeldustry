@@ -5,7 +5,8 @@ use game_core::bevy_backend::{
 };
 use game_core::package::ActiveModUi;
 use game_core::presentation::semantics::SemanticRegistry;
-use game_core::spec::ClientBridge;
+use game_core::spec::{ClientBridge, SessionTables};
+use game_core::static_data::ObjectTablesHandle;
 use std::thread::{self, JoinHandle};
 
 #[derive(Default)]
@@ -33,6 +34,11 @@ impl ModUiSession {
 
 #[derive(Default)]
 pub(super) struct BackendSession {
+    tables: SessionTables,
+    pending: Option<Receiver<SessionTables>>,
+    accepting_input: bool,
+    pub(super) objects: ObjectTablesHandle,
+    candidate_objects: Option<ObjectTablesHandle>,
     /// 每次启动 Bevy 后台时递增。
     /// 用于过滤旧线程残留消息。
     id: u64,
@@ -53,6 +59,15 @@ pub(super) struct BackendSession {
 }
 
 impl BackendSession {
+    pub(super) fn tables(&self) -> &SessionTables {
+        &self.tables
+    }
+
+    pub(super) fn input(&self) -> Option<(&ClientBridge, &SessionTables)> {
+        self.accepting_input
+            .then_some((self.bridge.as_ref()?, &self.tables))
+    }
+
     pub(super) fn id(&self) -> u64 {
         self.id
     }
@@ -83,6 +98,12 @@ impl BackendSession {
 
         let (ctrl_tx, ctrl_rx) = unbounded();
         let (life_tx, life_rx) = unbounded();
+        let (tables_tx, tables_rx) = bounded(1);
+        config.session_tables_tx = Some(tables_tx);
+        self.pending = Some(tables_rx);
+        self.candidate_objects = Some(ObjectTablesHandle::default());
+        config.object_tables = self.candidate_objects.clone();
+        self.accepting_input = false;
 
         self.to_bevy = Some(ctrl_tx);
         self.from_bevy = Some(life_rx);
@@ -115,8 +136,14 @@ impl BackendSession {
             .try_iter()
             .find(|msg| msg.session == self.id)?;
         match &msg.payload {
-            BevyLifecycleMsg::Started => self.mod_ui.mark_started(),
-            BevyLifecycleMsg::Error { .. } => self.mod_ui = ModUiSession::Inactive,
+            BevyLifecycleMsg::Started => {
+                let tables = self.pending.take()?.try_recv().ok()?;
+                self.objects = self.candidate_objects.take()?;
+                self.tables = tables;
+                self.accepting_input = self.to_bevy.is_some();
+                self.mod_ui.mark_started();
+            }
+            BevyLifecycleMsg::Error { .. } => self.deactivate(),
             BevyLifecycleMsg::Stopped(_) => self.finish(),
             _ => {}
         }
@@ -129,8 +156,15 @@ impl BackendSession {
         }
     }
 
-    pub(super) fn request_shutdown(&mut self) {
+    fn deactivate(&mut self) {
+        self.pending = None;
+        self.candidate_objects = None;
+        self.accepting_input = false;
         self.mod_ui = ModUiSession::Inactive;
+    }
+
+    pub(super) fn request_shutdown(&mut self) {
+        self.deactivate();
         if let Some(tx) = self.to_bevy.take() {
             let _ = tx.send(BevyControlMsg::Shutdown);
         }
@@ -138,7 +172,7 @@ impl BackendSession {
 
     // 自然停止保留最终诊断快照；两种停止均允许继续排空生命周期消息。
     fn finish(&mut self) {
-        self.mod_ui = ModUiSession::Inactive;
+        self.deactivate();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -211,6 +245,11 @@ mod tests {
             from_bevy: Some(incoming),
             bridge: None,
             mod_ui: ModUiSession::Inactive,
+            tables: Default::default(),
+            pending: None,
+            accepting_input: false,
+            objects: Default::default(),
+            candidate_objects: None,
         };
         session.request_shutdown();
         session.request_shutdown();
@@ -231,6 +270,11 @@ mod tests {
             bridge: Some(ClientBridge::with_semantics(1, SemanticRegistry::new())),
             to_bevy: None,
             mod_ui: ModUiSession::Inactive,
+            tables: Default::default(),
+            pending: None,
+            accepting_input: false,
+            objects: Default::default(),
+            candidate_objects: None,
         };
         events
             .send(FromBevy {

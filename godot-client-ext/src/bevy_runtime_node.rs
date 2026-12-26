@@ -29,7 +29,6 @@ use game_core::param_schema::{
     collect_param_schema, param_error_code, validate_param_overrides, ParamKind, ParamSchemaEntry,
 };
 use game_core::presentation::semantics::SemanticRegistry;
-use game_core::static_data::ObjectTablesHandle;
 #[cfg(debug_assertions)]
 use game_core::static_data::ReloadObjectTables;
 use game_core::verify_mod::{
@@ -74,9 +73,6 @@ pub struct BevyAppManager {
     /// Some(Some(p)) = 覆盖为 p%。测试用它制造 / 解除内存压力。
     memory_soft_limit: MemoryLimitHandle,
 
-    /// 静态数据表句柄：Godot 写重载请求 / 读当前表；后台 Bevy 在 FixedUpdate 应用。
-    object_tables: ObjectTablesHandle,
-
     /// 读档拒绝句柄：后台 Bevy 线程写，本节点（Godot 主线程）读。
     ///
     /// 与 voxel_lod / object_tables 同一模式；后台线程停掉之后值仍在，
@@ -113,7 +109,6 @@ impl INode for BevyAppManager {
             last_timestep_ms: 0.0,
             voxel_lod: Arc::new(Mutex::new(VoxelLodRuntime::default())),
             memory_soft_limit: Arc::new(Mutex::new(None)),
-            object_tables: ObjectTablesHandle::default(),
             world_load_rejection: WorldLoadRejectionHandle::default(),
             packages: Vec::new(),
             verification_cache: VerificationCache::new(),
@@ -651,11 +646,11 @@ impl BevyAppManager {
     /// 拉取动作表：`Array[{ name, bit, channel? }]`（按键由 Godot 侧配置）。
     ///
     /// 名字与通道位的唯一真相源是本次装配解析出的全局动作表
-    /// （`game_core::input::active_actions()`：核心动作 + mod 动作）；
+    /// （本会话的核心动作 + mod 动作）；
     /// 世界加载完成后要重新拉一次，mod 动作才会进 Godot 的 `InputMap`。
     #[func]
     fn get_action_table(&self) -> Array<VarDictionary> {
-        presentation_bridge::action_table_to_variant()
+        presentation_bridge::action_table_to_variant(self.session.tables())
     }
 
     /// mod 表现子种类表：`Array[{ sub_kind, mod_id, name, fields: [{ key, name, vis, required_bits }] }]`。
@@ -665,7 +660,7 @@ impl BevyAppManager {
     /// 要重新拉一次（与 `get_action_table` 同一生命周期）。
     #[func]
     fn get_mod_payload_table(&self) -> Array<VarDictionary> {
-        presentation_bridge::mod_payload_table_to_variant()
+        presentation_bridge::mod_payload_table_to_variant(self.session.tables())
     }
 
     /// Local session descriptors: Array[Dictionary] rows { id, descriptor, actions }.
@@ -708,13 +703,14 @@ impl BevyAppManager {
         render_clock_ms: i64,
         source_id: i64,
     ) {
-        let Some(bridge) = self.session.bridge() else {
+        let Some((bridge, tables)) = self.session.input() else {
             return;
         };
 
         self.input_seq = self.input_seq.wrapping_add(1);
 
         let (frame, unknown) = presentation_bridge::build_raw_input_frame(
+            tables,
             &held,
             &pressed,
             &released,
@@ -831,7 +827,7 @@ impl BevyAppManager {
     /// `presentation_bridge::voxel_table_to_variant`。
     #[func]
     fn get_voxel_table(&self) -> VarDictionary {
-        let tables = self.object_tables.current();
+        let tables = self.session.objects.current();
         presentation_bridge::voxel_table_to_variant(tables.as_ref())
     }
 
@@ -846,7 +842,7 @@ impl BevyAppManager {
     #[cfg(debug_assertions)]
     #[func]
     fn reload_object_tables(&self) -> VarDictionary {
-        self.object_tables.queue_reload(ReloadObjectTables {
+        self.session.objects.queue_reload(ReloadObjectTables {
             voxel_src: read_user_table("voxel_objects.jsonc"),
             biome_src: read_user_table("biomes.jsonc"),
             entity_src: read_user_table("entity_objects.jsonc"),
@@ -874,7 +870,7 @@ impl BevyAppManager {
                 Some(text)
             }
         };
-        self.object_tables.queue_reload(ReloadObjectTables {
+        self.session.objects.queue_reload(ReloadObjectTables {
             voxel_src: source(voxel_src),
             biome_src: source(biome_src),
             entity_src: source(entity_src),
@@ -888,10 +884,10 @@ impl BevyAppManager {
     #[func]
     fn object_tables_status(&self) -> VarDictionary {
         let mut out = VarDictionary::new();
-        out.set("generation", i64::from(self.object_tables.generation()));
-        let last_error = self.object_tables.last_error().unwrap_or_default();
+        out.set("generation", i64::from(self.session.objects.generation()));
+        let last_error = self.session.objects.last_error().unwrap_or_default();
         out.set("last_error", last_error.as_str());
-        out.set("reload_enabled", self.object_tables.reload_enabled());
+        out.set("reload_enabled", self.session.objects.reload_enabled());
         out
     }
 
@@ -900,7 +896,7 @@ impl BevyAppManager {
     #[cfg(debug_assertions)]
     #[func]
     fn set_object_tables_reload_enabled(&self, enabled: bool) {
-        self.object_tables.set_reload_enabled(enabled);
+        self.session.objects.set_reload_enabled(enabled);
     }
 
     /// 原始体素 halo → 39 bit 矩形流（调用 game-core mesher 现算）。
@@ -997,7 +993,7 @@ impl BevyAppManager {
     /// Godot 用它把 `prototype_id` 映射到自己的 `PackedScene`。
     #[func]
     fn get_prototype_table(&self) -> Array<VarDictionary> {
-        let tables = self.object_tables.current();
+        let tables = self.session.objects.current();
         presentation_bridge::prototype_table_to_variant(tables.as_ref())
     }
 
@@ -1006,7 +1002,7 @@ impl BevyAppManager {
     /// Godot 只拿 name 查图标 / 场景，不做业务判断。
     #[func]
     fn get_item_table(&self) -> Array<VarDictionary> {
-        let tables = self.object_tables.current();
+        let tables = self.session.objects.current();
         presentation_bridge::item_table_to_variant(tables.as_ref())
     }
 
@@ -1031,7 +1027,7 @@ impl BevyAppManager {
     /// 合并入口：{ categories, subcategories, tags, items }，减少跨 FFI 调用次数。
     #[func]
     fn get_item_tables(&self) -> VarDictionary {
-        let tables = self.object_tables.current();
+        let tables = self.session.objects.current();
         let mut out = VarDictionary::new();
         out.set(
             "categories",
@@ -1494,7 +1490,6 @@ impl BevyAppManager {
         self.session.shutdown_blocking();
         config.voxel_lod = Some(self.voxel_lod.clone());
         config.memory_soft_limit = Some(self.memory_soft_limit.clone());
-        config.object_tables = Some(self.object_tables.clone());
         // 新会话从零开始：上一次的拒绝不能冒充这一次的。
         self.world_load_rejection.clear();
         self.last_error = None;
