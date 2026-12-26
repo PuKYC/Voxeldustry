@@ -905,7 +905,11 @@ fn option_diff<T: PartialEq>(saved: &Option<T>, current: &Option<T>) -> bool {
 
 fn diff_rules(world: &World, frozen: Option<&FrozenWorld>) -> RuleDiff {
     use crate::rules::{PreparedRules, RuleCheckpoint};
-    let saved = frozen.and_then(|data| RuleCheckpoint::frozen_summary(data).ok());
+    // 普通旧世界没有冻结定义；规则差异只针对 v3 冻结段。
+    let Some(data) = frozen else {
+        return RuleDiff::default();
+    };
+    let saved = RuleCheckpoint::frozen_summary(data).ok();
     let prepared = world.get_resource::<PreparedRules>();
     let saved_identity = saved.as_ref().map(|saved| hex32(&saved.identity));
     let saved_rules = saved.as_ref().map(|saved| hex32(&saved.rules));

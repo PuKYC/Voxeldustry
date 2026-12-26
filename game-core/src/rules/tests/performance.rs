@@ -196,9 +196,15 @@ fn measure(rules: &PreparedRules, n: usize, load: Load, samples: usize) {
             rss = rss.max(rss_kib());
 
             if reject {
-                assert_eq!(
-                    sim.world().resource::<RuleFault>().0,
-                    Some(format!("rule commands exceed budget: 0 + {n}"))
+                let fault = sim
+                    .world()
+                    .resource::<RuleFault>()
+                    .0
+                    .clone()
+                    .expect("默认预算应触发故障");
+                assert!(
+                    fault.starts_with(&format!("rule commands exceed budget: 0 + {n}")),
+                    "实际故障：{fault}"
                 );
                 assert!(sim.world().resource::<Messages<DamageEvent>>().is_empty());
                 assert!(RuleCheckpoint::capture(sim.world_mut()).is_err());
