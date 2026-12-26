@@ -1,9 +1,14 @@
-//! 死亡：伤害结算 -> Actor 生命周期事件 -> 判定 -> 清理。
+//! 死亡：结算后受理一次；活 Actor 下一步 Collect 投递，Cleanup 确认并计数。
 use bevy::prelude::*;
 use game_engine::actor::{
-    ActorInstance, ActorMessage, ActorProducer, ActorRuntime, ExtensionIdAllocator,
+    ActorInstance, ActorMessage, ActorOrder, ActorProducer, ActorRuntime, ActorSet,
+    ExtensionIdAllocator,
 };
 use game_engine::identity::StableEntityId;
+use std::collections::BTreeMap;
+
+mod checkpoint;
+pub(crate) use checkpoint::DeathCheckpoint;
 
 use crate::privacy::ExactHealth;
 use crate::rules::is_authority;
@@ -27,11 +32,32 @@ struct DeathProducer(ActorProducer);
 #[derive(Component)]
 pub(crate) struct PendingDespawn;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delivery {
+    Queued,
+    Sent(ActorOrder),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingDeath {
+    accepted: u64,
+    delivery: Delivery,
+}
+
+/// 只在权威固定步推进。Queued 一律在受理的下一步到期。
+/// 无稳定 ID 的实体仅支持本地模拟，检查点拒绝保存它们。
+#[derive(Resource, Default)]
+struct PendingDeaths {
+    tick: u64,
+    entries: BTreeMap<(Option<u64>, Entity), PendingDeath>,
+}
+
 pub struct DeathPlugin;
 
 impl Plugin for DeathPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Deaths>()
+            .init_resource::<PendingDeaths>()
             .init_resource::<ExtensionIdAllocator>()
             .add_message::<DamageEvent>()
             .add_message::<DeathRequest>()
@@ -55,6 +81,10 @@ impl Plugin for DeathPlugin {
             .add_systems(
                 FixedUpdate,
                 (
+                    deliver_deaths
+                        .in_set(ActorSet::Collect)
+                        .before(super::GameplaySet::Combat)
+                        .run_if(is_authority),
                     damage_system
                         .in_set(super::GameplaySet::Combat)
                         .run_if(is_authority),
@@ -106,31 +136,54 @@ fn needs_die(runtime: Option<&ActorRuntime>, actor: Option<&ActorInstance>) -> b
 
 fn commit_death_requests(
     mut requests: MessageReader<DeathRequest>,
-    targets: Query<(Option<&StableEntityId>, Option<&ActorInstance>), Without<PendingDespawn>>,
+    targets: Query<Option<&StableEntityId>, Without<PendingDespawn>>,
     mut commands: Commands,
-    runtime: Option<Res<ActorRuntime>>,
+    mut pending: ResMut<PendingDeaths>,
     mut deaths: MessageWriter<EventDeath>,
-    mut actor_messages: MessageWriter<ActorMessage>,
-    mut producer: ResMut<DeathProducer>,
 ) {
     let mut batch: Vec<_> = requests
         .read()
         .filter_map(|&DeathRequest(entity)| {
-            let (id, actor) = targets.get(entity).ok()?;
-            Some((id.map(|id| id.0), entity, actor))
+            let id = targets.get(entity).ok()?;
+            Some((id.map(|id| id.0), entity))
         })
         .collect();
-    batch.sort_unstable_by_key(|&(id, entity, _)| (id, entity));
-    batch.dedup_by_key(|entry| entry.1);
-    for (_, entity, actor) in batch {
+    batch.sort_unstable();
+    batch.dedup();
+    let accepted = pending.tick;
+    for (id, entity) in batch {
+        let std::collections::btree_map::Entry::Vacant(slot) = pending.entries.entry((id, entity))
+        else {
+            continue;
+        };
+        slot.insert(PendingDeath {
+            accepted,
+            delivery: Delivery::Queued,
+        });
         commands.entity(entity).try_insert(PendingDespawn);
         deaths.write(EventDeath { entity });
-        if needs_die(runtime.as_deref(), actor) {
+    }
+}
+
+fn deliver_deaths(
+    mut pending: ResMut<PendingDeaths>,
+    runtime: Option<Res<ActorRuntime>>,
+    actors: Query<&ActorInstance>,
+    mut actor_messages: MessageWriter<ActorMessage>,
+    mut producer: ResMut<DeathProducer>,
+) {
+    pending.tick += 1;
+    for (&(_, entity), record) in &mut pending.entries {
+        if record.delivery == Delivery::Queued
+            && needs_die(runtime.as_deref(), actors.get(entity).ok())
+        {
+            let order = producer.0.next_order();
             actor_messages.write(ActorMessage {
                 target: entity,
-                order: producer.0.next_order(),
+                order,
                 event: game_engine::actor::ActorEvent::Die,
             });
+            record.delivery = Delivery::Sent(order);
         }
     }
 }
@@ -138,17 +191,27 @@ fn commit_death_requests(
 fn finish_pending_deaths(
     runtime: Option<Res<ActorRuntime>>,
     mut commands: Commands,
-    query: Query<(Entity, Option<&ActorInstance>), With<PendingDespawn>>,
+    query: Query<Option<&ActorInstance>, With<PendingDespawn>>,
+    mut pending: ResMut<PendingDeaths>,
 ) {
-    for (entity, actor) in &query {
-        if !needs_die(runtime.as_deref(), actor) {
-            commands.queue(move |world: &mut World| {
-                if world.try_despawn(entity).is_ok() {
-                    world.resource_mut::<Deaths>().count += 1;
-                }
-            });
+    let tick = pending.tick;
+    pending.entries.retain(|&(id, entity), record| {
+        let Ok(actor) = query.get(entity) else {
+            return false;
+        };
+        if needs_die(runtime.as_deref(), actor) {
+            if tick == record.accepted + 1 {
+                error!("actor.die 未确认: stable_id={id:?} entity={entity:?} tick={tick} delivery={:?}", record.delivery);
+            }
+            return true;
         }
-    }
+        commands.queue(move |world: &mut World| {
+            if world.try_despawn(entity).is_ok() {
+                world.resource_mut::<Deaths>().count += 1;
+            }
+        });
+        false
+    });
 }
 
 /// 造成伤害（瞬时消息）。来源只管写 Health，不判定死亡

@@ -65,10 +65,10 @@ fn death_requests_once_then_waits_for_actor() {
     let entity = player(&mut app);
     lethal_damage(&mut app, entity);
     let mut trace = Trace::default();
-    trace.step(&mut app, &[entity], &[entity], 0);
+    trace.step(&mut app, &[entity], &[], 0);
     assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 0);
     assert!(app.world().get::<PendingDespawn>(entity).is_some());
-    trace.step(&mut app, &[], &[], 1);
+    trace.step(&mut app, &[], &[entity], 1);
     assert!(app.world().get_entity(entity).is_err());
     trace.step(&mut app, &[], &[], 1);
 }
@@ -147,10 +147,106 @@ fn pending_death_finishes_when_actor_is_removed() {
     let entity = player(&mut app);
     lethal_damage(&mut app, entity);
     let mut trace = Trace::default();
-    trace.step(&mut app, &[entity], &[entity], 0);
+    trace.step(&mut app, &[entity], &[], 0);
     app.world_mut().entity_mut(entity).remove::<ActorInstance>();
     trace.step(&mut app, &[], &[], 1);
     assert!(app.world().get_entity(entity).is_err());
+}
+
+#[test]
+fn external_despawn_cancels_the_delivery_without_counting() {
+    let mut app = app();
+    let entity = player(&mut app);
+    lethal_damage(&mut app, entity);
+    let mut trace = Trace::default();
+    trace.step(&mut app, &[entity], &[], 0);
+    app.world_mut().despawn(entity);
+    trace.step(&mut app, &[], &[], 0);
+    assert!(app.world().resource::<PendingDeaths>().entries.is_empty());
+}
+
+#[test]
+fn checkpoint_rebinds_queued_targets_in_stable_order() {
+    let mut live = app();
+    let a = player(&mut live);
+    let b = player(&mut live);
+    live.world_mut().entity_mut(b).insert(StableEntityId(7));
+    for entity in [a, b] {
+        lethal_damage(&mut live, entity);
+    }
+    Trace::default().step(&mut live, &[b, a], &[], 0);
+    let saved = DeathCheckpoint::capture(live.world_mut()).unwrap();
+
+    let mut replay = app();
+    assert!(saved.clone().restore(replay.world_mut()).is_err());
+    replay.world_mut().spawn_empty();
+    let second = player(&mut replay);
+    let first = player(&mut replay);
+    assert!(saved.clone().restore(replay.world_mut()).is_err());
+    replay
+        .world_mut()
+        .entity_mut(first)
+        .insert(StableEntityId(7));
+    saved.clone().restore(replay.world_mut()).unwrap();
+    assert_eq!(DeathCheckpoint::capture(replay.world_mut()).unwrap(), saved);
+    replay.world_mut().write_message(DeathRequest(first));
+    let mut trace = Trace::default();
+    trace.step(&mut replay, &[], &[first, second], 2);
+    trace.step(&mut replay, &[], &[], 2);
+    let saved = DeathCheckpoint::capture(replay.world_mut()).unwrap();
+    let mut resumed = app();
+    saved.restore(resumed.world_mut()).unwrap();
+    assert_eq!(resumed.world().resource::<Deaths>().count, 2);
+    assert_eq!(resumed.world().resource::<DeathProducer>().0.sequence(), 2);
+}
+
+#[test]
+fn sent_death_is_never_retried_even_after_restore() {
+    let mut live = app();
+    // 模拟投递后未确认：在 ActorRuntime 采集前丢弃消息。
+    live.add_systems(
+        FixedUpdate,
+        (|mut inbox: ResMut<Messages<ActorMessage>>| inbox.clear())
+            .after(ActorSet::Collect)
+            .before(ActorSet::UpdateCapabilities),
+    );
+    let entity = player(&mut live);
+    lethal_damage(&mut live, entity);
+    let mut trace = Trace::default();
+    trace.step(&mut live, &[entity], &[], 0);
+    lethal_damage(&mut live, entity);
+    trace.step(&mut live, &[], &[], 0);
+    assert_eq!(live.world().get::<ExactHealth>(entity).unwrap().current, 0);
+    assert_eq!(live.world().resource::<DeathProducer>().0.sequence(), 1);
+    let saved = DeathCheckpoint::capture(live.world_mut()).unwrap();
+    let mut replay = app();
+    let target = player(&mut replay);
+    saved.restore(replay.world_mut()).unwrap();
+    let mut trace = Trace::default();
+    trace.step(&mut replay, &[], &[], 0);
+    assert!(replay.world().get::<PendingDespawn>(target).is_some());
+    replay
+        .world_mut()
+        .entity_mut(target)
+        .remove::<ActorInstance>();
+    trace.step(&mut replay, &[], &[], 1);
+}
+
+#[test]
+fn checkpoint_rejects_missing_or_changed_identity() {
+    for initial in [Some(StableEntityId(42)), None] {
+        let mut app = app();
+        let entity = player(&mut app);
+        if initial.is_none() {
+            app.world_mut()
+                .entity_mut(entity)
+                .remove::<StableEntityId>();
+        }
+        lethal_damage(&mut app, entity);
+        Trace::default().step(&mut app, &[entity], &[], 0);
+        app.world_mut().entity_mut(entity).insert(StableEntityId(9));
+        assert!(DeathCheckpoint::capture(app.world_mut()).is_err());
+    }
 }
 
 #[test]
