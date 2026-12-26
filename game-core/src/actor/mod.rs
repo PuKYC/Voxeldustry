@@ -45,6 +45,14 @@ impl Plugin for CoreActorPlugin {
         if !app.world().contains_resource::<ActorRuntime>() {
             app.insert_resource(runtime());
         }
+        if !app
+            .world()
+            .contains_resource::<crate::input::InputBindingPlan>()
+        {
+            let plan = crate::input::InputBindingPlan::standalone(app.world())
+                .expect("独立 Actor 插件的输入绑定必须有效");
+            app.insert_resource(plan);
+        }
         if !app.is_plugin_added::<EngineActorPlugin>() {
             app.add_plugins(EngineActorPlugin);
         }

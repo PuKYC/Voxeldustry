@@ -18,15 +18,14 @@ use game_engine::actor::{
 };
 use game_engine::identity::StableEntityId;
 use game_engine::input::{
-    actions::ActionMap,
     control::{ControlledBy, InputSourceId, LocalPlayer},
     snapshot::PlayerInput,
 };
 
-use crate::actor::abilities::{action_capability, cap};
+use crate::actor::abilities::cap;
 pub use crate::actor::components::{LookDelta, MoveDirection};
 use crate::gameplay::death::PendingDespawn;
-use crate::input::actions::{self, CoreActions};
+use crate::input::InputBindingPlan;
 
 /// 表现侧输入能力快照（由 Actor 权限派生）。
 ///
@@ -149,6 +148,7 @@ pub fn apply_input_state(
     reason = "Bevy 分别注入生产者、控制权变更游标和互斥的输入查询"
 )]
 pub fn emit_actor_requests(
+    plan: Res<InputBindingPlan>,
     runtime: Option<Res<ActorRuntime>>,
     mut allocator: ResMut<ExtensionIdAllocator>,
     mut producers: ResMut<ActorInputProducers>,
@@ -188,15 +188,7 @@ pub fn emit_actor_requests(
             *l = LookDelta::ZERO;
         }
         let mut producer = producers.producer(InputSourceId(0), &mut allocator);
-        for event in [
-            Some(ActorEvent::Stop),
-            runtime.custom_event("stand", 0),
-            runtime.custom_event("slow", 0),
-            runtime.custom_event("drop", 0),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for event in plan.control_loss {
             messages.write(ActorMessage {
                 target: entity,
                 order: producer.next_order(),
@@ -218,7 +210,7 @@ pub fn emit_actor_requests(
 
         let wants_move = input.move_x.to_bits() != 0
             || input.move_y.to_bits() != 0
-            || input.held & actions::move_mask() != 0;
+            || input.held & plan.movement != 0;
         if wants_move || actor.movement() == game_engine::actor::MovementIntent::Run {
             emit(if wants_move {
                 ActorEvent::Move
@@ -226,58 +218,8 @@ pub fn emit_actor_requests(
                 ActorEvent::Stop
             });
         }
-        for def in CoreActions::table() {
-            let bit = 1u64 << (def.channel_bit % actions::MAX_INPUT_CHANNELS);
-            let pressed = input.pressed & bit != 0;
-            let released = input.released & bit != 0;
-            let down = input.held & bit != 0 || (pressed && !released);
-            match def.name {
-                "jump" if pressed => {
-                    if let Some(event) = runtime.custom_event("jump", 0) {
-                        emit(event);
-                    }
-                }
-                "crouch" | "sprint" | "glide" => {
-                    let (state, off) = match def.name {
-                        "crouch" => ("actor.posture.crouch", "stand"),
-                        "sprint" => ("actor.pace.fast", "slow"),
-                        _ => ("actor.movement.glide", "drop"),
-                    };
-                    let active = runtime
-                        .state_key(state)
-                        .is_some_and(|id| actor.is_active(&runtime, id));
-                    if active != down {
-                        if let Some(event) =
-                            runtime.custom_event(if down { def.name } else { off }, 0)
-                        {
-                            emit(event);
-                        }
-                    }
-                }
-                "flight_toggle" if pressed => {
-                    let flying = runtime
-                        .state_key("actor.movement.fly")
-                        .is_some_and(|state| actor.is_active(&runtime, state));
-                    emit(if flying {
-                        ActorEvent::Land
-                    } else {
-                        ActorEvent::Fly
-                    });
-                }
-                "attack" if pressed => request(&runtime, &mut emit, "attack"),
-                "break_block" if pressed => request(&runtime, &mut emit, "break_block"),
-                "place_block" if pressed => request(&runtime, &mut emit, "place_block"),
-                "interact" if pressed => request(&runtime, &mut emit, "interact"),
-                _ => {}
-            }
-        }
+        plan.emit(input, actor, &runtime, emit);
         producers.by_source.insert(controlled.source.0, producer);
-    }
-}
-
-fn request(runtime: &ActorRuntime, emit: &mut impl FnMut(ActorEvent), ability: &str) {
-    if let Some(event) = runtime.request_ability(ability) {
-        emit(event);
     }
 }
 
@@ -291,6 +233,7 @@ type ActorCapsInput = (
 
 /// 读取/更新表现用输入能力快照。
 pub fn update_actor_input_caps(
+    plan: Res<InputBindingPlan>,
     runtime: Option<Res<ActorRuntime>>,
     mut commands: Commands,
     actors: Query<ActorCapsInput>,
@@ -302,9 +245,9 @@ pub fn update_actor_input_caps(
     items.sort_by_key(|(entity, ..)| *entity);
     for (entity, actor, controlled, local, current) in items {
         let next = if let Some(controlled) = controlled {
-            let present = archetype_caps(actor, &runtime);
+            let present = plan.present(actor);
             let available = if actor.fault().is_none() && !actor.is_dead(&runtime) {
-                effective_action_mask(actor, &runtime)
+                plan.available(actor)
             } else {
                 0
             };
@@ -341,43 +284,6 @@ pub fn update_actor_input_caps(
     }
 }
 
-fn effective_action_mask(actor: &ActorInstance, runtime: &ActorRuntime) -> u64 {
-    let mut mask = 0u64;
-    for def in CoreActions::table() {
-        let allowed = match action_capability(def.name) {
-            Some(name) => runtime
-                .capability_id(name)
-                .is_some_and(|capability| actor.has_capability(capability)),
-            None => runtime
-                .capability_id(def.name)
-                .is_some_and(|capability| actor.has_capability(capability)),
-        };
-        if allowed {
-            mask |= 1u64 << (def.channel_bit % actions::MAX_INPUT_CHANNELS);
-        }
-    }
-    mask
-}
-
-/// `present` 位来自角色原型的静态能力声明（不计当前状态 block）。
-fn archetype_caps(actor: &ActorInstance, runtime: &ActorRuntime) -> u64 {
-    let caps = crate::actor::graph::ARCHETYPES
-        .iter()
-        .find_map(|&(name, grants)| {
-            (runtime.archetype_id(name) == Some(actor.view().archetype())).then_some(grants)
-        })
-        .unwrap_or_default();
-    let mut mask = 0u64;
-    for def in CoreActions::table() {
-        if let Some(cap_name) = action_capability(def.name) {
-            if caps.contains(&cap_name) {
-                mask |= 1u64 << (def.channel_bit % actions::MAX_INPUT_CHANNELS);
-            }
-        }
-    }
-    mask
-}
-
 /// 供 Actor 能力检查复用的 capability id 查询。
 pub fn actor_has_capability(runtime: &ActorRuntime, actor: &ActorInstance, name: &str) -> bool {
     runtime
@@ -393,6 +299,7 @@ pub fn capability_id(runtime: &ActorRuntime, name: &str) -> Option<CapabilityId>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::actions;
 
     #[test]
     fn input_producers_reject_unallocated_duplicate_and_exhausted_ids() {
