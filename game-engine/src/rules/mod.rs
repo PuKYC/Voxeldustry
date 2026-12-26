@@ -2,7 +2,9 @@
 mod codec;
 mod planner;
 mod schema;
-pub use planner::{plan_new, validate_saved, Batch, Kernel, Node, Plan};
+pub use planner::{
+    plan_new, planner_calls_on_current_thread, validate_saved, Batch, Kernel, Node, Plan,
+};
 #[cfg(test)]
 mod tests;
 pub use schema::{Action, Attribute, Condition, Phase, Rule, Trigger};

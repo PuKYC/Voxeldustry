@@ -168,7 +168,10 @@ fn guide_example_and_order_independence() {
 #[test]
 fn old_split_and_member_order_survive_validation() {
     let p = Program::compile((0..65).map(|i| damage(&format!("p:r{i:02}"))).collect()).unwrap();
+    let before = planner_calls_on_current_thread();
     let mut plan = plan_new(&p);
+    let created = planner_calls_on_current_thread();
+    assert_eq!(created, before + 1);
     assert_eq!(
         plan.batches
             .iter()
@@ -181,9 +184,12 @@ fn old_split_and_member_order_survive_validation() {
     plan.batches[1].rules.push(moved);
     plan.batches[0].rules.reverse();
     let bytes = plan.canonical_bytes();
-    let restored = validate_saved(&bytes, &p).unwrap();
+    let reopened = Program::from_canonical_bytes(&p.canonical_bytes()).unwrap();
+    let restored = validate_saved(&bytes, &reopened).unwrap();
     assert_eq!(restored.batch_for_rule(31), Some(1));
     assert_eq!(restored.canonical_bytes(), bytes);
+    assert!(validate_saved(&bytes[..bytes.len() - 1], &reopened).is_err());
+    assert_eq!(planner_calls_on_current_thread(), created);
 }
 
 #[test]

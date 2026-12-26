@@ -94,7 +94,18 @@ fn contract(batches: &[Batch]) -> BTreeSet<(Node, Node)> {
     edges
 }
 
+thread_local! {
+    static PLANNER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 同步打开世界前后采样；线程隔离避免并行测试中其它世界的建档干扰。
+/// 只统计当前线程，不包含派发到工作线程的调用。
+pub fn planner_calls_on_current_thread() -> u64 {
+    PLANNER_CALLS.get()
+}
+
 pub fn plan_new(program: &Program) -> Plan {
+    PLANNER_CALLS.set(PLANNER_CALLS.get().wrapping_add(1));
     let mut buckets = BTreeMap::new();
     for (i, r) in program
         .rules()
