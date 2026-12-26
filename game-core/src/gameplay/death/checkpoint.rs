@@ -2,6 +2,8 @@
 use super::*;
 use game_engine::actor::ActorProducerParts;
 
+mod codec;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeathCheckpoint {
     count: u32,
