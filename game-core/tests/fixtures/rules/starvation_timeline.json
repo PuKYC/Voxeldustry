@@ -1,0 +1,20 @@
+{
+  "entity": 42,
+  "actor": "player",
+  "health": 2,
+  "hunger": 1,
+  "period": 60,
+  "changes": [
+    { "tick": 100, "hunger": 0 },
+    { "tick": 159, "hunger": 0 }
+  ],
+  "split_after": [159, 190, 220],
+  "until": 222,
+  "expected": {
+    "damage_ticks": [160, 220],
+    "death_accepted_ticks": [220],
+    "actor_die_ticks": [221],
+    "removed_ticks": [221],
+    "deaths": 1
+  }
+}
