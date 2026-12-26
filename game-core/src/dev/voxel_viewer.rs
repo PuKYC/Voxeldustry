@@ -2,16 +2,19 @@
 //! 急切生成的 demo 保留原来的落地演示。只读会话只有视图，不创建角色。
 
 use bevy::prelude::*;
-use game_engine::identity::{StableEntityIndex, StableIdWorldExt};
+use game_engine::body_key::BodyKey;
+use game_engine::identity::{StableEntityId, StableEntityIndex, StableIdWorldExt};
+use game_engine::presentation::{PresentedTransform, RenderTransform};
 use game_engine::residency::{BodyRef, Observer};
-use game_engine::voxel::VoxVolume;
+use game_engine::voxel::{LinearVelocity, VoxVolume};
 
 use crate::dev::spawn_local_player;
 use crate::gameplay::physics_player::{
-    attach_player_capsule, player_footprint, PhysicsPlayerPlugin,
+    attach_player_capsule, player_footprint, PhysicsPlayerPlugin, PlayerCollider,
 };
-use crate::gameplay::{spawn_camera_rig, Facing};
-use crate::input::control::InputSourceId;
+use crate::gameplay::{spawn_camera_rig, Facing, Velocity};
+use crate::input::control::{ControlledBy, InputSourceId, LocalPlayer};
+use crate::rules::RuleSaveSession;
 use crate::static_data::voxel::{DEFAULT_BIOME, DEFAULT_VOXEL_SIZE};
 use crate::voxel::terrain::generation::WorldGenerator;
 use crate::voxel::terrain::TerrainConfig;
@@ -72,6 +75,15 @@ fn request_streaming_viewer(world: &mut World, config: TerrainConfig) {
     let Some(body) = single_terrain_body(world.resource::<IslandRegistry>()) else {
         return;
     };
+    if !world.contains_resource::<ReadOnlySession>()
+        && world
+            .get_resource::<RuleSaveSession>()
+            .is_some_and(|session| session.0.is_some())
+    {
+        // 打开存档时，玩家缺席也是有效状态（例如已死亡），不能回退到生成请求。
+        restore_streaming_viewer(world, body);
+        return;
+    }
     let Some(voxel) = world
         .resource::<StableEntityIndex>()
         .entity(body.stable_id())
@@ -100,6 +112,43 @@ fn request_streaming_viewer(world: &mut World, config: TerrainConfig) {
     );
 }
 
+fn restore_streaming_viewer(world: &mut World, body: BodyKey) {
+    let mut players = world.query_filtered::<(
+        Entity,
+        &StableEntityId,
+        &ControlledBy,
+        &Transform,
+        &Velocity,
+    ), (With<LocalPlayer>, Without<PlayerCollider>)>();
+    let Ok((player, &id, control, transform, velocity)) = players.single(world) else {
+        return;
+    };
+    if control.source != VOXEL_VIEWER_SOURCE {
+        return;
+    }
+    let feet = transform.translation;
+    let linear = velocity.linear;
+    let radius = world
+        .resource::<StreamingPlayerConfig>()
+        .render_radius_chunks;
+    let mut presented = PresentedTransform::default();
+    let sample = RenderTransform::from_translation(feet);
+    presented.set_sampled(sample, sample);
+    world.entity_mut(player).insert_if_new((
+        super::spawn::local_player_support(80.0),
+        crate::privacy::CoreRequiredPerception::new(0b0100),
+        presented,
+        player_footprint(),
+        BodyRef(body),
+        Observer { radius },
+        logic_pos_for_transform(feet),
+    ));
+    super::spawn::bind_local_player(world, player, id, VOXEL_VIEWER_SOURCE);
+    finish_viewer(world, player);
+    // 胶囊装配默认静止，首个物理步须沿用归档的逻辑速度。
+    world.entity_mut(player).insert(LinearVelocity(linear));
+}
+
 fn spawn_viewer_at(world: &mut World, feet: Vec3) -> Entity {
     let (player, _) = spawn_local_player!(
         world,
@@ -108,14 +157,117 @@ fn spawn_viewer_at(world: &mut World, feet: Vec3) -> Entity {
         observer = 80.0,
         extra = (),
     );
-    attach_player_capsule(world, player);
+    finish_viewer(world, player);
+    player
+}
 
+fn finish_viewer(world: &mut World, player: Entity) {
+    attach_player_capsule(world, player);
     // 俯视地表：相机在玩家脚下原点 + 眼高，pitch 为负表示低头。
-    world.entity_mut(player).insert(Facing {
+    world.entity_mut(player).insert_if_new(Facing {
         yaw: 0.0,
         pitch: -0.45,
     });
 
     spawn_camera_rig(world);
-    player
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        gameplay::{survival::Hunger, CameraFlag},
+        input::{control::ControlsEntity, snapshot::PlayerInput},
+        privacy::ExactHealth,
+        world::{Island, IslandId},
+    };
+    use game_engine::{identity::StableIdPlugin, save::FrozenWorld};
+
+    fn opened_stream() -> App {
+        let mut app = App::new();
+        app.add_plugins(StableIdPlugin)
+            .init_resource::<ActorSpawnQueue>()
+            .init_resource::<StreamingPlayerConfig>()
+            .init_resource::<TerrainConfig>()
+            .insert_resource(WorldSeed(1))
+            .insert_resource(RuleSaveSession(Some(FrozenWorld {
+                definition_version: 1,
+                definition_fingerprint: [1; 32],
+                sections: vec![],
+            })));
+        let world = app.world_mut();
+        let (_, body) = world.spawn_stable(VoxVolume::new(DEFAULT_VOXEL_SIZE));
+        let mut islands = IslandRegistry::new();
+        islands.insert(IslandId(body.0), Island::default());
+        world.insert_resource(islands);
+        world.clear_trackers();
+        app
+    }
+
+    #[test]
+    fn opened_stream_without_player_never_requests_respawn() {
+        let mut app = opened_stream();
+        let world = app.world_mut();
+        spawn_voxel_viewer(world);
+        assert!(!world.is_resource_changed::<ActorSpawnQueue>());
+        assert_eq!(world.query::<&LocalPlayer>().iter(world).count(), 0);
+
+        world.insert_resource(RuleSaveSession(None));
+        spawn_voxel_viewer(world);
+        assert!(world.is_resource_changed::<ActorSpawnQueue>());
+    }
+
+    #[test]
+    fn opened_stream_rebinds_original_player_once_without_resetting_state() {
+        let mut app = opened_stream();
+        let world = app.world_mut();
+        let feet = Vec3::new(34.0, 5.0, -8.0);
+        let linear = Vec3::new(1.0, -2.0, 0.0);
+        let input = PlayerInput {
+            held: 1,
+            ..default()
+        };
+        let health = ExactHealth {
+            current: 3,
+            max: 10,
+        };
+        let hunger = Hunger::new(0, 10).unwrap();
+        let (player, id) = world.spawn_stable((
+            LocalPlayer,
+            ControlledBy {
+                source: VOXEL_VIEWER_SOURCE,
+            },
+            Transform::from_translation(feet),
+            Velocity { linear },
+            input,
+            health,
+            hunger,
+        ));
+        // 不安装 ActorRuntime，确保装配不会重新创建角色实例。
+        spawn_voxel_viewer(world);
+        spawn_voxel_viewer(world);
+        assert!(!world.is_resource_changed::<ActorSpawnQueue>());
+        assert_eq!(
+            world
+                .query::<&ControlsEntity>()
+                .single(world)
+                .unwrap()
+                .target,
+            id
+        );
+        assert_eq!(world.query::<&CameraFlag>().iter(world).count(), 1);
+        let player = world.entity(player);
+        assert_eq!(player.get::<ExactHealth>(), Some(&health));
+        assert_eq!(player.get::<Hunger>(), Some(&hunger));
+        assert_eq!(player.get::<PlayerInput>(), Some(&input));
+        assert_eq!(player.get::<LinearVelocity>().unwrap().0, linear);
+        assert_eq!(
+            player.get::<PresentedTransform>().unwrap().curr.position,
+            feet.to_array()
+        );
+        assert!(player.contains::<PlayerCollider>());
+        assert!(player.contains::<crate::world::actor::ActorFootprint>());
+        assert!(player.contains::<BodyRef>());
+        assert!(player.contains::<Observer>());
+    }
 }

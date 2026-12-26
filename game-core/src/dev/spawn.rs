@@ -7,11 +7,45 @@
 //! 生成一个「本地玩家 + 输入源」装配，返回 `(Entity, StableEntityId)`：
 //! - `spawn_stable` 建立身份 / 空间 / 表现基础组件与输入控制关系；
 //! - `attach_actor` 挂上 `player` 原型的 `ActorInstance`（能力与动作决策的唯一来源）；
-//! - 补 `MoveDirection` / `LookDelta` / `PlayerInput` / `InputBuffer` / `ActorInputCaps`、
-//!   表现插值端点、逻辑速度、回滚历史与调用方额外组件；
+//! - 补 `PlayerInput`、表现插值端点、逻辑速度与调用方额外组件；
 //! - 生成 `InputSource` 指向玩家并刷新稳定 ID 索引。
 //!
 //! `extra` 放场景特有组件；当前调用方都传空元组 `()`。
+
+use bevy::prelude::*;
+use game_engine::identity::{StableEntityId, StableEntityIndex};
+
+use crate::input::control::{ControlsEntity, InputSource, InputSourceId};
+
+/// 只装配可重建的辅助组件，生成和读档共用；不触碰角色实例与存档状态。
+pub(super) fn local_player_support(observer: f32) -> impl Bundle {
+    (
+        game_engine::spatial::Size(None),
+        crate::static_data::prototype::Prototype::new(
+            crate::static_data::prototype::PROTOTYPE_PLAYER,
+        ),
+        crate::presentation::payload::PresentationState::idle(),
+        crate::privacy::PerceptionMask(0b0001),
+        game_engine::aoi::AoiObserver::new(observer),
+        crate::actor::MoveDirection::default(),
+        crate::actor::LookDelta::default(),
+        crate::input::snapshot::InputBuffer::default(),
+        crate::input::ActorInputCaps::default(),
+        game_engine::rollback::RenderHistory::<crate::prediction::Snapshot>::predicted(
+            crate::prediction::HISTORY_CAPACITY,
+        ),
+    )
+}
+
+pub(super) fn bind_local_player(
+    world: &mut World,
+    entity: Entity,
+    id: StableEntityId,
+    source: InputSourceId,
+) {
+    world.spawn((InputSource { id: source }, ControlsEntity { target: id }));
+    world.resource_mut::<StableEntityIndex>().insert(id, entity);
+}
 
 macro_rules! spawn_local_player {
     (
@@ -25,15 +59,8 @@ macro_rules! spawn_local_player {
 
         let (entity, id) = $world.spawn_stable((
             Transform::from_translation(position),
-            // `Size` 是进空间索引（也就是 AOI 可见性）的必要条件。
-            game_engine::spatial::Size(None),
-            crate::static_data::prototype::Prototype::new(
-                crate::static_data::prototype::PROTOTYPE_PLAYER,
-            ),
-            crate::presentation::payload::PresentationState::idle(),
+            crate::dev::spawn::local_player_support($observer),
             crate::input::control::LocalPlayer,
-            crate::privacy::PerceptionMask(0b0001),
-            game_engine::aoi::AoiObserver::new($observer),
             crate::input::control::ControlledBy { source: $source },
         ));
 
@@ -46,32 +73,16 @@ macro_rules! spawn_local_player {
             .expect("attach player actor instance");
 
         $world.entity_mut(entity).insert((
-            crate::actor::MoveDirection::default(),
-            crate::actor::LookDelta::default(),
             crate::input::snapshot::PlayerInput::default(),
-            crate::input::snapshot::InputBuffer::default(),
-            crate::input::ActorInputCaps::default(),
             // 表现侧：位置插值端点（每 tick 推进，Godot 在渲染时刻采样）。
             crate::presentation::PresentedTransform::default(),
-            // 逻辑速度 + 回滚/插值历史（Snapshot 由 record_local_history 每 tick 写入）。
+            // 逻辑速度。
             crate::gameplay::Velocity { linear: Vec3::ZERO },
-            game_engine::rollback::RenderHistory::<crate::prediction::Snapshot>::predicted(
-                crate::prediction::HISTORY_CAPACITY,
-            ),
             $($extra,)*
         ));
         crate::gameplay::survival::attach_survival_if_enabled($world, entity);
 
-        // 输入源实体：把 Godot 的输入通道指向刚建好的玩家。
-        $world.spawn((
-            crate::input::control::InputSource { id: $source },
-            crate::input::control::ControlsEntity { target: id },
-        ));
-
-        // spawn_stable 已建立索引；这里再保险一次，避免插件顺序变化影响。
-        $world
-            .resource_mut::<game_engine::identity::StableEntityIndex>()
-            .insert(id, entity);
+        crate::dev::spawn::bind_local_player($world, entity, id, $source);
 
         (entity, id)
     }};
