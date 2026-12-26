@@ -205,9 +205,27 @@ func _survival_roundtrip(slot: String, other_slot: String) -> void:
 	_check(preview.get("ok", false) and int(preview.get("rules", 0)) >= 2
 		and int(preview.get("batches", 0)) > 0
 		and String(preview.get("fingerprint", "")).length() == 64, "生存预览返回规则、批次和指纹")
+	var options := {"enabled": true, "interval_ticks": 29, "damage_amount": 7}
+	var custom: Dictionary = manager.preview_bevy_survival_with_options(selection, options)
+	_check(custom.get("ok", false) and custom.get("fingerprint") != preview.get("fingerprint"),
+		"建档覆盖改变规则指纹")
+	var values := {}
+	for field in custom.get("fields", []):
+		if field.rule == "core:starvation":
+			values[field.key] = bool(field.value) if field.key == "enabled" else field.value
+			_check(field.origin == "建档配置", "预览显示最终覆盖来源：%s" % field.key)
+	_check(values == options, "预览显示最终建档值")
+	for invalid in [{"enabled": 1}, {"interval_ticks": 1.0}, {"interval_ticks": 0},
+			{"damage_amount": 2147483648}, {"damage_amount": null}, {"unknown": 1}]:
+		var error: Dictionary = manager.preview_bevy_survival_with_options(selection, invalid)
+		_check(not error.get("ok", true) and String(error.get("message", "")).contains(invalid.keys()[0]),
+			"预览定位非法字段：%s" % [invalid])
+		var refused: Dictionary = manager.create_bevy_survival_world_with_options(60, 60, slot, selection, {}, invalid)
+		_check(_first_error_code(refused) == "world.rules", "建档拒绝非法字段：%s" % [invalid])
+	_check(not DirAccess.dir_exists_absolute(slot), "预览和非法请求不占用存档目录")
 	_started = false
 	_error_code = ""
-	if not _expect_ok(manager.create_bevy_survival_world(60, 60, slot, selection, {}), "生存建档"):
+	if not _expect_ok(manager.create_bevy_survival_world_with_options(60, 60, slot, selection, {}, options), "生存建档"):
 		return
 	if not await _wait_started():
 		_fail("生存建档未启动：%s %s" % [_error_code, _error_message])

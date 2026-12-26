@@ -29,6 +29,7 @@ use game_core::param_schema::{
     collect_param_schema, param_error_code, validate_param_overrides, ParamKind, ParamSchemaEntry,
 };
 use game_core::presentation::semantics::SemanticRegistry;
+use game_core::rules::source::{self, Options as RuleOptions};
 #[cfg(debug_assertions)]
 use game_core::static_data::ReloadObjectTables;
 use game_core::verify_mod::{
@@ -498,7 +499,6 @@ impl BevyAppManager {
                 .manifest
                 .load_after
                 .iter()
-                .filter(|id| self.packages.iter().any(|p| p.id() == id.as_str()))
                 .map(|id| format!("package:{id}"))
                 .collect();
             let deps: Vec<_> = deps.iter().map(String::as_str).collect();
@@ -520,18 +520,66 @@ impl BevyAppManager {
     /// 仅编译规则与系统图，不安装插件，也不创建存档目录。
     #[func]
     fn preview_bevy_survival(&self, selection: PackedStringArray) -> VarDictionary {
-        use game_core::rules::{source, PreparedRules};
+        self.preview_rules(selection, Ok(RuleOptions::survival(true)))
+    }
+
+    #[func]
+    fn preview_bevy_survival_with_options(
+        &self,
+        selection: PackedStringArray,
+        options: VarDictionary,
+    ) -> VarDictionary {
+        self.preview_rules(selection, parse_rule_options(&options))
+    }
+
+    fn preview_rules(
+        &self,
+        selection: PackedStringArray,
+        options: Result<RuleOptions, String>,
+    ) -> VarDictionary {
         use std::fmt::Write;
         let ids = presentation_bridge::packed_strings_to_vec(&selection);
+        let mut response = VarDictionary::new();
+        let mut dependencies = Array::<VarDictionary>::new();
         let result = selected_world_packages(&ids, &self.packages)
             .map_err(|(_, message)| message)
-            .and_then(|packages| source::from_packages(&packages, true));
-        let mut response = VarDictionary::new();
+            .and_then(|packages| {
+                for package in &packages {
+                    let mut row = VarDictionary::new();
+                    row.set("id", package.id());
+                    for (key, list) in [
+                        ("requires", &package.manifest.load_after),
+                        ("optional", &package.manifest.load_after_optional),
+                    ] {
+                        let names: Vec<_> = list.iter().map(String::as_str).collect();
+                        row.set(key, &strings_to_packed(&names));
+                    }
+                    dependencies.push(&row);
+                }
+                source::with_options(&packages, options?)
+            });
+        response.set("dependencies", &dependencies);
         response.set("ok", result.is_ok());
+        let mut fields = Array::<VarDictionary>::new();
         match result {
-            Ok(program) => {
-                let count = program.rules().iter().filter(|rule| rule.enabled).count();
-                let prepared = PreparedRules::new(program, true);
+            Ok(resolved) => {
+                for field in resolved.fields() {
+                    let mut row = VarDictionary::new();
+                    row.set("rule", field.rule);
+                    row.set("key", field.key);
+                    row.set("value", field.value);
+                    row.set("min", field.min);
+                    row.set("max", field.max);
+                    row.set("origin", field.origin);
+                    fields.push(&row);
+                }
+                let count = resolved
+                    .program
+                    .rules()
+                    .iter()
+                    .filter(|rule| rule.enabled)
+                    .count();
+                let prepared = resolved.into_prepared();
                 let mut fingerprint = String::with_capacity(64);
                 for byte in prepared.fingerprint() {
                     write!(fingerprint, "{byte:02x}").expect("writing to String");
@@ -548,6 +596,7 @@ impl BevyAppManager {
                 response.set("fingerprint", "");
             }
         }
+        response.set("fields", &fields);
         response
     }
 
@@ -561,7 +610,7 @@ impl BevyAppManager {
         selection: PackedStringArray,
         params: VarDictionary,
     ) -> VarDictionary {
-        self.create_world_request(fixed_hz, runner_hz, save_dir, selection, params, false)
+        self.create_world_request(fixed_hz, runner_hz, save_dir, selection, params, None)
     }
 
     /// 显式选择 v3 生存世界；已有档统一走 load_bevy_world。
@@ -574,7 +623,37 @@ impl BevyAppManager {
         selection: PackedStringArray,
         params: VarDictionary,
     ) -> VarDictionary {
-        self.create_world_request(fixed_hz, runner_hz, save_dir, selection, params, true)
+        self.create_world_request(
+            fixed_hz,
+            runner_hz,
+            save_dir,
+            selection,
+            params,
+            Some(RuleOptions::survival(true)),
+        )
+    }
+
+    #[func]
+    fn create_bevy_survival_world_with_options(
+        &mut self,
+        fixed_hz: f64,
+        runner_hz: f64,
+        save_dir: GString,
+        selection: PackedStringArray,
+        params: VarDictionary,
+        options: VarDictionary,
+    ) -> VarDictionary {
+        match parse_rule_options(&options) {
+            Ok(options) => self.create_world_request(
+                fixed_hz,
+                runner_hz,
+                save_dir,
+                selection,
+                params,
+                Some(options),
+            ),
+            Err(message) => failed_request(("world.rules", message)),
+        }
     }
 
     fn create_world_request(
@@ -584,7 +663,7 @@ impl BevyAppManager {
         save_dir: GString,
         selection: PackedStringArray,
         params: VarDictionary,
-        survival: bool,
+        survival: Option<RuleOptions>,
     ) -> VarDictionary {
         let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
             return failed_request(("save.invalid_path", "建档目录不能为空".into()));
@@ -606,8 +685,8 @@ impl BevyAppManager {
             return failed_request((param_error_code(&e), e.to_string()));
         }
         // 新世界沿用游戏的默认 profile；玩家只决定启用哪些玩法包。
-        if survival {
-            if let Err(message) = game_core::rules::source::from_packages(&packages, true) {
+        if let Some(options) = survival {
+            if let Err(message) = source::with_options(&packages, options) {
                 return failed_request(("world.rules", message));
             }
         }
@@ -1279,6 +1358,28 @@ impl BevyAppManager {
 
 type RequestError = (&'static str, String);
 
+fn parse_rule_options(params: &VarDictionary) -> Result<RuleOptions, String> {
+    let mut options = RuleOptions::default();
+    for (key, value) in params {
+        if key.get_type() != VariantType::STRING {
+            return Err("建档配置：规则字段名必须是字符串".into());
+        }
+        let key = key.to::<GString>().to_string();
+        match (key.as_str(), value.get_type()) {
+            ("enabled", VariantType::BOOL) => options.survival = Some(value.to::<bool>()),
+            ("enabled", _) => return Err("建档配置 core:starvation.enabled 必须是布尔值".into()),
+            ("interval_ticks" | "damage_amount", VariantType::INT) => {
+                options.set_integer(&key, value.to::<i64>())?
+            }
+            ("interval_ticks" | "damage_amount", _) => {
+                return Err(format!("建档配置 core:starvation.{key} 必须是整数"))
+            }
+            _ => return Err(format!("建档配置：不支持 core:starvation.{key}")),
+        }
+    }
+    Ok(options)
+}
+
 fn selected_world_packages(
     ids: &[String],
     installed: &[LoadedPackage],
@@ -1557,10 +1658,10 @@ impl BevyAppManager {
     }
 
     fn start_configured_backend(&mut self, config: BevyBackendConfig) {
-        self.launch_backend(config, false);
+        self.launch_backend(config, None);
     }
 
-    fn launch_backend(&mut self, mut config: BevyBackendConfig, survival: bool) {
+    fn launch_backend(&mut self, mut config: BevyBackendConfig, survival: Option<RuleOptions>) {
         config.voxel_lod = Some(self.voxel_lod.clone());
         config.memory_soft_limit = Some(self.memory_soft_limit.clone());
         // 新会话从零开始：上一次的拒绝不能冒充这一次的。
@@ -1656,6 +1757,7 @@ mod tests {
                 conflicts: vec![],
                 exclusive_groups: vec![],
                 actions: vec![],
+                input_bindings: vec![],
                 presentation: vec![],
                 data: vec![],
                 rules: vec![],

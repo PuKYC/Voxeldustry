@@ -5,6 +5,7 @@ use game_core::bevy_backend::{
 };
 use game_core::package::ActiveModUi;
 use game_core::presentation::semantics::SemanticRegistry;
+use game_core::rules::source::Options as RuleOptions;
 use game_core::spec::{ClientBridge, SessionTables};
 use game_core::static_data::ObjectTablesHandle;
 use std::thread::{self, JoinHandle};
@@ -94,7 +95,7 @@ impl BackendSession {
         &mut self,
         config: BevyBackendConfig,
         semantics: SemanticRegistry,
-        survival: bool,
+        survival: Option<RuleOptions>,
     ) {
         self.candidate.take();
         if self.is_running() {
@@ -134,7 +135,7 @@ impl BackendSession {
         &mut self,
         mut config: BevyBackendConfig,
         semantics: SemanticRegistry,
-        survival: bool,
+        survival: Option<RuleOptions>,
     ) {
         assert!(
             !self.is_running(),
@@ -172,12 +173,18 @@ impl BackendSession {
         self.bridge = Some(bridge);
 
         self.worker = Some(thread::spawn(move || {
-            let run = if survival {
-                game_core::bevy_backend::run_bevy_backend_with_survival
+            if let Some(options) = survival {
+                game_core::bevy_backend::run_bevy_backend_with_rule_options(
+                    ctrl_rx,
+                    life_tx,
+                    session,
+                    config,
+                    thread_bridge,
+                    options,
+                );
             } else {
-                run_bevy_backend
-            };
-            run(ctrl_rx, life_tx, session, config, thread_bridge);
+                run_bevy_backend(ctrl_rx, life_tx, session, config, thread_bridge);
+            }
         }));
     }
 
