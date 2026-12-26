@@ -152,7 +152,8 @@ mod tests {
         let resumed = ActorCheckpoint::capture(replay).unwrap();
         assert_eq!(resumed, ActorCheckpoint::capture(live).unwrap());
         assert_eq!(resumed.inputs[&5].id, first.id);
-        assert_eq!(resumed.inputs[&5].sequence, first.sequence + 1);
+        // 上一步的显式 Move 使角色处于 Run；无轴输入先发 Stop，再发 jump。
+        assert_eq!(resumed.inputs[&5].sequence, first.sequence + 2);
     }
 
     #[test]
