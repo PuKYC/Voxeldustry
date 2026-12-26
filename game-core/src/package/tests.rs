@@ -7,6 +7,8 @@ use game_engine::input::ResolvedActions;
 use game_engine::modding::{DataRegistry, Mods, ObjectLayers, ResolvedModPayloads};
 use game_engine::spec::DefaultSpec;
 
+mod input;
+
 #[test]
 fn input_bindings_require_versioned_typed_triggers() {
     let dir = TempDir::new("bindings");
