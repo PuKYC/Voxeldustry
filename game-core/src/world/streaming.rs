@@ -1520,6 +1520,143 @@ mod tests {
     }
 
     #[test]
+    fn streaming_v3_player_moves_across_regions_then_dies_without_reappearing() {
+        use crate::gameplay::{death::DamageEvent, DeathPlugin, GameplayPlugin};
+        use crate::input::control::{ControlledBy, InputSourceId};
+        use crate::privacy::ExactHealth;
+        use crate::rules::{PreparedRules, RuleCheckpoint, RuleSaveSession};
+        use game_engine::actor::ActorRuntime;
+        use game_engine::save::{read_region, read_world_meta_with_frozen, Persist};
+
+        fn open(paths: &SavePaths) -> App {
+            let frozen = read_world_meta_with_frozen(paths)
+                .unwrap()
+                .and_then(|(_, data)| data);
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, StableIdPlugin, WorldPlugin, GameVoxelPlugin));
+            let rules = if let Some(data) = &frozen {
+                let (rules, step) = RuleCheckpoint::prepare_frozen(data).unwrap();
+                app.insert_resource(Time::<Fixed>::from_duration(step));
+                rules
+            } else {
+                PreparedRules::builtin(true).unwrap()
+            };
+            app.insert_resource(rules)
+                .insert_resource(RuleSaveSession(frozen))
+                .insert_resource(TerrainMode::Streaming)
+                .insert_resource(TerrainConfig {
+                    radius_blocks: 0,
+                    max_lod: 0,
+                    ..default()
+                })
+                .insert_resource(SaveRoot(paths.root().to_path_buf()))
+                .add_plugins((
+                    GameplayPlugin,
+                    DeathPlugin,
+                    TerrainPlugin,
+                    StreamingWorldPlugin,
+                ));
+            // 只跑驻留、锚点和保存，不生成体素，以覆盖纯实体块。
+            app.world_mut()
+                .resource_mut::<VoxelStreamConfig>()
+                .max_resolve_per_tick = 0;
+            app.finish();
+            app.cleanup();
+            app.update();
+            assert!(!app.world().contains_resource::<SaveBlocked>());
+            app
+        }
+
+        fn step(app: &mut App) {
+            app.world_mut().write_message(SaveNow);
+            app.world_mut().run_schedule(FixedUpdate);
+            app.world_mut().run_schedule(FixedPostUpdate);
+            app.world_mut().run_schedule(FixedLast);
+            assert_eq!(app.world().resource::<WorldSaveStatus>().last_error, None);
+        }
+
+        let dir = TempDir::new("streaming_v3_move");
+        let paths = SavePaths::new(dir.path());
+        let mut live = open(&paths);
+        let (player, id) = live.world_mut().spawn_stable((
+            LocalPlayer,
+            ControlledBy {
+                source: InputSourceId(73),
+            },
+            Transform::from_xyz(45., 0., 0.),
+            ExactHealth::full(12),
+            Persist {
+                prototype_type_id: 7,
+            },
+        ));
+        let archetype = crate::actor::archetype_for_player(live.world().resource::<ActorRuntime>());
+        crate::actor::attach_actor(live.world_mut(), player, archetype).unwrap();
+        step(&mut live);
+        let old = *live.world().get::<ChunkAnchor>(player).unwrap();
+        let ids = |key| {
+            read_region(&paths, old.body, key)
+                .unwrap()
+                .unwrap_or_default()
+                .chunks
+                .remove(&key)
+                .into_iter()
+                .flat_map(|record| record.entities)
+                .map(|entity| entity.stable_entity_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(old.chunk), vec![id.0]);
+        live.world_mut()
+            .get_mut::<Transform>(player)
+            .unwrap()
+            .translation
+            .x = 60.;
+        step(&mut live);
+        let new = live.world().get::<ChunkAnchor>(player).unwrap().chunk;
+        assert_ne!(
+            game_engine::save::region_of(old.chunk),
+            game_engine::save::region_of(new)
+        );
+        assert!(ids(old.chunk).is_empty());
+        assert_eq!(ids(new), vec![id.0]);
+        drop(live);
+
+        let mut replay = open(&paths);
+        let world = replay.world_mut();
+        let mut locals = world.query_filtered::<(Entity, &StableEntityId, &ChunkAnchor, &ControlledBy), With<LocalPlayer>>();
+        let (player, restored, anchor, control) = locals.single(world).unwrap();
+        assert_eq!(*restored, id);
+        assert_eq!(anchor.chunk, new);
+        assert_eq!(control.source, InputSourceId(73));
+        assert_eq!(
+            world
+                .query::<&StableEntityId>()
+                .iter(world)
+                .filter(|saved| **saved == id)
+                .count(),
+            1
+        );
+        world.write_message(DamageEvent {
+            entity: player,
+            amount: 12,
+        });
+        step(&mut replay);
+        step(&mut replay);
+        assert!(replay.world().get_entity(player).is_err());
+        assert!(ids(old.chunk).is_empty() && ids(new).is_empty());
+        drop(replay);
+
+        let mut after = open(&paths);
+        step(&mut after);
+        let world = after.world_mut();
+        assert_eq!(world.query::<&LocalPlayer>().iter(world).count(), 0);
+        assert!(!world
+            .query::<&StableEntityId>()
+            .iter(world)
+            .any(|saved| *saved == id));
+        assert!(!world.contains_resource::<super::super::save::PendingViewerSpawn>());
+    }
+
+    #[test]
     fn player_becomes_observer_anchored_to_terrain_body() {
         let mut app = terrain_app(Some(TerrainMode::Streaming), true);
         app.update();

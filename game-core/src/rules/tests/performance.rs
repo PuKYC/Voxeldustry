@@ -68,7 +68,7 @@ enum Load {
 #[ignore = "需要独占运行并启动四个测试子进程"]
 fn replay_thread_counts() {
     use game_engine::save::{
-        SavePaths, WorldMeta, read_world_meta_with_frozen, write_world_meta_with_frozen,
+        read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,
     };
     const SLOT: &str = "VOXELDUSTRY_REPLAY_TEST_SLOT";
     if let Some(dir) = std::env::var_os(SLOT) {

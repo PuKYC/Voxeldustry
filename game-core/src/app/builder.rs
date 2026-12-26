@@ -12,6 +12,7 @@ use game_engine::{
 
 use super::{add_resolved_plugins, WorldBuildError};
 use crate::{
+    input::InputBindingPlan,
     mods::CoreMods,
     package::{PackageMod, RulePackages},
     rules::{source, PreparedRules, RuleCheckpoint},
@@ -28,6 +29,7 @@ struct FrozenCore {
     objects: ObjectTables,
     params: Vec<ParamRecord>,
     tables: SessionTables,
+    bindings: Option<InputBindingPlan>,
     rules: Option<PreparedRules>,
     data: DataRegistry,
     fingerprint: [u8; 32],
@@ -45,6 +47,9 @@ impl GameDefinition {
     }
     pub fn tables(&self) -> &SessionTables {
         &self.0.tables
+    }
+    pub fn bindings(&self) -> Option<&InputBindingPlan> {
+        self.0.bindings.as_ref()
     }
     pub fn rules(&self) -> Option<&PreparedRules> {
         self.0.rules.as_ref()
@@ -169,10 +174,20 @@ impl CoreGameBuilder {
         }
         let objects = static_data::load_object_tables(&self.sources, &layers, 1)
             .map_err(ModError::Definition)?;
-        let actor = (!self.read_only && profile.contains(&"gameplay"))
-            .then(crate::actor::build_runtime)
+        let run_actor = !self.read_only && profile.contains(&"gameplay");
+        let actor = (run_actor
+            || packages
+                .world()
+                .contains_resource::<crate::package::InputPackages>())
+        .then(crate::actor::build_runtime)
+        .transpose()
+        .map_err(|error| ModError::Definition(format!("Actor: {error:?}")))?;
+        let bindings = actor
+            .as_ref()
+            .map(|actor| InputBindingPlan::compile(&mods.actions, packages.world(), actor))
             .transpose()
-            .map_err(|error| ModError::Definition(format!("Actor: {error:?}")))?;
+            .map_err(ModError::Definition)?;
+        let actor = actor.filter(|_| run_actor);
         if (saved.is_some() || self.offline_rules.is_some())
             && (self.read_only || !profile.contains(&"death"))
         {
@@ -194,6 +209,7 @@ impl CoreGameBuilder {
             profile,
             objects,
             data,
+            bindings,
             rules,
             params: params.world_values(),
             tables: SessionTables::new(mods.actions.clone(), mods.payloads.clone()),
@@ -294,6 +310,7 @@ impl FrozenCore {
             modules,
             domains,
             actor.then_some("actor-v1"),
+            self.bindings.as_ref().map(InputBindingPlan::fingerprint),
             actions,
             params,
             blocks,
@@ -328,6 +345,12 @@ impl PreparedGame {
         }
         if let Some(actor) = self.actor {
             app.insert_resource(actor);
+            app.insert_resource(
+                self.definition
+                    .bindings()
+                    .expect("prepared actor bindings")
+                    .clone(),
+            );
         }
         if let Some(rules) = self.definition.rules() {
             app.insert_resource(rules.clone());

@@ -132,6 +132,8 @@ pub fn package_hash(package: &LoadedPackage) -> u64 {
     h = hash_str_vec(h, &m.conflicts);
     h = hash_str_vec(h, &m.exclusive_groups);
     h = hash_str_vec(h, &m.actions);
+    let bindings = serde_json::to_string(&m.input_bindings).expect("serializable input bindings");
+    h = hash_str(h, &bindings);
 
     h = hash_u32(h, m.params.len() as u32);
     for param in &m.params {
