@@ -1,8 +1,5 @@
 //! ResidencyPlugin 的单测：最小 App + 手动推进 FixedUpdate，不依赖墙钟 / 渲染。
 
-use bevy::prelude::*;
-
-// `Real` 与 bevy::prelude::Real 重名，显式导入以压过 glob。
 use super::Observer as ObserverTag;
 use super::Real;
 use super::*;

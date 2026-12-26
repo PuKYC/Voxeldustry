@@ -448,7 +448,7 @@ fn finer_leaf(
     let neighbour_lod = lod - 1;
     let fine_span = 1i32 << neighbour_lod;
     let mut by_half: [Option<(i32, i32)>; 2] = [None; 2];
-    for (_, &(lx, lz, _)) in leaves.iter() {
+    for &(lx, lz, _) in leaves.values() {
         let leaf_tan = if normal_is_x { lz } else { lx };
         let half = usize::from(leaf_tan >= tan_start + fine_span);
         by_half[half] = Some((lx, lz));

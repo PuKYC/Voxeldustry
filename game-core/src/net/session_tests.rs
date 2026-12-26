@@ -61,7 +61,7 @@ fn incompatible_or_absent_definitions_are_rejected_before_authorization() {
 #[test]
 #[should_panic(expected = "network survival requires save support")]
 fn refuses_network_survival() {
-    endpoint(
+    let _ = endpoint(
         CoreNetServerPlugin,
         Some(PreparedRules::builtin(true).unwrap()),
     );
