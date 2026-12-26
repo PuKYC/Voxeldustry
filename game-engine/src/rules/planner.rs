@@ -179,8 +179,29 @@ pub fn validate_saved(bytes: &[u8], program: &Program) -> Result<Plan, Error> {
                 }
             }
         }
-        if let Some((n, _)) = indegree.iter().find(|(_, d)| **d != 0) {
-            return Err(Error(format!("R008_PLAN_CYCLE blocked node {n:?}")));
+        if let Some((&start, _)) = indegree.iter().find(|(_, d)| **d != 0) {
+            // 残图中每个节点都有前驱。沿前驱回溯，去掉仅被环阻塞的尾部。
+            let predecessors: BTreeMap<_, _> = plan
+                .edges
+                .iter()
+                .filter(|(from, _)| indegree[from] != 0)
+                .map(|&(from, to)| (to, from))
+                .collect();
+            let mut path = Vec::new();
+            let mut positions = BTreeMap::new();
+            let mut node = start;
+            loop {
+                if let Some(first) = positions.insert(node, path.len()) {
+                    path.push(node);
+                    let cycle = &mut path[first..];
+                    cycle.reverse();
+                    return Err(Error(format!(
+                        "R008_PLAN_CYCLE core.fixed.v1 dependencies {cycle:?}"
+                    )));
+                }
+                path.push(node);
+                node = predecessors[&node];
+            }
         }
         return Err(invalid(format!(
             "edge differs from core.fixed.v1: {edge:?}"

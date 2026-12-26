@@ -136,22 +136,38 @@ fn dense_names_and_sorted_dependencies() {
 }
 
 #[test]
-fn guide_example_and_order_independence() {
+fn s01_guide_example_all_permutations() {
     let mut bleeding = damage("curse:bleeding");
     bleeding.when.attribute = Attribute::Health;
+    bleeding.when.lte = 4;
+    bleeding.trigger = Trigger::Interval { ticks: 30 };
     let mut famine = damage("winter:famine");
+    famine.when.lte = 5;
+    famine.actions = vec![Action::Damage { amount: 2 }];
     famine.trigger = Trigger::Interval { ticks: 120 };
-    famine.priority = 10;
     let mut rules = vec![famine, death(), bleeding, damage("core:starvation")];
     let p = Program::compile(rules.clone()).unwrap();
     let plan = plan_new(&p);
-    rules.reverse();
-    let reversed = Program::compile(rules).unwrap();
-    assert_eq!(p.canonical_bytes(), reversed.canonical_bytes());
-    assert_eq!(
-        plan.canonical_bytes(),
-        plan_new(&reversed).canonical_bytes()
-    );
+    let mut permutations = std::collections::BTreeSet::new();
+    for i in 0..4 {
+        rules.swap(0, i);
+        for j in 1..4 {
+            rules.swap(1, j);
+            for k in 2..4 {
+                rules.swap(2, k);
+                permutations.insert(rules.iter().map(|r| r.id.clone()).collect::<Vec<_>>());
+                let candidate = Program::compile(rules.clone()).unwrap();
+                assert_eq!(candidate.fingerprint(), p.fingerprint());
+                let graph = plan_new(&candidate);
+                assert_eq!(graph, plan);
+                assert_eq!(graph.canonical_bytes(), plan.canonical_bytes());
+                rules.swap(2, k);
+            }
+            rules.swap(1, j);
+        }
+        rules.swap(0, i);
+    }
+    assert_eq!(permutations.len(), 24);
     assert_eq!(plan.batches().len(), 3);
     assert_eq!(plan.batches()[0].rules, ["curse:bleeding"]);
     assert_eq!(
@@ -160,9 +176,60 @@ fn guide_example_and_order_independence() {
     );
     assert_eq!(plan.batches()[2].rules, ["core:death"]);
     assert_eq!(plan.batch_for_rule(0), Some(2));
-    assert_eq!(plan.edges().len(), 9);
+    use Node::*;
+    assert_eq!(
+        plan.edges(),
+        &std::collections::BTreeSet::from([
+            (ObservePre, Batch(0)),
+            (ObservePre, Batch(1)),
+            (Batch(0), CommitDamage),
+            (Batch(1), CommitDamage),
+            (CommitDamage, ApplyDamage),
+            (ApplyDamage, ObserveHealth),
+            (ObserveHealth, Batch(2)),
+            (Batch(2), CommitDeath),
+            (CommitDeath, Cleanup)
+        ])
+    );
     assert_eq!(plan.kernel(1), Some(Kernel::HungerInterval));
     assert_eq!(validate_saved(&plan.canonical_bytes(), &p).unwrap(), plan);
+}
+
+#[test]
+fn s07_bucket_boundaries_cover_each_rule_once() {
+    for (count, expected) in [(0, 0), (1, 1), (32, 1), (33, 2), (65, 3)] {
+        let program =
+            Program::compile((0..count).map(|i| damage(&format!("p:r{i:02}"))).collect()).unwrap();
+        let plan = validate_saved(&plan_new(&program).canonical_bytes(), &program).unwrap();
+        assert_eq!(plan.batches().len(), expected);
+        let ids = plan
+            .batches()
+            .iter()
+            .flat_map(|b| {
+                b.rules.iter().map(|name| {
+                    let id = program.rule_id(name).unwrap();
+                    assert_eq!(plan.batch_for_rule(id), Some(b.id));
+                    id
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, (0..count).collect::<Vec<_>>());
+        assert_eq!(program.watchers(Attribute::Hunger), ids);
+    }
+}
+
+#[test]
+fn s03_new_limit_does_not_change_frozen_batches() {
+    let p = Program::compile((0..65).map(|i| damage(&format!("p:r{i:02}"))).collect()).unwrap();
+    let original = plan_new(&p);
+    let saved = original.canonical_bytes();
+    let upgraded = planner::plan_with_limit(&p, 8);
+    assert_eq!((original.batches().len(), upgraded.batches().len()), (3, 9));
+    let before = planner_calls_on_current_thread();
+    let restored = validate_saved(&saved, &p).unwrap();
+    assert_eq!(restored.canonical_bytes(), saved);
+    assert_eq!(restored, original);
+    assert_eq!(planner_calls_on_current_thread(), before);
 }
 
 #[test]
@@ -193,7 +260,7 @@ fn old_split_and_member_order_survive_validation() {
 }
 
 #[test]
-fn validate_semantics_even_with_correct_checksum() {
+fn s04_validate_semantics_even_with_correct_checksum() {
     let p = Program::compile(vec![
         death(),
         damage("p:a"),
@@ -205,6 +272,32 @@ fn validate_semantics_even_with_correct_checksum() {
     ])
     .unwrap();
     let plan = plan_new(&p);
+    let before = planner_calls_on_current_thread();
+    for (change, diagnostic) in [
+        (
+            (|s: &mut Plan| {
+                s.batches[0].rules.pop();
+            }) as fn(&mut Plan),
+            "missing p:b",
+        ),
+        (
+            |s| s.batches[0].rules.push("p:a".into()),
+            "batch/0 p:a: duplicate rule",
+        ),
+        (
+            |s| {
+                s.edges.remove(&(Node::CommitDamage, Node::ApplyDamage));
+            },
+            "CommitDamage, ApplyDamage",
+        ),
+    ] {
+        let mut bad = plan.clone();
+        change(&mut bad);
+        let message = validate_saved(&bad.canonical_bytes(), &p)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(diagnostic), "{message}");
+    }
     let reject = |change: fn(&mut Plan)| {
         let mut bad = plan.clone();
         change(&mut bad);
@@ -214,9 +307,6 @@ fn validate_semantics_even_with_correct_checksum() {
         );
     };
     reject(|s| s.batches[0].rules.clear());
-    reject(|s| {
-        s.batches[0].rules.pop();
-    });
     reject(|s| s.batches[0].rules[0] = "p:b".into());
     reject(|s| s.batches[0].rules[0] = "p:c".into());
     reject(|s| s.batches[0].rules[0] = "p:x".into());
@@ -224,9 +314,6 @@ fn validate_semantics_even_with_correct_checksum() {
     reject(|s| s.batches[0].phase = Phase::Reaction);
     reject(|s| {
         s.kernels.insert(0, Kernel::HealthInterval);
-    });
-    reject(|s| {
-        s.edges.remove(&(Node::CommitDamage, Node::ApplyDamage));
     });
     reject(|s| {
         s.edges.insert((Node::Batch(99), Node::Cleanup));
@@ -239,10 +326,12 @@ fn validate_semantics_even_with_correct_checksum() {
     });
     let mut cycle = plan.clone();
     cycle.edges.insert((Node::Cleanup, Node::ObservePre));
-    assert!(validate_saved(&cycle.canonical_bytes(), &p)
+    let message = validate_saved(&cycle.canonical_bytes(), &p)
         .unwrap_err()
-        .to_string()
-        .contains("R008"));
+        .to_string();
+    for part in ["R008_PLAN_CYCLE", "Cleanup", "ObservePre", "CommitDamage"] {
+        assert!(message.contains(part), "{message}");
+    }
     let mut rules = p.rules().to_vec();
     rules.last_mut().unwrap().priority = 1;
     assert!(
@@ -251,6 +340,7 @@ fn validate_semantics_even_with_correct_checksum() {
             .to_string()
             .contains("R010")
     );
+    assert_eq!(planner_calls_on_current_thread(), before);
 }
 
 #[test]

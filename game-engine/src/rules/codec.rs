@@ -241,10 +241,10 @@ impl Plan {
                 1 => Kernel::HealthInterval,
                 2 => Kernel::HungerEnter,
                 3 => Kernel::HungerInterval,
-                _ => return Err(invalid("unknown kernel")),
+                tag => return Err(invalid(format!("batch/{id} unknown kernel {tag}"))),
             };
             if input.byte()? != 1 {
-                return Err(invalid("unknown kernel version"));
+                return Err(invalid(format!("batch/{id} unknown kernel version")));
             }
             kernels.insert(id, kernel);
             let n = input.count(remaining)?;
@@ -273,5 +273,39 @@ impl Plan {
             edges,
             rule_to_batch: Vec::new(),
         })
+    }
+}
+
+#[test]
+fn s04_unknown_template_with_valid_checksum() {
+    let rule = Rule {
+        id: "p:one".into(),
+        enabled: true,
+        phase: Phase::PreCombat,
+        priority: 0,
+        when: Condition {
+            attribute: Attribute::Health,
+            lte: 0,
+        },
+        trigger: Trigger::OnEnter,
+        actions: vec![Action::Damage { amount: 1 }],
+    };
+    let program = Program::compile(vec![rule]).unwrap();
+    let bytes = plan_new(&program).canonical_bytes();
+    // 跳过头、规划器版本、程序指纹、系统数、第一个系统 ID 和阶段。
+    let kernel = SCHEDULE.len() + 4 + 8 + 4 + 4 + 1;
+    for (offset, reason) in [
+        (kernel, "unknown kernel 255"),
+        (kernel + 1, "unknown kernel version"),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] = 255;
+        let (body, checksum) = bad.split_at_mut(bytes.len() - 8);
+        checksum.copy_from_slice(&fingerprint(body).to_le_bytes());
+        let message = validate_saved(&bad, &program).unwrap_err().to_string();
+        assert!(
+            message.contains(&format!("R009_PLAN_INVALID batch/0 {reason}")),
+            "{message}"
+        );
     }
 }
