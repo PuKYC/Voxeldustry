@@ -1332,7 +1332,7 @@ mod tests {
             record.entities.push(game_engine::save::EntityRecord {
                 stable_entity_id: 10 + i as u64,
                 stable_type_id: 7,
-                payload: vec![0, 0],
+                payload: game_engine::save::encode_component_table(&[]).unwrap(),
             });
             if i == 1 {
                 record.content = None;

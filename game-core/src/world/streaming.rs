@@ -1192,7 +1192,11 @@ mod tests {
         let frozen = FrozenWorld {
             definition_version: 1,
             definition_fingerprint: [1; 32],
-            sections: Vec::new(),
+            sections: vec![game_engine::save::FrozenSection {
+                id: "core:program".into(),
+                schema: 1,
+                payload: vec![1],
+            }],
         };
         write_world_meta_with_frozen(&paths, &meta, Some(&frozen)).unwrap();
         let original = save_tree(dir.path());
