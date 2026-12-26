@@ -15,6 +15,7 @@ fn package(id: &str, text: &str, after: &[&str]) -> LoadedPackage {
             conflicts: vec![],
             exclusive_groups: vec![],
             actions: vec![],
+            input_bindings: vec![],
             params: vec![],
             presentation: vec![],
             data: vec![],

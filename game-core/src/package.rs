@@ -45,7 +45,7 @@ pub const PACKAGE_MANIFEST_FILE: &str = "mod.json";
 /// `[MIN_SUPPORTED_ENGINE_API, CURRENT_ENGINE_API]` 内即放行。
 /// 只增不改的扩展（新字段、新载荷）只把它加一；
 /// 破坏性变更才同时提高 [`MIN_SUPPORTED_ENGINE_API`]。
-pub const CURRENT_ENGINE_API: u32 = 2;
+pub const CURRENT_ENGINE_API: u32 = 3;
 /// 引擎仍然兼容的最低 `engine_api`。低于它的包按「需要更新」拒绝。
 pub const MIN_SUPPORTED_ENGINE_API: u32 = 1;
 /// 单次扫描的包数量上限。
@@ -207,6 +207,26 @@ pub struct PackageData {
     pub text: String,
 }
 
+/// 只允许绑定本包声明的动作。未绑定的动作仍可供 UI 或其他模块消费。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackageInputBinding {
+    pub action: String,
+    pub trigger: InputTrigger,
+    pub event: Option<String>,
+    pub ability: Option<String>,
+    /// 仅用于 ActorInputCaps 提示，实际请求由角色状态图裁决。
+    pub capability: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputTrigger {
+    Pressed,
+    Released,
+    Held,
+}
+
 /// 解析后、尚未 `'static` 化的清单。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageManifest {
@@ -218,6 +238,7 @@ pub struct PackageManifest {
     pub conflicts: Vec<String>,
     pub exclusive_groups: Vec<String>,
     pub actions: Vec<String>,
+    pub input_bindings: Vec<PackageInputBinding>,
     pub params: Vec<PackageParam>,
     pub presentation: Vec<PackagePayload>,
     /// 数据补丁路径（相对包根目录，清单里写的原样）。
@@ -305,6 +326,7 @@ pub struct PackageMod<S: GameSpec> {
     manifest: &'static ModManifest,
     layers: Vec<&'static str>,
     rules: RulePackage,
+    bindings: Vec<PackageInputBinding>,
     _spec: PhantomData<S>,
 }
 
@@ -314,6 +336,13 @@ impl<S: GameSpec> Mod<S> for PackageMod<S> {
     }
 
     fn install(&self, ctx: &mut ModContext<'_, S>) {
+        if !self.bindings.is_empty() {
+            ctx.app()
+                .world_mut()
+                .get_resource_or_init::<InputPackages>()
+                .0
+                .push((self.manifest, self.bindings.clone()));
+        }
         ctx.app()
             .world_mut()
             .get_resource_or_init::<RulePackages>()
@@ -345,6 +374,9 @@ impl From<&LoadedPackage> for RulePackage {
 
 #[derive(bevy::prelude::Resource, Default)]
 pub(crate) struct RulePackages(pub Vec<RulePackage>);
+
+#[derive(Resource, Default)]
+pub(crate) struct InputPackages(pub Vec<(&'static ModManifest, Vec<PackageInputBinding>)>);
 
 /// 读一个包目录。目录里必须正好有 [`PACKAGE_MANIFEST_FILE`]。
 pub fn load_package(dir: &Path) -> Result<LoadedPackage, PackageError> {
@@ -583,6 +615,8 @@ struct RawManifest {
     #[serde(default)]
     actions: Vec<String>,
     #[serde(default)]
+    input_bindings: Vec<PackageInputBinding>,
+    #[serde(default)]
     params: Vec<RawParam>,
     #[serde(default)]
     presentation: Vec<RawPayload>,
@@ -723,6 +757,9 @@ fn validate_manifest(path: &Path, raw: RawManifest) -> Result<PackageManifest, P
     }
 
     validate_actions(&raw.actions).map_err(&schema)?;
+    if !raw.input_bindings.is_empty() && raw.engine_api < 3 {
+        return Err(schema("input_bindings 需要 engine_api >= 3".into()));
+    }
     let params = validate_params(raw.params).map_err(&schema)?;
     let presentation = validate_payloads(raw.presentation).map_err(&schema)?;
     let data = validate_data_paths(raw.data).map_err(&schema)?;
@@ -756,6 +793,7 @@ fn validate_manifest(path: &Path, raw: RawManifest) -> Result<PackageManifest, P
         conflicts: raw.conflicts,
         exclusive_groups: raw.exclusive_groups,
         actions: raw.actions,
+        input_bindings: raw.input_bindings,
         params,
         presentation,
         data,

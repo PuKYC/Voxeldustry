@@ -50,6 +50,7 @@ pub(super) fn adapt<S: GameSpec>(package: &LoadedPackage) -> PackageMod<S> {
         manifest: entry.manifest,
         layers: entry.layers.clone(),
         rules: package.into(),
+        bindings: package.manifest.input_bindings.clone(),
         _spec: PhantomData,
     };
     if recent.len() == MAX_PACKAGES {

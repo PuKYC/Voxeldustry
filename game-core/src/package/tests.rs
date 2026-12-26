@@ -8,6 +8,29 @@ use game_engine::modding::{DataRegistry, Mods, ObjectLayers, ResolvedModPayloads
 use game_engine::spec::DefaultSpec;
 
 #[test]
+fn input_bindings_require_versioned_typed_triggers() {
+    let dir = TempDir::new("bindings");
+    let load = |api: u32, trigger: &str| {
+        write_file(
+            &dir.path().join("mod.json"),
+            &serde_json::json!({
+                "id":"test", "version":1, "engine_api":api, "actions":["cast"],
+                "input_bindings":[{"action":"cast","trigger":trigger,"ability":"attack"}]
+            })
+            .to_string(),
+        );
+        load_package(dir.path())
+    };
+    assert!(load(2, "pressed").is_err());
+    assert!(load(3, "double").is_err());
+    let package = load(3, "released").unwrap();
+    assert_eq!(
+        package.manifest.input_bindings[0].trigger,
+        InputTrigger::Released
+    );
+}
+
+#[test]
 fn rules_require_api_two_and_a_unique_confined_path() {
     let dir = TempDir::new("rule_paths");
     let root = dir.path();

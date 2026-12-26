@@ -524,6 +524,7 @@ mod tests {
                 conflicts: Vec::new(),
                 exclusive_groups: Vec::new(),
                 actions: Vec::new(),
+                input_bindings: Vec::new(),
                 params,
                 presentation: Vec::new(),
                 data: Vec::new(),
