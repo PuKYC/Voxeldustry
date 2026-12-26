@@ -134,3 +134,142 @@ fn dense_names_and_sorted_dependencies() {
         .to_string()
         .contains("R007"));
 }
+
+#[test]
+fn guide_example_and_order_independence() {
+    let mut bleeding = damage("curse:bleeding");
+    bleeding.when.attribute = Attribute::Health;
+    let mut famine = damage("winter:famine");
+    famine.trigger = Trigger::Interval { ticks: 120 };
+    famine.priority = 10;
+    let mut rules = vec![famine, death(), bleeding, damage("core:starvation")];
+    let p = Program::compile(rules.clone()).unwrap();
+    let plan = plan_new(&p);
+    rules.reverse();
+    let reversed = Program::compile(rules).unwrap();
+    assert_eq!(p.canonical_bytes(), reversed.canonical_bytes());
+    assert_eq!(
+        plan.canonical_bytes(),
+        plan_new(&reversed).canonical_bytes()
+    );
+    assert_eq!(plan.batches().len(), 3);
+    assert_eq!(plan.batches()[0].rules, ["curse:bleeding"]);
+    assert_eq!(
+        plan.batches()[1].rules,
+        ["core:starvation", "winter:famine"]
+    );
+    assert_eq!(plan.batches()[2].rules, ["core:death"]);
+    assert_eq!(plan.batch_for_rule(0), Some(2));
+    assert_eq!(plan.edges().len(), 9);
+    assert_eq!(plan.kernel(1), Some(Kernel::HungerInterval));
+    assert_eq!(validate_saved(&plan.canonical_bytes(), &p).unwrap(), plan);
+}
+
+#[test]
+fn old_split_and_member_order_survive_validation() {
+    let p = Program::compile((0..65).map(|i| damage(&format!("p:r{i:02}"))).collect()).unwrap();
+    let mut plan = plan_new(&p);
+    assert_eq!(
+        plan.batches
+            .iter()
+            .map(|b| b.rules.len())
+            .collect::<Vec<_>>(),
+        [32, 32, 1]
+    );
+    plan.planner_version = 42;
+    let moved = plan.batches[0].rules.pop().unwrap();
+    plan.batches[1].rules.push(moved);
+    plan.batches[0].rules.reverse();
+    let bytes = plan.canonical_bytes();
+    let restored = validate_saved(&bytes, &p).unwrap();
+    assert_eq!(restored.batch_for_rule(31), Some(1));
+    assert_eq!(restored.canonical_bytes(), bytes);
+}
+
+#[test]
+fn validate_semantics_even_with_correct_checksum() {
+    let p = Program::compile(vec![
+        death(),
+        damage("p:a"),
+        damage("p:b"),
+        Rule {
+            enabled: false,
+            ..damage("p:c")
+        },
+    ])
+    .unwrap();
+    let plan = plan_new(&p);
+    let reject = |change: fn(&mut Plan)| {
+        let mut bad = plan.clone();
+        change(&mut bad);
+        assert!(
+            validate_saved(&bad.canonical_bytes(), &p).is_err(),
+            "{bad:?}"
+        );
+    };
+    reject(|s| s.batches[0].rules.clear());
+    reject(|s| {
+        s.batches[0].rules.pop();
+    });
+    reject(|s| s.batches[0].rules[0] = "p:b".into());
+    reject(|s| s.batches[0].rules[0] = "p:c".into());
+    reject(|s| s.batches[0].rules[0] = "p:x".into());
+    reject(|s| s.batches[1].id = 0);
+    reject(|s| s.batches[0].phase = Phase::Reaction);
+    reject(|s| {
+        s.kernels.insert(0, Kernel::HealthInterval);
+    });
+    reject(|s| {
+        s.edges.remove(&(Node::CommitDamage, Node::ApplyDamage));
+    });
+    reject(|s| {
+        s.edges.insert((Node::Batch(99), Node::Cleanup));
+    });
+    reject(|s| {
+        s.edges.insert((Node::Batch(0), Node::Batch(0)));
+    });
+    reject(|s| {
+        s.edges.insert((Node::Batch(0), Node::ObserveHealth));
+    });
+    let mut cycle = plan.clone();
+    cycle.edges.insert((Node::Cleanup, Node::ObservePre));
+    assert!(validate_saved(&cycle.canonical_bytes(), &p)
+        .unwrap_err()
+        .to_string()
+        .contains("R008"));
+    let mut rules = p.rules().to_vec();
+    rules.last_mut().unwrap().priority = 1;
+    assert!(
+        validate_saved(&plan.canonical_bytes(), &Program::compile(rules).unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("R010")
+    );
+}
+
+#[test]
+fn bounded_binary_roundtrips_and_rejects_corruption() {
+    let mut r = damage("pkg:abc");
+    r.when.lte = i32::MIN;
+    r.priority = -1;
+    r.actions.push(Action::Damage { amount: i32::MAX });
+    for rules in [vec![], vec![death()], vec![r, death()]] {
+        let p = Program::compile(rules).unwrap();
+        let mut bytes = p.canonical_bytes();
+        assert_eq!(Program::from_canonical_bytes(&bytes).unwrap(), p);
+        for n in 0..bytes.len() {
+            assert!(Program::from_canonical_bytes(&bytes[..n]).is_err());
+        }
+        bytes.push(0);
+        assert!(Program::from_canonical_bytes(&bytes).is_err());
+        let plan = plan_new(&p);
+        let mut bytes = plan.canonical_bytes();
+        assert_eq!(validate_saved(&bytes, &p).unwrap(), plan);
+        for n in 0..bytes.len() {
+            assert!(validate_saved(&bytes[..n], &p).is_err());
+            bytes[n] ^= 1;
+            assert!(validate_saved(&bytes, &p).is_err());
+            bytes[n] ^= 1;
+        }
+    }
+}

@@ -1,5 +1,8 @@
 //! Schema 1 的冻结规则。文件来源、命名空间所有权、覆盖和插件可用性由宿主检查。
+mod codec;
+mod planner;
 mod schema;
+pub use planner::{plan_new, validate_saved, Batch, Kernel, Node, Plan};
 #[cfg(test)]
 mod tests;
 pub use schema::{Action, Attribute, Condition, Phase, Rule, Trigger};
