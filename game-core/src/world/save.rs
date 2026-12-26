@@ -50,7 +50,7 @@ use crate::world::{IslandId, IslandRegistry, WorldSeed};
 
 /// 存档闸门：存在时**任何**写盘入口都提前返回，一个字节都不写。
 ///
-/// 只在读档被拒绝时插入（见 [`crate::world::WorldLoadRejection`]）：档本身是好的，
+/// 读档被拒绝或规则状态无法安全保存时插入：档本身可能是好的，
 /// 只是与当前装配不符，玩家可能装回某个 mod 再来。此时世界是「拒绝后的空壳」，
 /// 任何落盘都会把原档覆盖成一个空世界 —— 宁可这次会话完全不存档。
 ///
@@ -60,6 +60,32 @@ use crate::world::{IslandId, IslandRegistry, WorldSeed};
 /// 之后，一次请求最多一条日志，既不会刷屏，也不会让「按了保存但没反应」静默。
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SaveBlocked;
+
+/// Actor 及规则时钟尚无完整的磁盘恢复路径，禁止降级成旧格式。
+pub(super) fn check_legacy_session(world: &World) -> Result<(), SaveError> {
+    if let Some(detail) = world
+        .get_resource::<crate::rules::RuleFault>()
+        .and_then(|fault| fault.0.as_ref())
+    {
+        return Err(SaveError::semantic(
+            "world.rules",
+            SaveErrorKind::Payload {
+                what: "RuleFault",
+                detail: detail.clone(),
+            },
+        ));
+    }
+    if world.contains_resource::<crate::rules::PreparedRules>() {
+        return Err(SaveError::semantic(
+            "world.rules",
+            SaveErrorKind::Unsupported {
+                what: "rule world without Actor restore",
+                value: 3,
+            },
+        ));
+    }
+    Ok(())
+}
 
 /// 已恢复或采集过实体的块。即使没有体素，也要记住死亡或迁移前的归属。
 /// 只有已提交的卸载才能交还归属；失败的全量写保留旧锚点供重试。
@@ -105,6 +131,7 @@ pub fn capture_world(
     world_tick: u64,
     generator_version: u32,
 ) -> Result<WorldCapture, SaveError> {
+    check_legacy_session(world)?;
     // 查询状态要在 `&mut World` 上建；校验通过后再登记实体归属。
     let mut query =
         world.query_filtered::<(Entity, &StableEntityId, &VoxVolume, Option<&Body>), ()>();
@@ -396,6 +423,13 @@ fn capture_actions(world: &World) -> Vec<ActionRecord> {
 /// 的 `save_now_system`），否则在途的「读旧 region -> 整文件覆盖」写会与本函数
 /// 竞争：后台那条写可能在 SaveNow 之后落地，用旧内容盖掉这里刚写下的块。
 pub fn write_capture(paths: &SavePaths, capture: &WorldCapture) -> Result<(), SaveError> {
+    // 离线调用也不能用旧快照覆盖 v3。预检不生成 .corrupt 或改动恢复状态。
+    let check = SavePaths::read_only(paths.root().to_path_buf());
+    if let Err(error) = game_engine::save::read_world_meta(&check) {
+        if error.kind().is_world_rejection() {
+            return Err(error);
+        }
+    }
     // 删除也可能是该 region 唯一的变更。回滚和写入都要用块键，不能再除一次。
     let mut anchors = BTreeMap::new();
     for (&(body, region), file) in &capture.regions {

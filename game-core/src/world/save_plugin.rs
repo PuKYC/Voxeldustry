@@ -198,6 +198,10 @@ impl Plugin for WorldSavePlugin {
                 SavePaths::new(root)
             }))
             .add_message::<SaveNow>()
+            .configure_sets(
+                FixedUpdate,
+                crate::gameplay::GameplaySet::Cleanup.before(GameTickSet::Save),
+            )
             // 排在 SaveSet::Poll 之后：先让 Flush 推进 tick、Poll 回收后台结果，
             // 再拿世界做全量采集，避免和存档层的世界访问抢在同一段。
             .add_systems(
@@ -296,8 +300,17 @@ fn save_now_system(world: &mut World, mut cursor: Local<MessageCursor<SaveNow>>)
 pub(super) fn perform_save(world: &mut World, tick: u64) {
     // 只读会话：连采集都不做。SavePaths 已经在 store 层拒绝写入，这里提前
     // 返回只是省掉一次全量采集与后台任务，并给出一条明确日志。
-    if world.contains_resource::<ReadOnlySession>() {
+    if world.contains_resource::<ReadOnlySession>()
+        || world
+            .get_resource::<SaveConfig>()
+            .is_some_and(|config| config.read_only)
+    {
         warn!("只读会话不写存档：本次存档请求不写盘");
+        return;
+    }
+    if let Err(error) = super::save::check_legacy_session(world) {
+        world.insert_resource(SaveBlocked);
+        record_error(world, error.to_string());
         return;
     }
     // 读档被拒绝（SaveBlocked）时世界只是空壳：此刻任何落盘都会把原档覆盖成
@@ -648,6 +661,68 @@ mod tests {
         let status = app.world().resource::<WorldSaveStatus>();
         assert_eq!(status.saves, 0);
         assert_eq!(status.last_error, None);
+    }
+
+    #[test]
+    fn rule_fault_blocks_capture_autosave_manual_and_shutdown_before_quiesce() {
+        let dir = TempDir::new("fault");
+        let mut app = test_app(dir.path(), Some(1));
+        let (body, key) = spawn_island_with_chunk(app.world_mut());
+        app.insert_resource(crate::rules::RuleFault(Some("failed step".into())));
+        assert!(capture_world(app.world_mut(), 1, 1).is_err());
+        tick(&mut app);
+        assert!(app.world().contains_resource::<SaveBlocked>());
+        app.world_mut().write_message(SaveNow);
+        tick(&mut app);
+        app.world()
+            .resource::<SaveStore>()
+            .write(body, key, pending_record(1))
+            .unwrap();
+        app.insert_resource(BackendShutdown);
+        save_on_shutdown(app.world_mut());
+        let status = app.world().resource::<WorldSaveStatus>();
+        assert_eq!(status.saves, 0);
+        assert!(status
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("failed step"));
+        assert_eq!(app.world().resource::<SaveStore>().dirty_count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cleanup_deferred_despawn_precedes_same_tick_save() {
+        let dir = TempDir::new("cleanup");
+        let mut app = test_app(dir.path(), Some(1));
+        let (body, _) = spawn_island_with_chunk(app.world_mut());
+        let id = app
+            .world_mut()
+            .resource_mut::<StableIdAllocator>()
+            .allocate();
+        let entity = app
+            .world_mut()
+            .spawn((
+                id,
+                Persist {
+                    prototype_type_id: 7,
+                },
+                ChunkAnchor::new(body, ChunkKey::ZERO),
+            ))
+            .id();
+        tick(&mut app);
+        app.add_systems(
+            FixedUpdate,
+            (move |mut commands: Commands| {
+                commands.entity(entity).despawn();
+            })
+            .in_set(crate::gameplay::GameplaySet::Cleanup),
+        );
+        tick(&mut app);
+        let paths = SavePaths::new(dir.path());
+        let loaded = load_world(&mut bare_world(0), &paths, 1).unwrap().unwrap();
+        assert_eq!(loaded.world_tick, 2);
+        assert_eq!(loaded.stats.entities, 0);
     }
 
     #[test]

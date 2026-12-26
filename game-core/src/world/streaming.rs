@@ -220,6 +220,10 @@ impl Plugin for StreamingWorldPlugin {
         }
 
         configure_tick_sets(app);
+        app.add_systems(
+            FixedUpdate,
+            block_unsafe_unloads.before(GameTickSet::Streaming),
+        );
         app.init_resource::<super::save::EntityChunks>()
             .add_systems(
                 FixedUpdate,
@@ -292,7 +296,8 @@ impl Plugin for StreamingWorldPlugin {
             });
         // 只读会话：存档层建只读路径（写操作在 store 层直接拒绝），自动存档仍然
         // 会跑，但每次都被闸门挡下，不会产生任何磁盘写入。
-        let read_only = app.world().contains_resource::<ReadOnlySession>();
+        let read_only = app.world().contains_resource::<ReadOnlySession>()
+            || super::save::check_legacy_session(app.world()).is_err();
         if !has_save_layer {
             app.add_plugins(SavePlugin {
                 config: SaveConfig {
@@ -352,6 +357,12 @@ fn bootstrap_streaming_world(world: &mut World) {
     let read_only = world.contains_resource::<ReadOnlySession>();
     let save_root = world.get_resource::<SaveRoot>().map(|root| root.0.clone());
     if let Some(root) = save_root {
+        if !read_only {
+            if let Err(error) = super::save::check_legacy_session(world) {
+                reject_world_load(world, &error);
+                return;
+            }
+        }
         let paths = if read_only {
             SavePaths::read_only(root)
         } else {
@@ -533,6 +544,16 @@ fn reject_world_load(world: &mut World, error: &SaveError) {
     world.insert_resource(rejection);
     world.insert_resource(SaveBlocked);
     world.write_message(AppExit::error());
+}
+
+/// 流式卸载先于本步的全量保存，不能等 SaveNow 才关写入。
+fn block_unsafe_unloads(world: &mut World) {
+    if world.contains_resource::<SaveStore>()
+        && !world.contains_resource::<SaveBlocked>()
+        && super::save::check_legacy_session(world).is_err()
+    {
+        world.insert_resource(SaveBlocked);
+    }
 }
 
 /// 流式层只在卸载已确认后发出最终释放消息；未确认的写仍归本世界负责。
@@ -1145,6 +1166,44 @@ mod tests {
         walk(root, root, &mut out);
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    #[test]
+    fn prepared_rules_reject_writable_slot_before_boot_or_streaming() {
+        let dir = TempDir::new("prepared_rules");
+        let mut app = terrain_app_with_root(Some(TerrainMode::Streaming), true, Some(dir.path()));
+        app.insert_resource(crate::rules::PreparedRules::builtin(false).unwrap());
+        app.update();
+        assert!(app.world().contains_resource::<SaveBlocked>());
+        assert!(app.world().contains_resource::<WorldLoadRejection>());
+        assert!(super::super::save::capture_world(app.world_mut(), 0, 1).is_err());
+        app.world_mut().write_message(SaveNow);
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(save_tree(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn frozen_world_never_opens_or_gets_overwritten_by_legacy_paths() {
+        use game_engine::save::{read_world_meta, write_world_meta_with_frozen, FrozenWorld};
+        let dir = TempDir::new("frozen");
+        boot_and_save_one_chunk(dir.path());
+        let paths = SavePaths::new(dir.path());
+        let meta = read_world_meta(&paths).unwrap().unwrap();
+        let frozen = FrozenWorld {
+            definition_version: 1,
+            definition_fingerprint: [1; 32],
+            sections: Vec::new(),
+        };
+        write_world_meta_with_frozen(&paths, &meta, Some(&frozen)).unwrap();
+        let original = save_tree(dir.path());
+        let mut app = terrain_app_with_root(Some(TerrainMode::Streaming), true, Some(dir.path()));
+        app.update();
+        assert!(app.world().contains_resource::<SaveBlocked>());
+        assert!(!app.world().resource::<WorldLoadReport>().loaded_from_save);
+        assert!(load_world_with_mode(app.world_mut(), &paths, 1, LoadMode::ReadOnly).is_err());
+        let capture = crate::world::save::capture_world(app.world_mut(), 0, 1).unwrap();
+        assert!(crate::world::save::write_capture(&paths, &capture).is_err());
+        assert_eq!(save_tree(dir.path()), original);
     }
 
     #[test]

@@ -268,6 +268,9 @@ pub fn load_world_with_mode(
     generator_version: u32,
     mode: LoadMode,
 ) -> Result<Option<LoadedWorld>, SaveError> {
+    if mode == LoadMode::Normal {
+        super::save::check_legacy_session(world)?;
+    }
     let Some(meta) = read_world_meta(paths)? else {
         return Ok(None);
     };
