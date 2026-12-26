@@ -194,8 +194,48 @@ func run() -> void:
 		manager.stop_bevy()
 	_check(_read_meta(slot_b) == before_missing, "缺包没有改写 B 的 world.meta")
 	await _load(slot_a, "读档 A（删除未启用的包后仍可读取）")
+	await _survival_roundtrip(base.path_join("Survival"), slot_a)
 
 	_finish()
+
+
+func _survival_roundtrip(slot: String, other_slot: String) -> void:
+	var selection := PackedStringArray()
+	var preview: Dictionary = manager.preview_bevy_survival(selection)
+	_check(preview.get("ok", false) and int(preview.get("rules", 0)) >= 2
+		and int(preview.get("batches", 0)) > 0
+		and String(preview.get("fingerprint", "")).length() == 64, "生存预览返回规则、批次和指纹")
+	_started = false
+	_error_code = ""
+	if not _expect_ok(manager.create_bevy_survival_world(60, 60, slot, selection, {}), "生存建档"):
+		return
+	if not await _wait_started():
+		_fail("生存建档未启动：%s %s" % [_error_code, _error_message])
+		return
+	var current := int(manager.presentation_diagnostics().get("session", 0))
+	_started = false
+	manager.load_bevy_world(60, 60, slot)
+	var busy := await _wait_error_or_start()
+	_check(busy and _error_code == "save.slot_in_use" and manager.is_bevy_running()
+		and manager.presentation_diagnostics().get("session") == current, "同档候选被拒后保留原会话")
+	_error_code = ""
+	_started = false
+	manager.load_bevy_world(60, 60, other_slot)
+	if not await _wait_started():
+		_fail("切换到旧档失败：%s %s" % [_error_code, _error_message])
+		return
+	_check(int(manager.presentation_diagnostics().get("session", 0)) > current, "候选就绪后切换会话")
+	await _stop()
+	var saved := _read_meta(slot)
+	_check(saved.size() >= 10 and saved.decode_u16(8) == 3, "生存建档写出 v3")
+	_error_code = ""
+	manager.load_bevy_world(30, 60, slot)
+	var rejected := await _wait_error_or_start()
+	_check(rejected and not _started and _error_code == "save.fixed_step_mismatch",
+		"拒绝不同固定步长：%s %s" % [_error_code, _error_message])
+	manager.stop_bevy()
+	_check(_read_meta(slot) == saved, "步长不匹配不覆盖生存档")
+	await _load(slot, "按原步长恢复生存档")
 
 
 func _on_started() -> void:
