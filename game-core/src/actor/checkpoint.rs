@@ -1,4 +1,6 @@
-//! 固定帧边界的内存检查点。磁盘编码需另行定义版本和字段映射。
+//! 固定帧边界的内存检查点与独立的 V1 编码。
+
+mod v1;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -8,6 +10,7 @@ use game_engine::identity::StableEntityId;
 
 use crate::input::ActorInputProducers;
 
+/// Actor 运行时及输入生产者；实体引用已替换为稳定 ID。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActorCheckpoint {
     parts: Option<WorldParts<StableEntityId>>,
@@ -25,6 +28,7 @@ fn shells(world: &mut World) -> Result<HashMap<StableEntityId, Entity>, String> 
 }
 
 impl ActorCheckpoint {
+    /// 在固定帧之间捕获，拒绝尚未收集的消息和不完整的实体映射。
     pub fn capture(world: &mut World) -> Result<Self, String> {
         let inputs = world
             .get_resource::<ActorInputProducers>()
@@ -128,6 +132,10 @@ mod tests {
         assert!(ActorCheckpoint::capture(live).is_err());
         live.run_schedule(FixedUpdate);
         let saved = ActorCheckpoint::capture(live).unwrap();
+        let bytes = saved.encode_v1().unwrap();
+        let decoded = ActorCheckpoint::decode_v1(&bytes).unwrap();
+        assert_eq!(decoded, saved);
+        assert_eq!(decoded.encode_v1().unwrap(), bytes);
         let first = saved.inputs[&5];
 
         let mut replay = app();
@@ -135,7 +143,7 @@ mod tests {
         replay.spawn_empty();
         let mapped = shell(replay, 17);
         assert_ne!(actor, mapped);
-        saved.clone().restore(replay).unwrap();
+        decoded.restore(replay).unwrap();
         assert_eq!(ActorCheckpoint::capture(replay).unwrap(), saved);
         assert!(saved.restore(replay).is_err());
 
@@ -180,6 +188,8 @@ mod tests {
         world.spawn(StableEntityId(7));
         let empty = ActorCheckpoint::capture(&mut world).unwrap();
         assert!(empty.parts.is_none());
+        let bytes = empty.encode_v1().unwrap();
+        assert_eq!(ActorCheckpoint::decode_v1(&bytes).unwrap(), empty);
         empty.restore(&mut World::new()).unwrap();
 
         let mut live = app();
