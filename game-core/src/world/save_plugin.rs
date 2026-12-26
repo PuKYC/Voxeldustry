@@ -151,8 +151,16 @@ pub enum OrphanPolicy {
 pub struct WorldSavePaths(pub SavePaths);
 
 /// ActorRuntime 只允许在 FixedUpdate 调度退出后采集。
-#[derive(Resource)]
-struct PendingRuleSave(u64);
+#[derive(Resource, Default)]
+struct PendingRuleSave {
+    retries: u8,
+}
+
+const MAX_RULE_SAVE_RETRIES: u8 = 3;
+
+/// ActorRuntime 在 Last 收件且没有公开的收件集合；独立调度保证顺序。
+#[derive(bevy::ecs::schedule::ScheduleLabel, Debug, Clone, Copy, Hash, PartialEq, Eq)]
+struct AfterActorInbox;
 
 impl WorldSavePaths {
     /// 底层路径对象。
@@ -227,8 +235,11 @@ impl Plugin for WorldSavePlugin {
 
         // 退出存档与 FixedUpdate 无关：runner 退出前只补跑一帧 update，
         // FixedUpdate 可能一步都不走，所以必须挂在每帧必跑的 Last 上。
-        app.add_systems(FixedPostUpdate, save_rules_at_boundary)
-            .add_systems(Last, save_on_shutdown);
+        app.add_systems(FixedLast, save_rules_at_boundary)
+            .add_systems(AfterActorInbox, save_on_shutdown);
+        app.world_mut()
+            .resource_mut::<bevy::app::MainScheduleOrder>()
+            .insert_after(Last, AfterActorInbox);
     }
 }
 
@@ -339,15 +350,31 @@ fn save_now_system(world: &mut World, mut cursor: Local<MessageCursor<SaveNow>>)
     }
 
     if world.contains_resource::<crate::rules::RuleSaveSession>() {
-        world.insert_resource(PendingRuleSave(tick));
+        world.init_resource::<PendingRuleSave>();
     } else {
         perform_save(world, tick);
     }
 }
 
 fn save_rules_at_boundary(world: &mut World) {
-    if let Some(PendingRuleSave(tick)) = world.remove_resource::<PendingRuleSave>() {
-        perform_save(world, tick);
+    if let Some(request) = world.remove_resource::<PendingRuleSave>() {
+        let tick = world.resource::<SaveStore>().tick();
+        try_save(world, tick, Some(request.retries));
+    }
+}
+
+fn retry_rule_save(world: &mut World, retries: Option<u8>, reason: impl std::fmt::Display) {
+    match retries {
+        Some(count) if count < MAX_RULE_SAVE_RETRIES => {
+            let retries = count + 1;
+            world.insert_resource(PendingRuleSave { retries });
+            record_error(
+                world,
+                format!("{reason}；下一固定步重试 {retries}/{MAX_RULE_SAVE_RETRIES}"),
+            );
+        }
+        Some(_) => record_error(world, format!("{reason}；已达到存档重试上限")),
+        None => record_error(world, reason.to_string()),
     }
 }
 
@@ -356,6 +383,10 @@ fn save_rules_at_boundary(world: &mut World) {
 /// 屏障前检查目标与身份，屏障成功后才 [write_capture] 落盘并记账。失败只记
 /// [WorldSaveStatus::last_error]，不 panic、不前进 saves / last_world_tick。
 pub(super) fn perform_save(world: &mut World, tick: u64) {
+    try_save(world, tick, None);
+}
+
+fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
     // 只读会话：连采集都不做。SavePaths 已经在 store 层拒绝写入，这里提前
     // 返回只是省掉一次全量采集与后台任务，并给出一条明确日志。
     if world.contains_resource::<ReadOnlySession>()
@@ -413,6 +444,16 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
     }) {
         Ok(value) => value,
         Err(error) => {
+            // 规则检查点接口将上游错误转为文本；只在失败路径复核类型，
+            // 不解析错误字符串，也不消费或清空消息。
+            if matches!(
+                game_engine::actor::WorldParts::capture(world),
+                Err(game_engine::actor::CaptureError::PendingExternalMessages)
+            ) || matches!(error.kind(), game_engine::save::SaveErrorKind::Io { .. })
+            {
+                retry_rule_save(world, retries, format!("采集失败：{error}"));
+                return;
+            }
             if world.contains_resource::<crate::rules::RuleSaveSession>()
                 || world.contains_resource::<SlotRevision>()
             {
@@ -428,13 +469,17 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
     let quiesce_failure = match world.get_resource::<SaveStore>() {
         // 上面已经确认 SaveStore 存在；这里只是拿不到借用时不 panic。
         None => None,
-        Some(store) if !store.has_worker() => {
+        Some(store) if !store.has_worker() && prepared.0.frozen.is_none() => {
             // 离线 store（测试替身）不会写盘，磁盘就是权威，屏障无意义。
             None
         }
         Some(store) => match store.quiesce(QUIESCE_TIMEOUT) {
             Ok(()) => {
                 let dirty = store.dirty_count();
+                if dirty > 0 && prepared.0.frozen.is_some() {
+                    retry_rule_save(world, retries, "卸载块尚未提交，保留上次规则存档");
+                    return;
+                }
                 if dirty > 0
                     && world
                         .get_resource::<crate::voxel::stream::PendingUnloads>()
@@ -462,7 +507,7 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
     if let Some(error) = quiesce_failure {
         // 屏障失败时后台可能还有写会落地：不能采集 / 写 meta，否则合并写
         // 的前提（没有并发 region 写）不成立，可能再次丢块。
-        record_error(world, format!("落盘屏障失败：{error}"));
+        retry_rule_save(world, retries, format!("落盘屏障失败：{error}"));
         return;
     }
 
@@ -481,19 +526,20 @@ pub(super) fn perform_save(world: &mut World, tick: u64) {
         Err(error) => {
             if error.path() == "world.rules" {
                 world.insert_resource(SaveBlocked);
+                record_error(world, format!("写盘失败：{error}"));
+            } else {
+                retry_rule_save(world, retries, format!("写盘失败：{error}"));
             }
-            record_error(world, format!("写盘失败：{error}"));
         }
     }
 }
 
 /// exclusive 退出存档系统：消费 [BackendShutdown] 并做一次全量快照。
 ///
-/// # 为什么放在 `Last`
+/// # 为什么放在 `Last` 后
 ///
 /// runner 收到 Shutdown 后只保证再跑**一帧** `App::update()`；`FixedUpdate`
-/// 依赖累计时间，这一帧可能一步都不走，[save_now_system] 就不会被调度。
-/// `Last` 是主调度每帧必跑的最后一段，正好承接「退出前最后一次落盘」。
+/// 依赖累计时间，这一帧可能一步都不走。等 Actor 收件完成再采集，不推进模拟。
 ///
 /// # 为什么用 `remove_resource`
 ///
@@ -508,6 +554,7 @@ pub fn save_on_shutdown(world: &mut World) {
     if world.remove_resource::<BackendShutdown>().is_none() {
         return;
     }
+    world.remove_resource::<PendingRuleSave>();
     let Some(tick) = world.get_resource::<SaveStore>().map(SaveStore::tick) else {
         record_error(
             world,
@@ -669,6 +716,7 @@ mod tests {
     fn tick(app: &mut App) {
         app.world_mut().run_schedule(FixedUpdate);
         app.world_mut().run_schedule(FixedPostUpdate);
+        app.world_mut().run_schedule(FixedLast);
     }
 
     fn insert_filled_chunk(world: &mut World, volume: &mut VoxVolume, key: ChunkKey, value: u8) {
@@ -694,6 +742,109 @@ mod tests {
             .resource_mut::<VoxelDirtySet>()
             .mark_edited_for(Some(body), chunk, VoxelBox::FULL);
         (body, chunk)
+    }
+
+    #[test]
+    fn pending_actor_message_retries_at_next_complete_step_and_shutdown_does_not_tick() {
+        use crate::rules::{RuleSaveSession, RuleTick};
+        use game_engine::actor::{ActorEvent, ActorMessage, ActorProducer, ActorRuntime};
+        use game_engine::save::read_world_meta_with_frozen;
+
+        let dir = TempDir::new("v3_actor_retry");
+        let mut app = build_app(dir.path(), None, Some(RuleSaveSession(None)));
+        spawn_island_with_chunk(app.world_mut());
+        let id = app
+            .world_mut()
+            .resource_mut::<StableIdAllocator>()
+            .allocate();
+        let target = app.world_mut().spawn(id).id();
+        let archetype = crate::actor::archetype_for_player(app.world().resource::<ActorRuntime>());
+        crate::actor::attach_actor(app.world_mut(), target, archetype).unwrap();
+        let mut producer = ActorProducer::new(99);
+        let paths = SavePaths::new(dir.path());
+        app.world_mut().write_message(SaveNow);
+        app.world_mut().run_schedule(FixedUpdate);
+        app.world_mut().run_schedule(FixedPostUpdate);
+        app.world_mut().write_message(ActorMessage {
+            target,
+            order: producer.next_order(),
+            event: ActorEvent::Move,
+        });
+        app.world_mut().run_schedule(FixedLast);
+        assert!(app.world().contains_resource::<PendingRuleSave>());
+        assert!(!app.world().contains_resource::<SaveBlocked>());
+        assert!(!paths.world_meta().exists());
+        tick(&mut app);
+        assert!(!app.world().contains_resource::<PendingRuleSave>());
+        assert_eq!(app.world().resource::<WorldSaveStatus>().saves, 1);
+        assert_eq!(
+            read_world_meta_with_frozen(&paths)
+                .unwrap()
+                .unwrap()
+                .0
+                .world_tick,
+            2
+        );
+
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::ZERO,
+        ));
+        app.world_mut().write_message(ActorMessage {
+            target,
+            order: producer.next_order(),
+            event: ActorEvent::Move,
+        });
+        app.insert_resource(BackendShutdown);
+        app.update();
+        assert_eq!(app.world().resource::<WorldSaveStatus>().saves, 2);
+        assert_eq!(app.world().resource::<RuleTick>().0, 2);
+        assert_eq!(
+            read_world_meta_with_frozen(&paths)
+                .unwrap()
+                .unwrap()
+                .0
+                .world_tick,
+            2
+        );
+    }
+
+    #[test]
+    fn v3_failed_barrier_keeps_request_until_retry_limit_and_allows_manual_retry() {
+        use crate::rules::RuleSaveSession;
+        let dir = TempDir::new("v3_barrier");
+        let paths = SavePaths::new(dir.path());
+        let mut app = build_app(dir.path(), None, Some(RuleSaveSession(None)));
+        let (body, key) = spawn_island_with_chunk(app.world_mut());
+        app.world_mut().write_message(SaveNow);
+        tick(&mut app);
+        let original = fs::read(paths.world_meta()).unwrap();
+        let region = fs::read(paths.region(body, key)).unwrap();
+        let mut store = app.world_mut().resource_mut::<SaveStore>();
+        store.shutdown_worker();
+        store.write(body, key, pending_record(3)).unwrap();
+        app.world_mut().write_message(SaveNow);
+        for attempt in 0..=MAX_RULE_SAVE_RETRIES {
+            tick(&mut app);
+            assert_eq!(
+                app.world().contains_resource::<PendingRuleSave>(),
+                attempt < MAX_RULE_SAVE_RETRIES
+            );
+            assert_eq!(fs::read(paths.world_meta()).unwrap(), original);
+            assert_eq!(fs::read(paths.region(body, key)).unwrap(), region);
+        }
+        assert!(app
+            .world()
+            .resource::<WorldSaveStatus>()
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("上限"));
+        let config = app.world().resource::<SaveConfig>().clone();
+        app.insert_resource(SaveStore::new(config));
+        app.world_mut().write_message(SaveNow);
+        tick(&mut app);
+        assert_eq!(app.world().resource::<WorldSaveStatus>().saves, 2);
+        assert_eq!(app.world().resource::<WorldSaveStatus>().last_error, None);
     }
 
     #[test]
