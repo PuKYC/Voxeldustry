@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bevy::prelude::*;
 use crossbeam_channel::{Receiver, Sender};
@@ -14,11 +15,13 @@ use game_engine::backend::{self, EngineConfig, GameModule, ModuleBuildFailure};
 #[cfg(test)]
 use game_engine::input::ResolvedActions;
 use game_engine::residency::MemorySoftLimitHandle;
+use game_engine::save::{read_world_meta_with_frozen, FrozenWorld, SavePaths, WorldMeta};
 
 use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::dev::demo::DemoPlugin;
 use crate::mods::{default_core_mods, CoreMods};
 use crate::package::{collect_active_mod_ui, ActiveModUi, LoadedPackage};
+use crate::rules::RuleSaveSession;
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::ObjectTablesHandle;
 use crate::voxel::terrain::{TerrainConfig, TerrainMode, VoxelLodHandle, VoxelLodRuntime};
@@ -69,12 +72,30 @@ fn slot_error(code: &str, message: impl Into<String>) -> ModuleBuildFailure {
 }
 
 /// 只读获取存档元数据；文件损坏或缺失时返回结构化错误，不尝试建档。
-pub fn read_slot_meta(
+pub fn read_slot_meta(root: &std::path::Path) -> Result<WorldMeta, ModuleBuildFailure> {
+    read_slot(root).map(|(meta, _)| meta)
+}
+
+fn read_slot(
     root: &std::path::Path,
-) -> Result<game_engine::save::WorldMeta, ModuleBuildFailure> {
-    game_engine::save::read_world_meta(&game_engine::save::SavePaths::read_only(root))
+) -> Result<(WorldMeta, Option<FrozenWorld>), ModuleBuildFailure> {
+    read_world_meta_with_frozen(&SavePaths::read_only(root))
         .map_err(|err| slot_error(err.kind().code(), err.to_string()))?
         .ok_or_else(|| slot_error("save.not_found", format!("存档不存在：{}", root.display())))
+}
+
+/// 仅用于 Auto 解码失败时区分旧档恢复与 v3 拒绝，不在这里解析模块。
+fn has_frozen_header(paths: &SavePaths) -> bool {
+    use std::io::Read;
+    let main = paths.world_meta();
+    [paths.recovered(&main), main].iter().any(|path| {
+        let mut header = [0; 10];
+        std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+            && header[..8] == game_engine::save::WORLD_MAGIC
+            && u16::from_le_bytes([header[8], header[9]]) >= 3
+    })
 }
 
 /// 后台 Bevy 实例的配置参数。
@@ -199,6 +220,8 @@ impl Default for BevyBackendConfig {
 /// StreamingWorldPlugin 在同一遍 build 里读 SaveRoot 决定是否接存档层；
 /// 顺序反了两个资源都还是默认值（Eager / 不落盘），而且不会有任何报错。
 struct CoreGameModule {
+    create_survival: bool,
+    fixed_step: Duration,
     session_tables_tx: Option<Sender<SessionTables>>,
     enable_demo: bool,
     perf_entity_count: Option<usize>,
@@ -375,7 +398,13 @@ impl CoreGameModule {
     }
 
     fn assemble_world(&self, app: &mut App) -> Result<(), ModuleBuildFailure> {
-        let meta = self.prepare_slot()?;
+        if self.create_survival && self.slot_mode != WorldSlotMode::Create {
+            return Err(slot_error("save.invalid_slot", "生存建档只允许显式 Create"));
+        }
+        let (meta, frozen) = match self.prepare_slot()? {
+            Some((meta, frozen)) => (Some(meta), frozen),
+            None => (None, None),
+        };
         let plugins = meta
             .as_ref()
             .map(|m| m.plugins.as_slice())
@@ -409,11 +438,32 @@ impl CoreGameModule {
         if self.slot_mode != WorldSlotMode::Auto || meta.is_some() {
             validate_slot_assembly(self.slot_mode, &selection, &mods, overrides, meta.as_ref())?;
         }
-        let prepared = CoreGameBuilder::new(mods, overrides)
+        let builder = CoreGameBuilder::new(mods, overrides)
             .profile(&selection)
-            .read_only(self.read_only)
-            .prepare()
-            .map_err(|error| slot_error(error.code(), error.to_string()))?;
+            .read_only(self.read_only);
+        let prepared = if let Some(archive) = &frozen {
+            let (prepared, step) = builder
+                .prepare_frozen(archive)
+                .map_err(|error| slot_error("save.rule_definition", error.to_string()))?;
+            // 引擎在模块安装之后按 EngineConfig 设置 Time<Fixed>。
+            // 不能靠在这里插入 Time 资源覆盖启动配置。
+            if step != self.fixed_step {
+                return Err(slot_error(
+                    "save.fixed_step_mismatch",
+                    format!("存档步长 {step:?} 与启动配置 {:?} 不一致", self.fixed_step),
+                ));
+            }
+            prepared
+        } else {
+            let builder = if self.create_survival {
+                builder.offline_rules(true)
+            } else {
+                builder
+            };
+            builder
+                .prepare()
+                .map_err(|error| slot_error(error.code(), error.to_string()))?
+        };
         if let Some(saved) = &meta {
             let mut actions = prepared.definition().tables().actions().table().to_vec();
             actions.sort_by_key(|a| a.name);
@@ -441,6 +491,9 @@ impl CoreGameModule {
             create_slot_dir(root)?;
         }
         self.insert_startup_resources(app);
+        if self.create_survival || frozen.is_some() {
+            app.insert_resource(RuleSaveSession(frozen));
+        }
         if let Some(saved) = &meta {
             app.insert_resource(WorldSlotMode::Open);
             if let Some(mut config) = app.world_mut().get_resource_mut::<TerrainConfig>() {
@@ -456,19 +509,18 @@ impl CoreGameModule {
         Ok(())
     }
 
-    fn prepare_slot(&self) -> Result<Option<game_engine::save::WorldMeta>, ModuleBuildFailure> {
+    fn prepare_slot(&self) -> Result<Option<(WorldMeta, Option<FrozenWorld>)>, ModuleBuildFailure> {
         if self.slot_mode == WorldSlotMode::Auto {
             if let Some(root) = self
                 .save_dir
                 .as_deref()
                 .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
             {
-                // 坏档仍交给原有 Startup 恢复策略；有效档一律走严格 Open。
-                return match game_engine::save::read_world_meta(
-                    &game_engine::save::SavePaths::read_only(root),
-                ) {
+                let paths = SavePaths::read_only(root);
+                // 保留旧档恢复策略；冻结档解码失败不能回退到可写的新世界。
+                return match read_world_meta_with_frozen(&paths) {
                     Ok(meta) => Ok(meta),
-                    Err(err) if err.kind().is_world_rejection() => {
+                    Err(err) if err.kind().is_world_rejection() || has_frozen_header(&paths) => {
                         Err(slot_error(err.kind().code(), err.to_string()))
                     }
                     Err(_) => Ok(None),
@@ -482,7 +534,7 @@ impl CoreGameModule {
             .filter(|_| self.terrain_mode == TerrainMode::Streaming && !self.read_only)
             .ok_or_else(|| slot_error("save.invalid_slot", "显式存档操作需要可写流式世界路径"))?;
         if self.slot_mode == WorldSlotMode::Open {
-            read_slot_meta(root).map(Some)
+            read_slot(root).map(Some)
         } else {
             Ok(None)
         }
@@ -557,12 +609,52 @@ pub fn run_bevy_backend(
     config: BevyBackendConfig,
     bridge: ClientBridge,
 ) {
+    run_backend(ctrl_rx, life_tx, session, config, bridge, false);
+}
+
+/// Rust 宿主显式创建生存规则档。要求可写的 Streaming + Create；
+/// 重开时直接调用原有 `run_bevy_backend`，由存档选择程序和图。
+pub fn run_bevy_backend_with_survival(
+    ctrl_rx: Receiver<BevyControlMsg>,
+    life_tx: Sender<FromBevy>,
+    session: u64,
+    config: BevyBackendConfig,
+    bridge: ClientBridge,
+) {
+    run_backend(ctrl_rx, life_tx, session, config, bridge, true);
+}
+
+fn run_backend(
+    ctrl_rx: Receiver<BevyControlMsg>,
+    life_tx: Sender<FromBevy>,
+    session: u64,
+    config: BevyBackendConfig,
+    bridge: ClientBridge,
+    create_survival: bool,
+) {
+    let Some(fixed_step) = Duration::try_from_secs_f64(config.fixed_hz.recip())
+        .ok()
+        .filter(|dt| !dt.is_zero())
+    else {
+        for payload in [
+            BevyLifecycleMsg::Error {
+                code: "backend.fixed_hz".into(),
+                message: "固定步频无效".into(),
+            },
+            BevyLifecycleMsg::Stopped(1),
+        ] {
+            let _ = life_tx.send(FromBevy { session, payload });
+        }
+        return;
+    };
     let _ = backend::run_headless::<CoreSpec, _>(
         EngineConfig {
             runner_hz: config.runner_hz,
             fixed_hz: config.fixed_hz,
         },
         CoreGameModule {
+            create_survival,
+            fixed_step,
             session_tables_tx: config.session_tables_tx,
             enable_demo: config.enable_demo,
             perf_entity_count: config.perf_entity_count,
@@ -601,6 +693,8 @@ mod tests {
     /// 只关心装配顺序：其它装饰字段全关，避免把 demo / perf / 观察者一起拉起来。
     fn module(terrain_mode: TerrainMode, save_dir: Option<PathBuf>) -> CoreGameModule {
         CoreGameModule {
+            create_survival: false,
+            fixed_step: Time::<Fixed>::from_hz(60.0).timestep(),
             session_tables_tx: None,
             enable_demo: false,
             perf_entity_count: None,
@@ -685,6 +779,157 @@ mod tests {
         );
     }
 
+    fn survival_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "survival-slot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn invalid_fixed_rate_never_starts_or_creates_a_slot() {
+        let path = survival_path();
+        for fixed_hz in [0.0, -1.0, f64::NAN, f64::INFINITY, 1.0e20] {
+            let (_ctrl, rx) = crossbeam_channel::unbounded();
+            let (tx, events) = crossbeam_channel::unbounded();
+            run_bevy_backend_with_survival(
+                rx,
+                tx,
+                1,
+                BevyBackendConfig {
+                    fixed_hz,
+                    slot_mode: WorldSlotMode::Create,
+                    terrain_mode: TerrainMode::Streaming,
+                    save_dir: Some(path.clone()),
+                    ..Default::default()
+                },
+                ClientBridge::with_semantics(
+                    1,
+                    crate::presentation::semantics::SemanticRegistry::new(),
+                ),
+            );
+            assert!(matches!(events.try_recv().unwrap().payload,
+                BevyLifecycleMsg::Error { code, .. } if code == "backend.fixed_hz"));
+            assert!(matches!(
+                events.try_recv().unwrap().payload,
+                BevyLifecycleMsg::Stopped(1)
+            ));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn survival_creation_requires_explicit_writable_slot_and_death_before_install() {
+        let path = survival_path();
+        let mut create = module(TerrainMode::Streaming, Some(path.clone()));
+        create.create_survival = true;
+        create.plugins = Some(
+            REQUIRED_WORLD_PLUGINS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        for (mode, read_only, code) in [
+            (WorldSlotMode::Auto, false, "save.invalid_slot"),
+            (WorldSlotMode::Open, false, "save.invalid_slot"),
+            (WorldSlotMode::Create, true, "save.invalid_slot"),
+            (WorldSlotMode::Create, false, "mod.definition"),
+        ] {
+            create.slot_mode = mode;
+            create.read_only = read_only;
+            let mut app = assembly_app();
+            create.build(&mut app);
+            assert_eq!(app.world().resource::<ModuleBuildFailure>().code, code);
+            assert!(!app.world().contains_resource::<RuleSaveSession>());
+            assert!(!app.world().contains_resource::<GameDefinition>());
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn survival_slot_preloads_the_same_program_in_open_and_auto() {
+        use crate::rules::{PreparedRules, SurvivalDefaults};
+        use game_engine::save::write_world_meta_with_frozen;
+        let root = survival_path();
+        let mut create = module(TerrainMode::Streaming, Some(root.clone()));
+        create.slot_mode = WorldSlotMode::Create;
+        create.create_survival = true;
+        let mut app = assembly_app();
+        create.build(&mut app);
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        assert!(app.world().resource::<RuleSaveSession>().0.is_none());
+        assert!(app.world().contains_resource::<SurvivalDefaults>());
+        let rules = app.world().resource::<PreparedRules>().fingerprint();
+        app.finish();
+        app.cleanup();
+        app.update();
+        drop(app);
+        let (meta, frozen) = read_slot(&root).unwrap();
+        let mut archive = frozen.expect("首存必须包含规则和调度图");
+        assert_eq!(read_slot_meta(&root).unwrap(), meta);
+        for mode in [WorldSlotMode::Open, WorldSlotMode::Auto] {
+            let mut open = module(TerrainMode::Streaming, Some(root.clone()));
+            open.slot_mode = mode;
+            open.plugins = Some(vec!["bogus".into()]);
+            let mut candidate = assembly_app();
+            open.build(&mut candidate);
+            assert_eq!(candidate.world().get_resource::<ModuleBuildFailure>(), None);
+            assert_eq!(
+                candidate.world().resource::<RuleSaveSession>().0.as_ref(),
+                Some(&archive)
+            );
+            assert_eq!(
+                candidate.world().resource::<PreparedRules>().fingerprint(),
+                rules
+            );
+            candidate.finish();
+            candidate.cleanup();
+            candidate.update();
+            assert!(
+                candidate
+                    .world()
+                    .resource::<crate::world::streaming::WorldLoadReport>()
+                    .loaded_from_save
+            );
+            drop(candidate);
+
+            open.fixed_step = Duration::from_millis(50);
+            let mut wrong = assembly_app();
+            open.build(&mut wrong);
+            assert_eq!(
+                wrong.world().resource::<ModuleBuildFailure>().code,
+                "save.fixed_step_mismatch"
+            );
+            assert!(!wrong.world().contains_resource::<GameDefinition>());
+        }
+
+        archive.definition_fingerprint[0] ^= 1;
+        let paths = SavePaths::new(&root);
+        write_world_meta_with_frozen(&paths, &meta, Some(&archive)).unwrap();
+        let original = std::fs::read(paths.world_meta()).unwrap();
+        let auto = module(TerrainMode::Streaming, Some(root.clone()));
+        let mut wrong = assembly_app();
+        auto.build(&mut wrong);
+        assert_eq!(
+            wrong.world().resource::<ModuleBuildFailure>().code,
+            "save.rule_definition"
+        );
+        assert!(!wrong.world().contains_resource::<GameDefinition>());
+        assert_eq!(std::fs::read(paths.world_meta()).unwrap(), original);
+
+        std::fs::write(paths.world_meta(), &original[..10]).unwrap();
+        let mut truncated = assembly_app();
+        auto.build(&mut truncated);
+        assert!(truncated.world().contains_resource::<ModuleBuildFailure>());
+        assert!(!truncated.world().contains_resource::<RuleSaveSession>());
+        assert_eq!(std::fs::read(paths.world_meta()).unwrap(), original[..10]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn explicit_slots_restore_independent_profiles_and_reject_replacement() {
         let root = std::env::temp_dir().join(format!(
@@ -711,10 +956,15 @@ mod tests {
             let mut app = assembly_app();
             create.build(&mut app);
             assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+            assert!(!app.world().contains_resource::<RuleSaveSession>());
+            assert!(!app
+                .world()
+                .contains_resource::<crate::rules::PreparedRules>());
             app.finish();
             app.cleanup();
             app.update();
             let meta = read_slot_meta(&path).unwrap();
+            assert!(read_slot(&path).unwrap().1.is_none());
             assert!(!meta.bodies.is_empty());
             assert_eq!(meta.params[0].value, value);
             assert_eq!(
