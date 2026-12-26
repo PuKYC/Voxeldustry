@@ -91,7 +91,7 @@ impl CoreGameBuilder {
         self
     }
 
-    /// 仅供无存档的离线世界显式选择。false 只启用死亡规则。
+    /// 离线新世界显式选择。false 只启用死亡规则。持久化另由会话入口授权。
     pub fn offline_rules(mut self, survival: bool) -> Self {
         self.offline_rules = Some(survival);
         self
@@ -107,9 +107,7 @@ impl CoreGameBuilder {
         self,
         archive: &game_engine::save::FrozenWorld,
     ) -> Result<App, WorldBuildError> {
-        let (rules, step) =
-            RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
-        let prepared = self.prepare_with_rules(Some(rules))?;
+        let (prepared, step) = self.prepare_frozen(archive)?;
         let mut candidate = App::new();
         candidate
             .add_plugins(MinimalPlugins)
@@ -118,6 +116,28 @@ impl CoreGameBuilder {
         RuleCheckpoint::restore_frozen(archive, candidate.world_mut())
             .map_err(ModError::Definition)?;
         Ok(candidate)
+    }
+
+    /// 严格复用已保存的程序和调度图。预检时不安装插件，不重新规划。
+    pub(crate) fn prepare_frozen(
+        self,
+        archive: &game_engine::save::FrozenWorld,
+    ) -> Result<(PreparedGame, std::time::Duration), WorldBuildError> {
+        let (rules, step) =
+            RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
+        let rules_id = rules.fingerprint();
+        let prepared = self.prepare_with_rules(Some(rules))?;
+        // 与 RuleCheckpoint 的 core.simulation.v1 编码一致；在调用任何安装钩子前
+        // 拒绝对象表、参数、Actor 版本或 profile 漂移。
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"core.simulation.v1");
+        hash.update(&rules_id);
+        hash.update(&step.as_nanos().to_le_bytes());
+        hash.update(&prepared.definition().fingerprint());
+        if hash.finalize().as_bytes() != &archive.definition_fingerprint {
+            return Err(ModError::Definition("存档模拟定义指纹不匹配".into()).into());
+        }
+        Ok((prepared, step))
     }
 
     fn prepare_with_rules(
