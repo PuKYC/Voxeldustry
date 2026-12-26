@@ -87,20 +87,19 @@ impl ActorInputProducers {
     }
 }
 
+type ControlledInput = (
+    Entity,
+    &'static PlayerInput,
+    &'static ActorInstance,
+    Option<&'static mut MoveDirection>,
+    Option<&'static mut LookDelta>,
+);
+
 /// Dispatch 后读取本 tick 的权限。方向只携带连续量，移动模式由状态机决定。
 pub fn apply_input_state(
     runtime: Res<ActorRuntime>,
     mut commands: Commands,
-    mut controlled: Query<
-        (
-            Entity,
-            &PlayerInput,
-            &ActorInstance,
-            Option<&mut MoveDirection>,
-            Option<&mut LookDelta>,
-        ),
-        With<ControlledBy>,
-    >,
+    mut controlled: Query<ControlledInput, (With<ControlledBy>, Without<PendingDespawn>)>,
 ) {
     for (entity, input, actor, direction, look) in &mut controlled {
         let next_direction = MoveDirection {
@@ -282,17 +281,19 @@ fn request(runtime: &ActorRuntime, emit: &mut impl FnMut(ActorEvent), ability: &
     }
 }
 
+type ActorCapsInput = (
+    Entity,
+    &'static ActorInstance,
+    Option<&'static ControlledBy>,
+    Has<LocalPlayer>,
+    Option<&'static ActorInputCaps>,
+);
+
 /// 读取/更新表现用输入能力快照。
 pub fn update_actor_input_caps(
     runtime: Option<Res<ActorRuntime>>,
     mut commands: Commands,
-    actors: Query<(
-        Entity,
-        &ActorInstance,
-        Option<&ControlledBy>,
-        Has<LocalPlayer>,
-        Option<&ActorInputCaps>,
-    )>,
+    actors: Query<ActorCapsInput>,
 ) {
     let Some(runtime) = runtime else {
         return;
