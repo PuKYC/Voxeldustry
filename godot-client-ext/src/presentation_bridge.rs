@@ -36,7 +36,7 @@ use game_core::static_data::item;
 use game_core::static_data::ObjectTables;
 use game_core::voxel::StreamStats;
 use game_core::world::streaming::WorldLoadReport;
-use game_core::world::{ActionDiff, ModDiff, ParamDiff, WorldLoadDiff};
+use game_core::world::{ActionDiff, ModDiff, ParamDiff, RuleDiff, WorldLoadDiff};
 
 /// 动作表 → `Array[Dictionary]`，每项 `{ name, bit, channel? }`。
 ///
@@ -782,9 +782,13 @@ pub fn streaming_diagnostics_to_dictionary(snapshot: &StreamingDiagnostics) -> V
 ///               saved_channel_bit, current_channel_bit }]
 ///   params:  [{ kind: "missing"|"extra"|"changed", key, saved_value, current_value,
 ///               saved_ty, current_ty, saved_scale, current_scale }]
+///   rules:   { saved_identity, current_identity, saved_rules, current_rules,
+///              saved_step_nanos, current_step_nanos, saved_survival, current_survival,
+///              identity_changed, rules_changed, step_changed, survival_changed }
 ///
 /// 不适用的字段用 -1（Godot 只有 i64；动作 ID / 参数值都非负）。
 /// params 只包含世界参数：Debug 参数不落盘，没有可比对的存档值。
+/// rules 始终输出：缺失字符串为 ""、缺失步长 / 生存开关为 -1。
 pub fn world_load_diff_to_dictionary(diff: Option<&WorldLoadDiff>) -> VarDictionary {
     let mut out = VarDictionary::new();
     let Some(diff) = diff else {
@@ -915,6 +919,72 @@ pub fn world_load_diff_to_dictionary(diff: Option<&WorldLoadDiff>) -> VarDiction
     }
     out.set("params", &params);
 
+    out.set("rules", &rule_diff_to_dictionary(&diff.rules));
+
+    out
+}
+
+/// `RuleDiff` 的纯数据契约（与 Godot 类型无关，供脱离引擎的单测锁死）。
+#[derive(Debug, PartialEq, Eq)]
+struct RuleDiffContract {
+    saved_identity: String,
+    current_identity: String,
+    saved_rules: String,
+    current_rules: String,
+    saved_step_nanos: i64,
+    current_step_nanos: i64,
+    saved_survival: i64,
+    current_survival: i64,
+    identity_changed: bool,
+    rules_changed: bool,
+    step_changed: bool,
+    survival_changed: bool,
+}
+
+fn rule_step_nanos_to_i64(value: Option<u64>) -> i64 {
+    value.map_or(-1, |nanos| i64::try_from(nanos).unwrap_or(i64::MAX))
+}
+
+fn rule_survival_to_i64(value: Option<bool>) -> i64 {
+    match value {
+        None => -1,
+        Some(false) => 0,
+        Some(true) => 1,
+    }
+}
+
+fn rule_diff_contract(rules: &RuleDiff) -> RuleDiffContract {
+    RuleDiffContract {
+        saved_identity: rules.saved_identity.clone().unwrap_or_default(),
+        current_identity: rules.current_identity.clone().unwrap_or_default(),
+        saved_rules: rules.saved_rules.clone().unwrap_or_default(),
+        current_rules: rules.current_rules.clone().unwrap_or_default(),
+        saved_step_nanos: rule_step_nanos_to_i64(rules.saved_step_nanos),
+        current_step_nanos: rule_step_nanos_to_i64(rules.current_step_nanos),
+        saved_survival: rule_survival_to_i64(rules.saved_survival),
+        current_survival: rule_survival_to_i64(rules.current_survival),
+        identity_changed: rules.identity_changed,
+        rules_changed: rules.rules_changed,
+        step_changed: rules.step_changed,
+        survival_changed: rules.survival_changed,
+    }
+}
+
+fn rule_diff_to_dictionary(rules: &RuleDiff) -> VarDictionary {
+    let contract = rule_diff_contract(rules);
+    let mut out = VarDictionary::new();
+    out.set("saved_identity", contract.saved_identity.as_str());
+    out.set("current_identity", contract.current_identity.as_str());
+    out.set("saved_rules", contract.saved_rules.as_str());
+    out.set("current_rules", contract.current_rules.as_str());
+    out.set("saved_step_nanos", contract.saved_step_nanos);
+    out.set("current_step_nanos", contract.current_step_nanos);
+    out.set("saved_survival", contract.saved_survival);
+    out.set("current_survival", contract.current_survival);
+    out.set("identity_changed", contract.identity_changed);
+    out.set("rules_changed", contract.rules_changed);
+    out.set("step_changed", contract.step_changed);
+    out.set("survival_changed", contract.survival_changed);
     out
 }
 
@@ -982,7 +1052,11 @@ fn world_load_report_to_dictionary(report: Option<&WorldLoadReport>) -> VarDicti
 
 #[cfg(test)]
 mod tests {
-    use super::{voxel_table_data, VOXEL_TABLE_KEYS};
+    use super::{
+        rule_diff_contract, rule_step_nanos_to_i64, rule_survival_to_i64, voxel_table_data,
+        RuleDiffContract, VOXEL_TABLE_KEYS,
+    };
+    use game_core::world::RuleDiff;
 
     /// 导出契约的纯数据面：键集合恰为两项、block_names 长度 256、名字契约。
     ///
@@ -1036,5 +1110,71 @@ mod tests {
         for (id, want) in expected.iter().enumerate() {
             assert_eq!(data.block_names[id], *want);
         }
+    }
+
+    /// rules 契约：缺省全部退化为 "" / -1 / false，字段一一搬运。
+    #[test]
+    fn rule_diff_contract_defaults_to_empty_contract() {
+        let contract = rule_diff_contract(&RuleDiff::default());
+        assert_eq!(
+            contract,
+            RuleDiffContract {
+                saved_identity: String::new(),
+                current_identity: String::new(),
+                saved_rules: String::new(),
+                current_rules: String::new(),
+                saved_step_nanos: -1,
+                current_step_nanos: -1,
+                saved_survival: -1,
+                current_survival: -1,
+                identity_changed: false,
+                rules_changed: false,
+                step_changed: false,
+                survival_changed: false,
+            }
+        );
+    }
+
+    /// rules 契约：字符串 / 步长 / 三态生存开关 / 差异标志逐项机械转换。
+    #[test]
+    fn rule_diff_contract_maps_values_and_flags() {
+        let rules = RuleDiff {
+            saved_identity: Some("saved-id".to_string()),
+            current_identity: Some("current-id".to_string()),
+            saved_rules: Some("rule-a".to_string()),
+            current_rules: None,
+            saved_step_nanos: Some(16_666_667),
+            current_step_nanos: Some(u64::MAX),
+            saved_survival: Some(false),
+            current_survival: Some(true),
+            identity_changed: true,
+            rules_changed: true,
+            step_changed: false,
+            survival_changed: true,
+        };
+        let contract = rule_diff_contract(&rules);
+        assert_eq!(contract.saved_identity, "saved-id");
+        assert_eq!(contract.current_identity, "current-id");
+        assert_eq!(contract.saved_rules, "rule-a");
+        assert_eq!(contract.current_rules, "");
+        assert_eq!(contract.saved_step_nanos, 16_666_667);
+        assert_eq!(contract.current_step_nanos, i64::MAX);
+        assert_eq!(contract.saved_survival, 0);
+        assert_eq!(contract.current_survival, 1);
+        assert!(contract.identity_changed);
+        assert!(contract.rules_changed);
+        assert!(!contract.step_changed);
+        assert!(contract.survival_changed);
+    }
+
+    #[test]
+    fn rule_scalar_conversions_saturate_and_map_none() {
+        assert_eq!(rule_step_nanos_to_i64(None), -1);
+        assert_eq!(rule_step_nanos_to_i64(Some(0)), 0);
+        assert_eq!(rule_step_nanos_to_i64(Some(42)), 42);
+        assert_eq!(rule_step_nanos_to_i64(Some(u64::MAX)), i64::MAX);
+        assert_eq!(rule_survival_to_i64(None), -1);
+        assert_eq!(rule_survival_to_i64(Some(false)), 0);
+        assert_eq!(rule_survival_to_i64(Some(true)), 1);
     }
 }

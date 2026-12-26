@@ -122,22 +122,26 @@ func load_diff(diff: Dictionary) -> void:
 	var plugins: Dictionary = _as_dictionary(diff.get("plugins", {}))
 	var actions: Array = _as_array(diff.get("actions", []))
 	var params: Array = _as_array(diff.get("params", []))
+	var rules: Dictionary = _as_dictionary(diff.get("rules", {}))
+	var rule_rows: Array = _collect_rule_rows(rules)
 
 	var missing_plugins: Array = _as_array(plugins.get("missing", []))
 	var extra_plugins: Array = _as_array(plugins.get("extra", []))
 	var order_changed := bool(plugins.get("order_changed", false))
 
 	if mods.is_empty() and missing_plugins.is_empty() and extra_plugins.is_empty() \
-			and not order_changed and actions.is_empty() and params.is_empty():
+			and not order_changed and actions.is_empty() and params.is_empty() \
+			and rule_rows.is_empty():
 		_summary.text = "装配完全一致：当前 mod、插件、动作表与参数都能对上存档。"
 		_summary.add_theme_color_override("font_color", OK_COLOR)
 		return
 
-	_summary.text = "共 %d 项 mod、%d 项插件、%d 条动作、%d 个参数对不上；世界以只读方式打开，原档未被改写。" % [
+	_summary.text = "共 %d 项 mod、%d 项插件、%d 条动作、%d 个参数、%d 项规则对不上；世界以只读方式打开，原档未被改写。" % [
 		mods.size(),
 		missing_plugins.size() + extra_plugins.size() + (1 if order_changed else 0),
 		actions.size(),
 		params.size(),
+		rule_rows.size(),
 	]
 	_summary.add_theme_color_override("font_color", WARN_COLOR)
 
@@ -168,6 +172,11 @@ func load_diff(diff: Dictionary) -> void:
 		var rows := _add_section("params", "World params")
 		for raw in params:
 			_add_row(rows, _format_param(raw))
+
+	if not rule_rows.is_empty():
+		var rows := _add_section("rules", "Rules / definition")
+		for line in rule_rows:
+			_add_row(rows, String(line))
 
 
 func section_count() -> int:
@@ -269,6 +278,67 @@ func _format_action(raw: Variant) -> String:
 				int(entry.get("saved_channel_bit", -1)),
 				int(entry.get("current_channel_bit", -1)),
 			]
+
+
+## 仅收集实际变化的规则项；全空 / 全 -1 / 全 false 的旧数据视为无差异。
+func _collect_rule_rows(rules: Dictionary) -> Array:
+	var rows: Array = []
+	if rules.is_empty():
+		return rows
+	var saved_identity := String(rules.get("saved_identity", ""))
+	var current_identity := String(rules.get("current_identity", ""))
+	var saved_rules := String(rules.get("saved_rules", ""))
+	var current_rules := String(rules.get("current_rules", ""))
+	var saved_step := int(rules.get("saved_step_nanos", -1))
+	var current_step := int(rules.get("current_step_nanos", -1))
+	var saved_survival := int(rules.get("saved_survival", -1))
+	var current_survival := int(rules.get("current_survival", -1))
+
+	if bool(rules.get("identity_changed", false)) or saved_identity != current_identity:
+		rows.append("~ definition identity: saved %s, current %s" % [
+			_rule_value_text(rules, "saved_identity", "string"),
+			_rule_value_text(rules, "current_identity", "string"),
+		])
+	if bool(rules.get("rules_changed", false)) or saved_rules != current_rules:
+		rows.append("~ rules fingerprint: saved %s, current %s" % [
+			_rule_value_text(rules, "saved_rules", "string"),
+			_rule_value_text(rules, "current_rules", "string"),
+		])
+	if bool(rules.get("step_changed", false)) or saved_step != current_step:
+		rows.append("~ fixed step: saved %s, current %s" % [
+			_rule_value_text(rules, "saved_step_nanos", "nanos"),
+			_rule_value_text(rules, "current_step_nanos", "nanos"),
+		])
+	if bool(rules.get("survival_changed", false)) or saved_survival != current_survival:
+		rows.append("~ survival toggle: saved %s, current %s" % [
+			_rule_value_text(rules, "saved_survival", "survival"),
+			_rule_value_text(rules, "current_survival", "survival"),
+		])
+	return rows
+
+
+func _rule_value_text(rules: Dictionary, key: String, kind: String) -> String:
+	if not rules.has(key):
+		return "unknown"
+	var raw: Variant = rules[key]
+	if typeof(raw) == TYPE_NIL:
+		return "unknown"
+	match kind:
+		"string":
+			return "\"%s\"" % String(raw)
+		"nanos":
+			var nanos := int(raw)
+			if nanos < 0:
+				return "unknown"
+			return "%d ns" % nanos
+		"survival":
+			var flag := int(raw)
+			if flag == 0:
+				return "false"
+			if flag == 1:
+				return "true"
+			return "unknown"
+	return String(raw)
 
 
 func _format_param(raw: Variant) -> String:

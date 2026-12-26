@@ -101,7 +101,85 @@ func _initialize() -> void:
 	panel.load_diff({})
 	_check(panel.section_count() == 0, "重新 load 空差异应清空旧分区")
 
-	# 8) 两个动作各发各的信号，面板自身不隐藏（由 UiRoot 决定）。
+	# 8) 旧数据 / 全空 rules 字典不算规则差异。
+	panel.load_diff({
+		"rules": {
+			"saved_identity": "",
+			"current_identity": "",
+			"saved_rules": "",
+			"current_rules": "",
+			"saved_step_nanos": -1,
+			"current_step_nanos": -1,
+			"saved_survival": -1,
+			"current_survival": -1,
+			"identity_changed": false,
+			"rules_changed": false,
+			"step_changed": false,
+			"survival_changed": false,
+		},
+	})
+	_check(panel.section_count() == 0, "全空 rules 字典不应产生分区")
+	_check(panel.summary_text().contains("一致"), "全空 rules 字典摘要应保持一致，实际：%s" % panel.summary_text())
+
+	# 9) 只有规则差异：identity / step / survival 各一行，摘要计入规则项并按差异着色路径。
+	panel.load_diff({
+		"rules": {
+			"saved_identity": "id-a",
+			"current_identity": "id-b",
+			"saved_rules": "same",
+			"current_rules": "same",
+			"saved_step_nanos": 16666667,
+			"current_step_nanos": 20000000,
+			"saved_survival": 1,
+			"current_survival": 0,
+			"identity_changed": true,
+			"rules_changed": false,
+			"step_changed": true,
+			"survival_changed": true,
+		},
+	})
+	_check(panel.section_count() == 1, "只有规则差异应有 1 个分区")
+	_check(panel.row_count("rules") == 3, "规则差异应有 3 行，实际 %d" % panel.row_count("rules"))
+	var rule_summary := panel.summary_text()
+	_check(rule_summary.contains("规则") and rule_summary.contains("3 项规则"), "摘要应计入 3 项规则，实际：%s" % rule_summary)
+	_check(rule_summary.contains("对不上"), "规则差异摘要应说明差异，实际：%s" % rule_summary)
+	var rule_labels := _section_texts(panel, "rules")
+	_check(rule_labels.size() == 3, "规则分区应有 3 条文本")
+	_check(_any_contains(rule_labels, "definition identity"), "规则行应包含定义身份")
+	_check(_any_contains(rule_labels, "16666667 ns") and _any_contains(rule_labels, "20000000 ns"), "规则行应展示纳秒步长")
+	_check(_any_contains(rule_labels, "true") and _any_contains(rule_labels, "false"), "规则行应展示生存开关 true/false")
+
+	# 10) 即使 changed 标志为 false，saved/current 实际不同也算规则差异。
+	panel.load_diff({
+		"rules": {
+			"saved_rules": "fingerprint-a",
+			"current_rules": "fingerprint-b",
+		},
+	})
+	_check(panel.section_count() == 1, "仅值不同也应产生规则分区")
+	_check(panel.row_count("rules") == 1, "仅规则指纹变化应有 1 行")
+
+	# 11) 旧差异 + 规则差异：分区数增加，摘要同时计数。
+	panel.load_diff({
+		"mods": [{"kind": "version", "id": "test:old", "saved_version": 2, "current_version": 5}],
+		"rules": {
+			"saved_rules": "fingerprint-a",
+			"current_rules": "fingerprint-b",
+			"rules_changed": true,
+		},
+	})
+	_check(panel.section_count() == 2, "mod + 规则差异应有 2 个分区")
+	_check(panel.row_count("mods") == 1, "混合差异下 mod 行数")
+	_check(panel.row_count("rules") == 1, "mixed 差异下规则行数")
+	var mixed_summary := panel.summary_text()
+	_check(mixed_summary.contains("1 项 mod") and mixed_summary.contains("1 项规则"), "混合摘要应同时计数，实际：%s" % mixed_summary)
+
+	# 12) 重新 load 空差异会清空规则分区。
+	panel.load_diff({})
+	_check(panel.section_count() == 0, "重新 load 空差异应清空规则分区")
+	_check(panel.row_count("rules") == 0, "清空后 rules 行数应为 0")
+
+	# 13) 两个动作各发各的信号，面板自身不隐藏（由 UiRoot 决定）。
 	_check(panel.continue_button() != null, "应有「以只读方式继续」按钮")
 	_check(panel.close_button() != null, "应有 Back 按钮")
 	panel.continue_button().pressed.emit()
@@ -110,6 +188,27 @@ func _initialize() -> void:
 	_check(_close_count == 1, "Back 应发一次 close_requested")
 
 	_finish(panel)
+
+
+func _section_texts(panel, section: String) -> Array[String]:
+	var out: Array[String] = []
+	if section == "rules":
+		# 通过面板公开 API 之外的方式读取行文本：遍历 _section_rows。
+		var rows: Dictionary = panel.get("_section_rows")
+		if not rows.has("rules"):
+			return out
+		var container: VBoxContainer = rows["rules"]
+		for child in container.get_children():
+			if child is Label:
+				out.append((child as Label).text)
+	return out
+
+
+func _any_contains(values: Array[String], needle: String) -> bool:
+	for value in values:
+		if value.contains(needle):
+			return true
+	return false
 
 
 func _on_panel_continued() -> void:
