@@ -24,6 +24,15 @@ var _draft := VBoxContainer.new()
 var _columns := BoxContainer.new()
 var _name_input := TOUCH_LINE_EDIT.new()
 var _survival := CheckBox.new()
+var _custom_rules := false
+var _rule_options: Dictionary = {}
+var _rule_defaults: Dictionary = {}
+var _rule_form := VBoxContainer.new()
+var _rule_enabled := CheckBox.new()
+var _rule_inputs: Dictionary = {}
+var _rule_reset := Button.new()
+var _details_toggle := CheckBox.new()
+var _details := Label.new()
 var _preview := Label.new()
 var _schema_valid := false
 var _options := VBoxContainer.new()
@@ -73,8 +82,28 @@ func _ready() -> void:
 	_survival.custom_minimum_size.y = ROW_HEIGHT
 	_survival.toggled.connect(func(_enabled: bool): _refresh_preview(_selection()))
 	packages.add_child(_survival)
+	packages.add_child(_rule_form)
+	_rule_form.add_theme_constant_override("separation", 8)
+	_rule_enabled.text = "启用饥饿扣血"
+	_rule_enabled.custom_minimum_size.y = ROW_HEIGHT
+	_rule_enabled.mouse_filter = MOUSE_FILTER_PASS
+	_rule_enabled.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_rule_enabled.toggled.connect(_set_rule_value.bind("enabled"))
+	_rule_form.add_child(_rule_enabled)
+	_add_rule_input("interval_ticks", tr("扣血周期（固定步）"))
+	_add_rule_input("damage_amount", tr("每次伤害"))
+	_configure_button(_rule_reset, "恢复插件默认值", _reset_rules)
+	_rule_form.add_child(_rule_reset)
 	_preview.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	packages.add_child(_preview)
+	_details_toggle.text = "显示规则来源与插件依赖"
+	_details_toggle.custom_minimum_size.y = ROW_HEIGHT
+	_details_toggle.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_details_toggle.mouse_filter = MOUSE_FILTER_PASS
+	_details_toggle.toggled.connect(_details.set_visible)
+	packages.add_child(_details_toggle)
+	_details.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	packages.add_child(_details)
 	var title := Label.new()
 	title.text = "游戏玩法插件（可选）"
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -132,6 +161,13 @@ func _cancel() -> void:
 	_set_error("")
 	_name_input.clear()
 	_survival.set_pressed_no_signal(false)
+	_rule_options.clear()
+	_rule_defaults.clear()
+	_rule_form.hide()
+	_details_toggle.set_pressed_no_signal(false)
+	_details_toggle.hide()
+	_details.hide()
+	_details.text = ""
 	_preview.hide()
 	_preview.text = ""
 	for check: CheckBox in _checks.values():
@@ -223,7 +259,10 @@ func _begin_create() -> void:
 		_checks[id] = check
 		check.toggled.connect(_refresh_schema)
 	_empty_packages.visible = _checks.is_empty()
-	_survival.visible = manager.has_method(&"create_bevy_survival_world") and manager.has_method(&"preview_bevy_survival")
+	_custom_rules = (manager.has_method(&"create_bevy_survival_world_with_options")
+		and manager.has_method(&"preview_bevy_survival_with_options"))
+	_survival.visible = _custom_rules or (manager.has_method(&"create_bevy_survival_world")
+		and manager.has_method(&"preview_bevy_survival"))
 	_options.visible = not _checks.is_empty()
 	_home.hide()
 	_draft.show()
@@ -261,21 +300,109 @@ func _refresh_schema(_toggled := false) -> void:
 		if _draft_values.has(key):
 			_panel.set_value(key, _draft_values[key])
 	_schema_valid = not _panel.apply_button().disabled
+	_rule_defaults.clear()
 	_refresh_preview(selection)
+
+
+func _add_rule_input(key: String, title: String) -> void:
+	var label := Label.new()
+	label.text = title
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_rule_form.add_child(label)
+	var spin := SpinBox.new()
+	spin.custom_minimum_size.y = ROW_HEIGHT
+	spin.mouse_filter = MOUSE_FILTER_PASS
+	var editor := spin.get_line_edit()
+	editor.set_script(TOUCH_LINE_EDIT)
+	editor.virtual_keyboard_type = LineEdit.KEYBOARD_TYPE_NUMBER
+	spin.value_changed.connect(_set_rule_value.bind(key))
+	_rule_form.add_child(spin)
+	_rule_inputs[key] = spin
+
+
+func _set_rule_value(value: Variant, key: String) -> void:
+	_rule_options[key] = value if key == "enabled" else int(value)
+	_refresh_preview(_selection())
+
+
+func _reset_rules() -> void:
+	_rule_options.clear()
+	_refresh_preview(_selection())
+
+
+func _remember_defaults(result: Dictionary) -> void:
+	for field in result.get("fields", []):
+		if field.rule == "core:starvation":
+			_rule_defaults[field.key] = field.value
+
+
+func _show_rule_fields(result: Dictionary) -> void:
+	var lines := PackedStringArray()
+	for field in result.get("fields", []):
+		var key := String(field.key)
+		var value := str(field.value)
+		if key == "enabled":
+			value = tr("启用") if field.value else tr("关闭")
+		lines.append(tr("%s.%s = %s\n来源：%s") % [field.rule, key, value, field.origin])
+		if field.rule != "core:starvation":
+			continue
+		if key == "enabled":
+			_rule_enabled.set_pressed_no_signal(bool(field.value))
+			lines.append(tr("默认：%s") % (tr("启用") if _rule_defaults.get(key) else tr("关闭")))
+		elif _rule_inputs.has(key):
+			lines.append(tr("默认：%d · 范围：%d–%d") % [_rule_defaults.get(key, field.value), field.min, field.max])
+			var spin: SpinBox = _rule_inputs[key]
+			spin.set_block_signals(true)
+			spin.max_value = field.max
+			spin.min_value = field.min
+			spin.value = field.value
+			spin.set_block_signals(false)
+	for dep in result.get("dependencies", []):
+		var required := ", ".join(dep.requires) if not dep.requires.is_empty() else tr("无")
+		lines.append(tr("%s · 依赖：%s") % [dep.id, required])
+		if not dep.optional.is_empty():
+			lines.append(tr("可选依赖：%s") % ", ".join(dep.optional))
+	_details.text = "\n".join(lines)
+	_details_toggle.visible = not lines.is_empty()
+	_details.visible = _details_toggle.visible and _details_toggle.button_pressed
+	_rule_reset.disabled = _rule_options.is_empty()
+	_rule_form.show()
 
 
 func _refresh_preview(selection: PackedStringArray) -> void:
 	_panel.apply_button().disabled = not _schema_valid
 	_preview.visible = _survival.button_pressed
+	if not _survival.button_pressed or not _custom_rules:
+		_rule_form.hide()
+		_details_toggle.hide()
+		_details.hide()
 	if not _survival.button_pressed:
 		return
-	var result: Variant = manager.call(&"preview_bevy_survival", selection)
+	var result: Variant
+	if _custom_rules:
+		result = manager.call(&"preview_bevy_survival_with_options", selection, _rule_options)
+	else:
+		result = manager.call(&"preview_bevy_survival", selection)
 	if not result is Dictionary or not result.get("ok", false):
+		_rule_form.hide()
+		_details_toggle.hide()
+		_details.hide()
 		var message := String(result.get("message", "")) if result is Dictionary else ""
 		_preview.text = tr("生存预览失败：%s") % (message if not message.is_empty() else tr("扩展没有返回有效结果。"))
 		_preview.add_theme_color_override("font_color", Color.SALMON)
 		_panel.apply_button().disabled = true
+		if _scroll != null:
+			_scroll.ensure_control_visible.call_deferred(_preview)
 		return
+	if _custom_rules:
+		if _rule_options.is_empty():
+			_remember_defaults(result)
+		elif _rule_defaults.is_empty():
+			# 切换插件且保留手动覆盖时，单独读取新组合的默认值。
+			var defaults: Variant = manager.call(&"preview_bevy_survival_with_options", selection, {})
+			if defaults is Dictionary and defaults.get("ok", false):
+				_remember_defaults(defaults)
+		_show_rule_fields(result)
 	_preview.remove_theme_color_override("font_color")
 	_preview.text = tr("生存规则：%d 条 · %d 个批次\n调度图指纹：%s") % [
 		result.rules, result.batches, result.fingerprint]
@@ -283,6 +410,9 @@ func _refresh_preview(selection: PackedStringArray) -> void:
 
 func _create_selected() -> void:
 	var method := &"create_bevy_survival_world" if _survival.button_pressed else &"create_bevy_world"
+	var custom := _survival.button_pressed and _custom_rules
+	if custom:
+		method = &"create_bevy_survival_world_with_options"
 	if _busy or not _draft.visible or _panel.apply_button().disabled or not _api(method):
 		return
 	var slot := _name_input.text.strip_edges()
@@ -297,8 +427,10 @@ func _create_selected() -> void:
 		_set_error("无法创建存档父目录。")
 		return
 	_busy = true
-	var result: Variant = manager.call(method, fixed_hz, runner_hz, path, _selection(), _panel.collect_values())
-	_finish_launch(result)
+	var args := [fixed_hz, runner_hz, path, _selection(), _panel.collect_values()]
+	if custom:
+		args.append(_rule_options)
+	_finish_launch(manager.callv(method, args))
 
 
 func _load_selected() -> void:

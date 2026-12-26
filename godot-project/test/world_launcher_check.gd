@@ -58,6 +58,28 @@ class SurvivalManager extends FakeManager:
 		return {"ok": true}
 
 
+class RuleManager extends SurvivalManager:
+	func preview_bevy_survival_with_options(ids: PackedStringArray, options: Dictionary) -> Dictionary:
+		if ids.has(WITHOUT_PARAMS):
+			return {"ok": false, "message": "a/rules.json: $.overrides[0] 与 b/rules.json 冲突"}
+		var result := preview_bevy_survival(ids)
+		var defaults := {"enabled": true, "interval_ticks": 30 if ids.has(PACKAGE) else 60, "damage_amount": 1}
+		var fields := []
+		for key in defaults:
+			fields.append({"rule": "core:starvation", "key": key, "value": int(options.get(key, defaults[key])),
+				"origin": "建档配置" if options.has(key) else "rules.json: $.definitions[0]",
+				"min": 1, "max": 3200})
+		result.fields = fields
+		result.dependencies = [{"id": "extra", "requires": PackedStringArray(["base"]),
+			"optional": PackedStringArray(["effects"])}] if ids.has(PACKAGE) else []
+		return result
+
+	func create_bevy_survival_world_with_options(f: float, r: float, path: String, ids: PackedStringArray,
+			params: Dictionary, options: Dictionary) -> Dictionary:
+		survival_created.append([f, r, path, ids, params, options.duplicate()])
+		return {"ok": true}
+
+
 func _initialize() -> void:
 	_run.call_deferred()
 
@@ -122,6 +144,7 @@ func _run() -> void:
 	ui.free()
 	mgr.free()
 	_check_survival(base)
+	_check_rule_options(base)
 	await _check_mobile(base)
 	DirAccess.remove_absolute(existing.path_join("world.meta"))
 	DirAccess.remove_absolute(existing)
@@ -175,6 +198,52 @@ func _check_survival(base: String) -> void:
 	mgr.free()
 
 
+func _check_rule_options(base: String) -> void:
+	var mgr := RuleManager.new()
+	mgr.options.append({"id": WITHOUT_PARAMS, "kind": "package"})
+	var ui := LAUNCHER.new()
+	ui.manager = mgr
+	ui.slot_root = base
+	ui.mod_root = base.path_join("no-mods")
+	root.add_child(ui)
+	ui._begin_create()
+	ui._survival.button_pressed = true
+	var ticks: SpinBox = ui._rule_inputs.interval_ticks
+	check(ui._rule_form.is_visible_in_tree() and ticks.value == 60 and ticks.max_value == 3200
+		and ui._rule_options.is_empty(), "rule controls inherit bridge defaults and limits")
+	ui._rule_inputs.damage_amount.value = 6
+	ui._checks[PACKAGE].button_pressed = true
+	ui._details_toggle.button_pressed = true
+	check(ticks.value == 30 and ui._rule_options == {"damage_amount": 6}
+		and ui._details.is_visible_in_tree() and ui._details.text.contains("base")
+		and ui._details.text.contains("默认：30") and ui._details.text.contains("默认：1")
+		and ui._details.text.contains("effects") and ui._details.text.contains("建档配置")
+		and ui._details.text.contains("$.definitions[0]"), "package changes preserve only explicit overrides and show sources")
+	ui._checks[WITHOUT_PARAMS].button_pressed = true
+	check(ui._panel.apply_button().disabled and not ui._details.visible
+		and ui._preview.text.contains("$.overrides[0]"), "conflict replaces stale details with source location")
+	ui._checks[WITHOUT_PARAMS].button_pressed = false
+	check(ui._rule_inputs.damage_amount.value == 6 and not ui._panel.apply_button().disabled,
+		"resolving a conflict recovers rule edits")
+	ui._rule_reset.pressed.emit()
+	check(ui._rule_options.is_empty() and ticks.value == 30 and ui._rule_inputs.damage_amount.value == 1,
+		"reset inherits package values")
+	ui._rule_enabled.button_pressed = false
+	ui._cancel()
+	ui._begin_create()
+	ui._survival.button_pressed = true
+	check(ui._rule_enabled.button_pressed and ui._rule_options.is_empty(), "new drafts discard rule edits")
+	ui._name_input.text = "Custom"
+	ui._rule_enabled.button_pressed = false
+	ticks.value = 17
+	ui._rule_inputs.damage_amount.value = 9
+	ui._create_selected()
+	check(mgr.survival_created == [[ui.fixed_hz, ui.runner_hz, base.path_join("Custom"), PackedStringArray(),
+		{}, {"enabled": false, "interval_ticks": 17, "damage_amount": 9}]], "rule options stay separate from package params")
+	ui.free()
+	mgr.free()
+
+
 func _check_mobile(base: String) -> void:
 	check(not Input.emulate_mouse_from_touch, "touch test runs without mouse emulation")
 	var portrait_size := Vector2i(1080, 1920)
@@ -188,7 +257,7 @@ func _check_mobile(base: String) -> void:
 	var menu = MENU.instantiate()
 	menu._mobile = true
 	var ui = menu.get_node("Scroll/Launcher")
-	var mgr := SurvivalManager.new()
+	var mgr := RuleManager.new()
 	for index in 12:
 		mgr.options.append({"id": "package:extra_%d" % index, "kind": "package",
 			"label": "long_gameplay_plugin_name_".repeat(3) + str(index)})
