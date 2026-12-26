@@ -94,13 +94,18 @@ fn authoritative_motion_crosses_replication_boundary() {
 }
 
 fn owner_pair() -> (App, App, Entity, Entity, game_engine::input::InputSourceId) {
+    spawn_owner(connected_pair())
+}
+
+fn spawn_owner(
+    (mut server, mut client): (App, App),
+) -> (App, App, Entity, Entity, game_engine::input::InputSourceId) {
     use bevy_replicon::test_app::TestClientEntity;
     use game_core::{
         input::control::{ControlledBy, InputSourceId, LocalPlayer},
         net::{Facing, LocalNetworkPlayer, NetworkPlayer, Velocity},
     };
     use game_engine::actor::ActorRuntime;
-    let (mut server, mut client) = connected_pair();
     let connection = **client.world().resource::<TestClientEntity>();
     let id = StableEntityId(9);
     let source = InputSourceId(1);
@@ -142,6 +147,85 @@ fn owner_pair() -> (App, App, Entity, Entity, game_engine::input::InputSourceId)
         .single(client.world())
         .unwrap();
     (server, client, player, owner, source)
+}
+
+#[test]
+fn delayed_inputs_and_pose_correction_do_not_repeat_starvation() {
+    use game_core::{
+        app::CoreGameBuilder,
+        input::{raw::RawInputFrame, staging::InputStaging, CoreActions},
+        net::RuleRoom,
+        privacy::ExactHealth,
+        rules::{Hunger, RuleTick},
+    };
+    let candidate = || {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ));
+        let dt = app.world().resource::<Time<Fixed>>().timestep();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(dt));
+        CoreGameBuilder::default()
+            .offline_rules(true)
+            .prepare()
+            .unwrap()
+            .install(&mut app);
+        app
+    };
+    let (mut server, mut client) = (candidate(), candidate());
+    let room = RuleRoom::host(&mut server).unwrap();
+    room.join(&mut client).unwrap();
+    for app in [&mut server, &mut client] {
+        app.finish();
+        app.cleanup();
+    }
+    server.connect_client(&mut client);
+    let (mut server, mut client, player, owner, source) = spawn_owner((server, client));
+    server
+        .world_mut()
+        .entity_mut(player)
+        .insert((ExactHealth::full(3), Hunger::new(0, 10).unwrap()));
+    let before = server.world().resource::<RuleTick>().0;
+    for step in 1..=64 {
+        if step == 60 {
+            for _ in 0..4 {
+                let (frame, _) = RawInputFrame::from_names::<CoreActions>(
+                    ["move_right"],
+                    [],
+                    [],
+                    (1., 0.),
+                    (0., 0.),
+                    1,
+                    0,
+                );
+                client
+                    .world()
+                    .resource::<InputStaging>()
+                    .submit(source, frame);
+                client.update();
+            }
+            server.exchange_with_client(&mut client);
+        }
+        server.update();
+        server.exchange_with_client(&mut client);
+        client
+            .world_mut()
+            .get_mut::<Transform>(owner)
+            .unwrap()
+            .translation
+            .y = 99.;
+        client.update();
+        assert_eq!(server.world().resource::<RuleTick>().0, before + step);
+        assert_eq!(client.world().resource::<RuleTick>().0, 0);
+        assert!(client.world().get::<Hunger>(owner).is_none());
+        assert_eq!(
+            server.world().get::<ExactHealth>(player).unwrap().current,
+            if step < 61 { 3 } else { 2 }
+        );
+    }
+    assert_ne!(motion(&client, owner).translation.y, 99.);
 }
 
 fn motion(app: &App, player: Entity) -> game_core::net::Snapshot {
