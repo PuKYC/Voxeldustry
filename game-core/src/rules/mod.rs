@@ -17,6 +17,10 @@ pub use checkpoint::RuleCheckpoint;
 pub use persistence::RuleStateV1;
 pub use runtime::{RuleFault, RuleTick};
 
+/// 只由显式的 v3 会话安装。已存在的档保留准备期预读的冻结状态。
+#[derive(Resource, Clone)]
+pub struct RuleSaveSession(pub Option<game_engine::save::FrozenWorld>);
+
 /// 由会话入口选择。复制和只读世界不进行权威结算。
 #[derive(Resource, Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum SimulationRole {

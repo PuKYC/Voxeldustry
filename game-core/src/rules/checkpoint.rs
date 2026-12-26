@@ -1,5 +1,6 @@
 //! 固定步结束后的内存检查点。恢复目标是独立、尚未推进的候选 World。
 mod archive;
+mod participant;
 use super::{
     runtime::{Active, State},
     Hunger, PreparedRules, RuleFault, RuleTick,
@@ -7,12 +8,14 @@ use super::{
 use crate::{actor::ActorCheckpoint, gameplay::death::DeathCheckpoint, privacy::ExactHealth};
 use bevy::prelude::*;
 use game_engine::identity::{StableEntityId, StableIdAllocator};
+use participant::Participant;
 use std::collections::{BTreeMap, BTreeSet};
 
 struct Shell {
     id: StableEntityId,
     health: Option<ExactHealth>,
     hunger: Option<Hunger>,
+    participant: Option<Participant>,
     entries: BTreeMap<usize, Active>,
 }
 
@@ -63,6 +66,7 @@ fn shells(world: &mut World) -> Result<Vec<Shell>, String> {
                 id,
                 health: health.copied(),
                 hunger: hunger.copied(),
+                participant: Participant::capture(world, entity),
                 entries: entries.cloned().unwrap_or_default(),
             },
         );
@@ -99,17 +103,21 @@ impl RuleCheckpoint {
 
     /// 在已安装相同插件和定义的空候选世界建壳；任何失败均应丢弃候选世界。
     pub fn restore(self, world: &mut World) -> Result<(), String> {
+        self.install(world, false)
+    }
+
+    fn install(self, world: &mut World, disk: bool) -> Result<(), String> {
         if definition(world)? != self.definition {
             return Err("rule fingerprint mismatch".into());
         }
-        if world.get_resource::<RuleTick>() != Some(&RuleTick(0))
-            || world
-                .query::<&StableEntityId>()
-                .iter(world)
-                .next()
-                .is_some()
-        {
+        if world.get_resource::<RuleTick>() != Some(&RuleTick(0)) {
             return Err("restore requires a fresh world".into());
+        }
+        let mut existing = BTreeMap::new();
+        for (entity, id) in world.query::<(Entity, &StableEntityId)>().iter(world) {
+            if !disk || existing.insert(id.0, entity).is_some() {
+                return Err("unexpected or duplicate stable subject".into());
+            }
         }
         if let Some(next) = self.next_id {
             world
@@ -118,13 +126,30 @@ impl RuleCheckpoint {
                 .restore(next);
         }
         let mut state = State::default();
-        let mut entities: Vec<_> = (0..self.shells.len())
-            .map(|_| world.spawn_empty().id())
-            .collect();
+        let missing = self
+            .shells
+            .iter()
+            .filter(|s| !existing.contains_key(&s.id.0))
+            .count();
+        let mut entities: Vec<_> = (0..missing).map(|_| world.spawn_empty().id()).collect();
         entities.sort_unstable();
-        for (entity, shell) in entities.into_iter().zip(self.shells) {
+        let mut free = entities.into_iter();
+        for shell in self.shells {
+            let entity = existing
+                .get(&shell.id.0)
+                .copied()
+                .or_else(|| free.next())
+                .ok_or("missing entity shell")?;
+            if let Some(mut index) =
+                world.get_resource_mut::<game_engine::identity::StableEntityIndex>()
+            {
+                index.insert(shell.id, entity);
+            }
             let mut target = world.entity_mut(entity);
             target.insert(shell.id);
+            if let Some(participant) = shell.participant {
+                participant.install(&mut target, disk)?;
+            }
             if let Some(hp) = shell.health {
                 target.insert(hp);
             }

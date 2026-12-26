@@ -89,6 +89,53 @@ fn builder_restores_saved_definition_and_rejects_an_override() {
 }
 
 #[test]
+fn disk_restore_reuses_host_shells_and_restores_player_without_replaying_input() {
+    use crate::gameplay::{Facing, Velocity};
+    use crate::input::{
+        control::{ControlledBy, InputSourceId, LocalPlayer},
+        snapshot::PlayerInput,
+    };
+    let rules = PreparedRules::builtin(true).unwrap();
+    let mut live = app(Some(rules.clone()), SimulationRole::OfflineAuthority);
+    let entity = player(&mut live);
+    let pose = Transform::from_xyz(11., 5., 2.);
+    live.world_mut().entity_mut(entity).insert((
+        pose,
+        Velocity { linear: Vec3::X },
+        Facing {
+            yaw: 0.3,
+            pitch: 0.1,
+        },
+        LocalPlayer,
+        ControlledBy {
+            source: InputSourceId(17),
+        },
+        PlayerInput::NONE,
+    ));
+    step(&mut live, 1);
+    live.world_mut()
+        .get_mut::<PlayerInput>(entity)
+        .unwrap()
+        .pressed = crate::input::jump_mask();
+    let data = RuleCheckpoint::freeze(live.world_mut()).unwrap();
+    let mut replay = app(Some(rules), SimulationRole::OfflineAuthority);
+    let world = replay.world_mut();
+    world.spawn_empty();
+    let target = world.spawn(StableEntityId(42)).id();
+    RuleCheckpoint::restore_frozen(&data, world).unwrap();
+    assert_eq!(world.query::<&StableEntityId>().iter(world).count(), 1);
+    assert_eq!(world.get::<Transform>(target), Some(&pose));
+    assert_eq!(world.get::<Velocity>(target).unwrap().linear, Vec3::X);
+    assert_eq!(world.get::<Facing>(target).unwrap().yaw, 0.3);
+    assert_eq!(world.get::<PlayerInput>(target), Some(&PlayerInput::NONE));
+    assert_eq!(
+        world.get::<ControlledBy>(target).unwrap().source,
+        InputSourceId(17)
+    );
+    assert!(world.get::<LocalPlayer>(target).is_some());
+}
+
+#[test]
 fn v3_disk_replay_uses_the_saved_graph_and_delivery_state() {
     use game_engine::save::{
         read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,

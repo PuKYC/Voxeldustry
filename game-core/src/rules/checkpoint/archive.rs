@@ -15,7 +15,12 @@ struct Config {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Subject(StableEntityId, Option<ExactHealth>, Option<Hunger>);
+struct Subject(
+    StableEntityId,
+    Option<ExactHealth>,
+    Option<Hunger>,
+    Option<Participant>,
+);
 
 fn section(name: &str, payload: Vec<u8>) -> Result<FrozenSection, String> {
     if payload.len() > MAX_SECTION_PAYLOAD_LEN as usize {
@@ -98,8 +103,8 @@ impl RuleCheckpoint {
         };
         let subjects: Vec<_> = saved
             .shells
-            .iter()
-            .map(|s| Subject(s.id, s.health, s.hunger))
+            .into_iter()
+            .map(|s| Subject(s.id, s.health, s.hunger, s.participant))
             .collect();
         let sections = vec![
             section("core:actors", saved.actors.encode_v1()?)?,
@@ -148,7 +153,7 @@ impl RuleCheckpoint {
             serde_json::from_slice(&parts[6].payload).map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();
         let mut shells = Vec::new();
-        for Subject(id, health, hunger) in subjects {
+        for Subject(id, health, hunger, participant) in subjects {
             if id.0 == 0
                 || !ids.insert(id.0)
                 || config.next_id.is_some_and(|next| id.0 >= next)
@@ -160,6 +165,7 @@ impl RuleCheckpoint {
                 id,
                 health,
                 hunger,
+                participant,
                 entries: BTreeMap::new(),
             });
         }
@@ -175,7 +181,7 @@ impl RuleCheckpoint {
         if snapshot.deaths.tick() != config.tick {
             return Err("inconsistent death tick".into());
         }
-        snapshot.restore(world)?;
+        snapshot.install(world, true)?;
         dynamic.restore(world)?;
         if world.resource::<RuleTick>().0 != config.tick {
             return Err("inconsistent checkpoint tick".into());
