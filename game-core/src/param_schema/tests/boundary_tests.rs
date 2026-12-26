@@ -148,7 +148,16 @@ fn parameter_validation_boundaries() {
         .build_with_profile(&mut target, mods.clone(), &initial, &[])
         .expect("读档目标装配");
     install_save_resources(target.world_mut());
-    let baseline = target.world().resource::<ParamTable>().clone();
+    // 正式会话预读后冻结。下方直接调用旧档装载器，使用准备期尚未冻结的表。
+    let baseline = ParamTable::resolve(&mods.manifests(), &initial).unwrap();
+    let mut sealed = target.world().resource::<ParamTable>().clone();
+    let mut changed = sealed.world_values();
+    changed.iter_mut().find(|r| r.key == SPEED).unwrap().value = 0;
+    assert!(matches!(
+        sealed.apply_saved(&changed),
+        Err(ParamError::Frozen { .. })
+    ));
+    assert_eq!(sealed.world_values(), baseline.world_values());
     let mut meta = capture_world(target.world_mut(), 0, 1)
         .expect("采集读档夹具")
         .meta;
