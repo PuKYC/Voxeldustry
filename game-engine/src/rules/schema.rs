@@ -24,10 +24,9 @@ impl<'de> Deserialize<'de> for Phase {
         match String::deserialize(d)?.as_str() {
             "pre_combat" => Ok(Self::PreCombat),
             "reaction" => Ok(Self::Reaction),
-            s => Err(serde::de::Error::unknown_variant(
-                s,
-                &["pre_combat", "reaction"],
-            )),
+            s => Err(serde::de::Error::custom(format!(
+                "R003_BAD_PHASE unknown phase {s}, expected pre_combat or reaction"
+            ))),
         }
     }
 }
@@ -132,7 +131,7 @@ object!(Trigger, |d| {
         ("on_enter", None) => Ok(Trigger::OnEnter),
         ("interval", Some(ticks)) => Ok(Trigger::Interval { ticks }),
         _ => Err(serde::de::Error::custom(format!(
-            "invalid trigger {}: expected on_enter without ticks or interval with ticks",
+            "R002_INVALID_RANGE invalid trigger {}: expected on_enter without ticks or interval with ticks",
             raw.r#type
         ))),
     }
@@ -150,6 +149,6 @@ object!(Action, |d| {
     match (raw.r#type.as_str(),raw.amount) {
         ("core:damage",Some(amount)) => Ok(Action::Damage { amount }),
         ("core:request_death",None) => Ok(Action::RequestDeath),
-        _ => Err(serde::de::Error::custom(format!("invalid action {}: expected core:damage with amount or core:request_death without amount",raw.r#type))),
+        _ => Err(serde::de::Error::custom(format!("R005_MISSING_BINDING unknown action {}: expected core:damage with amount or core:request_death without amount", raw.r#type))),
     }
 });

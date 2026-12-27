@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use bevy::prelude::*;
 
 use game_engine::backend::GameModule;
-use game_engine::modding::ModError;
+use game_engine::{
+    modding::ModError,
+    rules::{BuildDiagnostic, BuildErrors},
+};
 
 use crate::mods::{default_core_mods, CoreMods};
 use crate::spec::CoreSpec;
@@ -79,9 +82,107 @@ impl From<ProfileError> for WorldBuildError {
     }
 }
 
+/// 准备世界时的完整错误：规则诊断保持结构化，其余沿用既有错误类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareError {
+    Diagnostics(BuildErrors),
+    Mod(ModError),
+    Profile(ProfileError),
+}
+
+impl PrepareError {
+    /// 稳定错误码。规则错误直接使用 R001–R010 诊断码。
+    pub fn code(&self) -> &'static str {
+        match self {
+            PrepareError::Diagnostics(errors) => errors.code(),
+            PrepareError::Mod(error) => mod_error_code(error),
+            PrepareError::Profile(error) => error.code(),
+        }
+    }
+
+    pub fn diagnostics(&self) -> &[BuildDiagnostic] {
+        match self {
+            PrepareError::Diagnostics(errors) => errors.diagnostics(),
+            PrepareError::Mod(_) | PrepareError::Profile(_) => &[],
+        }
+    }
+
+    pub fn build_errors(&self) -> Option<&BuildErrors> {
+        match self {
+            PrepareError::Diagnostics(errors) => Some(errors),
+            PrepareError::Mod(_) | PrepareError::Profile(_) => None,
+        }
+    }
+
+    /// 兼容旧入口：规则诊断按 `mod.definition` 字符串错误暴露。
+    pub fn into_world_build_error(self) -> WorldBuildError {
+        self.into()
+    }
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrepareError::Diagnostics(errors) => write!(f, "规则装配失败：{errors}"),
+            PrepareError::Mod(error) => write!(f, "mod 装配失败：{error}"),
+            PrepareError::Profile(error) => write!(f, "世界档插件解析失败：{error}"),
+        }
+    }
+}
+
+impl std::error::Error for PrepareError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            PrepareError::Diagnostics(errors) => Some(errors),
+            PrepareError::Mod(error) => Some(error),
+            PrepareError::Profile(error) => Some(error),
+        }
+    }
+}
+
+impl From<BuildErrors> for PrepareError {
+    fn from(errors: BuildErrors) -> Self {
+        PrepareError::Diagnostics(errors)
+    }
+}
+
+impl From<ModError> for PrepareError {
+    fn from(error: ModError) -> Self {
+        PrepareError::Mod(error)
+    }
+}
+
+impl From<ProfileError> for PrepareError {
+    fn from(error: ProfileError) -> Self {
+        PrepareError::Profile(error)
+    }
+}
+
+impl From<PrepareError> for WorldBuildError {
+    fn from(error: PrepareError) -> Self {
+        match error {
+            PrepareError::Diagnostics(errors) => {
+                WorldBuildError::Mod(ModError::Definition(errors.to_string()))
+            }
+            PrepareError::Mod(error) => WorldBuildError::Mod(error),
+            PrepareError::Profile(error) => WorldBuildError::Profile(error),
+        }
+    }
+}
+
 impl CoreGame {
     pub fn prepare(&self, builder: CoreGameBuilder) -> Result<PreparedGame, WorldBuildError> {
         builder.prepare()
+    }
+
+    /// 与 [`CoreGame::prepare`] 相同，但保留结构化规则诊断和稳定诊断码。
+    pub fn try_prepare(&self, builder: CoreGameBuilder) -> Result<PreparedGame, PrepareError> {
+        builder.try_prepare()
+    }
+
+    /// [`CoreGame::try_prepare`] 的显式别名，便于调用方表达“完整诊断”入口。
+    pub fn prepare_detailed(&self, builder: CoreGameBuilder) -> Result<PreparedGame, PrepareError> {
+        builder.prepare_detailed()
     }
 
     /// 装配默认插件，并应用 mod 集合与参数覆盖。

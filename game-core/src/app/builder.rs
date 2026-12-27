@@ -10,7 +10,7 @@ use game_engine::{
     },
 };
 
-use super::{add_resolved_plugins, WorldBuildError};
+use super::{add_resolved_plugins, PrepareError, WorldBuildError};
 use crate::{
     input::InputBindingPlan,
     mods::CoreMods,
@@ -107,7 +107,17 @@ impl CoreGameBuilder {
     }
 
     pub fn prepare(self) -> Result<PreparedGame, WorldBuildError> {
-        self.prepare_with_rules(None)
+        self.try_prepare().map_err(WorldBuildError::from)
+    }
+
+    /// 完整诊断入口：规则错误保留 R001–R010 码、来源位置与候选值。
+    pub fn try_prepare(self) -> Result<PreparedGame, PrepareError> {
+        self.try_prepare_with_rules(None)
+    }
+
+    /// `try_prepare` 的显式别名。
+    pub fn prepare_detailed(self) -> Result<PreparedGame, PrepareError> {
+        self.try_prepare()
     }
 
     /// 恢复独立的权威模拟。仅在所有定义和检查点都匹配后返回候选 App。
@@ -133,8 +143,8 @@ impl CoreGameBuilder {
         archive: &game_engine::save::FrozenWorld,
     ) -> Result<(PreparedGame, std::time::Duration), WorldBuildError> {
         let read_only = self.read_only;
-        let (rules, step) =
-            RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
+        let (rules, step) = RuleCheckpoint::prepare_frozen(archive)
+            .map_err(|error| ModError::Definition(error))?;
         let rules_id = rules.fingerprint();
         let prepared = self.prepare_with_rules(Some(rules))?;
         if !read_only {
@@ -156,6 +166,14 @@ impl CoreGameBuilder {
         self,
         saved: Option<PreparedRules>,
     ) -> Result<PreparedGame, WorldBuildError> {
+        self.try_prepare_with_rules(saved)
+            .map_err(WorldBuildError::from)
+    }
+
+    pub(crate) fn try_prepare_with_rules(
+        self,
+        saved: Option<PreparedRules>,
+    ) -> Result<PreparedGame, PrepareError> {
         let selection: Vec<&str> = match &self.selection {
             Some(ids) => ids.iter().map(String::as_str).collect(),
             None => default_plugin_selection(),
@@ -170,12 +188,13 @@ impl CoreGameBuilder {
         } else {
             selection
         };
-        let entries = resolve_plugins(&selection)?;
+        let entries = resolve_plugins(&selection).map_err(PrepareError::Profile)?;
         let profile: Vec<_> = entries.iter().map(|entry| entry.id).collect();
         let manifests = self.mods.manifests();
-        let mut mods = self.mods.prepare()?;
+        let mut mods = self.mods.prepare().map_err(PrepareError::Mod)?;
         let mut params =
-            ParamTable::resolve(&manifests, &self.overrides).map_err(ModError::from)?;
+            ParamTable::resolve(&manifests, &self.overrides)
+            .map_err(|error| PrepareError::Mod(ModError::from(error)))?;
         params.seal_world();
         let mut data = DataRegistry::new();
         let mut packages = mods.take_data_only::<PackageMod<CoreSpec>>();
@@ -186,7 +205,7 @@ impl CoreGameBuilder {
             }
         }
         let objects = static_data::load_object_tables(&self.sources, &layers, 1)
-            .map_err(ModError::Definition)?;
+            .map_err(|error| PrepareError::Mod(ModError::Definition(error)))?;
         let run_actor = !self.read_only && profile.contains(&"gameplay");
         let actor = (run_actor
             || packages
@@ -194,27 +213,31 @@ impl CoreGameBuilder {
                 .contains_resource::<crate::package::InputPackages>())
         .then(crate::actor::build_runtime)
         .transpose()
-        .map_err(|error| ModError::Definition(format!("Actor: {error:?}")))?;
+        .map_err(|error| PrepareError::Mod(ModError::Definition(format!("Actor: {error:?}"))))?;
         let bindings = actor
             .as_ref()
             .map(|actor| InputBindingPlan::compile(&mods.actions, packages.world(), actor))
             .transpose()
-            .map_err(ModError::Definition)?;
+            .map_err(|error| PrepareError::Mod(ModError::Definition(error)))?;
         let actor = actor.filter(|_| run_actor);
-        if saved.is_some() && !self.read_only && !profile.contains(&"death") {
-            return Err(ModError::Definition("权威规则需要可模拟的 death profile".into()).into());
-        }
-        if self.offline_rules.is_some() && (self.read_only || !profile.contains(&"death")) {
-            return Err(ModError::Definition("权威规则需要可模拟的 death profile".into()).into());
-        }
         let rules = match (saved, self.offline_rules) {
             (Some(_), Some(_)) => {
-                return Err(ModError::Definition("读档不能覆盖已冻结规则".into()).into())
+                return Err(PrepareError::Mod(ModError::Definition(
+                    "读档不能覆盖已冻结规则".into(),
+                )))
             }
-            (Some(rules), None) => Some(rules),
+            (Some(rules), None) => {
+                if !self.read_only {
+                    let missing = rules.binding_diagnostics(&profile);
+                    if !missing.is_empty() {
+                        return Err(PrepareError::Diagnostics(missing));
+                    }
+                }
+                Some(rules)
+            }
             (None, Some(options)) => Some(
-                source::installed_with_options(packages.world(), options)
-                    .map_err(ModError::Definition)?
+                source::installed_with_options_for_profile(packages.world(), options, &profile)
+                    .map_err(PrepareError::Diagnostics)?
                     .into_prepared(),
             ),
             _ => None,

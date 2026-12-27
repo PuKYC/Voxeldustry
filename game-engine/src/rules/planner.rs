@@ -1,4 +1,6 @@
-use super::{Attribute, Error, Phase, Program, Rule, RuleId, Trigger};
+use super::{
+    Attribute, BuildDiagnostic, DiagnosticCode, Error, Phase, Program, Rule, RuleId, Trigger,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// v1 每阶段只有一个观察点、依赖层和提交目标；属性决定完整 required 集合。
@@ -138,18 +140,27 @@ pub(super) fn plan_with_limit(program: &Program, limit: usize) -> Plan {
 }
 
 pub(super) fn invalid(msg: impl std::fmt::Display) -> Error {
-    Error(format!("R009_PLAN_INVALID {msg}"))
+    Error::from_diagnostic(
+        BuildDiagnostic::new(DiagnosticCode::PlanInvalid, msg.to_string())
+            .with_context("plan_version", "1"),
+    )
 }
 
 /// 读档不运行分桶算法，也不要求系统连续编号、32 条切分或成员按名字排列。
 pub fn validate_saved(bytes: &[u8], program: &Program) -> Result<Plan, Error> {
     let mut plan = Plan::decode(bytes)?;
     if plan.program_fingerprint != program.fingerprint() {
-        return Err(Error(format!(
-            "R010_PLAN_MISMATCH program expected {:016x}, got {:016x}",
-            program.fingerprint(),
-            plan.program_fingerprint
-        )));
+        let expected = format!("{:016x}", program.fingerprint());
+        let actual = format!("{:016x}", plan.program_fingerprint);
+        return Err(Error::from_diagnostic(
+            BuildDiagnostic::new(
+                DiagnosticCode::PlanMismatch,
+                format!("program expected {expected}, got {actual}"),
+            )
+            .with_expected(&expected)
+            .with_actual(&actual)
+            .with_context("plan_version", plan.planner_version.to_string()),
+        ));
     }
     plan.rule_to_batch = program.restore_batches(
         plan.batches
@@ -195,9 +206,19 @@ pub fn validate_saved(bytes: &[u8], program: &Program) -> Result<Plan, Error> {
                     path.push(node);
                     let cycle = &mut path[first..];
                     cycle.reverse();
-                    return Err(Error(format!(
-                        "R008_PLAN_CYCLE core.fixed.v1 dependencies {cycle:?}"
-                    )));
+                    let nodes = cycle
+                        .iter()
+                        .map(|node| format!("{node:?}"))
+                        .collect::<Vec<_>>();
+                    return Err(Error::from_diagnostic(
+                        BuildDiagnostic::new(
+                            DiagnosticCode::PlanCycle,
+                            format!("core.fixed.v1 dependencies {cycle:?}"),
+                        )
+                        .with_expected("无环的阶段依赖图")
+                        .with_actual(nodes.join(" -> "))
+                        .with_context("plan_version", plan.planner_version.to_string()),
+                    ));
                 }
                 path.push(node);
                 node = predecessors[&node];

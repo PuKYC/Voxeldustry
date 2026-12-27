@@ -66,6 +66,7 @@ impl PreparedRules {
             plan: Arc::new(plan),
             survival,
             origins: Arc::new(Default::default()),
+            rule_locations: Arc::new(Default::default()),
         };
         if prepared.fingerprint() != expected_rules {
             return Err("R010_PLAN_MISMATCH rule fingerprint".into());

@@ -30,7 +30,9 @@ use game_core::param_schema::{
 };
 use game_core::presentation::semantics::SemanticRegistry;
 use game_core::rules::source::{self, Options as RuleOptions};
-use game_core::rules::{RuleTraceConfig, RuleTraceHandle, TraceFilter, TracePhase, TraceSubject};
+use game_core::rules::{
+    BuildDiagnostic, RuleTraceConfig, RuleTraceHandle, TraceFilter, TracePhase, TraceSubject,
+};
 #[cfg(debug_assertions)]
 use game_core::static_data::ReloadObjectTables;
 use game_core::verify_mod::{
@@ -603,11 +605,12 @@ impl BevyAppManager {
                     }
                     dependencies.push(&row);
                 }
-                source::with_options(&packages, options?)
+                source::with_options_detailed(&packages, options?)
             });
         response.set("dependencies", &dependencies);
         response.set("ok", result.is_ok());
         let mut fields = Array::<VarDictionary>::new();
+        let mut diagnostics = Array::<VarDictionary>::new();
         match result {
             Ok(resolved) => {
                 for field in resolved.fields() {
@@ -636,14 +639,16 @@ impl BevyAppManager {
                 response.set("batches", prepared.plan().batches().len() as i64);
                 response.set("message", "");
             }
-            Err(message) => {
-                response.set("message", message);
+            Err(errors) => {
+                response.set("message", errors.to_string());
+                diagnostics = rule_diagnostics_to_array(errors.diagnostics());
                 response.set("rules", 0);
                 response.set("batches", 0);
                 response.set("fingerprint", "");
             }
         }
         response.set("fields", &fields);
+        response.set("diagnostics", &diagnostics);
         response
     }
 
@@ -733,8 +738,8 @@ impl BevyAppManager {
         }
         // 新世界沿用游戏的默认 profile；玩家只决定启用哪些玩法包。
         if let Some(options) = survival {
-            if let Err(message) = source::with_options(&packages, options) {
-                return failed_request(("world.rules", message));
+            if let Err(errors) = source::with_options_detailed(&packages, options) {
+                return failed_request(("world.rules", errors.to_string()));
             }
         }
         self.launch_backend(
@@ -1707,6 +1712,70 @@ fn verification_report_to_dict(report: &VerificationReport) -> VarDictionary {
     }
     out.set("errors", &errors);
     out.set("cached", report.cached);
+    out
+}
+
+/// 规则结构化诊断 -> Godot 数组；路径只含包相对路径。
+fn rule_diagnostics_to_array(diagnostics: &[BuildDiagnostic]) -> Array<VarDictionary> {
+    let mut out = Array::new();
+    for diagnostic in diagnostics {
+        let mut item = VarDictionary::new();
+        item.set("code", diagnostic.code.as_str());
+        item.set("message", diagnostic.message.as_str());
+        if let Some(location) = &diagnostic.location {
+            item.set("package", location.package.as_str());
+            item.set("file", location.file.as_str());
+            item.set("pointer", location.pointer.as_str());
+            item.set("line", location.line.map(i64::from).unwrap_or(-1));
+        }
+        if let Some(rule) = &diagnostic.rule {
+            item.set("rule", rule.as_str());
+        }
+        if let Some(field) = &diagnostic.field {
+            item.set("field", field.as_str());
+        }
+        if let Some(operation) = &diagnostic.operation {
+            item.set("operation", operation.as_str());
+        }
+        if let Some(expected) = &diagnostic.expected {
+            item.set("expected", expected.as_str());
+        }
+        if let Some(actual) = &diagnostic.actual {
+            item.set("actual", actual.as_str());
+        }
+        if let Some(origin) = &diagnostic.final_origin {
+            item.set("final_origin", origin.as_str());
+        }
+        if !diagnostic.candidates.is_empty() {
+            let candidates: Vec<&str> = diagnostic
+                .candidates
+                .iter()
+                .map(String::as_str)
+                .collect();
+            item.set("candidates", &strings_to_packed(&candidates));
+        }
+        if !diagnostic.packages.is_empty() {
+            let packages: Vec<&str> = diagnostic
+                .packages
+                .iter()
+                .map(String::as_str)
+                .collect();
+            item.set("packages", &strings_to_packed(&packages));
+        }
+        let mut related = Array::<VarDictionary>::new();
+        for location in &diagnostic.related {
+            let mut entry = VarDictionary::new();
+            entry.set("package", location.package.as_str());
+            entry.set("file", location.file.as_str());
+            entry.set("pointer", location.pointer.as_str());
+            entry.set("line", location.line.map(i64::from).unwrap_or(-1));
+            related.push(&entry);
+        }
+        if !related.is_empty() {
+            item.set("related", &related);
+        }
+        out.push(&item);
+    }
     out
 }
 

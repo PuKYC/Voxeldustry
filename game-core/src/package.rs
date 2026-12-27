@@ -99,6 +99,7 @@ pub struct PackageError {
     path: PathBuf,
     kind: PackageErrorKind,
     message: String,
+    diagnostics: Option<game_engine::rules::BuildErrors>,
 }
 
 impl PackageError {
@@ -107,7 +108,26 @@ impl PackageError {
             path: path.into(),
             kind,
             message: message.into(),
+            diagnostics: None,
         }
+    }
+
+    fn with_diagnostics(
+        path: impl Into<PathBuf>,
+        kind: PackageErrorKind,
+        diagnostics: game_engine::rules::BuildErrors,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            kind,
+            message: diagnostics.to_string(),
+            diagnostics: Some(diagnostics),
+        }
+    }
+
+    /// 规则文件的完整结构化诊断；非规则错误返回 None。
+    pub fn diagnostics(&self) -> Option<&game_engine::rules::BuildErrors> {
+        self.diagnostics.as_ref()
     }
 
     pub fn path(&self) -> &Path {
@@ -476,7 +496,9 @@ pub fn load_package(dir: &Path) -> Result<LoadedPackage, PackageError> {
             path: relative.clone(),
             text,
         };
-        crate::rules::source::validate_file(&manifest.id, &file).map_err(error)?;
+        crate::rules::source::validate_file_detailed(&manifest.id, &file).map_err(|errors| {
+            PackageError::with_diagnostics(&path, PackageErrorKind::Data, errors)
+        })?;
         rules.push(file);
     }
 

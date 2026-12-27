@@ -263,7 +263,13 @@ impl Plan {
         let checksum = u64::from_le_bytes(input.array()?);
         input.end()?;
         if fingerprint(&bytes[..bytes.len() - 8]) != checksum {
-            return Err(Error("R010_PLAN_MISMATCH schedule checksum".into()));
+            let expected = format!("{:016x}", fingerprint(&bytes[..bytes.len() - 8]));
+            let actual = format!("{checksum:016x}");
+            return Err(Error::from_diagnostic(
+                BuildDiagnostic::new(DiagnosticCode::PlanMismatch, "schedule checksum")
+                    .with_expected(expected)
+                    .with_actual(actual),
+            ));
         }
         Ok(Self {
             planner_version,

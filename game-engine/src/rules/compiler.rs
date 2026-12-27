@@ -1,5 +1,7 @@
 use super::{
-    planner::invalid, Error, RuleId, Trigger, MAX_ACTIONS, MAX_RULES, MAX_TICKS, MAX_WATCHERS,
+    planner::invalid,
+    split_code_prefix, BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation, Error,
+    RuleId, Trigger, MAX_ACTIONS, MAX_RULES, MAX_TICKS, MAX_WATCHERS,
 };
 use std::{
     cmp::Reverse,
@@ -25,6 +27,22 @@ pub trait Definition {
     fn required(&self) -> &[Self::Fact];
     fn kernel(&self) -> Self::Kernel;
     fn validate_binding(&self) -> Result<(), String>;
+
+    /// 结构化绑定校验。旧的 `validate_binding` 实现会自动降级到单条诊断。
+    fn validate_diagnostics(&self) -> Result<(), BuildErrors> {
+        match self.validate_binding() {
+            Ok(()) => Ok(()),
+            Err(message) => {
+                let diagnostic = if let Some((code, rest)) = split_code_prefix(&message) {
+                    BuildDiagnostic::new(code, rest)
+                } else {
+                    BuildDiagnostic::new(DiagnosticCode::MissingBinding, message)
+                }
+                .with_rule(self.name());
+                Err(BuildErrors::from_diagnostic(diagnostic))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +51,10 @@ pub struct Compiled<D: Definition> {
     watchers: BTreeMap<D::Fact, Vec<RuleId>>,
 }
 
-fn validate<D: Definition>(rule: &D) -> Result<(), String> {
-    if !rule.name().split_once(':').is_some_and(|(package, name)| {
+fn validate<D: Definition>(rule: &D) -> BuildErrors {
+    let mut errors = BuildErrors::new();
+    let name = rule.name();
+    if !name.split_once(':').is_some_and(|(package, name)| {
         (1..=64).contains(&package.len())
             && package
                 .bytes()
@@ -45,44 +65,115 @@ fn validate<D: Definition>(rule: &D) -> Result<(), String> {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     }) {
-        return Err("invalid rule id, expected package:[a-z][a-z0-9_]{0,63}".into());
+        errors.push(
+            BuildDiagnostic::new(
+                DiagnosticCode::InvalidRange,
+                "invalid rule id, expected package:[a-z][a-z0-9_]{0,63}",
+            )
+            .with_rule(name)
+            .with_field("id")
+            .with_expected("package:[a-z][a-z0-9_]{0,63}")
+            .with_actual(name),
+        );
     }
     if !(1..=MAX_ACTIONS).contains(&rule.action_count()) {
-        return Err(format!(
-            "R007_BUDGET actions {} outside 1..={MAX_ACTIONS}",
-            rule.action_count()
-        ));
+        errors.push(
+            BuildDiagnostic::new(
+                DiagnosticCode::Budget,
+                format!(
+                    "actions {} outside 1..={MAX_ACTIONS}",
+                    rule.action_count()
+                ),
+            )
+            .with_rule(name)
+            .with_field("actions")
+            .with_expected(format!("1..={MAX_ACTIONS}"))
+            .with_actual(rule.action_count().to_string()),
+        );
     }
     if let Trigger::Interval { ticks } = rule.trigger() {
         if !(1..=MAX_TICKS).contains(&ticks) {
-            return Err(format!(
-                "R002_INVALID_RANGE trigger.ticks {ticks} outside 1..={MAX_TICKS}"
-            ));
+            errors.push(
+                BuildDiagnostic::new(
+                    DiagnosticCode::InvalidRange,
+                    format!("trigger.ticks {ticks} outside 1..={MAX_TICKS}"),
+                )
+                .with_rule(name)
+                .with_field("trigger.ticks")
+                .with_expected(format!("1..={MAX_TICKS}"))
+                .with_actual(ticks.to_string()),
+            );
         }
     }
     if rule.required().is_empty() {
-        return Err("R005_MISSING_BINDING no input fact".into());
+        errors.push(
+            BuildDiagnostic::new(DiagnosticCode::MissingBinding, "no input fact")
+                .with_rule(name)
+                .with_field("required")
+                .with_expected("至少绑定一个输入属性"),
+        );
     }
-    rule.validate_binding()
+    match rule.validate_diagnostics() {
+        Ok(()) => {}
+        Err(more) => {
+            for mut diagnostic in more.into_vec() {
+                if diagnostic.rule.is_none() {
+                    diagnostic.rule = Some(name.to_string());
+                }
+                errors.push(diagnostic);
+            }
+        }
+    }
+    errors
 }
 
 impl<D: Definition> Compiled<D> {
-    pub fn compile(mut rules: Vec<D>) -> Result<Self, Error> {
+    pub fn compile(rules: Vec<D>) -> Result<Self, Error> {
+        Self::compile_with_locations(rules, &BTreeMap::new())
+    }
+
+    /// 编译并给诊断附加宿主提供的规则源位置（不进入规范化字节或身份）。
+    pub fn compile_with_locations(
+        mut rules: Vec<D>,
+        locations: &BTreeMap<String, DiagnosticLocation>,
+    ) -> Result<Self, Error> {
         if rules.len() > MAX_RULES {
-            return Err(Error(format!(
-                "R007_BUDGET rules {} > {MAX_RULES}",
-                rules.len()
-            )));
+            return Err(Error::from_diagnostic(
+                BuildDiagnostic::new(
+                    DiagnosticCode::Budget,
+                    format!("rules {} > {MAX_RULES}", rules.len()),
+                )
+                .with_field("rules")
+                .with_expected(format!("<= {MAX_RULES}"))
+                .with_actual(rules.len().to_string()),
+            ));
         }
         rules.sort_by(|a, b| a.name().cmp(b.name()));
         let mut watchers = BTreeMap::<_, Vec<RuleId>>::new();
-        let mut errors = Vec::new();
+        let mut errors = BuildErrors::new();
         for (i, rule) in rules.iter().enumerate() {
+            let location = locations.get(rule.name());
             if i > 0 && rules[i - 1].name() == rule.name() {
-                errors.push(format!("duplicate rule {}", rule.name()));
+                let mut diagnostic = BuildDiagnostic::new(
+                    DiagnosticCode::Budget,
+                    format!("duplicate rule {}", rule.name()),
+                )
+                .with_rule(rule.name())
+                .with_field("rules")
+                .with_expected("规则 ID 唯一")
+                .with_actual(rule.name());
+                if let Some(location) = location {
+                    diagnostic.location = Some(location.clone());
+                }
+                errors.push(diagnostic);
             }
-            if let Err(message) = validate(rule) {
-                errors.push(format!("{}: {message}", rule.name()));
+            for mut diagnostic in validate(rule).into_vec() {
+                if diagnostic.location.is_none() {
+                    if let Some(location) = location {
+                        diagnostic.location = Some(location.clone());
+                    }
+                }
+                errors.push(diagnostic);
             }
             if rule.enabled() {
                 for &attr in rule.required() {
@@ -95,15 +186,21 @@ impl<D: Definition> Compiled<D> {
         }
         for (attr, ids) in &mut watchers {
             if ids.len() > MAX_WATCHERS {
-                errors.push(format!(
-                    "R007_BUDGET {attr:?} watchers {} > {MAX_WATCHERS}",
-                    ids.len()
-                ));
+                errors.push(
+                    BuildDiagnostic::new(
+                        DiagnosticCode::Budget,
+                        format!("{attr:?} watchers {} > {MAX_WATCHERS}", ids.len()),
+                    )
+                    .with_field("watchers")
+                    .with_expected(format!("<= {MAX_WATCHERS}"))
+                    .with_actual(ids.len().to_string())
+                    .with_context("attribute", format!("{attr:?}")),
+                );
             }
             ids.sort_unstable_by_key(|&i| (rules[i].stage(), Reverse(rules[i].priority()), i));
         }
         if !errors.is_empty() {
-            return Err(Error(errors.join("\n")));
+            return Err(Error::from(errors));
         }
         Ok(Self { rules, watchers })
     }

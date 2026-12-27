@@ -9,13 +9,16 @@ mod tests;
 pub mod trace;
 
 use bevy::prelude::*;
-use game_engine::rules::{plan_new, Plan, Program};
+use game_engine::rules::{plan_new, BuildErrors, DiagnosticLocation, Plan, Program};
 use std::sync::Arc;
 
 pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
-pub use game_engine::rules::{Action, Attribute, Condition, Trigger};
+pub use game_engine::rules::{
+    Action, Attribute, BuildDiagnostic, BuildErrors, Condition, DiagnosticCode, DiagnosticLocation,
+    Trigger,
+};
 pub use persistence::RuleStateV1;
 pub use runtime::{RuleCommandBudget, RuleFault, RuleMetrics, RuleTick};
 pub use trace::{
@@ -52,6 +55,7 @@ pub struct PreparedRules {
     plan: Arc<Plan>,
     survival: bool,
     origins: Arc<std::collections::BTreeMap<String, RuleOrigin>>,
+    rule_locations: Arc<std::collections::BTreeMap<String, DiagnosticLocation>>,
 }
 
 impl PreparedRules {
@@ -70,18 +74,38 @@ impl PreparedRules {
         survival: bool,
         origins: std::collections::BTreeMap<String, RuleOrigin>,
     ) -> Self {
+        Self::new_with_origins_and_locations(program, survival, origins, Default::default())
+    }
+
+    pub(super) fn new_with_origins_and_locations(
+        program: Program,
+        survival: bool,
+        origins: std::collections::BTreeMap<String, RuleOrigin>,
+        rule_locations: std::collections::BTreeMap<String, DiagnosticLocation>,
+    ) -> Self {
         let plan = plan_new(&program);
         Self {
             program: Arc::new(program),
             plan: Arc::new(plan),
             survival,
             origins: Arc::new(origins),
+            rule_locations: Arc::new(rule_locations),
         }
     }
 
     /// 规则定义来源；从冻结字节恢复或测试直接构造的程序可能没有来源。
     pub fn origin(&self, rule_id: &str) -> Option<&RuleOrigin> {
         self.origins.get(rule_id)
+    }
+
+    /// 规则的结构化源位置；从冻结字节恢复或测试直接构造时可能为空。
+    pub fn location(&self, rule_id: &str) -> Option<&DiagnosticLocation> {
+        self.rule_locations.get(rule_id)
+    }
+
+    /// 检查当前 profile 是否提供所有启用规则所需绑定。
+    pub fn binding_diagnostics(&self, profile: &[&str]) -> BuildErrors {
+        source::check_profile_bindings(&self.program, &self.rule_locations, profile)
     }
 
     /// 返回实际安装的系统图。
