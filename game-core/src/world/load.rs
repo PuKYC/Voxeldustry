@@ -1045,14 +1045,13 @@ fn diff_rules(world: &World, frozen: Option<&FrozenWorld>) -> RuleDiff {
             }
             Some(saved_modules) => match prepared {
                 None => {
-                    modules_fallback =
-                        Some("current definition is unavailable; module diffs unavailable".to_string());
+                    modules_fallback = Some(
+                        "current definition is unavailable; module diffs unavailable".to_string(),
+                    );
                 }
                 Some(rules) => {
                     let game_definition = world.get_resource::<GameDefinition>();
-                    let core_modules = game_definition
-                        .map(GameDefinition::modules)
-                        .unwrap_or(&[]);
+                    let core_modules = game_definition.map(GameDefinition::modules).unwrap_or(&[]);
                     match definition_identity(Some(rules), core_modules, current_step) {
                         Ok(current_modules) => {
                             // 测试或精简世界可能未安装 GameDefinition：此时仅比较

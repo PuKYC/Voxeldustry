@@ -198,8 +198,8 @@ fn structured_diagnostic_reports_unknown_fact_location_and_candidates() {
   ],
   "overrides": []
 }"#;
-    let errors = with_options_detailed(&[package("extra", text, &[])], Options::survival(true))
-        .unwrap_err();
+    let errors =
+        with_options_detailed(&[package("extra", text, &[])], Options::survival(true)).unwrap_err();
     let diagnostic = errors.first().expect("应有一条结构化诊断");
     assert_eq!(diagnostic.code, DiagnosticCode::UnknownFact);
     assert_eq!(diagnostic.code.as_str(), "R001_UNKNOWN_FACT");
@@ -239,8 +239,8 @@ fn collects_multiple_independent_rule_errors_in_location_order() {
   ],
   "overrides": []
 }"#;
-    let errors = with_options_detailed(&[package("extra", text, &[])], Options::survival(true))
-        .unwrap_err();
+    let errors =
+        with_options_detailed(&[package("extra", text, &[])], Options::survival(true)).unwrap_err();
     let pointers: Vec<_> = errors
         .iter()
         .map(|diagnostic| {
@@ -264,18 +264,10 @@ fn collects_multiple_independent_rule_errors_in_location_order() {
 
 #[test]
 fn r004_override_conflict_reports_both_packages_and_sources() {
-    let a = package(
-        "a",
-        &patch("core:starvation", "\"interval_ticks\":30"),
-        &[],
-    );
-    let z = package(
-        "z",
-        &patch("core:starvation", "\"interval_ticks\":10"),
-        &[],
-    );
-    let first = with_options_detailed(&[a.clone(), z.clone()], Options::survival(true))
-        .unwrap_err();
+    let a = package("a", &patch("core:starvation", "\"interval_ticks\":30"), &[]);
+    let z = package("z", &patch("core:starvation", "\"interval_ticks\":10"), &[]);
+    let first =
+        with_options_detailed(&[a.clone(), z.clone()], Options::survival(true)).unwrap_err();
     let second = with_options_detailed(&[z, a], Options::survival(true)).unwrap_err();
     assert_eq!(first, second, "诊断顺序不能依赖输入包顺序");
     let diagnostic = first
@@ -305,12 +297,8 @@ fn r004_override_conflict_reports_both_packages_and_sources() {
 
 #[test]
 fn r005_missing_binding_reports_plugin_declarer_and_rule_location() {
-    let errors = with_options_for_profile(
-        &[],
-        Options::survival(true),
-        Some(&["death"]),
-    )
-    .unwrap_err();
+    let errors =
+        with_options_for_profile(&[], Options::survival(true), Some(&["death"])).unwrap_err();
     let diagnostic = errors
         .diagnostics()
         .iter()
@@ -338,12 +326,10 @@ fn r005_missing_binding_reports_plugin_declarer_and_rule_location() {
     assert_eq!(location.package, "core");
     assert_eq!(location.file, "rules/starvation.jsonc");
     assert_eq!(location.pointer, "/definitions/0");
-    assert!(with_options_for_profile(
-        &[],
-        Options::survival(true),
-        Some(&["gameplay", "death"])
-    )
-    .is_ok());
+    assert!(
+        with_options_for_profile(&[], Options::survival(true), Some(&["gameplay", "death"]))
+            .is_ok()
+    );
 }
 
 #[test]

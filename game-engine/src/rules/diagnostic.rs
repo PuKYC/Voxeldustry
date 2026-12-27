@@ -51,7 +51,9 @@ impl DiagnosticCode {
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|candidate| candidate.as_str() == code)
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == code)
     }
 }
 
@@ -264,18 +266,12 @@ impl BuildDiagnostic {
         self
     }
 
-    pub fn with_packages(
-        mut self,
-        packages: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
+    pub fn with_packages(mut self, packages: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.packages = packages.into_iter().map(Into::into).collect();
         self
     }
 
-    pub fn with_related(
-        mut self,
-        related: impl IntoIterator<Item = DiagnosticLocation>,
-    ) -> Self {
+    pub fn with_related(mut self, related: impl IntoIterator<Item = DiagnosticLocation>) -> Self {
         self.related = related.into_iter().collect();
         self
     }
@@ -413,7 +409,8 @@ impl BuildErrors {
     }
 
     pub fn sort(&mut self) {
-        self.diagnostics.sort_by(|a, b| a.order_key().cmp(&b.order_key()));
+        self.diagnostics
+            .sort_by(|a, b| a.order_key().cmp(&b.order_key()));
     }
 
     pub fn is_empty(&self) -> bool {

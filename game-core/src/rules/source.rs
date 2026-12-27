@@ -222,7 +222,11 @@ pub fn installed_with_options_detailed(
     let packages = world
         .get_resource::<RulePackages>()
         .map_or(&[][..], |p| &p.0);
-    resolve(&packages.iter().map(clone_rule_package).collect::<Vec<_>>(), options, None)
+    resolve(
+        &packages.iter().map(clone_rule_package).collect::<Vec<_>>(),
+        options,
+        None,
+    )
 }
 
 /// 带 profile 的预检入口，供装配失败时报告 R005 缺失绑定。
@@ -399,7 +403,11 @@ fn legacy_pointer(pointer: &str) -> String {
 }
 
 fn legacy_location(location: &DiagnosticLocation) -> String {
-    format!("{}: {}", location.source(), legacy_pointer(&location.pointer))
+    format!(
+        "{}: {}",
+        location.source(),
+        legacy_pointer(&location.pointer)
+    )
 }
 
 struct PendingPatch {
@@ -424,13 +432,7 @@ struct Builder {
 }
 
 impl Builder {
-    fn collect(
-        &mut self,
-        owner: &str,
-        path: &str,
-        text: &str,
-        package_order: u32,
-    ) {
+    fn collect(&mut self, owner: &str, path: &str, text: &str, package_order: u32) {
         self.package_orders
             .entry(owner.to_string())
             .or_insert(package_order);
@@ -441,22 +443,18 @@ impl Builder {
                 return;
             }
         };
-        *self.definition_counts.entry(owner.to_string()).or_default() +=
-            doc.definitions.len();
+        *self.definition_counts.entry(owner.to_string()).or_default() += doc.definitions.len();
         self.total_definitions += doc.definitions.len();
         for source in doc.definitions {
             let id = source.rule.id.clone();
             if self.rules.contains_key(&id) {
                 self.errors.push(
-                    BuildDiagnostic::new(
-                        DiagnosticCode::InvalidRange,
-                        format!("重复规则 {id}"),
-                    )
-                    .with_rule(&id)
-                    .with_field("id")
-                    .with_expected("规则 ID 唯一")
-                    .with_actual(&id)
-                    .with_location(source.location.clone()),
+                    BuildDiagnostic::new(DiagnosticCode::InvalidRange, format!("重复规则 {id}"))
+                        .with_rule(&id)
+                        .with_field("id")
+                        .with_expected("规则 ID 唯一")
+                        .with_actual(&id)
+                        .with_location(source.location.clone()),
                 );
                 continue;
             }
@@ -475,10 +473,7 @@ impl Builder {
                 match name {
                     "interval_ticks" if source.rule.trigger == Trigger::OnEnter => continue,
                     "damage_amount"
-                        if !matches!(
-                            source.rule.actions.as_slice(),
-                            [Action::Damage { .. }]
-                        ) =>
+                        if !matches!(source.rule.actions.as_slice(), [Action::Damage { .. }]) =>
                     {
                         continue
                     }
@@ -514,10 +509,7 @@ impl Builder {
             .map(|(package, count)| (package.clone(), *count));
         let mut diagnostic = BuildDiagnostic::new(
             DiagnosticCode::Budget,
-            format!(
-                "规则数量 {} 超过上限 {MAX_RULES}",
-                self.total_definitions
-            ),
+            format!("规则数量 {} 超过上限 {MAX_RULES}", self.total_definitions),
         )
         .with_field("definitions")
         .with_expected(format!("<= {MAX_RULES}"))
@@ -537,10 +529,9 @@ impl Builder {
                 .with_context("contributor_count", count.to_string());
         }
         for (package, count) in &self.definition_counts {
-            diagnostic.context.insert(
-                format!("count.{package}"),
-                count.to_string(),
-            );
+            diagnostic
+                .context
+                .insert(format!("count.{package}"), count.to_string());
         }
         self.errors.push(diagnostic);
     }
@@ -555,9 +546,7 @@ impl Builder {
         location: Option<&DiagnosticLocation>,
     ) -> bool {
         let key = (rule.to_string(), field);
-        let current = location
-            .cloned()
-            .unwrap_or_else(|| patch.location.clone());
+        let current = location.cloned().unwrap_or_else(|| patch.location.clone());
         if let Some(previous) = self.writers.get(&key) {
             let allowed = owner == "world"
                 || previous == owner
@@ -609,24 +598,16 @@ impl Builder {
         true
     }
 
-    fn apply(
-        &mut self,
-        owner: &str,
-        dependencies: Option<&[String]>,
-        patch: SourcedOverride,
-    ) {
+    fn apply(&mut self, owner: &str, dependencies: Option<&[String]>, patch: SourcedOverride) {
         let id = patch.patch.target.clone();
         if !self.rules.contains_key(&id) {
             self.errors.push(
-                BuildDiagnostic::new(
-                    DiagnosticCode::InvalidRange,
-                    format!("未知规则 {id}"),
-                )
-                .with_location(patch.target_location.clone())
-                .with_field("target")
-                .with_expected("已声明或内置的规则 ID")
-                .with_actual(&id)
-                .with_context("package", owner),
+                BuildDiagnostic::new(DiagnosticCode::InvalidRange, format!("未知规则 {id}"))
+                    .with_location(patch.target_location.clone())
+                    .with_field("target")
+                    .with_expected("已声明或内置的规则 ID")
+                    .with_actual(&id)
+                    .with_context("package", owner),
             );
             return;
         }
@@ -654,23 +635,20 @@ impl Builder {
         if let Some(enabled) = patch.patch.set.enabled {
             if id == "core:death" && !enabled {
                 self.errors.push(
-                    BuildDiagnostic::new(
-                        DiagnosticCode::ReservedOp,
-                        "不能禁用 core:death",
-                    )
-                    .with_location(
-                        patch
-                            .field_locations
-                            .get("enabled")
-                            .cloned()
-                            .unwrap_or_else(|| patch.location.clone()),
-                    )
-                    .with_rule(&id)
-                    .with_field("enabled")
-                    .with_operation("core:request_death")
-                    .with_expected("core:death 保持启用")
-                    .with_actual("enabled=false")
-                    .with_context("owner", "core:death"),
+                    BuildDiagnostic::new(DiagnosticCode::ReservedOp, "不能禁用 core:death")
+                        .with_location(
+                            patch
+                                .field_locations
+                                .get("enabled")
+                                .cloned()
+                                .unwrap_or_else(|| patch.location.clone()),
+                        )
+                        .with_rule(&id)
+                        .with_field("enabled")
+                        .with_operation("core:request_death")
+                        .with_expected("core:death 保持启用")
+                        .with_actual("enabled=false")
+                        .with_context("owner", "core:death"),
                 );
             } else if self.write(
                 owner,
@@ -686,8 +664,10 @@ impl Builder {
             }
         }
         if let Some(value) = patch.patch.set.interval_ticks {
-            let supported =
-                matches!(self.rules.get(&id).map(|rule| rule.trigger), Some(Trigger::Interval { .. }));
+            let supported = matches!(
+                self.rules.get(&id).map(|rule| rule.trigger),
+                Some(Trigger::Interval { .. })
+            );
             if !supported {
                 self.errors.push(
                     BuildDiagnostic::new(
@@ -769,9 +749,7 @@ fn compile_pointer(field: &str) -> Option<String> {
         "when.attribute" => Some("/when/attribute".to_string()),
         "trigger.ticks" => Some("/trigger/ticks".to_string()),
         field if field.starts_with("actions/") => Some(format!("/{field}")),
-        field if field.starts_with("when.") => {
-            Some(format!("/when/{}", &field["when.".len()..]))
-        }
+        field if field.starts_with("when.") => Some(format!("/when/{}", &field["when.".len()..])),
         _ => None,
     }
 }
@@ -884,10 +862,7 @@ pub fn check_profile_bindings(
         for (plugin, mut items) in missing {
             items.sort();
             items.dedup();
-            let operation = items
-                .iter()
-                .find(|item| item.starts_with("core:"))
-                .cloned();
+            let operation = items.iter().find(|item| item.starts_with("core:")).cloned();
             let mut diagnostic = BuildDiagnostic::new(
                 DiagnosticCode::MissingBinding,
                 format!(
@@ -931,13 +906,10 @@ fn resolve(
     for (package_order, package) in (1u32..).zip(packages) {
         if package.id == "core" && !package.files.is_empty() {
             builder.errors.push(
-                BuildDiagnostic::new(
-                    DiagnosticCode::ReservedOp,
-                    "core 为保留命名空间",
-                )
-                .with_location(DiagnosticLocation::new(&package.id, "mod.json", "/id"))
-                .with_packages([package.id.clone()])
-                .with_context("owner", "core"),
+                BuildDiagnostic::new(DiagnosticCode::ReservedOp, "core 为保留命名空间")
+                    .with_location(DiagnosticLocation::new(&package.id, "mod.json", "/id"))
+                    .with_packages([package.id.clone()])
+                    .with_context("owner", "core"),
             );
         }
         builder
@@ -970,10 +942,9 @@ fn resolve(
                 diagnostic.location = Some(world_location(&field));
                 diagnostic.rule = Some("core:starvation".into());
                 diagnostic.final_origin = Some("建档配置".into());
-                diagnostic.context.insert(
-                    "target".into(),
-                    "core:starvation".into(),
-                );
+                diagnostic
+                    .context
+                    .insert("target".into(), "core:starvation".into());
                 builder.errors.push(diagnostic);
             }
         } else {
@@ -1019,9 +990,10 @@ fn resolve(
         return Err(builder.errors);
     }
     let Some(program) = program else {
-        return Err(BuildErrors::from_diagnostic(
-            BuildDiagnostic::new(DiagnosticCode::PlanInvalid, "规则编译未产生程序"),
-        ));
+        return Err(BuildErrors::from_diagnostic(BuildDiagnostic::new(
+            DiagnosticCode::PlanInvalid,
+            "规则编译未产生程序",
+        )));
     };
     Ok(Resolved {
         program,

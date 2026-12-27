@@ -140,9 +140,7 @@ impl Rule {
                         errors.push(
                             BuildDiagnostic::new(
                                 DiagnosticCode::InvalidRange,
-                                format!(
-                                    "actions/{i}/amount {amount} must be positive"
-                                ),
+                                format!("actions/{i}/amount {amount} must be positive"),
                             )
                             .with_rule(&self.id)
                             .with_field(format!("actions/{i}/amount"))

@@ -1826,8 +1826,8 @@ fn normal_v3_still_rejects_identity_and_step_drift() {
 
 #[test]
 fn readonly_v3_with_identity_reports_module_and_readable_rule_diffs() {
-    use crate::rules::RuleChangeKind;
     use crate::rules::source::{with_options, Options};
+    use crate::rules::RuleChangeKind;
 
     let (dir, _paths, _meta, frozen) = build_v3_slot("readonly_v3_identity_diff", true, 60.0);
     assert!(
@@ -1876,12 +1876,11 @@ fn readonly_v3_with_identity_reports_module_and_readable_rule_diffs() {
         .expect("规则程序子指纹应发生变化");
     assert!(program.changed);
     assert_ne!(program.saved_fingerprint, program.current_fingerprint);
-    assert!(
-        diff.rules
-            .modules
-            .iter()
-            .all(|module| module.id != "core:schedule" && module.id != "core:simulation")
-    );
+    assert!(diff
+        .rules
+        .modules
+        .iter()
+        .all(|module| module.id != "core:schedule" && module.id != "core:simulation"));
     let interval = diff
         .rules
         .rule_changes

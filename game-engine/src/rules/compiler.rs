@@ -1,7 +1,6 @@
 use super::{
-    planner::invalid,
-    split_code_prefix, BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation, Error,
-    RuleId, Trigger, MAX_ACTIONS, MAX_RULES, MAX_TICKS, MAX_WATCHERS,
+    planner::invalid, split_code_prefix, BuildDiagnostic, BuildErrors, DiagnosticCode,
+    DiagnosticLocation, Error, RuleId, Trigger, MAX_ACTIONS, MAX_RULES, MAX_TICKS, MAX_WATCHERS,
 };
 use std::{
     cmp::Reverse,
@@ -80,10 +79,7 @@ fn validate<D: Definition>(rule: &D) -> BuildErrors {
         errors.push(
             BuildDiagnostic::new(
                 DiagnosticCode::Budget,
-                format!(
-                    "actions {} outside 1..={MAX_ACTIONS}",
-                    rule.action_count()
-                ),
+                format!("actions {} outside 1..={MAX_ACTIONS}", rule.action_count()),
             )
             .with_rule(name)
             .with_field("actions")

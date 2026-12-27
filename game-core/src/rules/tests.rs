@@ -701,12 +701,10 @@ fn freeze_writes_core_identity_and_legacy_archive_still_restores() {
         .map(|module| module.id.as_str())
         .collect();
     assert_eq!(ids, ["core:program", "core:schedule", "core:simulation"]);
-    assert!(
-        identity
-            .modules
-            .windows(2)
-            .all(|pair| pair[0].id < pair[1].id)
-    );
+    assert!(identity
+        .modules
+        .windows(2)
+        .all(|pair| pair[0].id < pair[1].id));
 
     let mut replay = app(
         Some(PreparedRules::builtin(true).unwrap()),

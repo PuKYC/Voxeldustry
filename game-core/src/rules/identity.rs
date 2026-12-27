@@ -32,10 +32,7 @@ pub const MODULE_PLUGINS: &str = "core:plugins";
 
 /// 规则子系统相关的模块 id。
 pub fn is_rules_module(id: &str) -> bool {
-    matches!(
-        id,
-        MODULE_PROGRAM | MODULE_SCHEDULE | MODULE_SIMULATION
-    )
+    matches!(id, MODULE_PROGRAM | MODULE_SCHEDULE | MODULE_SIMULATION)
 }
 
 /// 单个模拟模块的稳定身份。
@@ -230,10 +227,7 @@ pub fn definition_identity(
     }
     if let Some(rules) = rules {
         modules.insert(MODULE_PROGRAM.into(), module_program(&rules.program));
-        modules.insert(
-            MODULE_SCHEDULE.into(),
-            module_schedule(&rules.plan),
-        );
+        modules.insert(MODULE_SCHEDULE.into(), module_schedule(&rules.plan));
         if let Some(step) = step {
             modules.insert(
                 MODULE_SIMULATION.into(),
@@ -266,10 +260,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
 
 /// 只输出发生变化的模块，按 id 升序。
 #[must_use]
-pub fn diff_modules(
-    saved: &[DefinitionModule],
-    current: &[DefinitionModule],
-) -> Vec<ModuleDiff> {
+pub fn diff_modules(saved: &[DefinitionModule], current: &[DefinitionModule]) -> Vec<ModuleDiff> {
     let saved_map: BTreeMap<&str, &DefinitionModule> = saved
         .iter()
         .map(|module| (module.id.as_str(), module))
@@ -421,10 +412,8 @@ fn push_change(
 /// 比较两份规则程序，按 (规则名, 字段名) 排序输出可读差异。
 #[must_use]
 pub fn diff_rule_definitions(saved: &[Rule], current: &[Rule]) -> Vec<RuleFieldDiff> {
-    let saved_map: BTreeMap<&str, &Rule> = saved
-        .iter()
-        .map(|rule| (rule.id.as_str(), rule))
-        .collect();
+    let saved_map: BTreeMap<&str, &Rule> =
+        saved.iter().map(|rule| (rule.id.as_str(), rule)).collect();
     let current_map: BTreeMap<&str, &Rule> = current
         .iter()
         .map(|rule| (rule.id.as_str(), rule))
@@ -591,9 +580,9 @@ mod tests {
                 && change.saved.as_deref() == Some("1")
                 && change.current.as_deref() == Some("2")
         }));
-        assert!(changes.iter().any(|change| {
-            change.rule == "core:starvation" && change.field == "action"
-        }));
+        assert!(changes
+            .iter()
+            .any(|change| { change.rule == "core:starvation" && change.field == "action" }));
     }
 
     #[test]
@@ -606,7 +595,10 @@ mod tests {
         assert_eq!(changes[0].rule, "core:added");
         assert_eq!(changes[0].kind, RuleChangeKind::Added);
         assert!(changes[0].saved.is_none());
-        assert!(changes[0].current.as_deref().is_some_and(|v| v.contains("enabled=true")));
+        assert!(changes[0]
+            .current
+            .as_deref()
+            .is_some_and(|v| v.contains("enabled=true")));
         assert_eq!(changes[1].rule, "core:removed");
         assert_eq!(changes[1].kind, RuleChangeKind::Removed);
         assert!(changes[1].saved.is_some());
@@ -621,15 +613,15 @@ mod tests {
         let current = module_program(&current_program);
         assert_eq!(saved.id, MODULE_PROGRAM);
         assert_ne!(saved.fingerprint, current.fingerprint);
-        let changes = diff_modules(
-            std::slice::from_ref(&saved),
-            std::slice::from_ref(&current),
-        );
+        let changes = diff_modules(std::slice::from_ref(&saved), std::slice::from_ref(&current));
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, MODULE_PROGRAM);
         assert_eq!(changes[0].saved_schema, Some(IDENTITY_SECTION_SCHEMA));
         assert_eq!(changes[0].current_schema, Some(IDENTITY_SECTION_SCHEMA));
-        assert_eq!(changes[0].saved_fingerprint, Some(hex32(&saved.fingerprint)));
+        assert_eq!(
+            changes[0].saved_fingerprint,
+            Some(hex32(&saved.fingerprint))
+        );
         assert_eq!(
             changes[0].current_fingerprint,
             Some(hex32(&current.fingerprint))
@@ -657,8 +649,10 @@ mod tests {
         let mut unsorted = bytes.clone();
         let first_len = usize::from(u16::from_le_bytes([unsorted[4], unsorted[5]]));
         let second_offset = 6 + first_len + 2 + 32;
-        let second_id_len =
-            usize::from(u16::from_le_bytes([unsorted[second_offset], unsorted[second_offset + 1]]));
+        let second_id_len = usize::from(u16::from_le_bytes([
+            unsorted[second_offset],
+            unsorted[second_offset + 1],
+        ]));
         let second_end = second_offset + 2 + second_id_len + 2 + 32;
         let mut swapped = Vec::new();
         swapped.extend_from_slice(&unsorted[..4]);

@@ -1082,7 +1082,10 @@ fn rule_diff_to_dictionary(rules: &RuleDiff) -> VarDictionary {
     }
     out.set("rule_changes", &rule_changes);
     out.set("rule_changes_available", contract.rule_changes_available);
-    out.set("rule_changes_fallback", contract.rule_changes_fallback.as_str());
+    out.set(
+        "rule_changes_fallback",
+        contract.rule_changes_fallback.as_str(),
+    );
     out
 }
 

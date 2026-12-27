@@ -245,14 +245,9 @@ fn deserialize_at<T: DeserializeOwned>(
                 format!("{base_pointer}{relative}")
             };
             let actual = value_at(value, &relative).map(actual_text);
-            let mut diagnostic = BuildDiagnostic::new(code, message)
-                .with_optional_location(Some(location_at(
-                    owner,
-                    path,
-                    package_order,
-                    &pointer,
-                    lines,
-                )));
+            let mut diagnostic = BuildDiagnostic::new(code, message).with_optional_location(Some(
+                location_at(owner, path, package_order, &pointer, lines),
+            ));
             let field = relative.trim_start_matches('/');
             if !field.is_empty() {
                 diagnostic = diagnostic.with_field(field);
@@ -585,8 +580,7 @@ fn parse_rule(
         .is_none_or(|(prefix, _)| prefix != owner)
     {
         valid = false;
-        let location =
-            location_at(owner, path, package_order, &format!("{base}/id"), lines);
+        let location = location_at(owner, path, package_order, &format!("{base}/id"), lines);
         errors.push(
             BuildDiagnostic::new(
                 DiagnosticCode::ReservedOp,
@@ -616,9 +610,7 @@ fn parse_rule(
     if !valid {
         return None;
     }
-    let line = |field: &str| {
-        field_location(owner, path, package_order, &base, field, lines)
-    };
+    let line = |field: &str| field_location(owner, path, package_order, &base, field, lines);
     let field_locations = BTreeMap::from([
         ("enabled", line("/enabled")),
         ("interval_ticks", line("/trigger/ticks")),
@@ -664,9 +656,7 @@ fn parse_override(
     if !valid {
         return None;
     }
-    let line = |field: &str| {
-        field_location(owner, path, package_order, &base, field, lines)
-    };
+    let line = |field: &str| field_location(owner, path, package_order, &base, field, lines);
     let field_locations = BTreeMap::from([
         ("enabled", line("/set/enabled")),
         ("interval_ticks", line("/set/interval_ticks")),
@@ -674,13 +664,7 @@ fn parse_override(
     ]);
     Some(SourcedOverride {
         location: location_at(owner, path, package_order, &base, lines),
-        target_location: location_at(
-            owner,
-            path,
-            package_order,
-            &format!("{base}/target"),
-            lines,
-        ),
+        target_location: location_at(owner, path, package_order, &format!("{base}/target"), lines),
         field_locations,
         patch,
     })
@@ -719,13 +703,7 @@ pub(super) fn parse_document(
     let Some(object) = root.as_object() else {
         return Err(BuildErrors::from_diagnostic(
             BuildDiagnostic::new(DiagnosticCode::InvalidRange, "规则文件必须是 JSON 对象")
-                .with_location(location_at(
-                    owner,
-                    path,
-                    package_order,
-                    "",
-                    &lines,
-                )),
+                .with_location(location_at(owner, path, package_order, "", &lines)),
         ));
     };
     let mut errors = BuildErrors::new();
@@ -733,28 +711,20 @@ pub(super) fn parse_document(
         if !matches!(key.as_str(), "schema" | "definitions" | "overrides") {
             let pointer = child_pointer("", key);
             errors.push(
-                BuildDiagnostic::new(
-                    DiagnosticCode::InvalidRange,
-                    format!("未知字段 `{key}`"),
-                )
-                .with_location(location_at(owner, path, package_order, &pointer, &lines))
-                .with_field(key.clone()),
+                BuildDiagnostic::new(DiagnosticCode::InvalidRange, format!("未知字段 `{key}`"))
+                    .with_location(location_at(owner, path, package_order, &pointer, &lines))
+                    .with_field(key.clone()),
             );
         }
     }
     let mut schema = None;
     match object.get("schema") {
-        Some(value) => match deserialize_at::<u32>(
-            owner,
-            path,
-            package_order,
-            "/schema",
-            value,
-            &lines,
-        ) {
-            Ok(value) => schema = Some(value),
-            Err(diagnostic) => errors.push(diagnostic),
-        },
+        Some(value) => {
+            match deserialize_at::<u32>(owner, path, package_order, "/schema", value, &lines) {
+                Ok(value) => schema = Some(value),
+                Err(diagnostic) => errors.push(diagnostic),
+            }
+        }
         None => errors.push(
             BuildDiagnostic::new(DiagnosticCode::InvalidRange, "缺少字段 `schema`")
                 .with_location(location_at(owner, path, package_order, "", &lines))
@@ -793,18 +763,15 @@ pub(super) fn parse_document(
             }
         }
         Some(_) => errors.push(
-            BuildDiagnostic::new(
-                DiagnosticCode::InvalidRange,
-                "`definitions` 必须是数组",
-            )
-            .with_location(location_at(
-                owner,
-                path,
-                package_order,
-                "/definitions",
-                &lines,
-            ))
-            .with_field("definitions"),
+            BuildDiagnostic::new(DiagnosticCode::InvalidRange, "`definitions` 必须是数组")
+                .with_location(location_at(
+                    owner,
+                    path,
+                    package_order,
+                    "/definitions",
+                    &lines,
+                ))
+                .with_field("definitions"),
         ),
         None => errors.push(
             BuildDiagnostic::new(DiagnosticCode::InvalidRange, "缺少字段 `definitions`")

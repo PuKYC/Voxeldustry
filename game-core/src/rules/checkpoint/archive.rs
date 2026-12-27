@@ -78,10 +78,8 @@ fn read_config(data: &FrozenWorld) -> Result<Config, String> {
     {
         return Err("unsupported simulation sections".into());
     }
-    let config: Config = serde_json::from_slice(
-        &section_by_id(data, "core:config")?.payload,
-    )
-    .map_err(|e| e.to_string())?;
+    let config: Config = serde_json::from_slice(&section_by_id(data, "core:config")?.payload)
+        .map_err(|e| e.to_string())?;
     if config.step.is_zero() || config.next_id == Some(0) {
         return Err("invalid simulation configuration".into());
     }
@@ -133,10 +131,7 @@ impl RuleCheckpoint {
             .map(crate::app::GameDefinition::modules)
             .unwrap_or(&[]);
         let modules = definition_identity(Some(rules), core_modules, Some(step))?;
-        let identity_section = section(
-            IDENTITY_SECTION_ID,
-            modules.encode()?,
-        )?;
+        let identity_section = section(IDENTITY_SECTION_ID, modules.encode()?)?;
         let config = Config {
             survival: rules.survival,
             step,
@@ -237,10 +232,9 @@ impl RuleCheckpoint {
         if config.next_id.is_some_and(|next| next != expected_next_id) {
             return Err("checkpoint next id differs from world.meta".into());
         }
-        let subjects: Vec<Subject> = serde_json::from_slice(
-            &section_by_id(data, "core:subjects")?.payload,
-        )
-        .map_err(|e| e.to_string())?;
+        let subjects: Vec<Subject> =
+            serde_json::from_slice(&section_by_id(data, "core:subjects")?.payload)
+                .map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();
         let mut subject_map = BTreeMap::new();
         let mut shells = Vec::new();
@@ -296,10 +290,9 @@ impl RuleCheckpoint {
         {
             return Err("simulation definition mismatch".into());
         }
-        let subjects: Vec<Subject> = serde_json::from_slice(
-            &section_by_id(data, "core:subjects")?.payload,
-        )
-        .map_err(|e| e.to_string())?;
+        let subjects: Vec<Subject> =
+            serde_json::from_slice(&section_by_id(data, "core:subjects")?.payload)
+                .map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();
         let mut shells = Vec::new();
         for Subject(id, health, hunger, participant) in subjects {

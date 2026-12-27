@@ -1351,7 +1351,7 @@ mod tests {
             (WorldSlotMode::Auto, false, "save.invalid_slot"),
             (WorldSlotMode::Open, false, "save.invalid_slot"),
             (WorldSlotMode::Create, true, "save.invalid_slot"),
-            (WorldSlotMode::Create, false, "mod.definition"),
+            (WorldSlotMode::Create, false, "R005_MISSING_BINDING"),
         ] {
             create.slot_mode = mode;
             create.read_only = read_only;

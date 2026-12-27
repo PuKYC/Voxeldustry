@@ -1752,19 +1752,11 @@ fn rule_diagnostics_to_array(diagnostics: &[BuildDiagnostic]) -> Array<VarDictio
             item.set("final_origin", origin.as_str());
         }
         if !diagnostic.candidates.is_empty() {
-            let candidates: Vec<&str> = diagnostic
-                .candidates
-                .iter()
-                .map(String::as_str)
-                .collect();
+            let candidates: Vec<&str> = diagnostic.candidates.iter().map(String::as_str).collect();
             item.set("candidates", &strings_to_packed(&candidates));
         }
         if !diagnostic.packages.is_empty() {
-            let packages: Vec<&str> = diagnostic
-                .packages
-                .iter()
-                .map(String::as_str)
-                .collect();
+            let packages: Vec<&str> = diagnostic.packages.iter().map(String::as_str).collect();
             item.set("packages", &strings_to_packed(&packages));
         }
         let mut related = Array::<VarDictionary>::new();

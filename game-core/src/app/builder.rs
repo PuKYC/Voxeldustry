@@ -154,8 +154,8 @@ impl CoreGameBuilder {
         archive: &game_engine::save::FrozenWorld,
     ) -> Result<(PreparedGame, std::time::Duration), WorldBuildError> {
         let read_only = self.read_only;
-        let (rules, step) = RuleCheckpoint::prepare_frozen(archive)
-            .map_err(ModError::Definition)?;
+        let (rules, step) =
+            RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
         let rules_id = rules.fingerprint();
         let prepared = self.prepare_with_rules(Some(rules))?;
         if !read_only {
@@ -203,8 +203,7 @@ impl CoreGameBuilder {
         let profile: Vec<_> = entries.iter().map(|entry| entry.id).collect();
         let manifests = self.mods.manifests();
         let mut mods = self.mods.prepare().map_err(PrepareError::Mod)?;
-        let mut params =
-            ParamTable::resolve(&manifests, &self.overrides)
+        let mut params = ParamTable::resolve(&manifests, &self.overrides)
             .map_err(|error| PrepareError::Mod(ModError::from(error)))?;
         params.seal_world();
         let mut data = DataRegistry::new();
