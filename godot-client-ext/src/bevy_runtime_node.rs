@@ -31,7 +31,8 @@ use game_core::param_schema::{
 use game_core::presentation::semantics::SemanticRegistry;
 use game_core::rules::source::{self, Options as RuleOptions};
 use game_core::rules::{
-    BuildDiagnostic, RuleTraceConfig, RuleTraceHandle, TraceFilter, TracePhase, TraceSubject,
+    BuildDiagnostic, BuildErrors, RuleTraceConfig, RuleTraceHandle, TraceFilter, TracePhase,
+    TraceSubject,
 };
 #[cfg(debug_assertions)]
 use game_core::static_data::ReloadObjectTables;
@@ -590,22 +591,26 @@ impl BevyAppManager {
         let ids = presentation_bridge::packed_strings_to_vec(&selection);
         let mut response = VarDictionary::new();
         let mut dependencies = Array::<VarDictionary>::new();
-        let result = selected_world_packages(&ids, &self.packages)
-            .map_err(|(_, message)| message)
-            .and_then(|packages| {
-                for package in &packages {
-                    let mut row = VarDictionary::new();
-                    row.set("id", package.id());
-                    for (key, list) in [
-                        ("requires", &package.manifest.load_after),
-                        ("optional", &package.manifest.load_after_optional),
-                    ] {
-                        let names: Vec<_> = list.iter().map(String::as_str).collect();
-                        row.set(key, &strings_to_packed(&names));
-                    }
-                    dependencies.push(&row);
-                }
-                source::with_options_detailed(&packages, options?)
+        let result = options
+            .map_err(BuildErrors::from_legacy)
+            .and_then(|options| {
+                selected_world_packages(&ids, &self.packages)
+                    .map_err(|(_, message)| BuildErrors::from_legacy(message))
+                    .and_then(|packages| {
+                        for package in &packages {
+                            let mut row = VarDictionary::new();
+                            row.set("id", package.id());
+                            for (key, list) in [
+                                ("requires", &package.manifest.load_after),
+                                ("optional", &package.manifest.load_after_optional),
+                            ] {
+                                let names: Vec<_> = list.iter().map(String::as_str).collect();
+                                row.set(key, &strings_to_packed(&names));
+                            }
+                            dependencies.push(&row);
+                        }
+                        source::with_options_detailed(&packages, options)
+                    })
             });
         response.set("dependencies", &dependencies);
         response.set("ok", result.is_ok());

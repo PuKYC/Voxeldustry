@@ -22,10 +22,6 @@ use std::collections::{BTreeMap, BTreeSet};
 const DEATH: &str = include_str!("../static_data/data/rules/death.jsonc");
 const STARVATION: &str = include_str!("../static_data/data/rules/starvation.jsonc");
 
-pub(crate) fn validate_file(owner: &str, data: &PackageData) -> Result<(), String> {
-    validate_file_detailed(owner, data).map_err(|errors| errors.to_string())
-}
-
 pub(crate) fn validate_file_detailed(owner: &str, data: &PackageData) -> Result<(), BuildErrors> {
     file::parse_document(owner, &data.path, &data.text, 0).map(drop)
 }
@@ -69,7 +65,7 @@ impl Options {
                 .with_final_origin("建档配置")
                 .with_context("source", "creation_options");
                 return Err(BuildErrors::from_diagnostic(
-                    diagnostic.with_location(world_location("set")),
+                    diagnostic.with_location(world_location(&format!("set/{key}"))),
                 ));
             }
         };
@@ -84,7 +80,7 @@ impl Options {
             .with_actual(value.to_string())
             .with_final_origin("建档配置")
             .with_context("source", "creation_options")
-            .with_location(world_location("set"));
+            .with_location(world_location(&format!("set/{key}")));
             return Err(BuildErrors::from_diagnostic(diagnostic));
         }
         if key == "interval_ticks" {
@@ -112,6 +108,7 @@ pub struct PreviewField<'a> {
 }
 
 /// 最终值在 program 中；来源按 (规则 ID, 字段名) 索引。
+#[derive(Debug)]
 pub struct Resolved {
     pub program: Program,
     pub origins: BTreeMap<(String, &'static str), String>,
@@ -619,7 +616,7 @@ impl Builder {
         patch: SourcedOverride,
     ) {
         let id = patch.patch.target.clone();
-        let Some(rule_exists) = self.rules.contains_key(&id) else {
+        if !self.rules.contains_key(&id) {
             self.errors.push(
                 BuildDiagnostic::new(
                     DiagnosticCode::InvalidRange,
@@ -631,9 +628,6 @@ impl Builder {
                 .with_actual(&id)
                 .with_context("package", owner),
             );
-            return;
-        };
-        if !rule_exists {
             return;
         }
         let namespace = id.split_once(':').map_or("", |(namespace, _)| namespace);
@@ -934,8 +928,7 @@ fn resolve(
     builder.collect("core", "rules/death.jsonc", DEATH, 0);
     builder.collect("core", "rules/starvation.jsonc", STARVATION, 0);
     let mut dependencies = BTreeMap::new();
-    let mut package_order = 1u32;
-    for package in packages {
+    for (package_order, package) in (1u32..).zip(packages) {
         if package.id == "core" && !package.files.is_empty() {
             builder.errors.push(
                 BuildDiagnostic::new(
@@ -954,7 +947,6 @@ fn resolve(
         for file in &*package.files {
             builder.collect(&package.id, &file.path, &file.text, package_order);
         }
-        package_order += 1;
     }
     builder.check_budget();
     let patches = std::mem::take(&mut builder.patches);
@@ -1000,7 +992,6 @@ fn resolve(
                     },
                     location: location.clone(),
                     target_location: world_location("set"),
-                    set_location: world_location("set"),
                     field_locations,
                 },
             );

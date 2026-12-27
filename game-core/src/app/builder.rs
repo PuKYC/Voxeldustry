@@ -155,7 +155,7 @@ impl CoreGameBuilder {
     ) -> Result<(PreparedGame, std::time::Duration), WorldBuildError> {
         let read_only = self.read_only;
         let (rules, step) = RuleCheckpoint::prepare_frozen(archive)
-            .map_err(|error| ModError::Definition(error))?;
+            .map_err(ModError::Definition)?;
         let rules_id = rules.fingerprint();
         let prepared = self.prepare_with_rules(Some(rules))?;
         if !read_only {

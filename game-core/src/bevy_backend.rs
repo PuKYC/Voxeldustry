@@ -589,7 +589,7 @@ impl CoreGameModule {
                 builder
             };
             builder
-                .prepare()
+                .try_prepare()
                 .map_err(|error| slot_error(error.code(), error.to_string()))?
         };
         if !self.read_only {

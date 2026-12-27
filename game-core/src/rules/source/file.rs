@@ -28,7 +28,7 @@ macro_rules! object {
     };
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub(super) struct Override {
     pub target: String,
@@ -36,7 +36,7 @@ pub(super) struct Override {
 }
 object!(Override);
 
-#[derive(Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub(super) struct Fields {
     #[serde(default, deserialize_with = "present")]
@@ -53,15 +53,6 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 }
 
 impl Fields {
-    pub fn validate(&self) -> Result<(), String> {
-        let errors = self.diagnostics();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.to_string())
-        }
-    }
-
     pub fn diagnostics(&self) -> BuildErrors {
         let mut errors = BuildErrors::new();
         if *self == Self::default() {
@@ -110,7 +101,7 @@ pub(super) struct SourcedRule {
 pub(super) struct SourcedOverride {
     pub patch: Override,
     pub location: DiagnosticLocation,
-    pub set_location: DiagnosticLocation,
+    pub target_location: DiagnosticLocation,
     pub field_locations: BTreeMap<&'static str, DiagnosticLocation>,
 }
 
@@ -226,6 +217,7 @@ fn fallback_code(pointer: &str) -> DiagnosticCode {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn deserialize_at<T: DeserializeOwned>(
     owner: &str,
     path: &str,
@@ -689,7 +681,6 @@ fn parse_override(
             &format!("{base}/target"),
             lines,
         ),
-        set_location: location_at(owner, path, package_order, &format!("{base}/set"), lines),
         field_locations,
         patch,
     })
@@ -861,6 +852,7 @@ pub(super) fn parse_document(
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse(owner: &str, path: &str, text: &str) -> Result<(), String> {
     parse_document(owner, path, text, 0)
         .map(drop)

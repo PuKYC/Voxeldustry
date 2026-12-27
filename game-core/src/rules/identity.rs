@@ -621,7 +621,10 @@ mod tests {
         let current = module_program(&current_program);
         assert_eq!(saved.id, MODULE_PROGRAM);
         assert_ne!(saved.fingerprint, current.fingerprint);
-        let changes = diff_modules(&[saved.clone()], &[current.clone()]);
+        let changes = diff_modules(
+            std::slice::from_ref(&saved),
+            std::slice::from_ref(&current),
+        );
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].id, MODULE_PROGRAM);
         assert_eq!(changes[0].saved_schema, Some(IDENTITY_SECTION_SCHEMA));
@@ -632,7 +635,11 @@ mod tests {
             Some(hex32(&current.fingerprint))
         );
         assert!(changes[0].changed);
-        assert!(diff_modules(&[current.clone()], &[current]).is_empty());
+        assert!(diff_modules(
+            std::slice::from_ref(&current),
+            std::slice::from_ref(&current)
+        )
+        .is_empty());
     }
 
     #[test]

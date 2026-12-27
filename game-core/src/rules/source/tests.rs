@@ -182,6 +182,188 @@ fn module_subfingerprint_ignores_comments_whitespace_and_paths() {
 }
 
 #[test]
+fn structured_diagnostic_reports_unknown_fact_location_and_candidates() {
+    let text = r#"{
+  "schema": 1,
+  "definitions": [
+    {
+      "id": "extra:burn",
+      "enabled": true,
+      "phase": "pre_combat",
+      "priority": 0,
+      "when": { "attribute": "core:heath", "lte": 0 },
+      "trigger": { "type": "interval", "ticks": 60 },
+      "actions": [{ "type": "core:damage", "amount": 1 }]
+    }
+  ],
+  "overrides": []
+}"#;
+    let errors = with_options_detailed(&[package("extra", text, &[])], Options::survival(true))
+        .unwrap_err();
+    let diagnostic = errors.first().expect("应有一条结构化诊断");
+    assert_eq!(diagnostic.code, DiagnosticCode::UnknownFact);
+    assert_eq!(diagnostic.code.as_str(), "R001_UNKNOWN_FACT");
+    let location = diagnostic.location.as_ref().expect("诊断应带来源位置");
+    assert_eq!(location.package, "extra");
+    assert_eq!(location.file, "rules/test.jsonc");
+    assert_eq!(location.pointer, "/definitions/0/when/attribute");
+    assert!(location.line.is_some());
+    assert_eq!(diagnostic.candidates, ["core:health", "core:hunger"]);
+    assert_eq!(diagnostic.actual.as_deref(), Some("core:heath"));
+    assert!(!diagnostic.to_string().contains("/home/"));
+}
+
+#[test]
+fn collects_multiple_independent_rule_errors_in_location_order() {
+    let text = r#"{
+  "schema": 1,
+  "definitions": [
+    {
+      "id": "extra:first",
+      "enabled": true,
+      "phase": "pre_combat",
+      "priority": 0,
+      "when": { "attribute": "core:heath", "lte": 0 },
+      "trigger": { "type": "interval", "ticks": 60 },
+      "actions": [{ "type": "core:damage", "amount": 1 }]
+    },
+    {
+      "id": "extra:second",
+      "enabled": true,
+      "phase": "pre_combat",
+      "priority": 0,
+      "when": { "attribute": "core:hunger", "lte": 0 },
+      "trigger": { "type": "interval", "ticks": 60 },
+      "actions": [{ "type": "core:damage", "amount": -1 }]
+    }
+  ],
+  "overrides": []
+}"#;
+    let errors = with_options_detailed(&[package("extra", text, &[])], Options::survival(true))
+        .unwrap_err();
+    let pointers: Vec<_> = errors
+        .iter()
+        .map(|diagnostic| {
+            diagnostic
+                .location
+                .as_ref()
+                .map(|location| location.pointer.as_str())
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        pointers,
+        [
+            "/definitions/0/when/attribute",
+            "/definitions/1/actions/0/amount",
+        ]
+    );
+    assert_eq!(errors.diagnostics()[0].code, DiagnosticCode::UnknownFact);
+    assert_eq!(errors.diagnostics()[1].code, DiagnosticCode::InvalidRange);
+}
+
+#[test]
+fn r004_override_conflict_reports_both_packages_and_sources() {
+    let a = package(
+        "a",
+        &patch("core:starvation", "\"interval_ticks\":30"),
+        &[],
+    );
+    let z = package(
+        "z",
+        &patch("core:starvation", "\"interval_ticks\":10"),
+        &[],
+    );
+    let first = with_options_detailed(&[a.clone(), z.clone()], Options::survival(true))
+        .unwrap_err();
+    let second = with_options_detailed(&[z, a], Options::survival(true)).unwrap_err();
+    assert_eq!(first, second, "诊断顺序不能依赖输入包顺序");
+    let diagnostic = first
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code == DiagnosticCode::OverrideConflict)
+        .expect("应报告 R004 覆盖冲突");
+    assert_eq!(diagnostic.code.as_str(), "R004_OVERRIDE_CONFLICT");
+    assert_eq!(diagnostic.rule.as_deref(), Some("core:starvation"));
+    assert_eq!(diagnostic.field.as_deref(), Some("interval_ticks"));
+    assert_eq!(diagnostic.packages, ["a", "z"]);
+    assert_eq!(diagnostic.related.len(), 2);
+    assert_eq!(diagnostic.related[0].package, "a");
+    assert_eq!(diagnostic.related[1].package, "z");
+    assert!(diagnostic
+        .related
+        .iter()
+        .all(|location| location.file == "rules/test.jsonc"
+            && location.pointer.ends_with("/set/interval_ticks")));
+    let location = diagnostic.location.as_ref().expect("冲突位置");
+    assert_eq!(location.package, "z");
+    assert_eq!(location.pointer, "/overrides/0/set/interval_ticks");
+    let origin = diagnostic.final_origin.as_deref().expect("最终覆盖来源");
+    assert!(origin.contains("a/rules/test.jsonc"));
+    assert_eq!(diagnostic.actual.as_deref(), Some("a -> z"));
+}
+
+#[test]
+fn r005_missing_binding_reports_plugin_declarer_and_rule_location() {
+    let errors = with_options_for_profile(
+        &[],
+        Options::survival(true),
+        Some(&["death"]),
+    )
+    .unwrap_err();
+    let diagnostic = errors
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.code == DiagnosticCode::MissingBinding
+                && diagnostic.rule.as_deref() == Some("core:starvation")
+        })
+        .expect("应报告 R005 缺失绑定");
+    assert_eq!(diagnostic.code.as_str(), "R005_MISSING_BINDING");
+    assert_eq!(
+        diagnostic.context.get("missing_plugin").map(String::as_str),
+        Some("gameplay")
+    );
+    assert_eq!(
+        diagnostic.context.get("declarer").map(String::as_str),
+        Some("core")
+    );
+    assert_eq!(diagnostic.operation.as_deref(), Some("core:hunger"));
+    let missing = diagnostic
+        .context
+        .get("missing_bindings")
+        .expect("缺失项列表");
+    assert!(missing.contains("core:hunger") && missing.contains("phases/runtime"));
+    let location = diagnostic.location.as_ref().expect("规则来源位置");
+    assert_eq!(location.package, "core");
+    assert_eq!(location.file, "rules/starvation.jsonc");
+    assert_eq!(location.pointer, "/definitions/0");
+    assert!(with_options_for_profile(
+        &[],
+        Options::survival(true),
+        Some(&["gameplay", "death"])
+    )
+    .is_ok());
+}
+
+#[test]
+fn creation_option_diagnostics_are_structured_r002() {
+    let mut options = Options::default();
+    let errors = options
+        .set_integer_detailed("interval_ticks", 0)
+        .unwrap_err();
+    let diagnostic = errors.first().expect("应有一条诊断");
+    assert_eq!(diagnostic.code, DiagnosticCode::InvalidRange);
+    assert_eq!(diagnostic.code.as_str(), "R002_INVALID_RANGE");
+    assert_eq!(diagnostic.field.as_deref(), Some("interval_ticks"));
+    assert_eq!(diagnostic.expected.as_deref(), Some("1..=3600000"));
+    assert_eq!(diagnostic.actual.as_deref(), Some("0"));
+    assert_eq!(diagnostic.final_origin.as_deref(), Some("建档配置"));
+    let location = diagnostic.location.as_ref().expect("配置位置");
+    assert_eq!(location.pointer, "/set/interval_ticks");
+}
+
+#[test]
 fn checksum_uses_stable_ids_and_active_timers() {
     use crate::rules::runtime::{Active, State};
     use crate::rules::Hunger;

@@ -40,7 +40,7 @@ use std::time::Duration;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 
-use crate::app::{CoreGame, WorldBuildError};
+use crate::app::{CoreGame, CoreGameBuilder, PrepareError};
 use crate::gameplay::Velocity;
 use crate::mods::CoreMods;
 use crate::package::{
@@ -90,7 +90,7 @@ impl Default for VerifyOptions {
 /// 单个验证错误。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerificationError {
-    /// 稳定错误码（verify.* 或 WorldBuildError::code() / PackageError::code()）。
+    /// 稳定错误码（verify.* 或 PrepareError::code() / PackageError::code()）。
     pub code: String,
     /// 中文可读消息。
     pub message: String,
@@ -547,7 +547,7 @@ fn verify_package_with_mods(
     report
 }
 
-fn push_build_error(report: &mut VerificationReport, error: &WorldBuildError) {
+fn push_build_error(report: &mut VerificationReport, error: &PrepareError) {
     report.deterministic = false;
     report.rollback_equivalent = false;
     report.errors.push(VerificationError {
@@ -561,19 +561,17 @@ fn finalize_report(report: &mut VerificationReport) {
     report.ok = report.deterministic && report.rollback_equivalent && report.errors.is_empty();
 }
 
-fn build_verification_app(mods: CoreMods, seed: u64) -> Result<App, WorldBuildError> {
+fn build_verification_app(mods: CoreMods, seed: u64) -> Result<App, PrepareError> {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     app.insert_resource(Time::<Fixed>::from_hz(60.0));
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
         1.0 / 60.0,
     )));
-    CoreGame.build_with_profile(
-        &mut app,
-        mods,
-        &BTreeMap::new(),
-        &default_plugin_selection(),
+    let prepared = CoreGame.try_prepare(
+        CoreGameBuilder::new(mods, &BTreeMap::new()).profile(&default_plugin_selection()),
     )?;
+    prepared.install(&mut app);
     // WorldPlugin 可能已 init 默认 WorldRng；探针 App 必须覆盖成固定种子。
     app.insert_resource(WorldRng::from_seed(seed));
     for i in 0..PROBE_COUNT {

@@ -1941,19 +1941,20 @@ fn readonly_legacy_v3_without_identity_reports_explicit_fallback() {
     assert!(diff.rules.saved_identity.is_some());
     assert!(diff.rules.current_identity.is_some());
     assert!(!diff.rules.modules_available);
-    assert!(!diff.rules.rule_changes_available);
+    assert!(diff.rules.rule_changes_available);
     assert!(diff.rules.modules.is_empty());
-    assert!(diff.rules.rule_changes.is_empty());
+    assert!(diff.rules.rule_changes.iter().any(|change| {
+        change.rule == "core:starvation"
+            && change.field == "interval_ticks"
+            && change.saved.as_deref() == Some("60")
+            && change.current.as_deref() == Some("30")
+    }));
     assert!(diff
         .rules
         .modules_fallback
         .as_deref()
         .is_some_and(|reason| reason.contains("core:identity")));
-    assert!(diff
-        .rules
-        .rule_changes_fallback
-        .as_deref()
-        .is_some_and(|reason| reason.contains("core:identity")));
+    assert!(diff.rules.rule_changes_fallback.is_none());
     assert!(!diff.is_empty());
     assert_eq!(sorted_file_list(dir.path()), files_before);
 }

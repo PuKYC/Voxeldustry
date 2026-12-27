@@ -38,12 +38,6 @@ impl Error {
         }
     }
 
-    pub(crate) fn from_legacy(message: impl Into<String>) -> Self {
-        Self {
-            errors: BuildErrors::from_legacy(message),
-        }
-    }
-
     /// 全部结构化诊断，已按稳定顺序排列。
     pub fn diagnostics(&self) -> &[BuildDiagnostic] {
         self.errors.diagnostics()

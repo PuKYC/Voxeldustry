@@ -245,6 +245,26 @@ fn b02_last_package_unknown_attribute_reports_location_and_installs_nothing() {
         .expect("不存在的属性必须使构建失败");
     check_message(&error.to_string());
 
+    let detailed = CoreGameBuilder::new(bad_mods(), &BTreeMap::new())
+        .profile(&["death"])
+        .offline_rules(true)
+        .try_prepare()
+        .err()
+        .expect("完整诊断入口也必须失败");
+    assert_eq!(detailed.code(), "R001_UNKNOWN_FACT");
+    let diagnostic = detailed
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code.as_str() == "R001_UNKNOWN_FACT")
+        .expect("应保留 R001 结构化诊断");
+    let location = diagnostic.location.as_ref().expect("应带来源定位");
+    assert_eq!(location.package, "lastpkg");
+    assert_eq!(location.file, "rules/bad.jsonc");
+    assert_eq!(location.pointer, "/definitions/0/when/attribute");
+    assert!(location.line.is_some());
+    assert_eq!(diagnostic.candidates, ["core:health", "core:hunger"]);
+    assert_eq!(diagnostic.actual.as_deref(), Some("core:missing"));
+
     // 已有会话不受影响：准备失败不触碰目标 App 的资源或系统。
     let mut existing = install_profile(&["death"], Some(true));
     existing.finish();
