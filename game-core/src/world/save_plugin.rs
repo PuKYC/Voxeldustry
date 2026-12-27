@@ -888,6 +888,7 @@ mod tests {
                 "core:actors",
                 "core:config",
                 "core:deaths",
+                "core:identity",
                 "core:program",
                 "core:rules",
                 "core:schedule",

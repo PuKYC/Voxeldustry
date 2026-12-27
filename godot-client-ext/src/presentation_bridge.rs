@@ -787,7 +787,13 @@ pub fn streaming_diagnostics_to_dictionary(snapshot: &StreamingDiagnostics) -> V
 ///               saved_ty, current_ty, saved_scale, current_scale }]
 ///   rules:   { saved_identity, current_identity, saved_rules, current_rules,
 ///              saved_step_nanos, current_step_nanos, saved_survival, current_survival,
-///              identity_changed, rules_changed, step_changed, survival_changed }
+///              identity_changed, rules_changed, step_changed, survival_changed,
+///              modules, modules_available, modules_fallback,
+///              rule_changes, rule_changes_available, rule_changes_fallback }
+///            modules: [{ id, saved_schema, current_schema,
+///                        saved_fingerprint, current_fingerprint, changed }]
+///            rule_changes: [{ rule, field, kind, saved, current,
+///                             saved_present, current_present }]
 ///
 /// 不适用的字段用 -1（Godot 只有 i64；动作 ID / 参数值都非负）。
 /// params 只包含世界参数：Debug 参数不落盘，没有可比对的存档值。
@@ -942,6 +948,33 @@ struct RuleDiffContract {
     rules_changed: bool,
     step_changed: bool,
     survival_changed: bool,
+    modules: Vec<ModuleDiffContract>,
+    modules_available: bool,
+    modules_fallback: String,
+    rule_changes: Vec<RuleFieldDiffContract>,
+    rule_changes_available: bool,
+    rule_changes_fallback: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ModuleDiffContract {
+    id: String,
+    saved_schema: i64,
+    current_schema: i64,
+    saved_fingerprint: String,
+    current_fingerprint: String,
+    changed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RuleFieldDiffContract {
+    rule: String,
+    field: String,
+    kind: String,
+    saved: String,
+    current: String,
+    saved_present: bool,
+    current_present: bool,
 }
 
 fn rule_step_nanos_to_i64(value: Option<u64>) -> i64 {
@@ -954,6 +987,10 @@ fn rule_survival_to_i64(value: Option<bool>) -> i64 {
         Some(false) => 0,
         Some(true) => 1,
     }
+}
+
+fn rule_schema_to_i64(value: Option<u16>) -> i64 {
+    value.map_or(-1, i64::from)
 }
 
 fn rule_diff_contract(rules: &RuleDiff) -> RuleDiffContract {
@@ -970,6 +1007,35 @@ fn rule_diff_contract(rules: &RuleDiff) -> RuleDiffContract {
         rules_changed: rules.rules_changed,
         step_changed: rules.step_changed,
         survival_changed: rules.survival_changed,
+        modules: rules
+            .modules
+            .iter()
+            .map(|module| ModuleDiffContract {
+                id: module.id.clone(),
+                saved_schema: rule_schema_to_i64(module.saved_schema),
+                current_schema: rule_schema_to_i64(module.current_schema),
+                saved_fingerprint: module.saved_fingerprint.clone().unwrap_or_default(),
+                current_fingerprint: module.current_fingerprint.clone().unwrap_or_default(),
+                changed: module.changed,
+            })
+            .collect(),
+        modules_available: rules.modules_available,
+        modules_fallback: rules.modules_fallback.clone().unwrap_or_default(),
+        rule_changes: rules
+            .rule_changes
+            .iter()
+            .map(|change| RuleFieldDiffContract {
+                rule: change.rule.clone(),
+                field: change.field.clone(),
+                kind: change.kind.as_str().to_string(),
+                saved: change.saved.clone().unwrap_or_default(),
+                current: change.current.clone().unwrap_or_default(),
+                saved_present: change.saved.is_some(),
+                current_present: change.current.is_some(),
+            })
+            .collect(),
+        rule_changes_available: rules.rule_changes_available,
+        rule_changes_fallback: rules.rule_changes_fallback.clone().unwrap_or_default(),
     }
 }
 
@@ -988,6 +1054,35 @@ fn rule_diff_to_dictionary(rules: &RuleDiff) -> VarDictionary {
     out.set("rules_changed", contract.rules_changed);
     out.set("step_changed", contract.step_changed);
     out.set("survival_changed", contract.survival_changed);
+    let mut modules: Array<VarDictionary> = Array::new();
+    for module in &contract.modules {
+        let mut row = VarDictionary::new();
+        row.set("id", module.id.as_str());
+        row.set("saved_schema", module.saved_schema);
+        row.set("current_schema", module.current_schema);
+        row.set("saved_fingerprint", module.saved_fingerprint.as_str());
+        row.set("current_fingerprint", module.current_fingerprint.as_str());
+        row.set("changed", module.changed);
+        modules.push(&row);
+    }
+    out.set("modules", &modules);
+    out.set("modules_available", contract.modules_available);
+    out.set("modules_fallback", contract.modules_fallback.as_str());
+    let mut rule_changes: Array<VarDictionary> = Array::new();
+    for change in &contract.rule_changes {
+        let mut row = VarDictionary::new();
+        row.set("rule", change.rule.as_str());
+        row.set("field", change.field.as_str());
+        row.set("kind", change.kind.as_str());
+        row.set("saved", change.saved.as_str());
+        row.set("current", change.current.as_str());
+        row.set("saved_present", change.saved_present);
+        row.set("current_present", change.current_present);
+        rule_changes.push(&row);
+    }
+    out.set("rule_changes", &rule_changes);
+    out.set("rule_changes_available", contract.rule_changes_available);
+    out.set("rule_changes_fallback", contract.rule_changes_fallback.as_str());
     out
 }
 
@@ -1369,15 +1464,16 @@ fn rule_trace_entry_to_dictionary(entry: &RuleTraceEntryContract) -> VarDictiona
 #[cfg(test)]
 mod tests {
     use super::{
-        rule_diff_contract, rule_step_nanos_to_i64, rule_survival_to_i64, rule_trace_contract,
-        voxel_table_data, RuleDiffContract, RuleTraceEventContract, RuleTraceOperationContract,
+        rule_diff_contract, rule_schema_to_i64, rule_step_nanos_to_i64, rule_survival_to_i64,
+        rule_trace_contract, voxel_table_data, ModuleDiffContract, RuleDiffContract,
+        RuleFieldDiffContract, RuleTraceEventContract, RuleTraceOperationContract,
         VOXEL_TABLE_KEYS,
     };
     use game_core::rules::{
-        Action, Attribute, Condition, RuleTraceSnapshot, TraceEntry, TraceEvent, TraceFilter,
-        TracePhase, TraceSubject, Trigger,
+        Action, Attribute, Condition, RuleChangeKind, RuleTraceSnapshot, TraceEntry, TraceEvent,
+        TraceFilter, TracePhase, TraceSubject, Trigger,
     };
-    use game_core::world::RuleDiff;
+    use game_core::world::{ModuleDiff, RuleDiff, RuleFieldDiff};
 
     /// 导出契约的纯数据面：键集合恰为两项、block_names 长度 256、名字契约。
     ///
@@ -1452,6 +1548,12 @@ mod tests {
                 rules_changed: false,
                 step_changed: false,
                 survival_changed: false,
+                modules: Vec::new(),
+                modules_available: false,
+                modules_fallback: String::new(),
+                rule_changes: Vec::new(),
+                rule_changes_available: false,
+                rule_changes_fallback: String::new(),
             }
         );
     }
@@ -1472,6 +1574,7 @@ mod tests {
             rules_changed: true,
             step_changed: false,
             survival_changed: true,
+            ..RuleDiff::default()
         };
         let contract = rule_diff_contract(&rules);
         assert_eq!(contract.saved_identity, "saved-id");
@@ -1486,6 +1589,67 @@ mod tests {
         assert!(contract.rules_changed);
         assert!(!contract.step_changed);
         assert!(contract.survival_changed);
+    }
+
+    #[test]
+    fn rule_diff_contract_maps_modules_and_rule_changes() {
+        let rules = RuleDiff {
+            modules: vec![ModuleDiff {
+                id: "core:program".to_string(),
+                saved_schema: Some(1),
+                current_schema: Some(2),
+                saved_fingerprint: Some("aa".to_string()),
+                current_fingerprint: None,
+                changed: true,
+            }],
+            modules_available: true,
+            modules_fallback: Some("fallback".to_string()),
+            rule_changes: vec![RuleFieldDiff {
+                rule: "core:starvation".to_string(),
+                field: "interval_ticks".to_string(),
+                kind: RuleChangeKind::Modified,
+                saved: Some("60".to_string()),
+                current: Some("30".to_string()),
+            }],
+            rule_changes_available: true,
+            rule_changes_fallback: None,
+            ..RuleDiff::default()
+        };
+        let contract = rule_diff_contract(&rules);
+        assert_eq!(
+            contract.modules,
+            vec![ModuleDiffContract {
+                id: "core:program".to_string(),
+                saved_schema: 1,
+                current_schema: 2,
+                saved_fingerprint: "aa".to_string(),
+                current_fingerprint: String::new(),
+                changed: true,
+            }]
+        );
+        assert!(contract.modules_available);
+        assert_eq!(contract.modules_fallback, "fallback");
+        assert_eq!(
+            contract.rule_changes,
+            vec![RuleFieldDiffContract {
+                rule: "core:starvation".to_string(),
+                field: "interval_ticks".to_string(),
+                kind: "modified".to_string(),
+                saved: "60".to_string(),
+                current: "30".to_string(),
+                saved_present: true,
+                current_present: true,
+            }]
+        );
+        assert!(contract.rule_changes_available);
+        assert_eq!(contract.rule_changes_fallback, "");
+    }
+
+    #[test]
+    fn rule_schema_conversion_maps_none_to_minus_one() {
+        assert_eq!(rule_schema_to_i64(None), -1);
+        assert_eq!(rule_schema_to_i64(Some(0)), 0);
+        assert_eq!(rule_schema_to_i64(Some(u16::MAX)), i64::from(u16::MAX));
     }
 
     #[test]

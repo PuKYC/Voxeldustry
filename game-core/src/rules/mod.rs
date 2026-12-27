@@ -1,6 +1,7 @@
 //! 固定步规则：建档时冻结，按分组并行求值，在阶段边界统一提交。
 mod checkpoint;
 mod frozen;
+pub mod identity;
 mod persistence;
 mod runtime;
 pub mod source;
@@ -9,7 +10,7 @@ mod tests;
 pub mod trace;
 
 use bevy::prelude::*;
-use game_engine::rules::{plan_new, BuildErrors, DiagnosticLocation, Plan, Program};
+use game_engine::rules::{plan_new, Plan, Program};
 use std::sync::Arc;
 
 pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
@@ -18,6 +19,9 @@ pub use checkpoint::RuleCheckpoint;
 pub use game_engine::rules::{
     Action, Attribute, BuildDiagnostic, BuildErrors, Condition, DiagnosticCode, DiagnosticLocation,
     Trigger,
+};
+pub use identity::{
+    DefinitionIdentity, DefinitionModule, ModuleDiff, RuleChangeKind, RuleFieldDiff,
 };
 pub use persistence::RuleStateV1;
 pub use runtime::{RuleCommandBudget, RuleFault, RuleMetrics, RuleTick};
@@ -116,6 +120,11 @@ impl PreparedRules {
     /// 标识规则程序、系统图和生存配置。
     pub fn fingerprint(&self) -> [u8; 32] {
         source::fingerprint(&self.program, &self.plan, self.survival)
+    }
+
+    /// 最终规则程序；用于分模块身份和只读差异展示。
+    pub fn program(&self) -> &Program {
+        &self.program
     }
 
     /// 冻结时记录的生存配置，供只读差异展示。

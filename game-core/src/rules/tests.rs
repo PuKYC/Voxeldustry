@@ -676,3 +676,57 @@ fn p02_tampered_frozen_rules_are_rejected_without_touching_old_world_or_archive(
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn freeze_writes_core_identity_and_legacy_archive_still_restores() {
+    use crate::rules::identity::{DefinitionIdentity, IDENTITY_SECTION_ID};
+
+    let mut live = app(
+        Some(PreparedRules::builtin(true).unwrap()),
+        SimulationRole::OfflineAuthority,
+    );
+    player(&mut live);
+    step(&mut live, 1);
+    let archive = RuleCheckpoint::freeze(live.world_mut()).unwrap();
+    let identity_section = archive
+        .sections
+        .iter()
+        .find(|section| section.id == IDENTITY_SECTION_ID)
+        .expect("新冻结段必须包含 core:identity");
+    assert_eq!(identity_section.schema, 1);
+    let identity = DefinitionIdentity::decode(&identity_section.payload).unwrap();
+    let ids: Vec<_> = identity
+        .modules
+        .iter()
+        .map(|module| module.id.as_str())
+        .collect();
+    assert_eq!(ids, ["core:program", "core:schedule", "core:simulation"]);
+    assert!(
+        identity
+            .modules
+            .windows(2)
+            .all(|pair| pair[0].id < pair[1].id)
+    );
+
+    let mut replay = app(
+        Some(PreparedRules::builtin(true).unwrap()),
+        SimulationRole::OfflineAuthority,
+    );
+    RuleCheckpoint::restore_frozen(&archive, replay.world_mut()).unwrap();
+    assert_eq!(
+        RuleCheckpoint::freeze(replay.world_mut()).unwrap(),
+        archive,
+        "同一定义的普通保存应保持冻结字节一致"
+    );
+
+    let mut legacy = archive.clone();
+    legacy
+        .sections
+        .retain(|section| section.id != IDENTITY_SECTION_ID);
+    assert_eq!(legacy.sections.len(), 7, "旧 v3 保持七段布局");
+    let mut legacy_target = app(
+        Some(PreparedRules::builtin(true).unwrap()),
+        SimulationRole::OfflineAuthority,
+    );
+    RuleCheckpoint::restore_frozen(&legacy, legacy_target.world_mut()).unwrap();
+}

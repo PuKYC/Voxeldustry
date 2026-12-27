@@ -140,6 +140,48 @@ fn fingerprint_tracks_final_values_and_action_order() {
 }
 
 #[test]
+fn module_subfingerprint_ignores_comments_whitespace_and_paths() {
+    let extra = "extra:burn";
+    let compact = format!(
+        r#"{{"schema":1,"definitions":[{{"id":"{extra}","enabled":true,"phase":"pre_combat","priority":0,"when":{{"attribute":"core:hunger","lte":0}},"trigger":{{"type":"interval","ticks":60}},"actions":[{{"type":"core:damage","amount":1}}]}}],"overrides":[]}}"#
+    );
+    let commented = format!(
+        r#"// leading
+{{
+  "schema": 1, // schema
+  "definitions": [
+    {{
+      "id": "{extra}",
+      "enabled": true,
+      // 注释与空白不属于共同定义
+      "phase": "pre_combat",
+      "priority": 0,
+      "when": {{ "attribute": "core:hunger", "lte": 0 }},
+      "trigger": {{ "type": "interval", "ticks": 60 }},
+      "actions": [{{ "type": "core:damage", "amount": 1 }}]
+    }}
+  ],
+  "overrides": []
+}}"#
+    );
+    let mut first = package("extra", &compact, &[]);
+    let mut second = package("extra", &commented, &[]);
+    first.rules[0].path = "/tmp/first/rules/test.jsonc".into();
+    second.rules[0].path = "/var/game/mods/extra/rules/test.jsonc".into();
+    second.source = "/var/game/mods/extra".into();
+    let first = with_options(&[first], Options::survival(true))
+        .unwrap()
+        .program;
+    let second = with_options(&[second], Options::survival(true))
+        .unwrap()
+        .program;
+    assert_eq!(
+        crate::rules::identity::module_program(&first).fingerprint,
+        crate::rules::identity::module_program(&second).fingerprint
+    );
+}
+
+#[test]
 fn checksum_uses_stable_ids_and_active_timers() {
     use crate::rules::runtime::{Active, State};
     use crate::rules::Hunger;

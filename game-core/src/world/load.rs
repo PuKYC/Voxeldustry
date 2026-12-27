@@ -47,6 +47,7 @@ use game_engine::voxel::{
     DEFAULT_INTERNER_BUDGET_BYTES,
 };
 
+use crate::rules::{ModuleDiff, RuleFieldDiff};
 use crate::static_data::voxel::BiomeId;
 use crate::voxel::body::{AutomatonTag, Body, IslandTag, ShipTag, StructureTag};
 use crate::world::save::current_saved_with;
@@ -152,10 +153,19 @@ pub struct RuleDiff {
     pub rules_changed: bool,
     pub step_changed: bool,
     pub survival_changed: bool,
+    /// 分模块身份变化（仅 `core:identity` 与当前定义都可用时报告）。
+    pub modules: Vec<ModuleDiff>,
+    pub modules_available: bool,
+    /// 旧 v3 缺段或当前定义不可用时的明确回退说明。
+    pub modules_fallback: Option<String>,
+    /// 规则新增 / 删除 / 字段变化（仅数据可解码时报告）。
+    pub rule_changes: Vec<RuleFieldDiff>,
+    pub rule_changes_available: bool,
+    pub rule_changes_fallback: Option<String>,
 }
 
 impl RuleDiff {
-    /// 冻结值与当前值逐项一致且没有变化标志。
+    /// 冻结值与当前值逐项一致且没有变化标志 / 可读差异 / 回退说明。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.identity_changed
@@ -166,6 +176,10 @@ impl RuleDiff {
             && self.saved_rules == self.current_rules
             && self.saved_step_nanos == self.current_step_nanos
             && self.saved_survival == self.current_survival
+            && self.modules.is_empty()
+            && self.modules_fallback.is_none()
+            && self.rule_changes.is_empty()
+            && self.rule_changes_fallback.is_none()
     }
 }
 
@@ -967,6 +981,10 @@ fn option_diff<T: PartialEq>(saved: &Option<T>, current: &Option<T>) -> bool {
 }
 
 fn diff_rules(world: &World, frozen: Option<&FrozenWorld>) -> RuleDiff {
+    use crate::app::GameDefinition;
+    use crate::rules::identity::{
+        definition_identity, diff_modules, diff_rule_definitions, is_rules_module,
+    };
     use crate::rules::{PreparedRules, RuleCheckpoint};
     // 普通旧世界没有冻结定义；规则差异只针对 v3 冻结段。
     let Some(data) = frozen else {
@@ -981,9 +999,10 @@ fn diff_rules(world: &World, frozen: Option<&FrozenWorld>) -> RuleDiff {
     let current_rules_bytes = prepared.map(PreparedRules::fingerprint);
     let current_identity_bytes =
         prepared.and_then(|rules| RuleCheckpoint::current_identity(world, rules));
-    let current_step_nanos = world
+    let current_step = world
         .get_resource::<Time<Fixed>>()
-        .map(|time| time.timestep().as_nanos() as u64);
+        .map(|time| time.timestep());
+    let current_step_nanos = current_step.map(|step| step.as_nanos() as u64);
     let current_survival = prepared.map(PreparedRules::survival);
     let current_identity = current_identity_bytes.map(|bytes| hex32(&bytes));
     let current_rules = current_rules_bytes.map(|bytes| hex32(&bytes));
@@ -991,6 +1010,97 @@ fn diff_rules(world: &World, frozen: Option<&FrozenWorld>) -> RuleDiff {
     let rules_changed = option_diff(&saved_rules, &current_rules);
     let step_changed = option_diff(&saved_step_nanos, &current_step_nanos);
     let survival_changed = option_diff(&saved_survival, &current_survival);
+
+    let mut modules = Vec::new();
+    let mut modules_available = false;
+    let mut modules_fallback = None;
+    let mut rule_changes = Vec::new();
+    let mut rule_changes_available = false;
+    let mut rule_changes_fallback = None;
+    match &saved {
+        None => {
+            let reason = "unable to decode saved frozen definition; module and rule diffs unavailable";
+            modules_fallback = Some(reason.to_string());
+            rule_changes_fallback = Some(reason.to_string());
+        }
+        Some(saved) => match &saved.modules {
+            None => {
+                let reason = "legacy v3 archive has no core:identity; only overall fingerprints can be compared";
+                modules_fallback = Some(reason.to_string());
+                rule_changes_fallback = Some(reason.to_string());
+            }
+            Some(saved_modules) => {
+                let Some(rules) = prepared else {
+                    let reason = "current definition is unavailable; module and rule diffs unavailable";
+                    modules_fallback = Some(reason.to_string());
+                    rule_changes_fallback = Some(reason.to_string());
+                    return RuleDiff {
+                        saved_identity,
+                        current_identity,
+                        saved_rules,
+                        current_rules,
+                        saved_step_nanos,
+                        current_step_nanos,
+                        saved_survival,
+                        current_survival,
+                        identity_changed,
+                        rules_changed,
+                        step_changed,
+                        survival_changed,
+                        modules,
+                        modules_available,
+                        modules_fallback,
+                        rule_changes,
+                        rule_changes_available,
+                        rule_changes_fallback,
+                    };
+                };
+                let game_definition = world.get_resource::<GameDefinition>();
+                let core_modules = game_definition
+                    .map(GameDefinition::modules)
+                    .unwrap_or(&[]);
+                match definition_identity(Some(rules), core_modules, current_step) {
+                    Ok(current_modules) => {
+                        // 测试或精简世界可能未安装 GameDefinition：此时仅比较
+                        // 规则子系统模块，避免把宿主模块误报成被删除。
+                        let saved_scope: Vec<_> = if game_definition.is_some() {
+                            saved_modules.modules.clone()
+                        } else {
+                            saved_modules
+                                .modules
+                                .iter()
+                                .filter(|module| is_rules_module(&module.id))
+                                .cloned()
+                                .collect()
+                        };
+                        if saved_scope.is_empty() {
+                            modules_fallback = Some(
+                                "saved core:identity has no modules comparable with the current definition"
+                                    .to_string(),
+                            );
+                        } else {
+                            modules = diff_modules(&saved_scope, &current_modules.modules);
+                            modules_available = true;
+                        }
+                    }
+                    Err(error) => {
+                        modules_fallback =
+                            Some(format!("unable to compute current module identity: {error}"));
+                    }
+                }
+                match RuleCheckpoint::saved_program(data) {
+                    Ok(program) => {
+                        rule_changes = diff_rule_definitions(program.rules(), rules.program().rules());
+                        rule_changes_available = true;
+                    }
+                    Err(error) => {
+                        rule_changes_fallback =
+                            Some(format!("unable to decode saved core:program: {error}"));
+                    }
+                }
+            }
+        },
+    }
     RuleDiff {
         saved_identity,
         current_identity,
@@ -1004,6 +1114,12 @@ fn diff_rules(world: &World, frozen: Option<&FrozenWorld>) -> RuleDiff {
         rules_changed,
         step_changed,
         survival_changed,
+        modules,
+        modules_available,
+        modules_fallback,
+        rule_changes,
+        rule_changes_available,
+        rule_changes_fallback,
     }
 }
 

@@ -15,7 +15,13 @@ use crate::{
     input::InputBindingPlan,
     mods::CoreMods,
     package::{PackageMod, RulePackages},
-    rules::{source, PreparedRules, RuleCheckpoint},
+    rules::{
+        identity::{
+            module_digest, DefinitionModule, IDENTITY_SECTION_SCHEMA, MODULE_ACTORS, MODULE_INPUT,
+            MODULE_OBJECTS, MODULE_PARAMS, MODULE_PLUGINS,
+        },
+        source, PreparedRules, RuleCheckpoint,
+    },
     spec::{CoreSpec, SessionTables},
     static_data::{self, ObjectTableSources, ObjectTables},
     world::{default_plugin_selection, resolve_plugins, PluginEntry},
@@ -33,6 +39,7 @@ struct FrozenCore {
     rules: Option<PreparedRules>,
     data: DataRegistry,
     fingerprint: [u8; 32],
+    modules: Vec<DefinitionModule>,
 }
 
 impl GameDefinition {
@@ -59,6 +66,10 @@ impl GameDefinition {
     }
     pub fn fingerprint(&self) -> [u8; 32] {
         self.0.fingerprint
+    }
+    /// 可复用的分模块规范化身份记录（不含调用时才知的固定步长）。
+    pub fn modules(&self) -> &[DefinitionModule] {
+        &self.0.modules
     }
 }
 
@@ -251,8 +262,11 @@ impl CoreGameBuilder {
             params: params.world_values(),
             tables: SessionTables::new(mods.actions.clone(), mods.payloads.clone()),
             fingerprint: [0; 32],
+            modules: Vec::new(),
         };
-        core.fingerprint = core.identity(&mods, actor.is_some())?;
+        let (fingerprint, modules) = core.identity(&mods, actor.is_some())?;
+        core.fingerprint = fingerprint;
+        core.modules = modules;
         Ok(PreparedGame {
             definition: GameDefinition(Arc::new(core)),
             entries,
@@ -265,9 +279,26 @@ impl CoreGameBuilder {
     }
 }
 
+fn module_body<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, ModError> {
+    serde_json::to_vec(value).map_err(|e| ModError::Definition(e.to_string()))
+}
+
+fn module_for(id: &str, body: &[u8]) -> DefinitionModule {
+    DefinitionModule::new(
+        id,
+        IDENTITY_SECTION_SCHEMA,
+        module_digest(id, IDENTITY_SECTION_SCHEMA, body),
+    )
+}
+
 impl FrozenCore {
     // 仅编码有序的模拟输入；排除 Debug 参数、哈希索引、表现和运行期句柄。
-    fn identity(&self, mods: &PreparedMods<CoreSpec>, actor: bool) -> Result<[u8; 32], ModError> {
+    // 返回整体定义指纹与可复用的分模块记录；整体指纹的序列化元组保持不变。
+    fn identity(
+        &self,
+        mods: &PreparedMods<CoreSpec>,
+        actor: bool,
+    ) -> Result<([u8; 32], Vec<DefinitionModule>), ModError> {
         use static_data::item::PlacedObject;
         let objects = &self.objects;
         let blocks: Vec<_> = objects.blocks().iter().map(|b| (b.slot, b)).collect();
@@ -320,7 +351,7 @@ impl FrozenCore {
             .iter()
             .map(|p| (&p.key, p.ty, p.scale, p.value))
             .collect();
-        let modules: Vec<_> = mods
+        let applied_mods: Vec<_> = mods
             .applied
             .mods
             .iter()
@@ -344,20 +375,37 @@ impl FrozenCore {
         let bytes = serde_json::to_vec(&(
             "core-definition-v1",
             &self.profile,
-            modules,
-            domains,
+            &applied_mods,
+            &domains,
             actor.then_some("actor-v1"),
             self.bindings.as_ref().map(InputBindingPlan::fingerprint),
-            actions,
-            params,
-            blocks,
-            biomes,
+            &actions,
+            &params,
+            &blocks,
+            &biomes,
             objects.entities(),
-            items,
+            &items,
             self.rules.as_ref().map(PreparedRules::fingerprint),
         ))
         .map_err(|e| ModError::Definition(e.to_string()))?;
-        Ok(*blake3::hash(&bytes).as_bytes())
+        let fingerprint = *blake3::hash(&bytes).as_bytes();
+        let objects_module = module_body(&(&blocks, &biomes, objects.entities(), &items))?;
+        let params_module = module_body(&params)?;
+        let input_module = module_body(&(
+            &actions,
+            self.bindings.as_ref().map(InputBindingPlan::fingerprint),
+        ))?;
+        let actors_module = module_body(&actor.then_some("actor-v1"))?;
+        let plugins_module = module_body(&(&self.profile, &applied_mods, &domains))?;
+        let mut modules = vec![
+            module_for(MODULE_OBJECTS, &objects_module),
+            module_for(MODULE_PARAMS, &params_module),
+            module_for(MODULE_INPUT, &input_module),
+            module_for(MODULE_ACTORS, &actors_module),
+            module_for(MODULE_PLUGINS, &plugins_module),
+        ];
+        modules.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok((fingerprint, modules))
     }
 }
 

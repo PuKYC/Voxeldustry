@@ -1,6 +1,9 @@
 //! 独立模拟检查点。宿主负责保存地形、其他组件与完整游戏定义。
 use super::*;
-use crate::rules::{RuleStateV1, SimulationRole};
+use crate::rules::{
+    identity::{definition_identity, DefinitionIdentity, IDENTITY_SECTION_ID},
+    RuleStateV1, SimulationRole,
+};
 use game_engine::save::{FrozenSection, FrozenWorld, MAX_SECTION_PAYLOAD_LEN};
 use serde::{Deserialize, Serialize};
 
@@ -33,8 +36,15 @@ fn section(name: &str, payload: Vec<u8>) -> Result<FrozenSection, String> {
     })
 }
 
+fn section_by_id<'a>(data: &'a FrozenWorld, id: &str) -> Result<&'a FrozenSection, String> {
+    data.sections
+        .iter()
+        .find(|section| section.id == id)
+        .ok_or_else(|| format!("missing {id}"))
+}
+
 fn read_config(data: &FrozenWorld) -> Result<Config, String> {
-    let names = [
+    const BASE: [&str; 7] = [
         "core:actors",
         "core:config",
         "core:deaths",
@@ -43,18 +53,41 @@ fn read_config(data: &FrozenWorld) -> Result<Config, String> {
         "core:schedule",
         "core:subjects",
     ];
+    const WITH_IDENTITY: [&str; 8] = [
+        "core:actors",
+        "core:config",
+        "core:deaths",
+        "core:identity",
+        "core:program",
+        "core:rules",
+        "core:schedule",
+        "core:subjects",
+    ];
+    let has_identity = data
+        .sections
+        .iter()
+        .any(|section| section.id == IDENTITY_SECTION_ID);
+    let names: &[&str] = if has_identity { &WITH_IDENTITY } else { &BASE };
     if data.definition_version != 1
         || data.sections.len() != names.len()
-        || data.sections.iter().zip(names).any(|(s, n)| {
-            s.id != n || s.schema != 1 || s.payload.len() > MAX_SECTION_PAYLOAD_LEN as usize
+        || data.sections.iter().zip(names).any(|(section, name)| {
+            section.id != *name
+                || section.schema != 1
+                || section.payload.len() > MAX_SECTION_PAYLOAD_LEN as usize
         })
     {
         return Err("unsupported simulation sections".into());
     }
-    let config: Config =
-        serde_json::from_slice(&data.sections[1].payload).map_err(|e| e.to_string())?;
+    let config: Config = serde_json::from_slice(
+        &section_by_id(data, "core:config")?.payload,
+    )
+    .map_err(|e| e.to_string())?;
     if config.step.is_zero() || config.next_id == Some(0) {
         return Err("invalid simulation configuration".into());
+    }
+    if has_identity {
+        let section = section_by_id(data, IDENTITY_SECTION_ID)?;
+        DefinitionIdentity::decode(&section.payload)?;
     }
     Ok(config)
 }
@@ -94,9 +127,19 @@ impl RuleCheckpoint {
         }
         let rules = world.resource::<PreparedRules>();
         let [program, schedule] = rules.frozen_sections();
+        let step = fixed_step(world)?;
+        let core_modules = world
+            .get_resource::<crate::app::GameDefinition>()
+            .map(crate::app::GameDefinition::modules)
+            .unwrap_or(&[]);
+        let modules = definition_identity(Some(rules), core_modules, Some(step))?;
+        let identity_section = section(
+            IDENTITY_SECTION_ID,
+            modules.encode()?,
+        )?;
         let config = Config {
             survival: rules.survival,
-            step: fixed_step(world)?,
+            step,
             tick: saved.tick.0,
             next_id: saved.next_id,
             rules: saved.definition,
@@ -120,6 +163,7 @@ impl RuleCheckpoint {
                 serde_json::to_vec(&config).map_err(|e| e.to_string())?,
             )?,
             section("core:deaths", saved.deaths.encode()?)?,
+            identity_section,
             program,
             section("core:rules", RuleStateV1::capture(world)?.encode()?)?,
             schedule,
@@ -147,12 +191,31 @@ impl RuleCheckpoint {
     /// 只读查看用的冻结配置摘要；不安装任何规则运行时。
     pub(crate) fn frozen_summary(data: &FrozenWorld) -> Result<SavedRuleConfig, String> {
         let config = read_config(data)?;
+        let modules = if data
+            .sections
+            .iter()
+            .any(|section| section.id == IDENTITY_SECTION_ID)
+        {
+            let section = section_by_id(data, IDENTITY_SECTION_ID)?;
+            Some(DefinitionIdentity::decode(&section.payload)?)
+        } else {
+            None
+        };
         Ok(SavedRuleConfig {
             identity: data.definition_fingerprint,
             rules: config.rules,
             step: config.step,
             survival: config.survival,
+            modules,
         })
+    }
+
+    /// 解码保存的规则程序供只读字段差异使用；不重新规划，不修改世界。
+    pub(crate) fn saved_program(data: &FrozenWorld) -> Result<game_engine::rules::Program, String> {
+        read_config(data)?;
+        let section = section_by_id(data, "core:program")?;
+        game_engine::rules::Program::from_canonical_bytes(&section.payload)
+            .map_err(|error| error.to_string())
     }
 
     /// 按 `core.simulation.v1` 计算当前世界的模拟定义身份（缺时钟时为 None）。
@@ -160,7 +223,7 @@ impl RuleCheckpoint {
         identity(world, rules.fingerprint()).ok()
     }
 
-    /// 只读预检全部七段、动态状态、Actor/死亡引用和计时；不碰目标世界。
+    /// 只读预检全部必需段、动态状态、Actor/死亡引用和计时；不碰目标世界。
     pub(crate) fn preflight_read_only(
         data: &FrozenWorld,
         expected_tick: u64,
@@ -174,9 +237,10 @@ impl RuleCheckpoint {
         if config.next_id.is_some_and(|next| next != expected_next_id) {
             return Err("checkpoint next id differs from world.meta".into());
         }
-        let parts = &data.sections;
-        let subjects: Vec<Subject> =
-            serde_json::from_slice(&parts[6].payload).map_err(|e| e.to_string())?;
+        let subjects: Vec<Subject> = serde_json::from_slice(
+            &section_by_id(data, "core:subjects")?.payload,
+        )
+        .map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();
         let mut subject_map = BTreeMap::new();
         let mut shells = Vec::new();
@@ -201,11 +265,11 @@ impl RuleCheckpoint {
                 entries: BTreeMap::new(),
             });
         }
-        let dynamic = RuleStateV1::decode(&parts[4].payload)?;
+        let dynamic = RuleStateV1::decode(&section_by_id(data, "core:rules")?.payload)?;
         dynamic.validate_readonly(&saved_rules, RuleTick(config.tick), &subject_map)?;
-        let actors = ActorCheckpoint::decode_v1(&parts[0].payload)?;
+        let actors = ActorCheckpoint::decode_v1(&section_by_id(data, "core:actors")?.payload)?;
         actors.validate_subjects(&ids)?;
-        let deaths = DeathCheckpoint::decode(&parts[2].payload)?;
+        let deaths = DeathCheckpoint::decode(&section_by_id(data, "core:deaths")?.payload)?;
         if deaths.tick() != config.tick {
             return Err("inconsistent death tick".into());
         }
@@ -232,9 +296,10 @@ impl RuleCheckpoint {
         {
             return Err("simulation definition mismatch".into());
         }
-        let parts = &data.sections;
-        let subjects: Vec<Subject> =
-            serde_json::from_slice(&parts[6].payload).map_err(|e| e.to_string())?;
+        let subjects: Vec<Subject> = serde_json::from_slice(
+            &section_by_id(data, "core:subjects")?.payload,
+        )
+        .map_err(|e| e.to_string())?;
         let mut ids = BTreeSet::new();
         let mut shells = Vec::new();
         for Subject(id, health, hunger, participant) in subjects {
@@ -253,14 +318,14 @@ impl RuleCheckpoint {
                 entries: BTreeMap::new(),
             });
         }
-        let dynamic = RuleStateV1::decode(&parts[4].payload)?;
+        let dynamic = RuleStateV1::decode(&section_by_id(data, "core:rules")?.payload)?;
         let snapshot = Self {
             definition: config.rules,
             tick: RuleTick(0),
             shells,
             next_id: config.next_id,
-            actors: ActorCheckpoint::decode_v1(&parts[0].payload)?,
-            deaths: DeathCheckpoint::decode(&parts[2].payload)?,
+            actors: ActorCheckpoint::decode_v1(&section_by_id(data, "core:actors")?.payload)?,
+            deaths: DeathCheckpoint::decode(&section_by_id(data, "core:deaths")?.payload)?,
         };
         if snapshot.deaths.tick() != config.tick {
             return Err("inconsistent death tick".into());

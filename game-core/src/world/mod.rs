@@ -27,6 +27,7 @@ pub use load::{
     LoadedWorld, ModDiff, ParamDiff, PluginDiff, RuleDiff, WorldLoadDiff, WorldLoadRejection,
     WorldLoadRejectionHandle,
 };
+pub use crate::rules::{ModuleDiff, RuleChangeKind, RuleFieldDiff};
 pub use profile::{
     default_plugin_selection, intern_plugin_selection, readonly_excluded_plugins,
     readonly_plugin_selection, resolve_plugins, ActivePlugins, PluginEntry, ProfileError,

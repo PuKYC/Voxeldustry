@@ -1823,3 +1823,137 @@ fn normal_v3_still_rejects_identity_and_step_drift() {
         assert_eq!(sorted_file_list(paths.root()), files_before);
     }
 }
+
+#[test]
+fn readonly_v3_with_identity_reports_module_and_readable_rule_diffs() {
+    use crate::rules::RuleChangeKind;
+    use crate::rules::source::{with_options, Options};
+
+    let (dir, _paths, _meta, frozen) = build_v3_slot("readonly_v3_identity_diff", true, 60.0);
+    assert!(
+        frozen
+            .sections
+            .iter()
+            .any(|section| section.id == crate::rules::identity::IDENTITY_SECTION_ID),
+        "新 v3 存档必须带分模块身份段"
+    );
+    let files_before = sorted_file_list(dir.path());
+    let prepared = with_options(
+        &[],
+        Options {
+            survival: Some(true),
+            interval_ticks: Some(30),
+            damage_amount: None,
+        },
+    )
+    .unwrap()
+    .into_prepared();
+    let mut world = readonly_test_world(1);
+    world.insert_resource(prepared);
+    world.insert_resource(bevy::prelude::Time::<bevy::prelude::Fixed>::from_hz(60.0));
+    let loaded = load_world_with_mode(
+        &mut world,
+        &SavePaths::read_only(dir.path()),
+        1,
+        LoadMode::ReadOnly,
+    )
+    .expect("带 core:identity 的 v3 只读打开成功")
+    .expect("world.meta 存在");
+    assert_eq!(loaded.world_tick, _meta.world_tick);
+
+    let diff = world.resource::<WorldLoadDiff>();
+    assert!(diff.rules.identity_changed);
+    assert!(diff.rules.rules_changed);
+    assert!(diff.rules.modules_available);
+    assert!(diff.rules.rule_changes_available);
+    assert!(diff.rules.modules_fallback.is_none());
+    assert!(diff.rules.rule_changes_fallback.is_none());
+    let program = diff
+        .rules
+        .modules
+        .iter()
+        .find(|module| module.id == "core:program")
+        .expect("规则程序子指纹应发生变化");
+    assert!(program.changed);
+    assert_ne!(program.saved_fingerprint, program.current_fingerprint);
+    assert!(
+        diff.rules
+            .modules
+            .iter()
+            .all(|module| module.id != "core:schedule" && module.id != "core:simulation")
+    );
+    let interval = diff
+        .rules
+        .rule_changes
+        .iter()
+        .find(|change| change.rule == "core:starvation" && change.field == "interval_ticks")
+        .expect("应报告周期字段差异");
+    assert_eq!(interval.kind, RuleChangeKind::Modified);
+    assert_eq!(interval.saved.as_deref(), Some("60"));
+    assert_eq!(interval.current.as_deref(), Some("30"));
+    assert!(!diff.is_empty());
+    assert_eq!(
+        sorted_file_list(dir.path()),
+        files_before,
+        "只读差异报告不得写盘"
+    );
+}
+
+#[test]
+fn readonly_legacy_v3_without_identity_reports_explicit_fallback() {
+    use crate::rules::source::{with_options, Options};
+    use game_engine::save::write_world_meta_with_frozen;
+
+    let (dir, paths, meta, frozen) = build_v3_slot("readonly_v3_legacy_identity", true, 60.0);
+    let mut legacy = frozen.clone();
+    legacy
+        .sections
+        .retain(|section| section.id != crate::rules::identity::IDENTITY_SECTION_ID);
+    assert_eq!(legacy.sections.len(), 7);
+    write_world_meta_with_frozen(&paths, &meta, Some(&legacy)).unwrap();
+    let files_before = sorted_file_list(dir.path());
+
+    let prepared = with_options(
+        &[],
+        Options {
+            survival: Some(true),
+            interval_ticks: Some(30),
+            damage_amount: None,
+        },
+    )
+    .unwrap()
+    .into_prepared();
+    let mut world = readonly_test_world(1);
+    world.insert_resource(prepared);
+    world.insert_resource(bevy::prelude::Time::<bevy::prelude::Fixed>::from_hz(60.0));
+    load_world_with_mode(
+        &mut world,
+        &SavePaths::read_only(dir.path()),
+        1,
+        LoadMode::ReadOnly,
+    )
+    .expect("旧 v3 无 core:identity 仍可只读读取")
+    .expect("world.meta 存在");
+
+    let diff = world.resource::<WorldLoadDiff>();
+    assert!(diff.rules.identity_changed);
+    assert!(diff.rules.rules_changed);
+    assert!(diff.rules.saved_identity.is_some());
+    assert!(diff.rules.current_identity.is_some());
+    assert!(!diff.rules.modules_available);
+    assert!(!diff.rules.rule_changes_available);
+    assert!(diff.rules.modules.is_empty());
+    assert!(diff.rules.rule_changes.is_empty());
+    assert!(diff
+        .rules
+        .modules_fallback
+        .as_deref()
+        .is_some_and(|reason| reason.contains("core:identity")));
+    assert!(diff
+        .rules
+        .rule_changes_fallback
+        .as_deref()
+        .is_some_and(|reason| reason.contains("core:identity")));
+    assert!(!diff.is_empty());
+    assert_eq!(sorted_file_list(dir.path()), files_before);
+}

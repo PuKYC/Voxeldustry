@@ -548,7 +548,8 @@ pub(super) fn read_target(
 ///
 /// `SavePaths::read_only` 保证读失败不会产生 `.corrupt` / `.recovered` /
 /// quarantine 落盘。冻结段先与 capture 逐字节比对（含定义版本和指纹），再用
-/// 现有规则预检接口验证七段结构、固定步配置与引用一致性。
+/// 现有规则预检接口验证必需段（旧七段或带 `core:identity` 的八段）、
+/// 固定步配置与引用一致性。
 pub(super) fn validate_captured_slot(
     paths: &SavePaths,
     capture: &WorldCapture,
@@ -580,7 +581,7 @@ pub(super) fn validate_captured_slot(
                 ));
             }
             let mut checked = saved.clone();
-            // 初始检查点可能带未完成的观察者出生意图；移除后按规范七段预检。
+            // 初始检查点可能带未完成的观察者出生意图；移除后按规范段预检。
             let _ = take_viewer_spawn(&mut checked)?;
             crate::rules::RuleCheckpoint::preflight_read_only(
                 &checked,

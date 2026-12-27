@@ -19,13 +19,15 @@ struct Shell {
     entries: BTreeMap<usize, Active>,
 }
 
-/// 已从 `core:config` 解码的只读规则配置摘要。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 已从 `core:config` / `core:identity` 解码的只读规则配置摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SavedRuleConfig {
     pub identity: [u8; 32],
     pub rules: [u8; 32],
     pub step: std::time::Duration,
     pub survival: bool,
+    /// 旧 v3 存档没有 `core:identity` 时为 None。
+    pub modules: Option<crate::rules::DefinitionIdentity>,
 }
 
 /// 只读检查点的计时与发号边界；不安装运行时资源。
