@@ -145,6 +145,7 @@ func _run() -> void:
 	mgr.free()
 	_check_survival(base)
 	_check_rule_options(base)
+	_check_copy(base, existing)
 	await _check_mobile(base)
 	DirAccess.remove_absolute(existing.path_join("world.meta"))
 	DirAccess.remove_absolute(existing)
@@ -153,6 +154,85 @@ func _run() -> void:
 		push_error(failure)
 	print("world_launcher_check: %d failures" % failures.size())
 	quit(0 if failures.is_empty() else 1)
+
+
+func _check_copy(base: String, existing: String) -> void:
+	var mgr := RuleManager.new()
+	var ui := LAUNCHER.new()
+	ui.slot_root = base.path_join("empty")
+	ui.mod_root = base.path_join("no-mods")
+	root.add_child(ui)
+	ui.manager = mgr # The host injects its manager after the launcher is ready.
+	check(ui._copy.visible and ui._copy.disabled, "copy requires a source slot")
+	ui.slot_root = base
+	ui._cancel()
+	check(not ui._copy.disabled, "an existing slot enables config copy")
+	ui._copy.pressed.emit()
+	check(ui._home.visible and ui._error.visible and mgr.scanned.is_empty(),
+		"invalid metadata fails before opening a draft")
+	var source := existing.path_join("world.meta")
+	var bytes := _copy_fixture()
+	var file := FileAccess.open(source, FileAccess.WRITE)
+	file.store_buffer(bytes)
+	file.close()
+	var catalog := mgr.options
+	mgr.options = []
+	ui._copy.pressed.emit()
+	check(ui._home.visible and ui._error.text.contains(PACKAGE), "missing package prevents silent config loss")
+	mgr.options = catalog
+	ui._copy.pressed.emit()
+	check(ui._copy_notice.is_visible_in_tree() and ui._copy_notice.text.contains("Existing")
+		and ui._copy_notice.text.contains("不迁移进度") and ui._copy_notice.text.contains("原档不动")
+		and ui._name_input.text.is_empty(), "copy identifies source and explains progress")
+	check(ui._selection() == PackedStringArray([PACKAGE]) and ui._panel.collect_values() == {"extra.count": 7}
+		and not ui._survival.button_pressed, "copy preselects v2 packages and world values")
+	ui._name_input.text = "Canceled"
+	ui._panel.close_button().pressed.emit()
+	check(mgr.created.is_empty() and mgr.loaded.is_empty() and ui._home.visible,
+		"canceling a copy neither creates nor loads a slot")
+	ui._new.pressed.emit()
+	check(ui._columns.visible and not ui._copy_notice.visible and ui._copy_source.is_empty()
+		and ui._panel.apply_button().text == "确认创建", "ordinary creation forgets the copy draft")
+	ui._cancel()
+	var config := LAUNCHER.COPY_CONFIG.new()
+	check(config.read_slot(existing).is_empty(), "fixture is readable")
+	config.params["extra.count"].value = 9
+	ui._begin_create(config, existing)
+	check(ui._home.visible and ui._error.text.contains("extra.count"), "copy rejects clamped parameters")
+	config.params["extra.count"].value = 7
+	config.rules = {"enabled": false, "interval_ticks": 17, "damage_amount": 3}
+	ui._begin_create(config, existing)
+	check(ui._survival.button_pressed and not ui._rule_enabled.button_pressed
+		and ui._rule_inputs.interval_ticks.value == 17, "copy restores survival fields")
+	for invalid in ["", "../bad", " Existing "]:
+		ui._name_input.text = invalid
+		ui._panel.apply_button().pressed.emit()
+	check(mgr.survival_created.is_empty(), "copy rejects invalid targets and refuses to overwrite the source")
+	ui._panel.set_value("extra.count", 5)
+	ui._name_input.text = " Copied "
+	ui._panel.apply_button().pressed.emit()
+	ui._create_selected()
+	var target := base.path_join("Copied")
+	check(mgr.survival_created == [[ui.fixed_hz, ui.runner_hz, target, PackedStringArray([PACKAGE]),
+		{"extra.count": 5}, config.rules]] and mgr.loaded.is_empty() and mgr.created.is_empty(),
+		"confirmation creates only the edited new world once")
+	check(FileAccess.get_file_as_bytes(source) == bytes and not DirAccess.dir_exists_absolute(target),
+		"launcher leaves source intact and backend reserves new slot")
+	ui.free()
+	mgr.free()
+
+
+func _copy_fixture() -> PackedByteArray:
+	var bytes := "5658574f524c44000200300001000000".hex_decode()
+	bytes.resize(48)
+	# v2: one package (extra), one integer parameter (extra.count = 7).
+	bytes.append_array("010000000500657874726101000000".hex_decode())
+	bytes.append_array("010000000b0065787472612e636f756e7401000000000700000000000000".hex_decode())
+	bytes.resize(bytes.size() + 14) # Empty actions, profile and build identity.
+	var end := bytes.size()
+	bytes.resize(end + 8)
+	bytes.encode_s64(end, LAUNCHER.COPY_CONFIG._digest(bytes, end))
+	return bytes
 
 
 func _check_survival(base: String) -> void:

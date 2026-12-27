@@ -5,6 +5,7 @@ signal launch_accepted
 signal page_changed
 
 const PARAM_PANEL := preload("res://ui/screens/param_panel.gd")
+const COPY_CONFIG := preload("res://ui/world/world_copy_config.gd")
 const INLINE_CHOICE := preload("res://ui/widgets/inline_choice.gd")
 const TOUCH_LINE_EDIT := preload("res://ui/widgets/touch_line_edit.gd")
 const ROW_HEIGHT := 52.0
@@ -41,6 +42,9 @@ var _new := Button.new()
 var _panel := PARAM_PANEL.new()
 var _error := Label.new()
 var _load := Button.new()
+var _copy := Button.new()
+var _copy_source := ""
+var _copy_notice := Label.new()
 var _checks: Dictionary = {}
 var _draft_values: Dictionary = {}
 var _busy := false
@@ -60,10 +64,14 @@ func _ready() -> void:
 	_home.add_child(_slots)
 	_configure_button(_load, "加载所选存档", _load_selected)
 	_home.add_child(_load)
+	_configure_button(_copy, "复制所选配置到新世界", _begin_copy)
+	_home.add_child(_copy)
 	_configure_button(_new, "新建世界", _begin_create)
 	_home.add_child(_new)
 	add_child(_draft)
 	_draft.add_theme_constant_override("separation", 12)
+	_copy_notice.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_draft.add_child(_copy_notice)
 	_name_input.placeholder_text = "世界名称"
 	_name_input.max_length = 64
 	_name_input.custom_minimum_size.y = ROW_HEIGHT
@@ -155,11 +163,15 @@ func _cancel() -> void:
 	if _busy:
 		return
 	var was_creating := is_creating()
+	var was_copying := not _copy_source.is_empty()
 	var return_focus := _draft.is_visible_in_tree() and get_viewport().gui_get_focus_owner() != null
 	_draft.hide()
 	_home.show()
 	_set_error("")
 	_name_input.clear()
+	_copy_source = ""
+	_copy_notice.hide()
+	_panel.apply_button().text = "确认创建"
 	_survival.set_pressed_no_signal(false)
 	_rule_options.clear()
 	_rule_defaults.clear()
@@ -184,8 +196,12 @@ func _cancel() -> void:
 		_add_slots("user://saves", "saves/")
 		_add_slots("user://", "")
 	_load.disabled = _slot_paths.is_empty()
+	_copy.disabled = _load.disabled
 	if return_focus:
-		_new.grab_focus()
+		if was_copying and not _copy.disabled:
+			_copy.grab_focus()
+		else:
+			_new.grab_focus()
 	_reset_scroll()
 	if was_creating:
 		page_changed.emit()
@@ -229,7 +245,19 @@ func _accepted(result: Variant) -> bool:
 	return false
 
 
-func _begin_create() -> void:
+func _begin_copy() -> void:
+	if _busy or not _home.visible or _slots.selected < 0:
+		return
+	var source := ProjectSettings.globalize_path(_slot_paths[_slots.selected])
+	var config := COPY_CONFIG.new()
+	var message := config.read_slot(source)
+	if not message.is_empty():
+		_set_error(message)
+		return
+	_begin_create(config, source)
+
+
+func _begin_create(config: COPY_CONFIG = null, source := "") -> void:
 	if _busy or not _home.visible:
 		return
 	_set_error("")
@@ -264,14 +292,53 @@ func _begin_create() -> void:
 	_survival.visible = _custom_rules or (manager.has_method(&"create_bevy_survival_world")
 		and manager.has_method(&"preview_bevy_survival"))
 	_options.visible = not _checks.is_empty()
+	if config != null:
+		var message := _import_config(config)
+		if not message.is_empty():
+			_cancel()
+			_set_error(message)
+			return
+		_copy_source = source
+		_copy_notice.text = tr("来源：%s\n仅复制配置，不迁移进度，原档不动。请核对配置并输入新世界名称。") % source
+		_copy_notice.show()
+		_panel.apply_button().text = "确认创建新世界"
+	else:
+		_refresh_schema()
 	_home.hide()
 	_draft.show()
-	_refresh_schema()
 	_reset_scroll()
 	page_changed.emit()
 	# Mobile users can scroll the options before opening the keyboard on purpose.
 	if not OS.has_feature("mobile"):
 		_name_input.grab_focus()
+
+
+func _import_config(config: COPY_CONFIG) -> String:
+	for id in config.packages:
+		if not _checks.has(id):
+			return tr("无法复制配置，缺少玩法插件：%s") % id
+		_checks[id].set_pressed_no_signal(true)
+	if not config.rules.is_empty():
+		if not _custom_rules:
+			return tr("当前扩展不支持复制生存规则。")
+		_survival.set_pressed_no_signal(true)
+		_rule_options = config.rules.duplicate()
+	_refresh_schema()
+	if not _schema_valid:
+		return tr("无法读取原档插件的世界参数。")
+	var rows := _panel.rows()
+	for key in config.params:
+		var saved: Dictionary = config.params[key]
+		if not rows.has(key) or rows[key].entry.kind != saved.kind or (
+				saved.kind == "fixed" and rows[key].entry.scale != saved.scale):
+			return tr("原档参数与当前插件不兼容：%s") % key
+		_panel.set_value(key, saved.value)
+	# SpinBox 和枚举控件会自动限幅，不能把截断的值当作原配置。
+	var values := _panel.collect_values()
+	for key in config.params:
+		if values[key] != config.params[key].value:
+			return tr("原档参数超出当前插件范围：%s") % key
+	return ""
 
 
 func _selection() -> PackedStringArray:
@@ -422,6 +489,9 @@ func _create_selected() -> void:
 	var path := ProjectSettings.globalize_path(slot_root.path_join(slot))
 	if DirAccess.dir_exists_absolute(path) or FileAccess.file_exists(path):
 		_set_error("名称已被使用；不会覆盖已有存档。")
+		return
+	if not _copy_source.is_empty() and (path == _copy_source or path.begins_with(_copy_source + "/")):
+		_set_error("不能在原存档内创建新世界。")
 		return
 	if DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(slot_root)) != OK:
 		_set_error("无法创建存档父目录。")
