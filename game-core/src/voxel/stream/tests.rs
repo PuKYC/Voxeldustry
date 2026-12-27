@@ -1316,6 +1316,38 @@ fn v3_pending_death_blocks_both_unload_write_and_release_until_cleanup() {
 }
 
 #[test]
+fn v3_pending_death_alone_pins_only_its_own_chunk_in_a_mixed_batch() {
+    let dir = TempDir::new("resident-mixed");
+    let mut h = harness(vec![]);
+    attach_save_store(&mut h, dir.path());
+    let pinned = chunk_key(1, 0, 0);
+    let other = chunk_key(2, 0, 0);
+    for key in [pinned, other] {
+        h.upgrade(key);
+        resolve_with_store(&mut h, key);
+        h.mark_edited(key);
+    }
+    h.app.insert_resource(crate::rules::RuleSaveSession(None));
+    h.app.world_mut().spawn_stable((
+        ChunkAnchor::new(h.body, pinned),
+        crate::gameplay::death::PendingDespawn,
+    ));
+    h.demote(pinned);
+    h.demote(other);
+    h.tick();
+    let pending = &h.app.world().resource::<PendingUnloads>().0;
+    assert_eq!(pending[&(h.body, pinned)].version, None);
+    assert!(pending[&(h.body, other)].version.is_some());
+    flush_store(&h);
+    h.tick();
+    let released = h.will_unload();
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].key, other);
+    assert!(h.volume().contains_chunk(&pinned));
+    assert!(!h.volume().contains_chunk(&other));
+}
+
+#[test]
 fn v3_control_acquired_during_commit_invalidates_release_and_allows_revival() {
     use crate::input::control::{ControlledBy, InputSourceId};
     let dir = TempDir::new("resident-in-flight");
@@ -2157,8 +2189,7 @@ fn v3_store_hit_loads_terrain_without_replaying_old_subjects() {
             payload: vec![1],
         }],
     })]);
-    h.app
-        .insert_resource(crate::rules::RuleSaveSession(None));
+    h.app.insert_resource(crate::rules::RuleSaveSession(None));
     h.upgrade(key);
     h.tick();
     assert_eq!(h.stats().loaded_from_store, 1);

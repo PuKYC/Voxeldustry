@@ -556,9 +556,9 @@ pub fn advance_proposals(
         filter_store_version(result, key, config.generator_version)
     };
 
-    let mut restore = session.is_none().then_some(&mut entities_out);
     for (pair, level) in keys {
-        match resolve_request(&mut io, pair, level, lookup, restore.as_deref_mut()) {
+        let restore = session.is_none().then_some(&mut entities_out);
+        match resolve_request(&mut io, pair, level, lookup, restore) {
             Resolution::Pending => pending_count += 1,
             Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
             Resolution::Generate => stage_chunk(&mut io, pair, &world),
@@ -1100,7 +1100,7 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
 /// 顺序在 [intake_residency_changes] 之后、[release_pending_unloads] 之前：
 /// 提交先于释放，导出 content 时树还在容器里。
 ///
-/// - 只处理 `version == None` 的条目：同一块只提交一次，不每 tick 重写；
+/// - 只处理 `version == None` 且不受世界检查点保护的条目；
 /// - 没有待提交条目，或没有 [SaveStore]（headless / 单测）→ 直接返回；
 /// - 只在存在待提交条目时 [capture] 一次实体快照，失败只 `warn!`，本 tick
 ///   不写盘（条目保持 `version == None`，下一 tick 重试）；
@@ -1237,7 +1237,7 @@ pub fn persist_pending_unloads(world: &mut World) {
 
 /// 系统 3：真正释放 [PendingUnloads] 里**已确认落盘**的区块（exclusive）。
 ///
-/// 逐条判断释放条件（满足其一即可）：
+/// 驻留保护优先于所有释放条件，并使旧的提交版本失效。其余条目满足其一即可释放：
 ///
 /// - 没有 [SaveStore]（headless / 单测）：立即释放；
 /// - `store.has_worker() == false`：没有后台线程就永远不会有确认（`flush` 直接
