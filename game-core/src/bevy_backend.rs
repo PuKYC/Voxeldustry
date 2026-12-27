@@ -1773,6 +1773,9 @@ mod tests {
 
         fn write_edited_floor(app: &mut App) -> f32 {
             let world = app.world_mut();
+            // 无视图的建档夹具先编辑地板，再让首次玩家出生在重开后完成。
+            // v3 明确保存这一请求，不能从玩家缺席推断是否需要重生。
+            world.insert_resource(crate::world::save::PendingViewerSpawn);
             let config = *world.resource::<TerrainConfig>();
             let seed = *world.resource::<WorldSeed>();
             let generated = WorldGenerator::new(seed, config.biome).column_surface(0, 0);

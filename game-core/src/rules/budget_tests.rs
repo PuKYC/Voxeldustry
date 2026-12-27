@@ -393,6 +393,11 @@ fn strict_session_rejects_reused_stable_id_after_despawn() {
     assert!(app.world().resource::<RuleFault>().0.is_none());
     assert_eq!(app.world().get::<ExactHealth>(first).unwrap().current, 8);
 
+    // 手动运行 FixedUpdate 不轮换消息。只检查第二步是否发出了新伤害。
+    let mut damage = app
+        .world()
+        .resource::<Messages<DamageEvent>>()
+        .get_cursor_current();
     app.world_mut().despawn(first);
     let second = app
         .world_mut()
@@ -414,7 +419,10 @@ fn strict_session_rejects_reused_stable_id_after_despawn() {
         "{fault}"
     );
     assert_eq!(app.world().get::<ExactHealth>(second).unwrap().current, 10);
-    assert!(app.world().resource::<Messages<DamageEvent>>().is_empty());
+    assert!(damage
+        .read(app.world().resource::<Messages<DamageEvent>>())
+        .next()
+        .is_none());
 }
 
 #[test]

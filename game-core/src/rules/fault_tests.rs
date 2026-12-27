@@ -37,7 +37,13 @@ fn burn_rules() -> PreparedRules {
         trigger: Trigger::OnEnter,
         actions: vec![Action::Damage { amount: 1 }],
     };
-    let program = Program::compile(vec![rule("burn_a"), rule("burn_b")]).unwrap();
+    let mut rules = PreparedRules::builtin(false)
+        .unwrap()
+        .program()
+        .rules()
+        .to_vec();
+    rules.extend([rule("burn_a"), rule("burn_b")]);
+    let program = Program::compile(rules).unwrap();
     PreparedRules::new(program, false)
 }
 

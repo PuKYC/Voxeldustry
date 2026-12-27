@@ -338,8 +338,6 @@ fn put_string(
         validate_relative_path(value, what)?;
     } else if what.contains("pointer") {
         validate_pointer(value, what)?;
-    } else if what.contains("location") {
-        validate_text(value, max, what, allow_empty)?;
     } else {
         validate_text(value, max, what, allow_empty)?;
     }
@@ -602,6 +600,7 @@ fn diagnostics_roundtrip_preserves_rule_field_and_override_sources() {
     assert_eq!(legacy.frozen_sections(), built.frozen_sections());
 }
 
+#[cfg(test)]
 fn source_package(path: &str, text: &str) -> crate::package::LoadedPackage {
     use crate::package::{LoadedPackage, PackageData, PackageManifest};
     let id = "extra";

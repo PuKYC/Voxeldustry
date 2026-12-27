@@ -74,7 +74,7 @@ impl ProbeLog {
 
 macro_rules! probe {
     ($tag:expr) => {
-        move |log: Res<ProbeLog>| log.record($tag)
+        (move |log: Res<ProbeLog>| log.record($tag))
     };
 }
 
