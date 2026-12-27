@@ -18,7 +18,7 @@
 //!   因为本模块无法知道第三方资源的语义。
 //! - 回滚窗内**新生成**的带 StableEntityId 实体会被清理；窗内**消失**的实体无法
 //!   恢复，会记 verify.rollback_entity_missing 并判不等价。
-//! - 验证 App 是隔离的：不调用 publish_active_actions / publish_mod_payloads，
+//! - 验证 App 是隔离的：不向客户端发布会话表，
 //!   不写存档目录、不碰 SaveRoot。
 //!
 //! # 缓存

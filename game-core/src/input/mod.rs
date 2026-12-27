@@ -16,14 +16,13 @@ pub use bindings::InputBindingPlan;
 pub use game_engine::input::{control, events, raw, snapshot, staging, ReadOnlySession};
 
 pub use actions::{
-    action_of_bit, action_of_name, action_table_snapshot, action_table_snapshot_active,
-    active_actions, all_actions_mask, attack_mask, break_block_mask, channel_bit_of,
-    channel_of_action, flight_mask, glide_mask, input_channels, interact_mask, jump_mask,
-    mask_of_name, mask_of_names, move_mask, name_of_bit, place_block_mask, publish_active_actions,
-    sprint_mask, ActionDef, ActionId, ActionMap, ChannelMask, CoreActions, InputChannelDef,
-    ACTION_TABLE, ATTACK_ACTIONS, BREAK_BLOCK_ACTIONS, FLIGHT_ACTIONS, GLIDE_ACTIONS,
-    INPUT_CHANNEL_TABLE, INTERACT_ACTIONS, JUMP_ACTIONS, MOVE_ACTIONS, PLACE_BLOCK_ACTIONS,
-    SPRINT_ACTIONS,
+    action_of_bit, action_of_name, action_table_snapshot, all_actions_mask, attack_mask,
+    break_block_mask, channel_bit_of, channel_of_action, flight_mask, glide_mask, input_channels,
+    interact_mask, jump_mask, mask_of_name, mask_of_names, move_mask, name_of_bit,
+    place_block_mask, sprint_mask, ActionDef, ActionId, ActionMap, ChannelMask, CoreActions,
+    InputChannelDef, ACTION_TABLE, ATTACK_ACTIONS, BREAK_BLOCK_ACTIONS, FLIGHT_ACTIONS,
+    GLIDE_ACTIONS, INPUT_CHANNEL_TABLE, INTERACT_ACTIONS, JUMP_ACTIONS, MOVE_ACTIONS,
+    PLACE_BLOCK_ACTIONS, SPRINT_ACTIONS,
 };
 pub use adapter::{
     actor_has_capability, capability_id, ActorInputCaps, ActorInputProducers, LookDelta,

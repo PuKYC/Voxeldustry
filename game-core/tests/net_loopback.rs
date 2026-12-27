@@ -294,7 +294,6 @@ fn idle_input_ack_advances_only_on_the_owner_replica() {
 #[test]
 fn delayed_input_burst_converges_at_each_acknowledged_boundary() {
     use game_core::input::{raw::RawInputFrame, staging::InputStaging, CoreActions};
-    use game_engine::actor::ActorRuntime;
     use game_engine::input::SimulationTick;
     let (mut server, mut client, player, owner, source) = owner_pair();
     let mut predicted = Vec::new();
