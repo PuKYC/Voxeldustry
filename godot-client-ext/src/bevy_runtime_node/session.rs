@@ -6,6 +6,7 @@ use game_core::bevy_backend::{
 use game_core::package::ActiveModUi;
 use game_core::presentation::semantics::SemanticRegistry;
 use game_core::rules::source::Options as RuleOptions;
+use game_core::rules::RuleTraceHandle;
 use game_core::spec::{ClientBridge, SessionTables};
 use game_core::static_data::ObjectTablesHandle;
 use std::thread::{self, JoinHandle};
@@ -35,6 +36,8 @@ impl ModUiSession {
 
 #[derive(Default)]
 pub(super) struct BackendSession {
+    // 候选后端拥有独立的诊断缓冲区，只有 Started 才一起切换。
+    pub(super) rule_trace: RuleTraceHandle,
     candidate: Option<Box<BackendSession>>,
     save_dir: Option<std::path::PathBuf>,
     tables: SessionTables,
@@ -149,6 +152,8 @@ impl BackendSession {
         let (life_tx, life_rx) = unbounded();
         let (tables_tx, tables_rx) = bounded(1);
         config.session_tables_tx = Some(tables_tx);
+        self.rule_trace.clear_snapshot();
+        config.rule_trace = Some(self.rule_trace.clone());
         self.pending = Some(tables_rx);
         self.candidate_objects = Some(ObjectTablesHandle::default());
         config.object_tables = self.candidate_objects.clone();
@@ -236,6 +241,8 @@ impl BackendSession {
     }
 
     fn deactivate(&mut self) {
+        // 后台线程可能仍在完成 Last；切断句柄，避免迟到的快照重新出现。
+        self.rule_trace = RuleTraceHandle::default();
         self.pending = None;
         self.candidate_objects = None;
         self.accepting_input = false;
@@ -250,7 +257,7 @@ impl BackendSession {
         }
     }
 
-    // 自然停止保留最终诊断快照；两种停止均允许继续排空生命周期消息。
+    // 两种停止均允许继续排空生命周期消息。
     fn finish(&mut self) {
         self.deactivate();
         if let Some(handle) = self.worker.take() {
@@ -280,6 +287,12 @@ mod tests {
     fn candidate_failure_keeps_the_current_input_and_session() {
         let mut current = BackendSession::default();
         current.id = 7;
+        current
+            .rule_trace
+            .set_config(game_core::rules::RuleTraceConfig {
+                enabled: true,
+                ..Default::default()
+            });
         current.accepting_input = true;
         current.bridge = Some(ClientBridge::with_semantics(7, SemanticRegistry::new()));
         let (events, incoming) = unbounded();
@@ -303,6 +316,11 @@ mod tests {
         assert!(current.candidate.is_none());
         assert!(current.input().is_some());
         assert_eq!(current.id(), 7);
+        assert!(current.rule_trace.snapshot().enabled);
+        let previous = current.rule_trace.clone();
+        current.request_shutdown();
+        assert!(previous.snapshot().enabled);
+        assert!(!current.rule_trace.snapshot().enabled);
     }
 
     #[test]
@@ -348,6 +366,7 @@ mod tests {
             }
         });
         let mut session = BackendSession {
+            rule_trace: RuleTraceHandle::default(),
             id: 7,
             candidate: None,
             save_dir: None,
@@ -375,6 +394,7 @@ mod tests {
     fn only_current_stop_joins_and_preserves_final_snapshot() {
         let (events, incoming) = unbounded();
         let mut session = BackendSession {
+            rule_trace: RuleTraceHandle::default(),
             id: 1,
             candidate: None,
             save_dir: None,

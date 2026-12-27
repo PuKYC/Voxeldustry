@@ -81,10 +81,6 @@ pub struct BevyAppManager {
     /// 因此 `bev_stopped` 之后仍能读出来展示差异。
     world_load_rejection: WorldLoadRejectionHandle,
 
-    /// 规则诊断控制/快照句柄：Godot 主线程写配置、后台 Bevy 在 Last 同步并发布。
-    /// 默认关闭（不插 RuleTrace、不记录任何条目）。
-    rule_trace: RuleTraceHandle,
-
     /// 已扫描通过的目录式 mod 包（见 [game_core::package]）。
     ///
     /// 扫描发生在 Godot 主线程，装配发生在每次 `start_backend`：包一旦扫描成功
@@ -116,7 +112,6 @@ impl INode for BevyAppManager {
             voxel_lod: Arc::new(Mutex::new(VoxelLodRuntime::default())),
             memory_soft_limit: Arc::new(Mutex::new(None)),
             world_load_rejection: WorldLoadRejectionHandle::default(),
-            rule_trace: RuleTraceHandle::default(),
             packages: Vec::new(),
             verification_cache: VerificationCache::new(),
             last_error: None,
@@ -149,8 +144,6 @@ impl INode for BevyAppManager {
                 }
                 BevyLifecycleMsg::Custom(message) => self.emit_custom(message),
                 BevyLifecycleMsg::Stopped(exit_code) => {
-                    // 停止后不保留旧会话条目，并回到默认关闭状态。
-                    self.rule_trace.reset();
                     self.emit_stopped(exit_code);
                 }
             }
@@ -159,7 +152,6 @@ impl INode for BevyAppManager {
 
     fn exit_tree(&mut self) {
         self.session.shutdown_blocking();
-        self.rule_trace.reset();
     }
 }
 
@@ -771,13 +763,11 @@ impl BevyAppManager {
     #[func]
     fn request_stop(&mut self) {
         self.session.request_shutdown();
-        self.rule_trace.reset();
     }
 
     #[func]
     fn stop_bevy(&mut self) {
         self.session.shutdown_blocking();
-        self.rule_trace.reset();
     }
 
     #[func]
@@ -805,7 +795,7 @@ impl BevyAppManager {
 
     /// 拉取动作表：`Array[{ name, bit, channel? }]`（按键由 Godot 侧配置）。
     ///
-    /// 名字与通道位的唯一真相源是本次装配解析出的全局动作表
+    /// 名字与通道位的唯一真相源是本次装配解析出的会话动作表
     /// （本会话的核心动作 + mod 动作）；
     /// 世界加载完成后要重新拉一次，mod 动作才会进 Godot 的 `InputMap`。
     #[func]
@@ -1408,7 +1398,7 @@ impl BevyAppManager {
                 return false;
             }
         };
-        self.rule_trace.set_config(RuleTraceConfig {
+        self.session.rule_trace.set_config(RuleTraceConfig {
             enabled,
             limit,
             filter: TraceFilter {
@@ -1427,7 +1417,7 @@ impl BevyAppManager {
     /// [`crate::presentation_bridge::rule_trace_to_dictionary`]。
     #[func]
     fn get_rule_trace(&self) -> VarDictionary {
-        presentation_bridge::rule_trace_to_dictionary(&self.rule_trace.snapshot())
+        presentation_bridge::rule_trace_to_dictionary(&self.session.rule_trace.snapshot())
     }
 }
 
@@ -1743,9 +1733,6 @@ impl BevyAppManager {
         self.world_load_rejection.clear();
         self.last_error = None;
         config.world_load_rejection = Some(self.world_load_rejection.clone());
-        // 规则诊断句柄必须注入每个会话；只读会话不装模拟系统，始终无条目。
-        self.rule_trace.clear_snapshot();
-        config.rule_trace = Some(self.rule_trace.clone());
 
         self.session
             .launch(config, self.semantics.clone(), survival);

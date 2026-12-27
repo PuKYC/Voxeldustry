@@ -85,5 +85,6 @@ fi
 
 # 可选：按存档建档 / 读档探针（同上需要已构建扩展；每次后端启动 40-60s，约 10 分钟）。
 if [ "${1:-}" = "--world" ]; then
+    run_test rule_trace_check.gd
     run_test world_slot_integration.gd
 fi

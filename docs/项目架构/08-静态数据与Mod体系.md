@@ -394,7 +394,7 @@ Godot 侧流程：`BevyAppManager.scan_mod_packages(root)` 读目录并解析，
 
 ### 导入验证（verify_mod）
 
-`game-core/src/verify_mod.rs` 是 P0-2 的后端：给定一个 `LoadedPackage`，产出结构化 `VerificationReport`。验证过程不写存档、不碰 `SaveRoot`，也不调用 `publish_active_actions` / `publish_mod_payloads` 等全局发布入口；两个验证 App 与游戏本体完全隔离。
+`game-core/src/verify_mod.rs` 是 P0-2 的后端：给定一个 `LoadedPackage`，产出结构化 `VerificationReport`。验证过程不写存档、不碰 `SaveRoot`，也不向客户端交付会话表；两个验证 App 与游戏本体隔离。
 
 - `package_hash(&LoadedPackage) -> u64`：FNV-1a 64，域前缀 `voxeldustry.package.v1`。按声明顺序混入 manifest 的全部语义字段（`id` / `version` / `engine_api` / `load_after` / `load_after_optional` / `conflicts` / `exclusive_groups` / `actions` / `params` / `presentation` / `data` / `scripts`；字符串一律 `u32` 长度前缀，避免拼接歧义），再混入每个**已声明** data / scripts 的相对路径与字节。未声明文件不参与（`load_package` 本来也不读）。`package_hash_hex` 输出 16 位小写十六进制。
 - `verify_package(package, context, options)`：`context` 是带依赖的其它已扫描包；它与被测包按 `id` 去重后一起 `to_mod::<CoreSpec>()`。用 `default_plugin_selection()` 构建两个独立 App（`App::new()` + `MinimalPlugins` + `Time::<Fixed>::from_hz(60.0)` + `TimeUpdateStrategy::ManualDuration(1/60 s)`），各插入同一 `WorldRng::from_seed(seed)` 与 8 个固定探针（`StableEntityId(0xFFFF_0000 + i)`、`Transform::from_xyz(i, 0, 0)`、`Velocity { linear: Vec3::new(1.0, 0.0, 0.5) }`），`finish` / `cleanup` 后先 `update()` 一次跑完 Startup / PostStartup，再逐 tick `update()`。

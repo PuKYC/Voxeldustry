@@ -338,8 +338,15 @@ impl RuleTraceHandle {
         self.lock().config.clone()
     }
 
-    pub fn publish_snapshot(&self, snapshot: RuleTraceSnapshot) {
-        self.lock().snapshot = snapshot;
+    fn publish_snapshot(&self, snapshot: RuleTraceSnapshot) {
+        let mut state = self.lock();
+        // Last 生成快照期间，前端可能已经关闭跟踪或修改过滤条件。
+        if state.config.enabled
+            && state.config.limit == snapshot.limit
+            && state.config.filter == snapshot.filter
+        {
+            state.snapshot = snapshot;
+        }
     }
 
     pub fn snapshot(&self) -> RuleTraceSnapshot {

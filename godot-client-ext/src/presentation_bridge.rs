@@ -3,7 +3,7 @@
 //! 本文件里不允许出现任何业务判断：
 //!
 //! - 「动作名 → 通道位」的查表在 `game_core::input::raw::RawInputFrame::from_names`
-//!   （装配了 mod 时走 `from_names_with_table` + 全局动作表）；
+//!   （装配了 mod 时走 `from_names_with_table` + 会话动作表）；
 //! - 「组件 → 载荷」的翻译在 `game_core::presentation::payload::ToPresentation`；
 //! - 「该不该显示」的过滤在 `game_core::presentation::sync`。
 //!
