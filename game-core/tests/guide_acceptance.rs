@@ -105,7 +105,9 @@ fn d02_profile_matrix_starts_and_ticks_with_only_selected_modules() {
         .map(|entry| entry.id)
         .collect();
     assert_eq!(app.world().resource::<ActivePlugins>().ids(), &expected[..]);
-    assert!(app.world().get_resource::<PreparedRules>().is_some());
+    // 未显式建档的旧入口沿用内置死亡规则，不安装冻结 PreparedRules。
+    assert!(app.world().get_resource::<PreparedRules>().is_none());
+    assert!(app.world().get_resource::<RuleTick>().is_some());
     run_frames(app, 3);
 
     // 只读 profile：无档也可装配 Startup/更新/固定帧，但不装推进模拟的模块。

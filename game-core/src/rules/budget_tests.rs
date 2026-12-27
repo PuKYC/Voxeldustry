@@ -189,7 +189,7 @@ fn single_rule_100k_due_still_faults_at_default_budget() {
                 .id();
             sample.get_or_insert(entity);
         }
-        for _ in 0..59 {
+        for _ in 0..60 {
             world.run_schedule(FixedUpdate);
             assert!(world.resource::<RuleFault>().0.is_none());
         }
@@ -219,7 +219,7 @@ fn single_rule_100k_due_still_faults_at_default_budget() {
         assert!(state
             .active
             .values()
-            .all(|entries| entries.get(&starvation) == Some(&Active::Due(60))));
+            .all(|entries| entries.get(&starvation) == Some(&Active::Due(61))));
     }
     let error = RuleCheckpoint::freeze(app.world_mut()).unwrap_err();
     assert!(error.contains("faulted rules"), "{error}");

@@ -90,7 +90,9 @@ fn invalid_publication_rejects_all_batches_before_domain_commit() {
             FixedUpdate,
             inject
                 .after(Evaluate(Phase::PreCombat))
-                .before(commit::<true>),
+                .after(RuleBatchSet(1))
+                .before(commit::<true>)
+                .run_if(is_authority),
         );
         let world = app.world_mut();
         let entity = world
