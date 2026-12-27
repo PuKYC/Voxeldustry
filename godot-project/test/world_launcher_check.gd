@@ -59,6 +59,13 @@ class SurvivalManager extends FakeManager:
 
 
 class RuleManager extends SurvivalManager:
+	func get_world_creation_config(path: String) -> Dictionary:
+		var source := path.path_join("world.meta")
+		if FileAccess.file_exists(source + ".recovered") or FileAccess.get_file_as_bytes(source).is_empty():
+			return {"error": "原档校验失败"}
+		return {"packages": PackedStringArray([PACKAGE]),
+			"params": {"extra.count": {"kind": "int", "scale": 0, "value": 7}}, "rules": {}}
+
 	func preview_bevy_survival_with_options(ids: PackedStringArray, options: Dictionary) -> Dictionary:
 		if ids.has(WITHOUT_PARAMS):
 			return {"ok": false, "message": "a/rules.json: $.overrides[0] 与 b/rules.json 冲突"}
@@ -183,7 +190,7 @@ func _check_copy(base: String, existing: String) -> void:
 	ui._copy.pressed.emit()
 	check(ui._home.visible and ui._error.text.contains("校验失败")
 		and FileAccess.get_file_as_bytes(source + ".recovered") == corrupted,
-		"copy refuses a corrupt recovery file without writing it or using stale metadata")
+		"copy displays backend verification errors and leaves recovery files intact")
 	DirAccess.remove_absolute(source + ".recovered")
 	var catalog := mgr.options
 	mgr.options = []
@@ -206,7 +213,7 @@ func _check_copy(base: String, existing: String) -> void:
 		and ui._panel.apply_button().text == "确认创建", "ordinary creation forgets the copy draft")
 	ui._cancel()
 	var config := LAUNCHER.COPY_CONFIG.new()
-	check(config.read_slot(existing).is_empty(), "fixture is readable")
+	check(config.read_slot(mgr, existing).is_empty(), "fixture is readable")
 	config.params["extra.count"].value = 9
 	ui._begin_create(config, existing)
 	check(ui._home.visible and ui._error.text.contains("extra.count"), "copy rejects clamped parameters")

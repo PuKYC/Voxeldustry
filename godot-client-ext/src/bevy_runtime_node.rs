@@ -518,6 +518,52 @@ impl BevyAppManager {
         )
     }
 
+    /// 只给前端建档字段，避免在脚本中维护第二套存档解码器。
+    #[func]
+    fn get_world_creation_config(&self, save_dir: GString) -> VarDictionary {
+        let mut result = VarDictionary::new();
+        let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
+            result.set("error", "请选择原存档目录");
+            return result;
+        };
+        let (meta, options) = match read_creation_config(&dir) {
+            Ok(config) => config,
+            Err(error) => {
+                result.set("error", error.message.as_str());
+                return result;
+            }
+        };
+        let mut packages = PackedStringArray::new();
+        for item in meta.mods {
+            packages.push(&GString::from(format!("package:{}", item.id).as_str()));
+        }
+        let mut params = VarDictionary::new();
+        for param in meta.params {
+            let Some(&kind) = ["bool", "int", "fixed", "enum"].get(usize::from(param.ty)) else {
+                result.set("error", "未知世界参数类型");
+                return result;
+            };
+            let mut field = VarDictionary::new();
+            field.set("kind", kind);
+            field.set("scale", i64::from(param.scale));
+            field.set("value", param.value);
+            params.set(param.key.as_str(), &field);
+        }
+        let mut rules = VarDictionary::new();
+        if let Some(options) = options {
+            rules.set("enabled", options.survival.unwrap_or_default());
+            rules.set(
+                "interval_ticks",
+                i64::from(options.interval_ticks.unwrap_or_default()),
+            );
+            rules.set("damage_amount", options.damage_amount.unwrap_or_default());
+        }
+        result.set("packages", &packages);
+        result.set("params", &params);
+        result.set("rules", &rules);
+        result
+    }
+
     /// 仅编译规则与系统图，不安装插件，也不创建存档目录。
     #[func]
     fn preview_bevy_survival(&self, selection: PackedStringArray) -> VarDictionary {

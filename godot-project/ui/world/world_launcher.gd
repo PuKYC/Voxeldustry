@@ -256,7 +256,7 @@ func _begin_copy() -> void:
 		return
 	var source := ProjectSettings.globalize_path(_slot_paths[_slots.selected])
 	var config := COPY_CONFIG.new()
-	var message := config.read_slot(source)
+	var message := config.read_slot(manager, source)
 	if not message.is_empty():
 		_set_error(message)
 		return

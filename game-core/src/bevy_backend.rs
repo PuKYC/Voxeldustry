@@ -76,6 +76,27 @@ pub fn read_slot_meta(root: &std::path::Path) -> Result<WorldMeta, ModuleBuildFa
     read_slot(root).map(|(meta, _)| meta)
 }
 
+/// 只读复制草稿。复用普通读档的恢复文件选择、版本检查及冻结计划校验。
+pub fn read_creation_config(
+    root: &std::path::Path,
+) -> Result<(WorldMeta, Option<crate::rules::source::Options>), ModuleBuildFailure> {
+    let (meta, frozen) = read_slot(root)?;
+    let options = if let Some(data) = frozen {
+        let (rules, _) = crate::rules::RuleCheckpoint::prepare_frozen(&data)
+            .map_err(|e| slot_error("save.invalid_rules", e))?;
+        Some(
+            rules
+                .creation_options()
+                .map_err(|e| slot_error("save.invalid_rules", e))?,
+        )
+    } else {
+        crate::world::load::require_writable_meta(&SavePaths::read_only(root), &meta)
+            .map_err(|err| slot_error(err.kind().code(), err.to_string()))?;
+        None
+    };
+    Ok((meta, options))
+}
+
 fn read_slot(
     root: &std::path::Path,
 ) -> Result<(WorldMeta, Option<FrozenWorld>), ModuleBuildFailure> {
@@ -983,6 +1004,11 @@ mod tests {
         let v1 = crate::world::load::empty_v1_meta();
         std::fs::write(&main, &v1).unwrap();
         let original = save_tree(&root);
+        assert_eq!(
+            read_creation_config(&root).unwrap_err().code,
+            "save.unsupported"
+        );
+        assert_eq!(save_tree(&root), original);
         for mode in [WorldSlotMode::Open, WorldSlotMode::Auto] {
             let mut open = module(TerrainMode::Streaming, Some(root.clone()));
             open.slot_mode = mode;
@@ -1365,6 +1391,12 @@ mod tests {
         let (meta, frozen) = read_slot(&root).unwrap();
         let mut archive = frozen.expect("首存必须包含规则和调度图");
         assert_eq!(read_slot_meta(&root).unwrap(), meta);
+        let before = save_tree(&root);
+        assert_eq!(
+            read_creation_config(&root).unwrap(),
+            (meta.clone(), Some(options))
+        );
+        assert_eq!(save_tree(&root), before);
         for mode in [WorldSlotMode::Open, WorldSlotMode::Auto] {
             let mut open = module(TerrainMode::Streaming, Some(root.clone()));
             open.slot_mode = mode;

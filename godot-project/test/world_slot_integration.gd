@@ -294,7 +294,7 @@ func _copy_draft(source: String, name: String, rules: Dictionary) -> void:
 		await _stop()
 		_check(_read_meta(source) == before, "新建 %s 未改写原档" % name)
 		var config := preload("res://ui/world/world_copy_config.gd").new()
-		_check(config.read_slot(target).is_empty(), "新档可再次提取配置")
+		_check(config.read_slot(manager, target).is_empty(), "新档可再次提取配置")
 		if rules.is_empty():
 			_check(config.params.get(PACKAGE_KEY, {}).get("value") == 5, "新档保存编辑后的世界参数")
 		else:
