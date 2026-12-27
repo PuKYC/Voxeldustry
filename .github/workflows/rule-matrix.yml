@@ -1,0 +1,52 @@
+name: Rule performance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'game-core/src/rules/**'
+      - 'game-engine/src/rules/**'
+      - 'tools/rule_matrix.py'
+      - '.github/workflows/rule-matrix.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rule-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: "1.95"
+          rustflags: ""
+      - name: Measure fixed steps and compare schedules
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir measurements
+          git rev-parse HEAD > measurements/commit.txt
+          lscpu > measurements/cpu.txt
+          rustc -Vv > measurements/rustc.txt
+          for mode in timing allocations; do
+            if [[ "$mode" == allocations ]]; then
+              export RULE_COUNT_ALLOCS=1
+            fi
+            binary=$(cargo test --locked --release --no-default-features -p game-core \
+              --lib --no-run --message-format=json-render-diagnostics |
+              jq -r 'select(.reason=="compiler-artifact" and .target.name=="game_core" and .profile.test and .executable!=null) | .executable')
+            test -x "$binary"
+            python3 tools/rule_matrix.py "$binary" "measurements/$mode.csv"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rule-matrix-${{ github.sha }}
+          path: measurements/
