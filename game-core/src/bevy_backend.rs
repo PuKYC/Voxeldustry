@@ -81,7 +81,9 @@ pub fn read_creation_config(
     root: &std::path::Path,
 ) -> Result<(WorldMeta, Option<crate::rules::source::Options>), ModuleBuildFailure> {
     let (meta, frozen) = read_slot(root)?;
-    let options = if let Some(data) = frozen {
+    let options = if let Some(mut data) = frozen {
+        crate::world::save::take_viewer_spawn(&mut data)
+            .map_err(|e| slot_error("save.viewer_spawn", e.to_string()))?;
         let (rules, _) = crate::rules::RuleCheckpoint::prepare_frozen(&data)
             .map_err(|e| slot_error("save.invalid_rules", e))?;
         Some(
