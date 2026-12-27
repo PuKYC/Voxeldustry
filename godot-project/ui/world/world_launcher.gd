@@ -163,7 +163,7 @@ func _cancel() -> void:
 	if _busy:
 		return
 	var was_creating := is_creating()
-	var was_copying := not _copy_source.is_empty()
+	var previous_source := _copy_source
 	var return_focus := _draft.is_visible_in_tree() and get_viewport().gui_get_focus_owner() != null
 	_draft.hide()
 	_home.show()
@@ -171,6 +171,7 @@ func _cancel() -> void:
 	_name_input.clear()
 	_copy_source = ""
 	_copy_notice.hide()
+	_copy_notice.text = ""
 	_panel.apply_button().text = "确认创建"
 	_survival.set_pressed_no_signal(false)
 	_rule_options.clear()
@@ -197,8 +198,13 @@ func _cancel() -> void:
 		_add_slots("user://", "")
 	_load.disabled = _slot_paths.is_empty()
 	_copy.disabled = _load.disabled
+	if not previous_source.is_empty():
+		for i in _slot_paths.size():
+			if ProjectSettings.globalize_path(_slot_paths[i]) == previous_source:
+				_slots.select(i)
+				break
 	if return_focus:
-		if was_copying and not _copy.disabled:
+		if not previous_source.is_empty() and not _copy.disabled:
 			_copy.grab_focus()
 		else:
 			_new.grab_focus()
@@ -293,13 +299,17 @@ func _begin_create(config: COPY_CONFIG = null, source := "") -> void:
 		and manager.has_method(&"preview_bevy_survival"))
 	_options.visible = not _checks.is_empty()
 	if config != null:
+		_copy_source = source
 		var message := _import_config(config)
 		if not message.is_empty():
 			_cancel()
 			_set_error(message)
 			return
-		_copy_source = source
-		_copy_notice.text = tr("来源：%s\n仅复制配置，不迁移进度，原档不动。请核对配置并输入新世界名称。") % source
+		_copy_notice.text = tr("来源：%s。请输入新世界名称。原档不动，不迁移进度、地图或实体。") % source.get_file()
+		_copy_notice.text += tr("\n复制玩法包选择和世界参数。")
+		if not config.rules.is_empty():
+			_copy_notice.text += tr("饥饿扣血的开关、周期、伤害按原档最终值填入，不保留覆盖来源。")
+		_copy_notice.text += tr("使用当前插件版本和固定步长，重新生成规则，不复制种子或冻结的调度图。")
 		_copy_notice.show()
 		_panel.apply_button().text = "确认创建新世界"
 	else:

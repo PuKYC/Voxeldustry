@@ -172,9 +172,19 @@ func _check_copy(base: String, existing: String) -> void:
 		"invalid metadata fails before opening a draft")
 	var source := existing.path_join("world.meta")
 	var bytes := _copy_fixture()
+	var corrupted := bytes.duplicate()
+	corrupted[24] ^= 1
+	var recovery := FileAccess.open(source + ".recovered", FileAccess.WRITE)
+	recovery.store_buffer(corrupted)
+	recovery.close()
 	var file := FileAccess.open(source, FileAccess.WRITE)
 	file.store_buffer(bytes)
 	file.close()
+	ui._copy.pressed.emit()
+	check(ui._home.visible and ui._error.text.contains("校验失败")
+		and FileAccess.get_file_as_bytes(source + ".recovered") == corrupted,
+		"copy refuses a corrupt recovery file without writing it or using stale metadata")
+	DirAccess.remove_absolute(source + ".recovered")
 	var catalog := mgr.options
 	mgr.options = []
 	ui._copy.pressed.emit()
@@ -183,6 +193,7 @@ func _check_copy(base: String, existing: String) -> void:
 	ui._copy.pressed.emit()
 	check(ui._copy_notice.is_visible_in_tree() and ui._copy_notice.text.contains("Existing")
 		and ui._copy_notice.text.contains("不迁移进度") and ui._copy_notice.text.contains("原档不动")
+		and ui._copy_notice.text.contains("世界参数") and ui._copy_notice.text.contains("当前插件版本")
 		and ui._name_input.text.is_empty(), "copy identifies source and explains progress")
 	check(ui._selection() == PackedStringArray([PACKAGE]) and ui._panel.collect_values() == {"extra.count": 7}
 		and not ui._survival.button_pressed, "copy preselects v2 packages and world values")
@@ -203,7 +214,8 @@ func _check_copy(base: String, existing: String) -> void:
 	config.rules = {"enabled": false, "interval_ticks": 17, "damage_amount": 3}
 	ui._begin_create(config, existing)
 	check(ui._survival.button_pressed and not ui._rule_enabled.button_pressed
-		and ui._rule_inputs.interval_ticks.value == 17, "copy restores survival fields")
+		and ui._rule_inputs.interval_ticks.value == 17 and ui._copy_notice.text.contains("最终值"),
+		"copy restores survival fields and explains their origin")
 	for invalid in ["", "../bad", " Existing "]:
 		ui._name_input.text = invalid
 		ui._panel.apply_button().pressed.emit()
@@ -223,16 +235,11 @@ func _check_copy(base: String, existing: String) -> void:
 
 
 func _copy_fixture() -> PackedByteArray:
-	var bytes := "5658574f524c44000200300001000000".hex_decode()
-	bytes.resize(48)
-	# v2: one package (extra), one integer parameter (extra.count = 7).
-	bytes.append_array("010000000500657874726101000000".hex_decode())
-	bytes.append_array("010000000b0065787472612e636f756e7401000000000700000000000000".hex_decode())
-	bytes.resize(bytes.size() + 14) # Empty actions, profile and build identity.
-	var end := bytes.size()
-	bytes.resize(end + 8)
-	bytes.encode_s64(end, LAUNCHER.COPY_CONFIG._digest(bytes, end))
-	return bytes
+	# Independent v2 fixture: seed 123, tick 9900, extra.count = 7, including the wire digest.
+	return ("5658574f524c440002003000010000007b00000000000000ac26000000000000"
+		+ "07000000000000000000000000000000010000000500657874726101000000"
+		+ "010000000b0065787472612e636f756e7401000000000700000000000000"
+		+ "0000000000000000000001000000504f11f5ac4795a4").hex_decode()
 
 
 func _check_survival(base: String) -> void:

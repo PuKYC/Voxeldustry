@@ -14,6 +14,7 @@ extends SceneTree
 ## 需要 godot-project/bin/debug 下已构建 GDExtension（会真实启动 Bevy 后端）。
 
 const START_TIMEOUT_MS := 90000
+const LAUNCHER := preload("res://ui/world/world_launcher.gd")
 const PACKAGE_ID := "probe_knobs"
 const PACKAGE_OPTION := "package:" + PACKAGE_ID
 const PACKAGE_KEY := PACKAGE_ID + ".speed"
@@ -123,6 +124,7 @@ func run() -> void:
 
 	_check(not _read_meta(slot_a).is_empty(), "建档后 A 写出 world.meta")
 	_check(not _read_meta(slot_b).is_empty(), "建档后 B 写出 world.meta")
+	await _copy_draft(slot_b, "EditedB", {})
 
 	# 4) 交替读档，只传存档路径；包选择与世界参数随各自存档恢复。
 	if not await _load(slot_b, "读档 B（首次）"):
@@ -246,6 +248,7 @@ func _survival_roundtrip(slot: String, other_slot: String) -> void:
 	await _stop()
 	var saved := _read_meta(slot)
 	_check(saved.size() >= 10 and saved.decode_u16(8) == 3, "生存建档写出 v3")
+	await _copy_draft(slot, "EditedSurvival", options)
 	_error_code = ""
 	manager.load_bevy_world(30, 60, slot)
 	var rejected := await _wait_error_or_start()
@@ -254,6 +257,50 @@ func _survival_roundtrip(slot: String, other_slot: String) -> void:
 	manager.stop_bevy()
 	_check(_read_meta(slot) == saved, "步长不匹配不覆盖生存档")
 	await _load(slot, "按原步长恢复生存档")
+
+
+func _copy_draft(source: String, name: String, rules: Dictionary) -> void:
+	var before := _read_meta(source)
+	var target := _base.path_join(name)
+	var ui := LAUNCHER.new()
+	ui.manager = manager
+	ui.slot_root = _base
+	ui.mod_root = _base.path_join("mods")
+	root.add_child(ui)
+	ui._slots.select(ui._slot_paths.find(source))
+	ui._copy.pressed.emit()
+	_check(ui.is_creating() and ui._columns.visible and not ui._panel.apply_button().disabled
+		and not manager.is_bevy_running() and not DirAccess.dir_exists_absolute(target),
+		"复制配置只打开可编辑草稿：%s" % ui._error.text)
+	if not ui.is_creating() or not ui._columns.visible:
+		ui.free()
+		return
+	if rules.is_empty():
+		_check(ui._selection() == PackedStringArray([PACKAGE_OPTION])
+			and ui._panel.collect_values() == {PACKAGE_KEY: FROZEN_SPEED}, "复制 v2 玩法包和世界参数")
+		ui._panel.set_value(PACKAGE_KEY, 5)
+	else:
+		_check(ui._survival.button_pressed and ui._rule_options == rules and ui._preview.visible,
+			"复制 v3 饥饿扣血最终值并重新预览")
+		ui._rule_inputs.damage_amount.value = 4
+	ui._name_input.text = name
+	_started = false
+	_error_code = ""
+	ui._panel.apply_button().pressed.emit()
+	var accepted := ui._busy
+	_check(accepted, "复制配置后新建 %s：%s" % [name, ui._error.text])
+	ui.free()
+	if accepted and await _wait_started():
+		await _stop()
+		_check(_read_meta(source) == before, "新建 %s 未改写原档" % name)
+		var config := preload("res://ui/world/world_copy_config.gd").new()
+		_check(config.read_slot(target).is_empty(), "新档可再次提取配置")
+		if rules.is_empty():
+			_check(config.params.get(PACKAGE_KEY, {}).get("value") == 5, "新档保存编辑后的世界参数")
+		else:
+			_check(config.rules.get("damage_amount") == 4, "新档保存编辑后的伤害值")
+	elif accepted:
+		_fail("新档 %s 未启动：%s %s" % [name, _error_code, _error_message])
 
 
 func _on_started() -> void:
