@@ -4,7 +4,7 @@ use game_core::{
     app::CoreGameBuilder,
     privacy::ExactHealth,
     rules::{
-        source::{rules_checksum_v1, Options},
+        source::{rules_checksum_v2, Options},
         DamageEvent, Deaths, EventDeath, Hunger, RuleCheckpoint, RuleFault, RuleTick,
     },
 };
@@ -109,7 +109,7 @@ fn run(case: &Case, cut: Option<u64>) -> Vec<[u8; 32]> {
         if alive && world.get_entity(entity).is_err() {
             events.removed_ticks.push(tick);
         }
-        hashes.push(rules_checksum_v1(world));
+        hashes.push(rules_checksum_v2(world));
         if cut == Some(tick) {
             let saved = RuleCheckpoint::freeze(world).unwrap();
             let calls = planner_calls_on_current_thread();
@@ -122,7 +122,7 @@ fn run(case: &Case, cut: Option<u64>) -> Vec<[u8; 32]> {
                 .find(|(_, id)| id.0 == case.entity)
                 .unwrap()
                 .0;
-            assert_eq!(rules_checksum_v1(world), *hashes.last().unwrap());
+            assert_eq!(rules_checksum_v2(world), *hashes.last().unwrap());
         }
     }
     events.deaths = app.world().resource::<Deaths>().count;

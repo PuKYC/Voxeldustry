@@ -75,10 +75,12 @@ pub(super) fn install(app: &mut App) {
         (
             remember_step_origins
                 .after(PhysicsSystems::Prepare)
-                .before(PhysicsSystems::StepSimulation),
+                .before(PhysicsSystems::StepSimulation)
+                .run_if(crate::rules::simulation_healthy),
             guard_step_results
                 .after(PhysicsSystems::StepSimulation)
-                .before(PhysicsSystems::Writeback),
+                .before(PhysicsSystems::Writeback)
+                .run_if(crate::rules::simulation_healthy),
         ),
     );
 }

@@ -1,30 +1,39 @@
 //! 固定步规则：建档时冻结，按分组并行求值，在阶段边界统一提交。
 mod checkpoint;
+mod codec;
+mod fault;
 mod frozen;
 pub mod identity;
 mod persistence;
+mod planner;
+#[cfg(test)]
+mod program_tests;
 mod runtime;
+mod schema;
 pub mod source;
 #[cfg(test)]
 mod tests;
 pub mod trace;
 
 use bevy::prelude::*;
-use game_engine::rules::{plan_new, Plan, Program};
 use std::sync::Arc;
 
 pub use crate::gameplay::death::{DamageEvent, Deaths, EventDeath};
 pub use crate::gameplay::survival::{Hunger, SurvivalDefaults};
 pub use checkpoint::RuleCheckpoint;
+pub use fault::simulation_healthy;
 pub use game_engine::rules::{
-    Action, Attribute, BuildDiagnostic, BuildErrors, Condition, DiagnosticCode, DiagnosticLocation,
-    Trigger,
+    advance, planner_calls_on_current_thread, split_code_prefix, Active, BuildDiagnostic,
+    BuildErrors, Comparison, Compiled, Definition, DiagnosticCode, DiagnosticLocation, Error,
+    RuleId, Trigger, MAX_ACTIONS, MAX_RULES, MAX_TICKS, MAX_WATCHERS,
 };
 pub use identity::{
     DefinitionIdentity, DefinitionModule, ModuleDiff, RuleChangeKind, RuleFieldDiff,
 };
 pub use persistence::RuleStateV1;
-pub use runtime::{RuleCommandBudget, RuleFault, RuleMetrics, RuleTick};
+pub use planner::{plan_new, validate_saved, Batch, Kernel, Node, Plan};
+pub use runtime::{RuleFault, RuleMetrics, RuleTick};
+pub use schema::{Action, Attribute, Condition, Phase, Program, Rule};
 pub use trace::{
     RuleTrace, RuleTraceConfig, RuleTraceHandle, RuleTraceSnapshot, TraceEntry, TraceEvent,
     TraceFilter, TracePhase, TraceSubject,
@@ -177,4 +186,5 @@ pub(crate) fn install(app: &mut App) {
         app.init_resource::<SurvivalDefaults>();
     }
     runtime::install(app, prepared);
+    fault::install(app);
 }

@@ -1725,7 +1725,7 @@ mod tests {
         use crate::app::{CoreGameBuilder, GameDefinition};
         use crate::privacy::ExactHealth;
         use crate::rules::{
-            source::{rules_checksum_v1, Options},
+            source::{rules_checksum_v2, Options},
             Hunger, PreparedRules, RuleFault, RuleTick,
         };
         use game_engine::identity::StableEntityId;
@@ -1782,7 +1782,7 @@ mod tests {
         let solidity_before = solidity_snapshot(&app);
         let fingerprint_before = app.world().resource::<PreparedRules>().fingerprint();
         let definition_before = app.world().resource::<GameDefinition>().fingerprint();
-        let checksum_before = rules_checksum_v1(app.world_mut());
+        let checksum_before = rules_checksum_v2(app.world_mut());
         let tick_before = app.world().resource::<RuleTick>().0;
 
         let request = ReloadObjectTables {
@@ -1839,7 +1839,7 @@ mod tests {
             definition_before
         );
         assert_ne!(
-            rules_checksum_v1(app.world_mut()),
+            rules_checksum_v2(app.world_mut()),
             checksum_before,
             "规则应正常推进到下一步而不是被重载冻结"
         );

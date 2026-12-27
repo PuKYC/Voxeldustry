@@ -44,34 +44,31 @@ fn section_by_id<'a>(data: &'a FrozenWorld, id: &str) -> Result<&'a FrozenSectio
 }
 
 fn read_config(data: &FrozenWorld) -> Result<Config, String> {
-    const BASE: [&str; 7] = [
-        "core:actors",
-        "core:config",
-        "core:deaths",
-        "core:program",
-        "core:rules",
-        "core:schedule",
-        "core:subjects",
-    ];
-    const WITH_IDENTITY: [&str; 8] = [
-        "core:actors",
-        "core:config",
-        "core:deaths",
-        "core:identity",
-        "core:program",
-        "core:rules",
-        "core:schedule",
-        "core:subjects",
-    ];
     let has_identity = data
         .sections
         .iter()
         .any(|section| section.id == IDENTITY_SECTION_ID);
-    let names: &[&str] = if has_identity { &WITH_IDENTITY } else { &BASE };
+    let has_diagnostics = data
+        .sections
+        .iter()
+        .any(|section| section.id == crate::rules::frozen::DIAGNOSTICS_SECTION_ID);
+    let mut names = vec!["core:actors", "core:config", "core:deaths"];
+    if has_diagnostics {
+        names.push(crate::rules::frozen::DIAGNOSTICS_SECTION_ID);
+    }
+    if has_identity {
+        names.push(IDENTITY_SECTION_ID);
+    }
+    names.extend([
+        "core:program",
+        "core:rules",
+        "core:schedule",
+        "core:subjects",
+    ]);
     if data.definition_version != 1
         || data.sections.len() != names.len()
         || data.sections.iter().zip(names).any(|(section, name)| {
-            section.id != *name
+            section.id.as_str() != name
                 || section.schema != 1
                 || section.payload.len() > MAX_SECTION_PAYLOAD_LEN as usize
         })
@@ -86,6 +83,10 @@ fn read_config(data: &FrozenWorld) -> Result<Config, String> {
     if has_identity {
         let section = section_by_id(data, IDENTITY_SECTION_ID)?;
         DefinitionIdentity::decode(&section.payload)?;
+    }
+    if has_diagnostics {
+        let section = section_by_id(data, crate::rules::frozen::DIAGNOSTICS_SECTION_ID)?;
+        crate::rules::frozen::validate_diagnostics_section(&section.payload)?;
     }
     Ok(config)
 }
@@ -108,6 +109,36 @@ fn identity(world: &World, rules: [u8; 32]) -> Result<[u8; 32], String> {
     Ok(*hash.finalize().as_bytes())
 }
 
+/// 内存恢复与磁盘恢复共用的完整模拟身份：规则定义、固定步长和宿主定义指纹。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SimulationIdentity {
+    pub(super) definition: [u8; 32],
+    pub(super) identity: [u8; 32],
+    pub(super) step: std::time::Duration,
+}
+
+impl SimulationIdentity {
+    pub(super) fn capture(world: &World) -> Result<Self, String> {
+        let definition = definition(world)?;
+        Ok(Self {
+            definition,
+            identity: identity(world, definition)?,
+            step: fixed_step(world)?,
+        })
+    }
+
+    pub(super) fn validate(&self, world: &World) -> Result<(), String> {
+        let definition = definition(world)?;
+        if definition != self.definition
+            || identity(world, definition)? != self.identity
+            || fixed_step(world)? != self.step
+        {
+            return Err("simulation definition mismatch".into());
+        }
+        Ok(())
+    }
+}
+
 impl RuleCheckpoint {
     /// 打包固定步边界的模拟状态，供 v3 容器编码。复制端、只读端和故障世界拒绝采集。
     pub fn freeze(world: &mut World) -> Result<FrozenWorld, String> {
@@ -125,7 +156,9 @@ impl RuleCheckpoint {
         }
         let rules = world.resource::<PreparedRules>();
         let [program, schedule] = rules.frozen_sections();
-        let step = fixed_step(world)?;
+        let diagnostics = rules.frozen_diagnostics_section()?;
+        let step = saved.simulation.step;
+        let definition_fingerprint = saved.simulation.identity;
         let core_modules = world
             .get_resource::<crate::app::GameDefinition>()
             .map(crate::app::GameDefinition::modules)
@@ -137,7 +170,7 @@ impl RuleCheckpoint {
             step,
             tick: saved.tick.0,
             next_id: saved.next_id,
-            rules: saved.definition,
+            rules: saved.simulation.definition,
         };
         // Actor 的相对次序决定跨角色发布顺序，建壳时要保留；其他主体按稳定 ID 写出。
         let actors: BTreeSet<_> = world
@@ -158,6 +191,7 @@ impl RuleCheckpoint {
                 serde_json::to_vec(&config).map_err(|e| e.to_string())?,
             )?,
             section("core:deaths", saved.deaths.encode()?)?,
+            diagnostics,
             identity_section,
             program,
             section("core:rules", RuleStateV1::capture(world)?.encode()?)?,
@@ -169,7 +203,7 @@ impl RuleCheckpoint {
         ];
         Ok(FrozenWorld {
             definition_version: 1,
-            definition_fingerprint: identity(world, saved.definition)?,
+            definition_fingerprint,
             sections,
         })
     }
@@ -206,10 +240,10 @@ impl RuleCheckpoint {
     }
 
     /// 解码保存的规则程序供只读字段差异使用；不重新规划，不修改世界。
-    pub(crate) fn saved_program(data: &FrozenWorld) -> Result<game_engine::rules::Program, String> {
+    pub(crate) fn saved_program(data: &FrozenWorld) -> Result<crate::rules::Program, String> {
         read_config(data)?;
         let section = section_by_id(data, "core:program")?;
-        game_engine::rules::Program::from_canonical_bytes(&section.payload)
+        crate::rules::Program::from_canonical_bytes(&section.payload)
             .map_err(|error| error.to_string())
     }
 
@@ -283,13 +317,15 @@ impl RuleCheckpoint {
     pub fn restore_frozen(data: &FrozenWorld, world: &mut World) -> Result<(), String> {
         let config = read_config(data)?;
         let (saved_rules, _) = Self::prepare_frozen(data)?;
-        if saved_rules.fingerprint() != definition(world)?
-            || identity(world, definition(world)?)? != data.definition_fingerprint
-            || config.step != fixed_step(world)?
-            || config.rules != definition(world)?
-        {
+        if saved_rules.fingerprint() != definition(world)? {
             return Err("simulation definition mismatch".into());
         }
+        let simulation = SimulationIdentity {
+            definition: config.rules,
+            identity: data.definition_fingerprint,
+            step: config.step,
+        };
+        simulation.validate(world)?;
         let subjects: Vec<Subject> =
             serde_json::from_slice(&section_by_id(data, "core:subjects")?.payload)
                 .map_err(|e| e.to_string())?;
@@ -313,7 +349,7 @@ impl RuleCheckpoint {
         }
         let dynamic = RuleStateV1::decode(&section_by_id(data, "core:rules")?.payload)?;
         let snapshot = Self {
-            definition: config.rules,
+            simulation,
             tick: RuleTick(0),
             shells,
             next_id: config.next_id,

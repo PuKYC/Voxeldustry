@@ -1,11 +1,14 @@
 //! 固定步结束后的内存检查点。恢复目标是独立、尚未推进的候选 World。
 mod archive;
 mod participant;
+#[cfg(test)]
+mod tests;
 use super::{
     runtime::{Active, State},
     Hunger, PreparedRules, RuleFault, RuleTick,
 };
 use crate::{actor::ActorCheckpoint, gameplay::death::DeathCheckpoint, privacy::ExactHealth};
+use archive::SimulationIdentity;
 use bevy::prelude::*;
 use game_engine::identity::{StableEntityId, StableEntityIndex, StableIdAllocator};
 use participant::Participant;
@@ -91,7 +94,7 @@ impl PreparedRuleReadOnly {
 
 /// 只负责规则、角色、生产者及其稳定实体壳；地形和其他游戏组件由宿主恢复。
 pub struct RuleCheckpoint {
-    definition: [u8; 32],
+    simulation: SimulationIdentity,
     tick: RuleTick,
     next_id: Option<u64>,
     shells: Vec<Shell>,
@@ -150,7 +153,7 @@ fn shells(world: &mut World) -> Result<Vec<Shell>, String> {
 impl RuleCheckpoint {
     /// 在 Cleanup 完成后调用；发现未登记的规则主体时拒绝生成快照。
     pub fn capture(world: &mut World) -> Result<Self, String> {
-        let definition = definition(world)?;
+        let simulation = SimulationIdentity::capture(world)?;
         let tick = *world
             .get_resource::<RuleTick>()
             .ok_or("rules not installed")?;
@@ -162,7 +165,7 @@ impl RuleCheckpoint {
             return Err("stable id allocator behind subjects".into());
         }
         Ok(Self {
-            definition,
+            simulation,
             tick,
             shells,
             next_id,
@@ -177,9 +180,7 @@ impl RuleCheckpoint {
     }
 
     fn install(self, world: &mut World, disk: bool) -> Result<(), String> {
-        if definition(world)? != self.definition {
-            return Err("rule fingerprint mismatch".into());
-        }
+        self.simulation.validate(world)?;
         if world.get_resource::<RuleTick>() != Some(&RuleTick(0)) {
             return Err("restore requires a fresh world".into());
         }

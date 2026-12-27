@@ -1,5 +1,6 @@
 //! 每个阶段独立观察变更。分组只读快照，所有写入推迟到提交点。
 use super::{is_authority, trace, Hunger, PreparedRules, RuleTrace, TraceSubject as Subject};
+use super::{Action, Attribute, Phase, Trigger};
 use crate::gameplay::{
     death::{DamageEvent, DeathDecision, DeathRequest, PendingDespawn},
     GameplaySet,
@@ -7,7 +8,6 @@ use crate::gameplay::{
 use crate::privacy::ExactHealth;
 use bevy::prelude::*;
 use game_engine::identity::StableEntityId;
-use game_engine::rules::{Action, Attribute, Phase, Trigger};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
@@ -27,14 +27,34 @@ pub(super) const MAX_COMMANDS: usize = 65_536;
 pub(super) const MAX_CANDIDATES: usize = 1_048_576;
 pub(super) const MAX_ACTIVE: usize = 262_144;
 
-/// 每步规则命令预算。缺省为 [`MAX_COMMANDS`]，可在装配前显式注入更低值。
+/// 测试内注入的每步命令预算；生产构建固定使用 [`MAX_COMMANDS`]。
+///
+/// 模拟限额参与定义指纹，生产会话不能在装配或运行期改写实际命令预算。
+#[cfg(test)]
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuleCommandBudget(pub usize);
+pub(super) struct RuleCommandBudget(pub usize);
 
+#[cfg(test)]
 impl Default for RuleCommandBudget {
     fn default() -> Self {
         Self(MAX_COMMANDS)
     }
+}
+
+/// 生产占位资源：保留系统参数形状，但 `commit` 始终使用定义指纹中的固定上限。
+#[cfg(not(test))]
+#[derive(Resource, Default)]
+struct RuleCommandBudget;
+
+#[cfg(test)]
+fn command_limit(budget: Option<&RuleCommandBudget>) -> usize {
+    budget.map_or(MAX_COMMANDS, |budget| budget.0)
+}
+
+#[cfg(not(test))]
+fn command_limit(budget: Option<&RuleCommandBudget>) -> usize {
+    let _ = budget;
+    MAX_COMMANDS
 }
 
 /// 最后执行的固定步。发生故障时不能发布当前步。
@@ -254,33 +274,53 @@ struct Frame {
 struct Bindings {
     entities: BTreeMap<u64, Entity>,
     ids: BTreeMap<Entity, u64>,
+    strict: bool,
 }
 
 impl Bindings {
     fn check(&mut self, observer: &Observer, changed: &BTreeSet<Entity>) -> Result<(), String> {
-        let strict = observer.role.as_deref() == Some(&super::SimulationRole::ServerAuthority);
+        let strict = observer.requires_stable_ids();
+        if strict && !self.strict {
+            // 严格会话启用时先覆盖所有既有规则主体，避免只检查脏实体而漏掉无 ID 的存量实体。
+            let live: BTreeSet<Entity> = observer.live_subjects.iter().collect();
+            for &entity in &live {
+                self.admit(observer, entity, true)?;
+            }
+            self.strict = true;
+        } else if !strict {
+            // 无持久化、无联机兼容路径按原语义清理消失的主体映射。
+            self.strict = false;
+        }
         for &entity in changed {
-            let Ok((_, _, id)) = observer.facts.get(entity) else {
-                if let Some(old) = self.ids.remove(&entity) {
+            self.admit(observer, entity, strict)?;
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, observer: &Observer, entity: Entity, strict: bool) -> Result<(), String> {
+        let Ok((_, _, id)) = observer.facts.get(entity) else {
+            if let Some(old) = self.ids.remove(&entity) {
+                // 严格会话保留 ID 归属作为墓碑，阻止稳定 ID 在销毁后重绑给新实体。
+                if !strict {
                     self.entities.remove(&old);
                 }
-                continue;
-            };
-            let Some(&StableEntityId(id)) = id else {
-                if strict || self.ids.contains_key(&entity) {
-                    return Err(format!("missing stable ID for {entity:?}"));
-                }
-                continue;
-            };
-            if id == 0
-                || self.ids.insert(entity, id).is_some_and(|old| old != id)
-                || self
-                    .entities
-                    .insert(id, entity)
-                    .is_some_and(|old| old != entity)
-            {
-                return Err(format!("duplicate or rebound stable ID {id}"));
             }
+            return Ok(());
+        };
+        let Some(&StableEntityId(id)) = id else {
+            if strict || self.ids.contains_key(&entity) {
+                return Err(format!("missing stable ID for {entity:?}"));
+            }
+            return Ok(());
+        };
+        if id == 0
+            || self.ids.insert(entity, id).is_some_and(|old| old != id)
+            || self
+                .entities
+                .insert(id, entity)
+                .is_some_and(|old| old != entity)
+        {
+            return Err(format!("duplicate or rebound stable ID {id}"));
         }
         Ok(())
     }
@@ -324,15 +364,22 @@ struct Observer<'w, 's> {
     health_rows: Query<'w, 's, (), With<ExactHealth>>,
     hunger_rows: Query<'w, 's, (), (With<ExactHealth>, With<Hunger>)>,
     role: Option<Res<'w, super::SimulationRole>>,
+    save_session: Option<Res<'w, super::RuleSaveSession>>,
     changed: Query<'w, 's, Entity, HealthChange>,
     hunger: Query<'w, 's, Entity, (With<ExactHealth>, Changed<Hunger>)>,
     removed_health: RemovedComponents<'w, 's, ExactHealth>,
     removed_hunger: RemovedComponents<'w, 's, Hunger>,
     removed_id: RemovedComponents<'w, 's, StableEntityId>,
     facts: Query<'w, 's, Facts, Without<PendingDespawn>>,
+    live_subjects: Query<'w, 's, Entity, (With<ExactHealth>, Without<PendingDespawn>)>,
 }
 
 impl Observer<'_, '_> {
+    fn requires_stable_ids(&self) -> bool {
+        self.save_session.is_some()
+            || self.role.as_deref() == Some(&super::SimulationRole::ServerAuthority)
+    }
+
     fn sample(&self, entity: Entity, index: usize, attribute: Attribute, state: &State) -> Sample {
         let facts = self.facts.get(entity).ok();
         let subject = facts
@@ -548,7 +595,7 @@ fn commit<const PRE: bool>(
     } else {
         Phase::Reaction
     };
-    let budget = budget.map_or(MAX_COMMANDS, |budget| budget.0);
+    let budget = command_limit(budget.as_deref());
     let changes = match collect(
         &mut frame,
         &layout,
@@ -641,11 +688,78 @@ struct Evaluate(Phase);
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RuleBatchSet(u32);
 
+/// 规则图里由运行时自身实现的宿主锚点集合。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RuleAnchor {
+    ObservePre,
+    CommitDamage,
+    ObserveHealth,
+    CommitDeath,
+}
+
+type ScheduleEdge = (
+    bevy::ecs::schedule::InternedSystemSet,
+    bevy::ecs::schedule::InternedSystemSet,
+);
+
+/// 把保存图中的节点映射到真正挂载系统的固定步集合。宿主锚点
+/// `ApplyDamage`/`Cleanup` 由现有引擎阶段兑现，其余节点一一对应。
+fn schedule_set(
+    node: super::Node,
+    batches: &BTreeSet<u32>,
+) -> Result<bevy::ecs::schedule::InternedSystemSet, String> {
+    use super::Node::*;
+    Ok(match node {
+        ObservePre => RuleAnchor::ObservePre.intern(),
+        Batch(id) if batches.contains(&id) => RuleBatchSet(id).intern(),
+        Batch(id) => return Err(format!("schedule references missing batch/{id}")),
+        CommitDamage => RuleAnchor::CommitDamage.intern(),
+        ApplyDamage => GameplaySet::Combat.intern(),
+        ObserveHealth => RuleAnchor::ObserveHealth.intern(),
+        CommitDeath => RuleAnchor::CommitDeath.intern(),
+        Cleanup => GameplaySet::Cleanup.intern(),
+    })
+}
+
+/// 逐项保留存档依赖边；不能映射的端点必须拒绝装配，不能静默丢边。
+fn saved_edges(
+    rules: &PreparedRules,
+    batches: &BTreeSet<u32>,
+) -> Result<Vec<ScheduleEdge>, String> {
+    rules
+        .plan
+        .edges()
+        .iter()
+        .map(|&(from, to)| Ok((schedule_set(from, batches)?, schedule_set(to, batches)?)))
+        .collect()
+}
+
 pub(super) fn install(app: &mut App, rules: PreparedRules) {
+    let saved_batches: Vec<_> = rules
+        .plan
+        .batches()
+        .iter()
+        .map(|batch| (batch.id, batch.phase))
+        .collect();
+    let batch_ids: BTreeSet<_> = saved_batches.iter().map(|&(id, _)| id).collect();
+    app.init_resource::<RuleTick>()
+        .init_resource::<RuleMetrics>()
+        .init_resource::<Bindings>()
+        .init_resource::<RuleFault>()
+        .init_resource::<State>()
+        .init_resource::<RuleCommandBudget>();
+    let edges = match saved_edges(&rules, &batch_ids) {
+        Ok(edges) => edges,
+        Err(reason) => {
+            app.world_mut().resource_mut::<RuleFault>().0 =
+                Some(format!("cannot install saved rule schedule: {reason}"));
+            return;
+        }
+    };
+
     let mut frame = Frame::default();
-    for (slot, batch) in rules.plan.batches().iter().enumerate() {
+    for (slot, &(id, phase)) in saved_batches.iter().enumerate() {
         frame.slots.push(Slot::default());
-        let (id, phase) = (batch.id, batch.phase);
         let run = move |frame: Res<Frame>, layout: Res<Layout>, tick: Res<RuleTick>| {
             let slot = &frame.slots[slot];
             slot.publish(Publication {
@@ -656,49 +770,66 @@ pub(super) fn install(app: &mut App, rules: PreparedRules) {
         };
         app.add_systems(
             FixedUpdate,
-            run.in_set(RuleBatchSet(batch.id))
-                .in_set(Evaluate(batch.phase))
+            run.in_set(RuleBatchSet(id))
+                .in_set(Evaluate(phase))
                 .run_if(is_authority),
         );
     }
-    app.init_resource::<RuleTick>()
-        .init_resource::<RuleMetrics>()
-        .init_resource::<Bindings>()
-        .init_resource::<RuleFault>()
-        .init_resource::<State>()
-        .init_resource::<RuleCommandBudget>()
-        .insert_resource(frame)
+    app.insert_resource(frame)
         .insert_resource(Layout::new(rules))
         .add_systems(
             FixedUpdate,
             begin.before(GameplaySet::Input).run_if(is_authority),
         );
-    stages::<true>(app, Phase::PreCombat);
-    stages::<false>(app, Phase::Reaction);
+
+    install_stages(app);
+    app.add_systems(
+        FixedUpdate,
+        (
+            observe::<true>
+                .in_set(RuleAnchor::ObservePre)
+                .in_set(Stage(Phase::PreCombat))
+                .run_if(is_authority),
+            commit::<true>
+                .in_set(RuleAnchor::CommitDamage)
+                .in_set(Stage(Phase::PreCombat))
+                .run_if(is_authority),
+            observe::<false>
+                .in_set(RuleAnchor::ObserveHealth)
+                .in_set(Stage(Phase::Reaction))
+                .run_if(is_authority),
+            commit::<false>
+                .in_set(RuleAnchor::CommitDeath)
+                .in_set(Stage(Phase::Reaction))
+                .run_if(is_authority),
+        ),
+    );
+    for (from, to) in edges {
+        app.configure_sets(FixedUpdate, from.before(to));
+    }
     trace::install(app);
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Stage(pub(super) Phase);
 
-fn stages<const PRE: bool>(app: &mut App, phase: Phase) {
-    let stage = Stage(phase);
-    if PRE {
-        app.configure_sets(
-            FixedUpdate,
-            stage.after(GameplaySet::Motion).before(GameplaySet::Combat),
-        );
-    } else {
-        app.configure_sets(FixedUpdate, stage.in_set(DeathDecision));
-    }
-    app.configure_sets(FixedUpdate, Evaluate(phase).in_set(stage))
-        .add_systems(
-            FixedUpdate,
-            (
-                observe::<PRE>.before(Evaluate(phase)).run_if(is_authority),
-                commit::<PRE>.after(Evaluate(phase)).run_if(is_authority),
-            )
-                .in_set(stage)
-                .chain(),
-        );
+fn install_stages(app: &mut App) {
+    app.configure_sets(
+        FixedUpdate,
+        Stage(Phase::PreCombat)
+            .after(GameplaySet::Motion)
+            .before(GameplaySet::Combat),
+    )
+    .configure_sets(FixedUpdate, Stage(Phase::Reaction).in_set(DeathDecision))
+    .configure_sets(
+        FixedUpdate,
+        (
+            Evaluate(Phase::PreCombat).in_set(Stage(Phase::PreCombat)),
+            Evaluate(Phase::Reaction).in_set(Stage(Phase::Reaction)),
+        ),
+    );
 }
+
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod schedule_tests;

@@ -15,17 +15,19 @@ use crate::{
     input::InputBindingPlan,
     mods::CoreMods,
     package::{PackageMod, RulePackages},
-    rules::{
-        identity::{
-            module_digest, DefinitionModule, IDENTITY_SECTION_SCHEMA, MODULE_ACTORS, MODULE_INPUT,
-            MODULE_OBJECTS, MODULE_PARAMS, MODULE_PLUGINS,
-        },
-        source, PreparedRules, RuleCheckpoint,
-    },
+    rules::{identity::DefinitionModule, source, PreparedRules, RuleCheckpoint},
     spec::{CoreSpec, SessionTables},
     static_data::{self, ObjectTableSources, ObjectTables},
     world::{default_plugin_selection, resolve_plugins, PluginEntry},
 };
+
+mod identity;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdentityEncoding {
+    Canonical,
+    LegacyJsonV1,
+}
 
 #[derive(Resource, Clone)]
 pub struct GameDefinition(Arc<FrozenCore>);
@@ -39,7 +41,10 @@ struct FrozenCore {
     rules: Option<PreparedRules>,
     data: DataRegistry,
     fingerprint: [u8; 32],
+    legacy_fingerprint: [u8; 32],
     modules: Vec<DefinitionModule>,
+    legacy_modules: Vec<DefinitionModule>,
+    identity_encoding: IdentityEncoding,
 }
 
 impl GameDefinition {
@@ -64,12 +69,32 @@ impl GameDefinition {
     pub fn data(&self) -> &DataRegistry {
         &self.0.data
     }
+    /// 当前生效的定义指纹。旧 v3 存档恢复后保持其 legacy 编码，
+    /// 新世界使用规范二进制编码。
     pub fn fingerprint(&self) -> [u8; 32] {
-        self.0.fingerprint
+        match self.0.identity_encoding {
+            IdentityEncoding::Canonical => self.0.fingerprint,
+            IdentityEncoding::LegacyJsonV1 => self.0.legacy_fingerprint,
+        }
+    }
+    /// 旧 v3 存档曾使用的确定性 JSON 元组指纹，仅用于兼容接入与明确迁移。
+    pub fn legacy_fingerprint(&self) -> [u8; 32] {
+        self.0.legacy_fingerprint
+    }
+    /// 当前恢复的世界是否为了保持既有 v3 存档字节兼容而使用 legacy 编码。
+    pub fn uses_legacy_fingerprint(&self) -> bool {
+        self.0.identity_encoding == IdentityEncoding::LegacyJsonV1
     }
     /// 可复用的分模块规范化身份记录（不含调用时才知的固定步长）。
     pub fn modules(&self) -> &[DefinitionModule] {
-        &self.0.modules
+        match self.0.identity_encoding {
+            IdentityEncoding::Canonical => &self.0.modules,
+            IdentityEncoding::LegacyJsonV1 => &self.0.legacy_modules,
+        }
+    }
+    /// 旧 v3 存档中的分模块身份记录（用于差异诊断或迁移工具）。
+    pub fn legacy_modules(&self) -> &[DefinitionModule] {
+        &self.0.legacy_modules
     }
 }
 
@@ -157,18 +182,20 @@ impl CoreGameBuilder {
         let (rules, step) =
             RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
         let rules_id = rules.fingerprint();
-        let prepared = self.prepare_with_rules(Some(rules))?;
-        if !read_only {
-            // 与 RuleCheckpoint 的 core.simulation.v1 编码一致；在调用任何安装钩子前
-            // 拒绝对象表、参数、Actor 版本或 profile 漂移。
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"core.simulation.v1");
-            hash.update(&rules_id);
-            hash.update(&step.as_nanos().to_le_bytes());
-            hash.update(&prepared.definition().fingerprint());
-            if hash.finalize().as_bytes() != &archive.definition_fingerprint {
-                return Err(ModError::Definition("存档模拟定义指纹不匹配".into()).into());
-            }
+        let mut prepared = self.prepare_with_rules(Some(rules))?;
+        // 与 RuleCheckpoint 的 core.simulation.v1 编码一致；在调用任何安装钩子前
+        // 拒绝对象表、参数、Actor 版本或 profile 漂移。legacy 只接受旧 JSON
+        // 定义的精确匹配，绝不跳过比较。
+        let canonical = simulation_identity(&rules_id, step, &prepared.definition().fingerprint());
+        let legacy =
+            simulation_identity(&rules_id, step, &prepared.definition().legacy_fingerprint());
+        let matches_canonical = canonical == archive.definition_fingerprint;
+        let matches_legacy = legacy == archive.definition_fingerprint;
+        if !matches_canonical && !matches_legacy && !read_only {
+            return Err(ModError::Definition("存档模拟定义指纹不匹配".into()).into());
+        }
+        if !matches_canonical && matches_legacy {
+            prepared.select_legacy_identity();
         }
         Ok((prepared, step))
     }
@@ -261,11 +288,16 @@ impl CoreGameBuilder {
             params: params.world_values(),
             tables: SessionTables::new(mods.actions.clone(), mods.payloads.clone()),
             fingerprint: [0; 32],
+            legacy_fingerprint: [0; 32],
             modules: Vec::new(),
+            legacy_modules: Vec::new(),
+            identity_encoding: IdentityEncoding::Canonical,
         };
-        let (fingerprint, modules) = core.identity(&mods, actor.is_some())?;
-        core.fingerprint = fingerprint;
-        core.modules = modules;
+        let built = core.build_identity(&mods, &manifests, actor.is_some())?;
+        core.fingerprint = built.fingerprint;
+        core.legacy_fingerprint = built.legacy_fingerprint;
+        core.modules = built.modules;
+        core.legacy_modules = built.legacy_modules;
         Ok(PreparedGame {
             definition: GameDefinition(Arc::new(core)),
             entries,
@@ -278,134 +310,17 @@ impl CoreGameBuilder {
     }
 }
 
-fn module_body<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, ModError> {
-    serde_json::to_vec(value).map_err(|e| ModError::Definition(e.to_string()))
-}
-
-fn module_for(id: &str, body: &[u8]) -> DefinitionModule {
-    DefinitionModule::new(
-        id,
-        IDENTITY_SECTION_SCHEMA,
-        module_digest(id, IDENTITY_SECTION_SCHEMA, body),
-    )
-}
-
-impl FrozenCore {
-    // 仅编码有序的模拟输入；排除 Debug 参数、哈希索引、表现和运行期句柄。
-    // 返回整体定义指纹与可复用的分模块记录；整体指纹的序列化元组保持不变。
-    fn identity(
-        &self,
-        mods: &PreparedMods<CoreSpec>,
-        actor: bool,
-    ) -> Result<([u8; 32], Vec<DefinitionModule>), ModError> {
-        use static_data::item::PlacedObject;
-        let objects = &self.objects;
-        let blocks: Vec<_> = objects.blocks().iter().map(|b| (b.slot, b)).collect();
-        let biomes: Vec<_> = objects
-            .biomes()
-            .iter()
-            .map(|b| {
-                (
-                    b.id.0,
-                    &b.name,
-                    b.base_height,
-                    b.amplitude,
-                    b.surface_block,
-                    b.subsurface_block,
-                    b.stone_block,
-                )
-            })
-            .collect();
-        let items: Vec<_> = objects
-            .items()
-            .iter()
-            .map(|i| {
-                let places = i.places.map(|p| match p {
-                    PlacedObject::Block(id) => (0, u32::from(id)),
-                    PlacedObject::VoxelObject(id) => (1, id),
-                    PlacedObject::Entity(id) => (2, id.0),
-                });
-                (
-                    i.id,
-                    &i.name,
-                    i.category.as_u8(),
-                    i.sub_category.0,
-                    i.tags.iter().map(|t| t.0).collect::<Vec<_>>(),
-                    i.mass_grams,
-                    i.stack_capacity_grams,
-                    i.world_prototype.0,
-                    i.version,
-                    places,
-                )
-            })
-            .collect();
-        let actions: Vec<_> = mods
-            .actions
-            .table()
-            .iter()
-            .map(|a| (a.name, a.action.0, a.channel_bit))
-            .collect();
-        let params: Vec<_> = self
-            .params
-            .iter()
-            .map(|p| (&p.key, p.ty, p.scale, p.value))
-            .collect();
-        let applied_mods: Vec<_> = mods
-            .applied
-            .mods
-            .iter()
-            .map(|m| (&m.id, m.version))
-            .collect();
-        let domains: Vec<_> = self
-            .data
-            .domains()
-            .into_iter()
-            .map(|domain| {
-                (
-                    domain,
-                    self.data
-                        .sorted(domain)
-                        .into_iter()
-                        .map(|e| (e.id, &e.name))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&(
-            "core-definition-v1",
-            &self.profile,
-            &applied_mods,
-            &domains,
-            actor.then_some("actor-v1"),
-            self.bindings.as_ref().map(InputBindingPlan::fingerprint),
-            &actions,
-            &params,
-            &blocks,
-            &biomes,
-            objects.entities(),
-            &items,
-            self.rules.as_ref().map(PreparedRules::fingerprint),
-        ))
-        .map_err(|e| ModError::Definition(e.to_string()))?;
-        let fingerprint = *blake3::hash(&bytes).as_bytes();
-        let objects_module = module_body(&(&blocks, &biomes, objects.entities(), &items))?;
-        let params_module = module_body(&params)?;
-        let input_module = module_body(&(
-            &actions,
-            self.bindings.as_ref().map(InputBindingPlan::fingerprint),
-        ))?;
-        let actors_module = module_body(&actor.then_some("actor-v1"))?;
-        let plugins_module = module_body(&(&self.profile, &applied_mods, &domains))?;
-        let mut modules = vec![
-            module_for(MODULE_OBJECTS, &objects_module),
-            module_for(MODULE_PARAMS, &params_module),
-            module_for(MODULE_INPUT, &input_module),
-            module_for(MODULE_ACTORS, &actors_module),
-            module_for(MODULE_PLUGINS, &plugins_module),
-        ];
-        modules.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok((fingerprint, modules))
-    }
+fn simulation_identity(
+    rules: &[u8; 32],
+    step: std::time::Duration,
+    definition: &[u8; 32],
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"core.simulation.v1");
+    hash.update(rules);
+    hash.update(&step.as_nanos().to_le_bytes());
+    hash.update(definition);
+    *hash.finalize().as_bytes()
 }
 
 pub struct PreparedGame {
@@ -421,6 +336,12 @@ pub struct PreparedGame {
 impl PreparedGame {
     pub fn definition(&self) -> &GameDefinition {
         &self.definition
+    }
+
+    fn select_legacy_identity(&mut self) {
+        let core = Arc::get_mut(&mut self.definition.0)
+            .expect("prepared definition must be uniquely owned before install");
+        core.identity_encoding = IdentityEncoding::LegacyJsonV1;
     }
 
     pub fn install(self, app: &mut App) -> u64 {

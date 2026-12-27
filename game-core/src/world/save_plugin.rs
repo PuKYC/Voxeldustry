@@ -261,6 +261,17 @@ fn guard_pending_writes(world: &mut World) {
     let Some(store) = world.get_resource::<SaveStore>() else {
         return;
     };
+    if !store.config().read_only
+        && world
+            .get_resource::<crate::rules::RuleFault>()
+            .is_some_and(|fault| fault.0.is_some())
+    {
+        if let Err(error) = super::save::check_save_session(world) {
+            world.insert_resource(SaveBlocked);
+            record_error(world, error.to_string());
+        }
+        return;
+    }
     if store.config().read_only || store.dirty_count() == 0 {
         return;
     }
@@ -888,6 +899,7 @@ mod tests {
                 "core:actors",
                 "core:config",
                 "core:deaths",
+                "core:diagnostics",
                 "core:identity",
                 "core:program",
                 "core:rules",
@@ -1477,6 +1489,56 @@ mod tests {
             .contains("failed step"));
         assert_eq!(app.world().resource::<SaveStore>().dirty_count(), 1);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn real_rule_fault_blocks_save_paths_and_keeps_reason() {
+        use crate::rules::{RuleFault, RuleSaveSession, RuleTick};
+
+        let dir = TempDir::new("real_fault_save");
+        let mut app = build_app(dir.path(), Some(1), Some(RuleSaveSession(None)));
+        let (body, key) = spawn_island_with_chunk(app.world_mut());
+        app.insert_resource(RuleTick(u64::MAX));
+        tick(&mut app);
+
+        let fault = app
+            .world()
+            .resource::<RuleFault>()
+            .0
+            .clone()
+            .expect("rule tick overflow must fault");
+        assert!(fault.contains("overflow"), "{fault}");
+        assert!(app.world().contains_resource::<SaveBlocked>());
+        assert!(capture_world(app.world_mut(), 1, GENERATOR_VERSION).is_err());
+        {
+            let status = app.world().resource::<WorldSaveStatus>();
+            assert_eq!(status.saves, 0);
+            assert!(status
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(&fault)));
+        }
+
+        app.world_mut().write_message(SaveNow);
+        tick(&mut app);
+        app.world()
+            .resource::<SaveStore>()
+            .write(body, key, pending_record(1))
+            .unwrap();
+        app.insert_resource(BackendShutdown);
+        save_on_shutdown(app.world_mut());
+
+        let status = app.world().resource::<WorldSaveStatus>();
+        assert_eq!(status.saves, 0);
+        assert!(status
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains(&fault)));
+        assert_eq!(app.world().resource::<SaveStore>().dirty_count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        app.world_mut()
+            .resource_mut::<SaveStore>()
+            .shutdown_worker();
     }
 
     #[test]

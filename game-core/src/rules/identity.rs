@@ -5,7 +5,7 @@
 //! 路径或运行期句柄。
 
 use super::PreparedRules;
-use game_engine::rules::{Action, Attribute, Phase, Program, Rule, Trigger};
+use crate::rules::{Action, Attribute, Phase, Program, Rule, Trigger};
 use game_engine::save::MAX_SECTION_PAYLOAD_LEN;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -191,7 +191,7 @@ pub fn module_program(program: &Program) -> DefinitionModule {
     )
 }
 
-pub fn module_schedule(plan: &game_engine::rules::Plan) -> DefinitionModule {
+pub fn module_schedule(plan: &crate::rules::Plan) -> DefinitionModule {
     let body = plan.schedule_structure_bytes();
     DefinitionModule::new(
         MODULE_SCHEDULE,
@@ -520,7 +520,7 @@ pub fn diff_rule_definitions(saved: &[Rule], current: &[Rule]) -> Vec<RuleFieldD
 #[cfg(test)]
 mod tests {
     use super::*;
-    use game_engine::rules::{Condition, Program};
+    use crate::rules::{Condition, Program};
 
     fn damage_rule(id: &str, enabled: bool, ticks: u32, amount: i32) -> Rule {
         Rule {

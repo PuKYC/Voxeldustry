@@ -96,20 +96,6 @@ fn contract(batches: &[Batch]) -> BTreeSet<(Node, Node)> {
     edges
 }
 
-thread_local! {
-    static PLANNER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// 同步打开世界前后采样；线程隔离避免并行测试中其它世界的建档干扰。
-/// 只统计当前线程，不包含派发到工作线程的调用。
-pub fn planner_calls_on_current_thread() -> u64 {
-    PLANNER_CALLS.get()
-}
-
-pub(super) fn record_planning() {
-    PLANNER_CALLS.set(PLANNER_CALLS.get().wrapping_add(1));
-}
-
 pub fn plan_new(program: &Program) -> Plan {
     plan_with_limit(program, 32)
 }
@@ -140,10 +126,9 @@ pub(super) fn plan_with_limit(program: &Program, limit: usize) -> Plan {
 }
 
 pub(super) fn invalid(msg: impl std::fmt::Display) -> Error {
-    Error::from_diagnostic(
-        BuildDiagnostic::new(DiagnosticCode::PlanInvalid, msg.to_string())
-            .with_context("plan_version", "1"),
-    )
+    BuildDiagnostic::new(DiagnosticCode::PlanInvalid, msg.to_string())
+        .with_context("plan_version", "1")
+        .into()
 }
 
 /// 读档不运行分桶算法，也不要求系统连续编号、32 条切分或成员按名字排列。
@@ -152,15 +137,14 @@ pub fn validate_saved(bytes: &[u8], program: &Program) -> Result<Plan, Error> {
     if plan.program_fingerprint != program.fingerprint() {
         let expected = format!("{:016x}", program.fingerprint());
         let actual = format!("{:016x}", plan.program_fingerprint);
-        return Err(Error::from_diagnostic(
-            BuildDiagnostic::new(
-                DiagnosticCode::PlanMismatch,
-                format!("program expected {expected}, got {actual}"),
-            )
-            .with_expected(&expected)
-            .with_actual(&actual)
-            .with_context("plan_version", plan.planner_version.to_string()),
-        ));
+        return Err(BuildDiagnostic::new(
+            DiagnosticCode::PlanMismatch,
+            format!("program expected {expected}, got {actual}"),
+        )
+        .with_expected(&expected)
+        .with_actual(&actual)
+        .with_context("plan_version", plan.planner_version.to_string())
+        .into());
     }
     plan.rule_to_batch = program.restore_batches(
         plan.batches
@@ -210,15 +194,14 @@ pub fn validate_saved(bytes: &[u8], program: &Program) -> Result<Plan, Error> {
                         .iter()
                         .map(|node| format!("{node:?}"))
                         .collect::<Vec<_>>();
-                    return Err(Error::from_diagnostic(
-                        BuildDiagnostic::new(
-                            DiagnosticCode::PlanCycle,
-                            format!("core.fixed.v1 dependencies {cycle:?}"),
-                        )
-                        .with_expected("无环的阶段依赖图")
-                        .with_actual(nodes.join(" -> "))
-                        .with_context("plan_version", plan.planner_version.to_string()),
-                    ));
+                    return Err(BuildDiagnostic::new(
+                        DiagnosticCode::PlanCycle,
+                        format!("core.fixed.v1 dependencies {cycle:?}"),
+                    )
+                    .with_expected("无环的阶段依赖图")
+                    .with_actual(nodes.join(" -> "))
+                    .with_context("plan_version", plan.planner_version.to_string())
+                    .into());
                 }
                 path.push(node);
                 node = predecessors[&node];

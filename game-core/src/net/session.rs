@@ -27,6 +27,12 @@ pub struct RuleRoom {
 #[derive(Resource)]
 struct VerifiedRoom(RuleRoom);
 
+fn healthy_rule_runtime(world: &World) -> bool {
+    world
+        .get_resource::<RuleFault>()
+        .is_some_and(|fault| fault.0.is_none())
+}
+
 impl RuleRoom {
     /// Send only the canonical program and schedule alongside the room descriptor.
     /// No actor, input, timer or subject data crosses the room directory.
@@ -36,6 +42,7 @@ impl RuleRoom {
             .get_resource::<PreparedRules>()
             .ok_or("missing room rules")?;
         if world.get_resource::<SimulationRole>() != Some(&SimulationRole::ServerAuthority)
+            || !healthy_rule_runtime(world)
             || world
                 .get_resource::<GameDefinition>()
                 .map(GameDefinition::fingerprint)
@@ -153,9 +160,7 @@ impl RuleRoom {
             .map(PreparedRules::fingerprint)
             != Some(rules)
             || !world.contains_resource::<RuleTick>()
-            || !world
-                .get_resource::<RuleFault>()
-                .is_some_and(|fault| fault.0.is_none())
+            || !healthy_rule_runtime(world)
         {
             return Err("missing, mismatched or faulted rule runtime".into());
         }

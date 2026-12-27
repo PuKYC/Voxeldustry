@@ -59,7 +59,7 @@ pub fn action_capability(action_name: &str) -> Option<&'static str> {
 }
 
 /// 瞬间动作技能规格（均在执行阶段立即结束，产生 `ActionExecuted`）。
-pub fn instant_ability() -> AbilitySpec {
+pub const fn instant_ability() -> AbilitySpec {
     AbilitySpec {
         template: AbilityTemplate::Instant,
         preparation: std::time::Duration::ZERO,
@@ -67,6 +67,40 @@ pub fn instant_ability() -> AbilitySpec {
         recovery: std::time::Duration::ZERO,
     }
 }
+
+/// 供状态图构造与定义身份共同使用的有序技能表。
+///
+/// 顺序就是 `AbilityId` 的稳定编号；增删、重排或修改规格时必须同步提升
+/// [`crate::actor::graph::ACTOR_SEMANTICS_VERSION`]。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActorAbilityDefinition {
+    pub name: &'static str,
+    pub requires: &'static [&'static str],
+    pub spec: AbilitySpec,
+}
+
+pub(crate) const ABILITIES: &[ActorAbilityDefinition] = &[
+    ActorAbilityDefinition {
+        name: "attack",
+        requires: &["attack"],
+        spec: instant_ability(),
+    },
+    ActorAbilityDefinition {
+        name: "break_block",
+        requires: &["break_block"],
+        spec: instant_ability(),
+    },
+    ActorAbilityDefinition {
+        name: "place_block",
+        requires: &["place_block"],
+        spec: instant_ability(),
+    },
+    ActorAbilityDefinition {
+        name: "interact",
+        requires: &["interact"],
+        spec: instant_ability(),
+    },
+];
 
 /// 跳跃意图通过 `ActorEffect::Signal` 发布，独立于战斗动作区。
 pub const JUMP_SIGNAL: u64 = 0x4A55_4D50; // "JUMP"

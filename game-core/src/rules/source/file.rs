@@ -1,6 +1,6 @@
+use crate::rules::{Action, Program, Rule, Trigger};
 use game_engine::rules::{
-    split_code_prefix, Action, BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation,
-    Program, Rule, Trigger, MAX_TICKS,
+    split_code_prefix, BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation, MAX_TICKS,
 };
 use serde::de::{value::MapAccessDeserializer, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};

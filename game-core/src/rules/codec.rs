@@ -275,11 +275,12 @@ impl Plan {
         if fingerprint(&bytes[..bytes.len() - 8]) != checksum {
             let expected = format!("{:016x}", fingerprint(&bytes[..bytes.len() - 8]));
             let actual = format!("{checksum:016x}");
-            return Err(Error::from_diagnostic(
+            return Err(
                 BuildDiagnostic::new(DiagnosticCode::PlanMismatch, "schedule checksum")
                     .with_expected(expected)
-                    .with_actual(actual),
-            ));
+                    .with_actual(actual)
+                    .into(),
+            );
         }
         Ok(Self {
             planner_version,

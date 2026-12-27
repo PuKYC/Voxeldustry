@@ -3,14 +3,12 @@ mod file;
 mod identity;
 #[cfg(test)]
 mod tests;
-pub use identity::{rules_checksum_v1, world_identity};
+pub use identity::{rules_checksum_v1, rules_checksum_v2, world_identity};
 
-use game_engine::rules::{
-    Action, Attribute, BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation, Program,
-    Rule, Trigger, MAX_RULES,
-};
+use crate::rules::{Action, Attribute, Program, Rule, Trigger, MAX_RULES};
+use game_engine::rules::{BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation};
 /// 规则模块的定义子指纹，使用调用者传入的实际调度图。
-pub fn fingerprint(program: &Program, plan: &game_engine::rules::Plan, survival: bool) -> [u8; 32] {
+pub fn fingerprint(program: &Program, plan: &crate::rules::Plan, survival: bool) -> [u8; 32] {
     identity::fingerprint(program, plan, survival)
 }
 
@@ -51,7 +49,7 @@ impl Options {
     /// 结构化版本：保留旧字符串入口的同时给出完整诊断。
     pub fn set_integer_detailed(&mut self, key: &str, value: i64) -> Result<(), BuildErrors> {
         let max = match key {
-            "interval_ticks" => i64::from(game_engine::rules::MAX_TICKS),
+            "interval_ticks" => i64::from(crate::rules::MAX_TICKS),
             "damage_amount" => i64::from(i32::MAX),
             _ => {
                 let diagnostic = BuildDiagnostic::new(
@@ -114,6 +112,7 @@ pub struct Resolved {
     pub origins: BTreeMap<(String, &'static str), String>,
     rule_origins: BTreeMap<String, super::RuleOrigin>,
     rule_locations: BTreeMap<String, DiagnosticLocation>,
+    field_locations: BTreeMap<(String, &'static str), DiagnosticLocation>,
 }
 
 impl Resolved {
@@ -134,7 +133,7 @@ impl Resolved {
                     "interval_ticks",
                     ticks,
                     1,
-                    i64::from(game_engine::rules::MAX_TICKS),
+                    i64::from(crate::rules::MAX_TICKS),
                 ),
                 ("damage_amount", damage, 1, i64::from(i32::MAX)),
             ]
@@ -163,11 +162,32 @@ impl Resolved {
             .rules()
             .iter()
             .any(|r| r.id == "core:starvation" && r.enabled);
+        let mut rule_origins = self.rule_origins;
+        let mut rule_locations = self.rule_locations;
+        for ((rule, field), origin) in self.origins {
+            let key = super::frozen::field_key(&rule, field);
+            let Some(location) = self
+                .field_locations
+                .get(&(rule.clone(), field))
+                .or_else(|| rule_locations.get(&rule))
+                .cloned()
+            else {
+                continue;
+            };
+            rule_origins
+                .entry(key.clone())
+                .or_insert(super::RuleOrigin {
+                    package: location.package.clone(),
+                    file: location.file.clone(),
+                    location: origin,
+                });
+            rule_locations.entry(key).or_insert(location);
+        }
         super::PreparedRules::new_with_origins_and_locations(
             self.program,
             enabled,
-            self.rule_origins,
-            self.rule_locations,
+            rule_origins,
+            rule_locations,
         )
     }
 }
@@ -482,9 +502,12 @@ impl Builder {
                 if let Some(location) = source.field_locations.get(name) {
                     self.field_locations
                         .insert((id.clone(), name), location.clone());
+                    self.origins
+                        .insert((id.clone(), name), legacy_location(location));
+                } else {
+                    self.origins
+                        .insert((id.clone(), name), legacy_location(&source.location));
                 }
-                self.origins
-                    .insert((id.clone(), name), legacy_location(&source.location));
             }
             self.rules.insert(id, source.rule);
         }
@@ -587,7 +610,7 @@ impl Builder {
         let origin = if owner == "world" {
             "建档配置".to_string()
         } else {
-            legacy_location(&patch.location)
+            legacy_location(location.unwrap_or(&patch.location))
         };
         self.writers.insert(key.clone(), owner.to_string());
         self.writer_locations.insert(key.clone(), current);
@@ -1000,5 +1023,6 @@ fn resolve(
         origins: builder.origins,
         rule_origins: builder.rule_origins,
         rule_locations: builder.rule_locations,
+        field_locations: builder.field_locations,
     })
 }

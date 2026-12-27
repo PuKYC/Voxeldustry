@@ -2,11 +2,11 @@ use super::*;
 use crate::{
     gameplay::{DeathPlugin, GameplayPlugin},
     rules::{
-        source::{rules_checksum_v1, with_options, Options},
-        Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleMetrics, RuleTick,
+        source::{rules_checksum_v2, with_options, Options},
+        Attribute, Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleMetrics, RuleTick,
     },
 };
-use game_engine::{actor::spawn_actor, rules::Attribute};
+use game_engine::actor::spawn_actor;
 
 fn app() -> App {
     let program = with_options(
@@ -134,8 +134,8 @@ fn combat_only_filter_keeps_source_and_evicts_oldest_without_affecting_state() {
         step(plain.world_mut());
         step(traced.world_mut());
         assert_eq!(
-            rules_checksum_v1(plain.world_mut()),
-            rules_checksum_v1(traced.world_mut())
+            rules_checksum_v2(plain.world_mut()),
+            rules_checksum_v2(traced.world_mut())
         );
         assert_eq!(
             plain.world().resource::<RuleMetrics>(),
@@ -353,8 +353,8 @@ fn handle_enable_and_disable_do_not_change_checksum_or_checkpoint() {
         step_synced(plain.world_mut());
         step_synced(traced.world_mut());
         assert_eq!(
-            rules_checksum_v1(plain.world_mut()),
-            rules_checksum_v1(traced.world_mut())
+            rules_checksum_v2(plain.world_mut()),
+            rules_checksum_v2(traced.world_mut())
         );
         assert_eq!(
             plain.world().resource::<RuleMetrics>(),
@@ -376,8 +376,8 @@ fn handle_enable_and_disable_do_not_change_checksum_or_checkpoint() {
         step_synced(plain.world_mut());
         step_synced(traced.world_mut());
         assert_eq!(
-            rules_checksum_v1(plain.world_mut()),
-            rules_checksum_v1(traced.world_mut())
+            rules_checksum_v2(plain.world_mut()),
+            rules_checksum_v2(traced.world_mut())
         );
         assert_eq!(
             plain.world().resource::<RuleMetrics>(),
@@ -396,8 +396,8 @@ fn handle_enable_and_disable_do_not_change_checksum_or_checkpoint() {
         step_synced(plain.world_mut());
         step_synced(traced.world_mut());
         assert_eq!(
-            rules_checksum_v1(plain.world_mut()),
-            rules_checksum_v1(traced.world_mut())
+            rules_checksum_v2(plain.world_mut()),
+            rules_checksum_v2(traced.world_mut())
         );
         assert_eq!(
             plain.world().resource::<RuleMetrics>(),

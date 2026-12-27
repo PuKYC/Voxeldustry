@@ -6,6 +6,7 @@ use super::{
     runtime::{Active, Stage},
     DamageEvent, EventDeath, RuleTick,
 };
+use crate::rules::{Action, Condition, Phase, Rule, Trigger};
 use crate::{
     gameplay::{death::PendingDespawn, GameplaySet},
     privacy::ExactHealth,
@@ -14,7 +15,6 @@ use bevy::prelude::*;
 use game_engine::{
     actor::{ActorEvent, ActorInstance, ActorMessage, ActorRuntime, ActorSet},
     identity::StableEntityId,
-    rules::{Action, Condition, Phase, Rule, Trigger},
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};

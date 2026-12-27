@@ -1,4 +1,49 @@
-use super::{Condition, Trigger, MAX_TICKS};
+use super::MAX_TICKS;
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Trigger {
+    OnEnter,
+    Interval { ticks: u32 },
+}
+
+// 缺省允许，显式 null 拒绝。type 必须是字符串，禁止按枚举下标解码。
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl<'de> Deserialize<'de> for Trigger {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            r#type: String,
+            #[serde(default, deserialize_with = "present")]
+            ticks: Option<u32>,
+        }
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = Raw;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Trigger object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                Raw::deserialize(MapAccessDeserializer::new(map))
+            }
+        }
+        let raw = d.deserialize_map(Object)?;
+        match (raw.r#type.as_str(), raw.ticks) {
+            ("on_enter", None) => Ok(Trigger::OnEnter),
+            ("interval", Some(ticks)) => Ok(Trigger::Interval { ticks }),
+            _ => Err(serde::de::Error::custom(format!(
+                "R002_INVALID_RANGE invalid trigger {}: expected on_enter without ticks or interval with ticks",
+                raw.r#type
+            ))),
+        }
+    }
+}
 
 /// 对可缺失的整数快照做比较。阈值无需取负或加减一。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,12 +58,6 @@ impl Comparison {
             Self::Lte(limit) => v <= limit,
             Self::Gte(limit) => v >= limit,
         })
-    }
-}
-
-impl Condition {
-    pub fn matches(self, value: Option<i32>) -> bool {
-        Comparison::Lte(self.lte).matches(value)
     }
 }
 
@@ -87,5 +126,22 @@ mod tests {
         );
         assert!(advance(due, true, trigger, 13).is_err());
         assert!(advance(None, true, trigger, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn trigger_decodes_only_strict_objects() {
+        let interval: Trigger = serde_json::from_str(r#"{"type":"interval","ticks":60}"#).unwrap();
+        assert_eq!(interval, Trigger::Interval { ticks: 60 });
+        let enter: Trigger = serde_json::from_str(r#"{"type":"on_enter"}"#).unwrap();
+        assert_eq!(enter, Trigger::OnEnter);
+        for bad in [
+            r#"{"type":"interval","ticks":60,"type":"interval"}"#,
+            r#"{"type":"interval","ticks":60.0}"#,
+            r#"{"type":"interval","ticks":null}"#,
+            r#"{"type":"on_enter","ticks":1}"#,
+            r#"1"#,
+        ] {
+            assert!(serde_json::from_str::<Trigger>(bad).is_err(), "{bad}");
+        }
     }
 }

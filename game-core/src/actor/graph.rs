@@ -6,9 +6,43 @@ use game_engine::actor::{
 };
 
 use super::abilities::{
-    instant_ability, jump_guard, jump_signal, movement_fly, movement_idle, movement_run,
-    movement_swim, BUILTIN_EVENTS, CAPABILITIES, CUSTOM_EVENTS,
+    jump_guard, jump_signal, movement_fly, movement_idle, movement_run, movement_swim, ABILITIES,
+    BUILTIN_EVENTS, CAPABILITIES, CUSTOM_EVENTS,
 };
+
+/// Actor 原生语义版本。每次改变状态、转换、守卫、动作、顺序或回调实现都必须提升。
+pub(crate) const ACTOR_SEMANTICS_VERSION: u32 = 1;
+pub(crate) const MACHINE_ID: &str = "actor";
+
+/// 状态声明顺序，即 `StateKey` 的稳定编号；修改状态图时必须同步并提升语义版本。
+pub(crate) const STATE_ORDER: &[&str] = &[
+    "actor",
+    "actor.alive",
+    "actor.dead",
+    "actor.movement",
+    "actor.movement.idle",
+    "actor.movement.run",
+    "actor.movement.fly",
+    "actor.movement.swim",
+    "actor.posture",
+    "actor.posture.standing",
+    "actor.posture.crouch",
+    "actor.pace",
+    "actor.pace.normal",
+    "actor.pace.fast",
+    "actor.movement.glide",
+    "actor.stun",
+    "actor.stun.normal",
+    "actor.stun.stunned",
+    "actor.root",
+    "actor.root.free",
+    "actor.root.held",
+    "actor.action",
+    "actor.action.none",
+    "actor.action.executing",
+    "actor.jump",
+    "actor.jump.ready",
+];
 
 /// 本游戏角色原型名字。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,24 +74,19 @@ pub fn capability_id(
 
 /// 构造完整状态图。声明顺序是能力 typed ID 契约，修改时必须同步 `abilities::cap`。
 pub fn build_runtime() -> Result<ActorRuntime, BuildError> {
-    let mut builder = ActorBuilder::new("actor");
+    let mut builder = ActorBuilder::new(MACHINE_ID);
     for name in CAPABILITIES {
         builder = builder.capability(*name);
     }
     for name in BUILTIN_EVENTS.iter().chain(CUSTOM_EVENTS) {
         builder = builder.event(*name);
     }
-    let attack = AbilityBuilder::new("attack", instant_ability()).requires(["attack"]);
-    let break_block =
-        AbilityBuilder::new("break_block", instant_ability()).requires(["break_block"]);
-    let place_block =
-        AbilityBuilder::new("place_block", instant_ability()).requires(["place_block"]);
-    let interact = AbilityBuilder::new("interact", instant_ability()).requires(["interact"]);
+    for def in ABILITIES {
+        let ability =
+            AbilityBuilder::new(def.name, def.spec).requires(def.requires.iter().copied());
+        builder = builder.ability(ability);
+    }
     builder = builder
-        .ability(attack)
-        .ability(break_block)
-        .ability(place_block)
-        .ability(interact)
         // Structural states.
         .state(StateBuilder::compound("actor", "actor.alive"))
         .state(StateBuilder::parallel("actor.alive").parent("actor"))
@@ -292,7 +321,7 @@ pub(crate) const ARCHETYPES: &[(&str, &[&str])] = &[
     ("fish", &["swim", "stun", "rooted", "look"]),
 ];
 
-const OPTIONAL_STATES: &[&str] = &[
+pub(crate) const OPTIONAL_STATES: &[&str] = &[
     "actor.movement.run",
     "actor.pace.fast",
     "actor.movement.glide",

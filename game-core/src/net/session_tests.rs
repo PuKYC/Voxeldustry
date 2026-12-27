@@ -150,6 +150,127 @@ fn room_checks_saved_step_and_rejects_authority_state_before_join() {
 }
 
 #[test]
+fn real_rule_fault_freezes_network_tick_snapshots_and_room_plan() {
+    use bevy_replicon::server::server_tick::ServerTick;
+
+    let mut server = room_candidate(60.);
+    let room = RuleRoom::host(&mut server).unwrap();
+    let mut client = room_candidate(60.);
+    room.join(&mut client).unwrap();
+    for app in [&mut server, &mut client] {
+        app.finish();
+        app.cleanup();
+    }
+    assert!(room.public_plan(&server).is_ok());
+    server.connect_client(&mut client);
+    let connection = **client.world().resource::<TestClientEntity>();
+    server
+        .world_mut()
+        .entity_mut(connection)
+        .insert(PerceptionMask(1));
+
+    let id = StableEntityId(940);
+    let next_id = StableEntityId(941);
+    let entity = server
+        .world_mut()
+        .spawn((
+            Replicated,
+            id,
+            NetworkPlayer { client: connection },
+            Transform::default(),
+            CoreRequiredPerception::PUBLIC,
+            ExactHealth::full(12),
+            Hunger::new(4, 8).unwrap(),
+        ))
+        .id();
+    let sync = |server: &mut App, client: &mut App| {
+        server.update();
+        server.exchange_with_client(client);
+        client.update();
+    };
+    sync(&mut server, &mut client);
+    let replica = {
+        let world = client.world_mut();
+        world
+            .query::<(Entity, &StableEntityId)>()
+            .iter(world)
+            .find_map(|(entity, value)| (*value == id).then_some(entity))
+            .expect("authorized snapshot replicates before fault")
+    };
+    assert_eq!(
+        client
+            .world()
+            .get::<AuthoritativeSnapshot>(replica)
+            .unwrap()
+            .state
+            .translation,
+        Vec3::ZERO
+    );
+    assert_eq!(
+        client.world().get::<ExactHealth>(replica),
+        Some(&ExactHealth::full(12))
+    );
+    assert_eq!(
+        client.world().get::<OwnerHunger>(replica),
+        Some(&OwnerHunger { current: 4, max: 8 })
+    );
+
+    let tick_before = **server.world().resource::<ServerTick>();
+    server.insert_resource(RuleTick(u64::MAX));
+    server.world_mut().run_schedule(FixedUpdate);
+    let fault = server
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("rule tick overflow must fault");
+    assert!(fault.contains("overflow"), "{fault}");
+
+    server.world_mut().entity_mut(entity).insert((
+        Transform::from_xyz(50., 0., 0.),
+        ExactHealth::full(1),
+        Hunger::new(1, 8).unwrap(),
+    ));
+    server.world_mut().spawn((
+        Replicated,
+        next_id,
+        Transform::from_xyz(9., 0., 0.),
+        CoreRequiredPerception::PUBLIC,
+    ));
+    sync(&mut server, &mut client);
+
+    assert_eq!(
+        **server.world().resource::<ServerTick>(),
+        tick_before,
+        "faulted server must not advance or send another replication tick"
+    );
+    assert!(room.public_plan(&server).is_err());
+    let world = client.world_mut();
+    assert_eq!(
+        world
+            .get::<AuthoritativeSnapshot>(replica)
+            .unwrap()
+            .state
+            .translation,
+        Vec3::ZERO,
+        "pose snapshot must remain at the last healthy step"
+    );
+    assert_eq!(
+        world.get::<ExactHealth>(replica),
+        Some(&ExactHealth::full(12))
+    );
+    assert_eq!(
+        world.get::<OwnerHunger>(replica),
+        Some(&OwnerHunger { current: 4, max: 8 }),
+        "owner projection must not publish the faulted step"
+    );
+    assert!(world
+        .query::<&StableEntityId>()
+        .iter(world)
+        .all(|value| *value != next_id));
+}
+
+#[test]
 fn owner_snapshot_is_revoked_on_ambiguity_handoff_and_disconnect() {
     let mut server = room_candidate(60.);
     let room = RuleRoom::host(&mut server).unwrap();

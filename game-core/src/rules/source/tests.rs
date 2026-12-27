@@ -1,6 +1,6 @@
 use super::*;
 use crate::package::PackageManifest;
-use game_engine::rules::plan_new;
+use crate::rules::plan_new;
 
 fn package(id: &str, text: &str, after: &[&str]) -> LoadedPackage {
     let path = "rules/test.jsonc".to_owned();

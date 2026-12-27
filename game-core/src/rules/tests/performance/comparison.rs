@@ -1,6 +1,6 @@
 //! 独立的 PreCombat 快照基准；不改变生产调度、预算和存档。
 use super::*;
-use game_engine::rules::{Action, Attribute, Trigger};
+use crate::rules::{Action, Attribute, Trigger};
 use std::sync::OnceLock;
 
 const WIDTH: usize = 8;

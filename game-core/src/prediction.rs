@@ -324,14 +324,18 @@ pub struct PredictionPlugin;
 
 impl Plugin for PredictionPlugin {
     fn build(&self, app: &mut App) {
-        let record = record_local_history.before(RenderSampleSystems);
+        let record = record_local_history
+            .before(RenderSampleSystems)
+            .run_if(crate::rules::simulation_healthy);
         #[cfg(feature = "physics")]
         let record = record.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
         app.add_plugins(RollbackPlugin).add_systems(
             FixedPostUpdate,
             (
                 record,
-                sample_render_states::<Snapshot>.in_set(RenderSampleSystems),
+                sample_render_states::<Snapshot>
+                    .in_set(RenderSampleSystems)
+                    .run_if(crate::rules::simulation_healthy),
             ),
         );
     }

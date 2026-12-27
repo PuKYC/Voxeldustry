@@ -1625,6 +1625,83 @@ mod tests {
     }
 
     #[test]
+    fn real_rule_fault_blocks_streaming_unload_writes_before_store_handoff() {
+        use crate::gameplay::{DeathPlugin, GameplayPlugin};
+        use crate::rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick};
+        use crate::voxel::stream::PendingUnload;
+        use game_engine::residency::Residency;
+
+        let dir = TempDir::new("fault_unload");
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, StableIdPlugin, WorldPlugin, GameVoxelPlugin));
+        app.insert_resource(Time::<Fixed>::from_hz(60.0))
+            .insert_resource(PreparedRules::builtin(false).unwrap())
+            .insert_resource(RuleSaveSession(None))
+            .insert_resource(TerrainMode::Streaming)
+            .insert_resource(TerrainConfig {
+                radius_blocks: 0,
+                max_lod: 0,
+                ..TerrainConfig::default()
+            })
+            .insert_resource(SaveRoot(dir.path().to_path_buf()))
+            .add_plugins((
+                GameplayPlugin,
+                TerrainPlugin,
+                StreamingWorldPlugin,
+                DeathPlugin,
+            ));
+        app.finish();
+        app.cleanup();
+        app.update();
+
+        let (body, chunk) = {
+            let world = app.world_mut();
+            let mut query = world.query_filtered::<(Entity, &StableEntityId), With<VoxVolume>>();
+            let (_, id) = query.iter(world).next().expect("boot creates terrain body");
+            (BodyKey::new(*id), chunk_key(0, 0, 0))
+        };
+        // 流式阶段早于玩法；在故障后的下一步验证卸载请求不会交给后台。
+        app.insert_resource(RuleTick(u64::MAX));
+        app.world_mut().run_schedule(FixedUpdate);
+        app.world_mut().resource_mut::<PendingUnloads>().0.insert(
+            (body, chunk),
+            PendingUnload {
+                from: Residency::Render,
+                version: None,
+                failed: false,
+            },
+        );
+        app.world_mut().run_schedule(FixedUpdate);
+
+        let fault = app
+            .world()
+            .resource::<RuleFault>()
+            .0
+            .clone()
+            .expect("rule tick overflow must fault");
+        assert!(fault.contains("overflow"), "{fault}");
+        assert!(app.world().contains_resource::<SaveBlocked>());
+        assert_eq!(
+            app.world()
+                .resource::<PendingUnloads>()
+                .0
+                .get(&(body, chunk))
+                .and_then(|entry| entry.version),
+            None,
+            "faulted step must not hand unload records to the save store"
+        );
+        assert_eq!(
+            app.world().resource::<SaveStore>().dirty_count(),
+            0,
+            "no unload write may enter the store while faulted"
+        );
+        assert!(save_tree(dir.path()).is_empty());
+        app.world_mut()
+            .resource_mut::<SaveStore>()
+            .shutdown_worker();
+    }
+
+    #[test]
     fn streaming_v3_player_moves_across_regions_then_dies_without_reappearing() {
         use crate::gameplay::{death::DamageEvent, DeathPlugin, GameplayPlugin};
         use crate::input::control::{ControlledBy, InputSourceId};

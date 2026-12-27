@@ -83,7 +83,9 @@ impl Plugin for PhysicsPlayerPlugin {
         )
         .add_systems(
             FixedPostUpdate,
-            sync_player_velocity.in_set(PhysicsPlayerOutput),
+            sync_player_velocity
+                .in_set(PhysicsPlayerOutput)
+                .run_if(crate::rules::simulation_healthy),
         );
     }
 }

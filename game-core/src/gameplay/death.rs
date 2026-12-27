@@ -10,6 +10,12 @@ use std::collections::BTreeMap;
 mod checkpoint;
 pub(crate) use checkpoint::DeathCheckpoint;
 
+/// 完整死亡运行时的规范字节：受理步、投递状态、生产者序号与计数。
+/// 未安装或暂不可采集死亡运行时时返回错误，由调用方编码明确的缺省标记。
+pub(crate) fn checksum_bytes(world: &mut World) -> Result<Vec<u8>, String> {
+    DeathCheckpoint::capture(world)?.encode()
+}
+
 use crate::privacy::ExactHealth;
 use crate::rules::is_authority;
 
@@ -214,5 +220,7 @@ pub struct EventDeath {
 // 注册进 `CorePrivacyScope`。不要在这里再新建第二套 Health。
 // 类型文档见 `privacy.rs`。
 
+#[cfg(test)]
+mod checksum_tests;
 #[cfg(test)]
 mod tests;

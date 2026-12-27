@@ -1905,9 +1905,10 @@ fn readonly_legacy_v3_without_identity_reports_explicit_fallback() {
 
     let (dir, paths, meta, frozen) = build_v3_slot("readonly_v3_legacy_identity", true, 60.0);
     let mut legacy = frozen.clone();
-    legacy
-        .sections
-        .retain(|section| section.id != crate::rules::identity::IDENTITY_SECTION_ID);
+    legacy.sections.retain(|section| {
+        section.id != crate::rules::identity::IDENTITY_SECTION_ID
+            && section.id != "core:diagnostics"
+    });
     assert_eq!(legacy.sections.len(), 7);
     write_world_meta_with_frozen(&paths, &meta, Some(&legacy)).unwrap();
     let files_before = sorted_file_list(dir.path());

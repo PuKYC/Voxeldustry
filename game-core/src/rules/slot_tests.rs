@@ -1,7 +1,7 @@
 //! S08：在真实求值和提交之间破坏最后一个槽，前面的有效输出也不能泄漏。
 use super::*;
 use crate::gameplay::{DeathPlugin, EngineSetPlugin};
-use game_engine::rules::{Condition, Program, Rule};
+use crate::rules::{Condition, Program, Rule};
 
 fn candidate() -> App {
     let rule = |name: &str, attribute| Rule {

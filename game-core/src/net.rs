@@ -132,6 +132,7 @@ impl Plugin for CoreNetSharedPlugin {
             .configure_sets(
                 PostUpdate,
                 (
+                    ServerSystems::IncrementTick.run_if(session::can_publish),
                     ServerSystems::Send.run_if(session::can_publish),
                     ServerSystems::SendPackets.run_if(session::can_publish),
                 ),
@@ -226,7 +227,8 @@ impl Plugin for CoreNetServerPlugin {
                 FixedPreUpdate,
                 consume_inputs
                     .after(InputSet::Availability)
-                    .before(InputSet::Apply),
+                    .before(InputSet::Apply)
+                    .run_if(crate::rules::simulation_healthy),
             )
             .add_systems(
                 FixedUpdate,
@@ -474,6 +476,7 @@ impl Plugin for CoreNetClientPlugin {
             FixedPreUpdate,
             send_input
                 .after(InputSet::Apply)
+                .run_if(crate::rules::simulation_healthy)
                 .run_if(in_state(ClientState::Connected)),
         );
     }

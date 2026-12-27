@@ -548,8 +548,8 @@ pub(super) fn read_target(
 ///
 /// `SavePaths::read_only` 保证读失败不会产生 `.corrupt` / `.recovered` /
 /// quarantine 落盘。冻结段先与 capture 逐字节比对（含定义版本和指纹），再用
-/// 现有规则预检接口验证必需段（旧七段或带 `core:identity` 的八段）、
-/// 固定步配置与引用一致性。
+/// 现有规则预检接口验证必需段（旧七段、带 `core:identity` 的八段或含
+/// `core:diagnostics` 的新布局）、固定步配置与引用一致性。
 pub(super) fn validate_captured_slot(
     paths: &SavePaths,
     capture: &WorldCapture,

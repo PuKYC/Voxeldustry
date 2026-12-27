@@ -71,6 +71,15 @@ fn slot_error(code: &str, message: impl Into<String>) -> ModuleBuildFailure {
     }
 }
 
+/// 规则运行时需要 gameplay 提供阶段/输入、death 提供生命/伤害/死亡绑定。
+/// 裁剪掉这两者的 profile 保持无规则，不能在正式建档时被强制补规则。
+fn profile_supports_rules(selection: &[&str]) -> bool {
+    crate::world::resolve_plugins(selection).is_ok_and(|entries| {
+        let has = |id: &str| entries.iter().any(|entry| entry.id == id);
+        has("gameplay") && has("death")
+    })
+}
+
 /// 只读获取存档元数据；文件损坏或缺失时返回结构化错误，不尝试建档。
 pub fn read_slot_meta(root: &std::path::Path) -> Result<WorldMeta, ModuleBuildFailure> {
     read_slot(root).map(|(meta, _)| meta)
@@ -556,6 +565,17 @@ impl CoreGameModule {
                 self.read_only,
             )?;
         }
+        // 正式新建可写世界一律冻结规则与系统图，即使未开启饥饿：
+        // - 常规入口（create_bevy_world / run_bevy_backend 的 Create）默认饥饿关闭；
+        // - 显式生存入口或带 --options 的入口沿用调用方给出的最终值；
+        // - 无 gameplay/death 的裁剪 profile 仍保持无规则，旧 Auto/兼容入口不变。
+        let implicit_rules = self.create_rules.is_none()
+            && self.slot_mode == WorldSlotMode::Create
+            && !self.read_only
+            && profile_supports_rules(&selection);
+        let effective_create_rules = self
+            .create_rules
+            .or_else(|| implicit_rules.then(|| RuleOptions::survival(false)));
         let builder = CoreGameBuilder::new(mods, overrides)
             .profile(&selection)
             .read_only(self.read_only);
@@ -583,7 +603,7 @@ impl CoreGameModule {
             }
             prepared
         } else {
-            let builder = if let Some(options) = self.create_rules {
+            let builder = if let Some(options) = effective_create_rules {
                 builder.offline_rule_options(options)
             } else {
                 builder
@@ -626,11 +646,11 @@ impl CoreGameModule {
             app.insert_resource(revision);
         }
         if resume_spawn
-            || (self.create_rules.is_some() && self.voxel_viewer && cfg!(feature = "physics"))
+            || (effective_create_rules.is_some() && self.voxel_viewer && cfg!(feature = "physics"))
         {
             app.insert_resource(crate::world::save::PendingViewerSpawn);
         }
-        if self.create_rules.is_some() || frozen.is_some() {
+        if effective_create_rules.is_some() || frozen.is_some() {
             app.insert_resource(RuleSaveSession(frozen));
         }
         if let Some(saved) = &meta {
@@ -1456,6 +1476,159 @@ mod tests {
         assert!(!truncated.world().contains_resource::<RuleSaveSession>());
         assert_eq!(std::fs::read(paths.world_meta()).unwrap(), original[..10]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ordinary_writable_create_freezes_death_only_rules_and_grouping() {
+        use crate::rules::{PreparedRules, RuleSaveSession, RuleTick, SurvivalDefaults};
+
+        let root = survival_path();
+        let mut create = module(TerrainMode::Streaming, Some(root.clone()));
+        create.slot_mode = WorldSlotMode::Create;
+        let mut app = assembly_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        create.build(&mut app);
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+
+        let rules = app.world().resource::<PreparedRules>().clone();
+        assert!(
+            !rules.survival(),
+            "常规建档未开饥饿时也必须冻结规则，但饥饿默认关闭"
+        );
+        let expected = crate::rules::source::with_options(&[], RuleOptions::survival(false))
+            .unwrap()
+            .into_prepared();
+        assert_eq!(rules.fingerprint(), expected.fingerprint());
+        let starvation = rules
+            .program()
+            .rules()
+            .iter()
+            .find(|rule| rule.id == "core:starvation")
+            .expect("冻结程序包含饥饿声明");
+        assert!(!starvation.enabled, "默认关闭饥饿，但保留声明");
+        let death = rules
+            .program()
+            .rules()
+            .iter()
+            .find(|rule| rule.id == "core:death")
+            .expect("冻结程序包含死亡规则");
+        assert!(death.enabled);
+        assert!(!rules.plan().batches().is_empty(), "必须冻结自动分组系统图");
+        assert!(app.world().contains_resource::<RuleSaveSession>());
+        assert!(app.world().resource::<RuleSaveSession>().0.is_none());
+        assert!(!app.world().contains_resource::<SurvivalDefaults>());
+        assert!(app.world().contains_resource::<RuleTick>());
+
+        app.finish();
+        app.cleanup();
+        app.update();
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        drop(app);
+
+        let (meta, frozen) = read_slot(&root).unwrap();
+        let archive = frozen.expect("常规 Create 必须写出 v3 冻结规则与调度图");
+        for section in ["core:program", "core:schedule"] {
+            assert!(
+                archive.sections.iter().any(|s| s.id == section),
+                "缺少冻结段 {section}"
+            );
+        }
+        let (saved_rules, _) = crate::rules::RuleCheckpoint::prepare_frozen(&archive).unwrap();
+        assert_eq!(saved_rules.fingerprint(), rules.fingerprint());
+        let (_, options) = read_creation_config(&root).unwrap();
+        let options = options.expect("v3 档可以复制建档配置");
+        assert_eq!(options.survival, Some(false));
+        assert_eq!(options.interval_ticks, Some(60));
+        assert_eq!(options.damage_amount, Some(1));
+
+        let before = save_tree(&root);
+        let mut open = module(TerrainMode::Streaming, Some(root.clone()));
+        open.slot_mode = WorldSlotMode::Open;
+        let mut reopened = assembly_app();
+        reopened.insert_resource(crate::world::WorldSaveConfig {
+            autosave_interval_ticks: None,
+        });
+        open.build(&mut reopened);
+        assert_eq!(reopened.world().get_resource::<ModuleBuildFailure>(), None);
+        assert_eq!(
+            reopened.world().resource::<RuleSaveSession>().0.as_ref(),
+            Some(&archive)
+        );
+        assert_eq!(
+            reopened.world().resource::<PreparedRules>().fingerprint(),
+            rules.fingerprint()
+        );
+        reopened.finish();
+        reopened.cleanup();
+        reopened.update();
+        assert!(
+            reopened
+                .world()
+                .resource::<crate::world::streaming::WorldLoadReport>()
+                .loaded_from_save
+        );
+        drop(reopened);
+        assert_eq!(save_tree(&root), before, "普通打开不改写冻结段或原档");
+        assert_eq!(read_slot_meta(&root).unwrap(), meta);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ruleless_profiles_and_compat_entries_remain_unfrozen() {
+        use crate::rules::{PreparedRules, RuleSaveSession, RuleTick};
+
+        // 非 gameplay/death 的裁剪 profile：保留无规则语义，不写 v3 冻结段。
+        let root = survival_path();
+        let mut create = module(TerrainMode::Streaming, Some(root.clone()));
+        create.slot_mode = WorldSlotMode::Create;
+        create.plugins = Some(
+            REQUIRED_WORLD_PLUGINS
+                .iter()
+                .map(|id| id.to_string())
+                .collect(),
+        );
+        let mut app = assembly_app();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::ZERO,
+        ));
+        create.build(&mut app);
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        assert!(!app.world().contains_resource::<PreparedRules>());
+        assert!(!app.world().contains_resource::<RuleSaveSession>());
+        assert!(!app.world().contains_resource::<RuleTick>());
+        app.finish();
+        app.cleanup();
+        app.update();
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        drop(app);
+        assert!(read_slot(&root).unwrap().1.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+
+        // 无存档测试世界：沿用原入口，不安装冻结 PreparedRules。
+        let mut no_save = module(TerrainMode::Eager, None);
+        no_save.slot_mode = WorldSlotMode::Auto;
+        let mut app = assembly_app();
+        no_save.build(&mut app);
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        assert!(!app.world().contains_resource::<PreparedRules>());
+        assert!(!app.world().contains_resource::<RuleSaveSession>());
+        assert!(app.world().contains_resource::<RuleTick>());
+
+        // 普通 Auto 兼容入口（目录尚无存档）：仍按旧 v2 流程，不升级成冻结世界。
+        let root = survival_path();
+        let mut compat = module(TerrainMode::Streaming, Some(root.clone()));
+        compat.slot_mode = WorldSlotMode::Auto;
+        let mut app = assembly_app();
+        compat.build(&mut app);
+        assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
+        assert!(!app.world().contains_resource::<PreparedRules>());
+        assert!(!app.world().contains_resource::<RuleSaveSession>());
+        drop(app);
+        if root.exists() {
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

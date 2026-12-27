@@ -742,10 +742,10 @@ impl BevyAppManager {
             return failed_request((param_error_code(&e), e.to_string()));
         }
         // 新世界沿用游戏的默认 profile；玩家只决定启用哪些玩法包。
-        if let Some(options) = survival {
-            if let Err(errors) = source::with_options_detailed(&packages, options) {
-                return failed_request(("world.rules", errors.to_string()));
-            }
+        // 正式新建可写世界即使不启用生存也冻结规则与系统图，且默认关闭饥饿。
+        let rule_options = survival.unwrap_or_else(|| RuleOptions::survival(false));
+        if let Err(errors) = source::with_options_detailed(&packages, rule_options) {
+            return failed_request(("world.rules", errors.to_string()));
         }
         self.launch_backend(
             BevyBackendConfig {
@@ -753,7 +753,7 @@ impl BevyAppManager {
                 param_overrides: overrides,
                 ..slot_config(fixed_hz, runner_hz, dir, WorldSlotMode::Create)
             },
-            survival,
+            Some(rule_options),
         );
         request_result(true, Array::new())
     }

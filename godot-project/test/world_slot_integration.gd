@@ -122,9 +122,19 @@ func run() -> void:
 		return
 	await _stop()
 
-	_check(not _read_meta(slot_a).is_empty(), "建档后 A 写出 world.meta")
+	var meta_a := _read_meta(slot_a)
+	_check(meta_a.size() >= 10 and meta_a.decode_u16(8) == 3,
+		"普通建档即使未开饥饿也写出 v3 冻结规则与调度图")
 	_check(not _read_meta(slot_b).is_empty(), "建档后 B 写出 world.meta")
-	await _copy_draft(slot_b, "EditedB", {})
+	var basic_config := preload("res://ui/world/world_copy_config.gd").new()
+	_check(basic_config.read_slot(manager, slot_a).is_empty(),
+		"普通建档可复制冻结规则配置")
+	_check(basic_config.rules.get("enabled") == false
+		and basic_config.rules.get("interval_ticks") == 60
+		and basic_config.rules.get("damage_amount") == 1,
+		"普通建档冻结死亡规则且默认关闭饥饿")
+	await _copy_draft(slot_b, "EditedB",
+		{"enabled": false, "interval_ticks": 60, "damage_amount": 1})
 
 	# 4) 交替读档，只传存档路径；包选择与世界参数随各自存档恢复。
 	if not await _load(slot_b, "读档 B（首次）"):

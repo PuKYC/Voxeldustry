@@ -5,12 +5,9 @@ use super::{
     Hunger, PreparedRules, RuleFault, RuleTick,
 };
 use crate::privacy::ExactHealth;
+use crate::rules::{Attribute, Rule, Trigger, MAX_TICKS};
 use bevy::prelude::*;
-use game_engine::{
-    identity::StableEntityId,
-    rules::{Attribute, Rule, Trigger, MAX_TICKS},
-    save::MAX_SECTION_PAYLOAD_LEN,
-};
+use game_engine::{identity::StableEntityId, save::MAX_SECTION_PAYLOAD_LEN};
 use std::collections::BTreeMap;
 
 const VERSION: u16 = 1;
@@ -318,7 +315,7 @@ impl Entry {
 mod tests {
     use super::*;
     use crate::gameplay::{DeathPlugin, GameplayPlugin};
-    use game_engine::rules::Program;
+    use crate::rules::Program;
 
     fn app() -> App {
         let built = PreparedRules::builtin(true).unwrap();

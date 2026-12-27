@@ -1,13 +1,13 @@
 use crate::gameplay::death::{Deaths, PendingDespawn};
 use crate::privacy::ExactHealth;
 use crate::rules::runtime::{Active, State};
-use crate::rules::{Hunger, RuleTick};
-use bevy::prelude::*;
-use game_engine::identity::StableEntityId;
-use game_engine::rules::{
+use crate::rules::{
     Action, Attribute, Kernel, Node, Phase, Plan, Program, Trigger, MAX_ACTIONS, MAX_RULES,
     MAX_TICKS, MAX_WATCHERS,
 };
+use crate::rules::{Hunger, RuleTick};
+use bevy::prelude::*;
+use game_engine::identity::StableEntityId;
 
 struct Encoder(blake3::Hasher);
 
@@ -143,9 +143,7 @@ pub fn world_identity(definition: [u8; 32], seed: u64, generator_version: u32) -
     out.finish()
 }
 
-/// 在阶段提交后比较权威实例。没有稳定 ID 的本地实体不参与跨端比较。
-pub fn rules_checksum_v1(world: &mut World) -> [u8; 32] {
-    let mut out = Encoder::new(b"voxeldustry.rules.checksum.v1");
+fn encode_rule_state(out: &mut Encoder, world: &mut World) {
     let tick = world.get_resource::<RuleTick>().map_or(0, |tick| tick.0);
     out.bytes(&tick.to_le_bytes());
     out.u32(world.get_resource::<Deaths>().map_or(0, |d| d.count));
@@ -195,6 +193,29 @@ pub fn rules_checksum_v1(world: &mut World) -> [u8; 32] {
                 }
             }
         }
+    }
+}
+
+/// 在阶段提交后比较权威实例。没有稳定 ID 的本地实体不参与跨端比较。
+/// 保留 v1 字节契约以兼容既有基线与外部比较。
+pub fn rules_checksum_v1(world: &mut World) -> [u8; 32] {
+    let mut out = Encoder::new(b"voxeldustry.rules.checksum.v1");
+    encode_rule_state(&mut out, world);
+    out.finish()
+}
+
+/// 在 v1 规则状态之外纳入完整死亡运行时：待处理死亡的受理步、投递状态、
+/// 投递序号以及生产者序号。正式回归与重演使用此完整校验值。
+pub fn rules_checksum_v2(world: &mut World) -> [u8; 32] {
+    let mut out = Encoder::new(b"voxeldustry.rules.checksum.v2");
+    encode_rule_state(&mut out, world);
+    match crate::gameplay::death::checksum_bytes(world) {
+        Ok(bytes) => {
+            out.bytes(&[1]);
+            out.len(bytes.len());
+            out.bytes(&bytes);
+        }
+        Err(_) => out.bytes(&[0]),
     }
     out.finish()
 }

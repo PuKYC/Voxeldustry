@@ -1,12 +1,14 @@
 //! C03：可下调步预算、整批拒绝、故障可定位与故障步不可保存。
 use super::{Active, RuleCommandBudget, RuleFault, State, MAX_COMMANDS};
 use crate::gameplay::{
-    death::{DamageEvent, DeathPlugin},
+    death::{DamageEvent, DeathPlugin, Deaths},
     GameplayPlugin,
 };
 use crate::package::{LoadedPackage, PackageData, PackageManifest};
 use crate::privacy::ExactHealth;
-use crate::rules::{source, Hunger, PreparedRules, RuleCheckpoint, RuleMetrics, SimulationRole};
+use crate::rules::{
+    source, Hunger, PreparedRules, RuleCheckpoint, RuleMetrics, RuleSaveSession, SimulationRole,
+};
 use bevy::prelude::*;
 use game_engine::identity::StableEntityId;
 
@@ -223,4 +225,214 @@ fn single_rule_100k_due_still_faults_at_default_budget() {
     }
     let error = RuleCheckpoint::freeze(app.world_mut()).unwrap_err();
     assert!(error.contains("faulted rules"), "{error}");
+}
+
+fn spawn_local_subject(app: &mut App, hunger: i32) -> Entity {
+    app.world_mut()
+        .spawn((ExactHealth::full(10), Hunger::new(hunger, 10).unwrap()))
+        .id()
+}
+
+#[test]
+fn offline_save_session_requires_stable_ids_before_settlement() {
+    let mut app = app(burn_rules(), None);
+    app.insert_resource(RuleSaveSession(None));
+    let target = spawn_local_subject(&mut app, 10);
+    app.world_mut().run_schedule(FixedUpdate);
+
+    let fault = app
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("offline save session must reject missing stable ID");
+    assert!(fault.contains("missing stable ID"), "{fault}");
+    assert_eq!(app.world().get::<ExactHealth>(target).unwrap().current, 10);
+    assert!(app.world().resource::<Messages<DamageEvent>>().is_empty());
+    assert!(app.world().resource::<State>().active.is_empty());
+    assert!(RuleCheckpoint::freeze(app.world_mut()).is_err());
+}
+
+#[test]
+fn server_authority_rejects_missing_stable_id_before_settlement() {
+    let mut app = app(burn_rules(), None);
+    *app.world_mut().resource_mut::<SimulationRole>() = SimulationRole::ServerAuthority;
+    let target = spawn_local_subject(&mut app, 10);
+    app.world_mut().run_schedule(FixedUpdate);
+
+    let fault = app
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("server authority must reject missing stable ID");
+    assert!(fault.contains("missing stable ID"), "{fault}");
+    assert_eq!(app.world().get::<ExactHealth>(target).unwrap().current, 10);
+    assert!(app.world().resource::<Messages<DamageEvent>>().is_empty());
+    assert!(app.world().resource::<State>().active.is_empty());
+}
+
+#[test]
+fn offline_save_session_rejects_duplicate_and_rebound_stable_ids() {
+    let mut duplicate = app(burn_rules(), None);
+    duplicate.insert_resource(RuleSaveSession(None));
+    let first = duplicate
+        .world_mut()
+        .spawn((
+            StableEntityId(1),
+            ExactHealth::full(10),
+            Hunger::new(10, 10).unwrap(),
+        ))
+        .id();
+    let second = duplicate
+        .world_mut()
+        .spawn((
+            StableEntityId(1),
+            ExactHealth::full(10),
+            Hunger::new(10, 10).unwrap(),
+        ))
+        .id();
+    duplicate.world_mut().run_schedule(FixedUpdate);
+    let fault = duplicate
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("duplicate stable ID must fault");
+    assert!(
+        fault.contains("duplicate or rebound stable ID 1"),
+        "{fault}"
+    );
+    assert_eq!(
+        duplicate.world().get::<ExactHealth>(first).unwrap().current,
+        10
+    );
+    assert_eq!(
+        duplicate
+            .world()
+            .get::<ExactHealth>(second)
+            .unwrap()
+            .current,
+        10
+    );
+    assert!(duplicate
+        .world()
+        .resource::<Messages<DamageEvent>>()
+        .is_empty());
+
+    let mut rebound = app(burn_rules(), None);
+    rebound.insert_resource(RuleSaveSession(None));
+    let target = rebound
+        .world_mut()
+        .spawn((
+            StableEntityId(1),
+            ExactHealth::full(10),
+            Hunger::new(10, 10).unwrap(),
+        ))
+        .id();
+    rebound.world_mut().run_schedule(FixedUpdate);
+    assert!(rebound.world().resource::<RuleFault>().0.is_none());
+    assert_eq!(
+        rebound.world().get::<ExactHealth>(target).unwrap().current,
+        8
+    );
+    rebound
+        .world_mut()
+        .entity_mut(target)
+        .insert(StableEntityId(2));
+    rebound.world_mut().run_schedule(FixedUpdate);
+    let fault = rebound
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("rebound stable ID must fault");
+    assert!(
+        fault.contains("duplicate or rebound stable ID 2"),
+        "{fault}"
+    );
+    assert_eq!(
+        rebound.world().get::<ExactHealth>(target).unwrap().current,
+        8
+    );
+}
+
+#[test]
+fn strict_session_activation_rejects_preexisting_local_subject() {
+    let mut app = app(burn_rules(), None);
+    let target = spawn_local_subject(&mut app, 10);
+    app.world_mut().run_schedule(FixedUpdate);
+    assert!(app.world().resource::<RuleFault>().0.is_none());
+    assert_eq!(app.world().get::<ExactHealth>(target).unwrap().current, 8);
+
+    app.insert_resource(RuleSaveSession(None));
+    app.world_mut().run_schedule(FixedUpdate);
+    let fault = app
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("strict activation must scan existing subjects");
+    assert!(fault.contains("missing stable ID"), "{fault}");
+    assert_eq!(app.world().get::<ExactHealth>(target).unwrap().current, 8);
+}
+
+#[test]
+fn strict_session_rejects_reused_stable_id_after_despawn() {
+    let mut app = app(burn_rules(), None);
+    app.insert_resource(RuleSaveSession(None));
+    let first = app
+        .world_mut()
+        .spawn((
+            StableEntityId(7),
+            ExactHealth::full(10),
+            Hunger::new(10, 10).unwrap(),
+        ))
+        .id();
+    app.world_mut().run_schedule(FixedUpdate);
+    assert!(app.world().resource::<RuleFault>().0.is_none());
+    assert_eq!(app.world().get::<ExactHealth>(first).unwrap().current, 8);
+
+    app.world_mut().despawn(first);
+    let second = app
+        .world_mut()
+        .spawn((
+            StableEntityId(7),
+            ExactHealth::full(10),
+            Hunger::new(10, 10).unwrap(),
+        ))
+        .id();
+    app.world_mut().run_schedule(FixedUpdate);
+    let fault = app
+        .world()
+        .resource::<RuleFault>()
+        .0
+        .clone()
+        .expect("reused stable ID must fault in strict session");
+    assert!(
+        fault.contains("duplicate or rebound stable ID 7"),
+        "{fault}"
+    );
+    assert_eq!(app.world().get::<ExactHealth>(second).unwrap().current, 10);
+    assert!(app.world().resource::<Messages<DamageEvent>>().is_empty());
+}
+
+#[test]
+fn local_compatibility_still_settles_without_stable_ids_or_save_session() {
+    let mut local = app(burn_rules(), None);
+    let target = spawn_local_subject(&mut local, 10);
+    local.world_mut().run_schedule(FixedUpdate);
+    assert!(local.world().resource::<RuleFault>().0.is_none());
+    assert_eq!(local.world().get::<ExactHealth>(target).unwrap().current, 8);
+
+    let mut death = app(PreparedRules::builtin(false).unwrap(), None);
+    let dying = death
+        .world_mut()
+        .spawn(ExactHealth { current: 0, max: 1 })
+        .id();
+    death.world_mut().run_schedule(FixedUpdate);
+    death.world_mut().run_schedule(FixedUpdate);
+    assert!(death.world().resource::<RuleFault>().0.is_none());
+    assert_eq!(death.world().resource::<Deaths>().count, 1);
+    assert!(death.world().get_entity(dying).is_err());
 }

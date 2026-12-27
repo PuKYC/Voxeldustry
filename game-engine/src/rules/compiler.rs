@@ -1,6 +1,6 @@
 use super::{
-    planner::invalid, split_code_prefix, BuildDiagnostic, BuildErrors, DiagnosticCode,
-    DiagnosticLocation, Error, RuleId, Trigger, MAX_ACTIONS, MAX_RULES, MAX_TICKS, MAX_WATCHERS,
+    split_code_prefix, BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation, Error,
+    RuleId, Trigger, MAX_ACTIONS, MAX_RULES, MAX_TICKS, MAX_WATCHERS,
 };
 use std::{
     cmp::Reverse,
@@ -8,6 +8,26 @@ use std::{
     fmt::Debug,
     num::NonZeroUsize,
 };
+
+thread_local! {
+    static PLANNER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 同步打开世界前后采样；线程隔离避免并行测试中其它世界的建档干扰。
+/// 只统计当前线程，不包含派发到工作线程的调用。
+pub fn planner_calls_on_current_thread() -> u64 {
+    PLANNER_CALLS.get()
+}
+
+fn record_planning() {
+    PLANNER_CALLS.set(PLANNER_CALLS.get().wrapping_add(1));
+}
+
+fn invalid(msg: impl std::fmt::Display) -> Error {
+    BuildDiagnostic::new(DiagnosticCode::PlanInvalid, msg.to_string())
+        .with_context("plan_version", "1")
+        .into()
+}
 
 /// 宿主解析后的有类型定义。每个阶段对应一个快照、依赖层和提交点；
 /// 模板标识必须覆盖读取方式和触发种类，不能包含周期、优先级等参数。
@@ -230,7 +250,7 @@ impl<D: Definition> Compiled<D> {
         limit: NonZeroUsize,
         mut emit: impl FnMut(u32, D::Stage, D::Kernel, &[RuleId]),
     ) {
-        super::planner::record_planning();
+        record_planning();
         let mut buckets = BTreeMap::new();
         for (i, r) in self.rules.iter().enumerate().filter(|(_, r)| r.enabled()) {
             let facts: BTreeSet<_> = r.required().iter().copied().collect();

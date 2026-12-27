@@ -90,7 +90,7 @@ fn replay_thread_counts() {
         for (i, digest) in expected.as_chunks::<32>().0.iter().enumerate() {
             step(&mut replay, 1);
             assert_eq!(
-                source::rules_checksum_v1(replay.world_mut()),
+                source::rules_checksum_v2(replay.world_mut()),
                 *digest,
                 "threads={threads} tick={}",
                 i + 160
@@ -121,7 +121,7 @@ fn replay_thread_counts() {
     let mut expected = Vec::new();
     for _ in 160..=222 {
         step(&mut live, 1);
-        expected.extend_from_slice(&source::rules_checksum_v1(live.world_mut()));
+        expected.extend_from_slice(&source::rules_checksum_v2(live.world_mut()));
     }
     std::fs::write(dir.join("expected"), expected).unwrap();
     for threads in ["1", "2", "4", "8"] {
@@ -233,7 +233,7 @@ fn measure(rules: &PreparedRules, n: usize, load: Load, samples: usize) {
             );
         }
         if !reject {
-            let digest = source::rules_checksum_v1(sim.world_mut());
+            let digest = source::rules_checksum_v2(sim.world_mut());
             assert_eq!(*checksum.get_or_insert(digest), digest);
         }
     }

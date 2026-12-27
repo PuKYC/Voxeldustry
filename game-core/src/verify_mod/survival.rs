@@ -4,7 +4,7 @@ use crate::{
     gameplay::{death::DeathRequest, DeathPlugin, EngineSetPlugin},
     privacy::ExactHealth,
     rules::{
-        source::{installed, rules_checksum_v1},
+        source::{installed, rules_checksum_v2},
         DamageEvent, EventDeath, Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleTick,
     },
 };
@@ -72,7 +72,7 @@ fn replay_from(world: &mut World) -> Result<App, String> {
     let checkpoint = RuleCheckpoint::capture(world)?;
     let mut replay = empty(world.resource::<PreparedRules>().clone());
     checkpoint.restore(replay.world_mut())?;
-    if rules_checksum_v1(world) != rules_checksum_v1(replay.world_mut()) {
+    if rules_checksum_v2(world) != rules_checksum_v2(replay.world_mut()) {
         return Err("恢复瞬间规则校验值不一致".into());
     }
     Ok(replay)
@@ -100,7 +100,7 @@ fn step(world: &mut World, tick: u32) -> Result<Step, String> {
     // 命令保留提交顺序和重复次数。仅在所有消费系统执行完后取走本步消息。
     let id = |entity| ids.get(&entity).copied().ok_or("规则输出指向未知探针");
     Ok(Step {
-        checksum: rules_checksum_v1(world),
+        checksum: rules_checksum_v2(world),
         damage: world
             .resource_mut::<Messages<DamageEvent>>()
             .drain()
@@ -259,6 +259,6 @@ mod tests {
         world.write_message(DamageEvent { entity, amount: 0 });
         let left = step(a.world_mut(), 1).unwrap();
         assert!(left.compare(world, 1).unwrap_err().contains("伤害"));
-        assert_eq!(left.checksum, rules_checksum_v1(world));
+        assert_eq!(left.checksum, rules_checksum_v2(world));
     }
 }

@@ -83,8 +83,8 @@ fn builder_restores_saved_definition_and_rejects_an_override() {
     step(&mut live, 1);
     assert_eq!(health(&live, actor), 1);
     assert_eq!(
-        source::rules_checksum_v1(live.world_mut()),
-        source::rules_checksum_v1(replay.world_mut())
+        source::rules_checksum_v2(live.world_mut()),
+        source::rules_checksum_v2(replay.world_mut())
     );
 }
 
@@ -215,8 +215,8 @@ fn v3_disk_replay_uses_the_saved_graph_and_delivery_state() {
         replay.insert_resource(Time::<Fixed>::from_duration(dt));
         RuleCheckpoint::restore_frozen(&data, replay.world_mut()).unwrap();
         assert_eq!(
-            source::rules_checksum_v1(live.world_mut()),
-            source::rules_checksum_v1(replay.world_mut())
+            source::rules_checksum_v2(live.world_mut()),
+            source::rules_checksum_v2(replay.world_mut())
         );
         step(&mut replay, (221 - cut) as usize);
         assert_eq!(replay.world().resource::<Deaths>().count, 1);
@@ -240,8 +240,8 @@ fn fresh_world_continues_before_damage_between_hits_and_after_death_request() {
         checkpoint.restore(restored.world_mut()).unwrap();
         for tick in cut..=222 {
             assert_eq!(
-                source::rules_checksum_v1(original.world_mut()),
-                source::rules_checksum_v1(restored.world_mut()),
+                source::rules_checksum_v2(original.world_mut()),
+                source::rules_checksum_v2(restored.world_mut()),
                 "cut={cut}, tick={tick}"
             );
             step(&mut original, 1);
@@ -439,7 +439,7 @@ fn r01_initial_health_one_zero_minus_one_death_requests() {
 
 #[test]
 fn r07_on_enter_does_not_refire_on_repeated_writes() {
-    use game_engine::rules::{Action, Attribute, Condition, Phase, Program, Rule, Trigger};
+    use crate::rules::{Action, Attribute, Condition, Phase, Program, Rule, Trigger};
 
     let mut rules = source::builtin(false).unwrap().rules().to_vec();
     rules.push(Rule {
@@ -565,7 +565,7 @@ fn p02_tampered_frozen_rules_are_rejected_without_touching_old_world_or_archive(
     step(&mut live, 91); // tick 190：starvation 在下一次 220 到期，剩余 30 步
     assert_eq!(live.world().resource::<RuleTick>().0, 190);
     assert_eq!(health(&live, entity), 1);
-    let checksum = source::rules_checksum_v1(live.world_mut());
+    let checksum = source::rules_checksum_v2(live.world_mut());
     let original = RuleCheckpoint::freeze(live.world_mut()).unwrap();
     {
         let payload = original
@@ -661,7 +661,7 @@ fn p02_tampered_frozen_rules_are_rejected_without_touching_old_world_or_archive(
             "case {expected_error:?}: {error}"
         );
         assert_eq!(
-            source::rules_checksum_v1(live.world_mut()),
+            source::rules_checksum_v2(live.world_mut()),
             checksum,
             "旧世界不得被恢复尝试改动"
         );
@@ -693,6 +693,20 @@ fn freeze_writes_core_identity_and_legacy_archive_still_restores() {
         .iter()
         .find(|section| section.id == IDENTITY_SECTION_ID)
         .expect("新冻结段必须包含 core:identity");
+    let diagnostics = archive
+        .sections
+        .iter()
+        .find(|section| section.id == crate::rules::frozen::DIAGNOSTICS_SECTION_ID)
+        .expect("新冻结段必须保留规则诊断来源");
+    assert_eq!(diagnostics.schema, 1);
+    let (prepared, _) = RuleCheckpoint::prepare_frozen(&archive).unwrap();
+    assert_eq!(
+        prepared
+            .origin("core:starvation")
+            .map(|origin| (origin.package.as_str(), origin.file.as_str())),
+        Some(("core", "rules/starvation.jsonc"))
+    );
+    assert!(prepared.location("core:starvation").is_some());
     assert_eq!(identity_section.schema, 1);
     let identity = DefinitionIdentity::decode(&identity_section.payload).unwrap();
     let ids: Vec<_> = identity
@@ -721,10 +735,20 @@ fn freeze_writes_core_identity_and_legacy_archive_still_restores() {
     legacy
         .sections
         .retain(|section| section.id != IDENTITY_SECTION_ID);
-    assert_eq!(legacy.sections.len(), 7, "旧 v3 保持七段布局");
+    assert_eq!(legacy.sections.len(), 8, "含诊断来源的旧 v3 兼容布局");
     let mut legacy_target = app(
         Some(PreparedRules::builtin(true).unwrap()),
         SimulationRole::OfflineAuthority,
     );
     RuleCheckpoint::restore_frozen(&legacy, legacy_target.world_mut()).unwrap();
+
+    legacy
+        .sections
+        .retain(|section| section.id != crate::rules::frozen::DIAGNOSTICS_SECTION_ID);
+    assert_eq!(legacy.sections.len(), 7, "原七段布局仍可恢复");
+    let mut oldest_target = app(
+        Some(PreparedRules::builtin(true).unwrap()),
+        SimulationRole::OfflineAuthority,
+    );
+    RuleCheckpoint::restore_frozen(&legacy, oldest_target.world_mut()).unwrap();
 }
