@@ -1257,6 +1257,99 @@ fn boundary_voxel_edits_survive_unload_reload_and_world_reopen() {
 }
 
 #[test]
+fn v3_actor_without_real_or_persist_keeps_its_chunk_without_a_store() {
+    let mut h = harness(vec![Answer::Miss]);
+    let key = chunk_key(3, 0, 0);
+    h.upgrade(key);
+    h.settle_all();
+    let runtime = crate::actor::runtime();
+    let archetype = crate::actor::archetype_for_player(&runtime);
+    let world = h.app.world_mut();
+    world.insert_resource(runtime);
+    world.insert_resource(crate::rules::RuleSaveSession(None));
+    let (actor, _) = world.spawn_stable(ChunkAnchor::new(h.body, key));
+    crate::actor::attach_actor(world, actor, archetype).unwrap();
+    h.demote(key);
+    h.tick();
+    assert!(h.volume().contains_chunk(&key));
+    assert!(h.will_unload().is_empty());
+    h.app
+        .world_mut()
+        .entity_mut(actor)
+        .insert(ChunkAnchor::new(h.body, ChunkKey::ZERO));
+    h.tick();
+    assert_eq!(h.will_unload().len(), 1);
+}
+
+#[test]
+fn v3_pending_death_blocks_both_unload_write_and_release_until_cleanup() {
+    let dir = TempDir::new("resident");
+    let mut h = harness(vec![]);
+    attach_save_store(&mut h, dir.path());
+    let key = chunk_key(3, 0, 0);
+    h.upgrade(key);
+    resolve_with_store(&mut h, key);
+    h.mark_edited(key);
+    let world = h.app.world_mut();
+    world.insert_resource(crate::rules::RuleSaveSession(None));
+    let (subject, _) = world.spawn_stable((
+        Persist {
+            prototype_type_id: 7,
+        },
+        ChunkAnchor::new(h.body, key),
+        crate::gameplay::death::PendingDespawn,
+    ));
+    h.demote(key);
+    h.tick();
+    assert_eq!(h.app.world().resource::<SaveStore>().dirty_count(), 0);
+    assert!(h.volume().contains_chunk(&key));
+    assert!(h.will_unload().is_empty());
+    assert_eq!(h.stats().pending_unloads, 1);
+
+    h.app.world_mut().despawn(subject);
+    h.tick();
+    flush_store(&h);
+    h.tick();
+    assert_eq!(h.will_unload().len(), 1);
+    let record = read_back(&h, dir.path(), key).unwrap();
+    assert!(record.content.is_some() && record.entities.is_empty());
+}
+
+#[test]
+fn v3_control_acquired_during_commit_invalidates_release_and_allows_revival() {
+    use crate::input::control::{ControlledBy, InputSourceId};
+    let dir = TempDir::new("resident-in-flight");
+    let mut h = harness(vec![]);
+    attach_save_store(&mut h, dir.path());
+    let key = chunk_key(2, 0, 1);
+    h.app
+        .world_mut()
+        .insert_resource(crate::rules::RuleSaveSession(None));
+    h.upgrade(key);
+    resolve_with_store(&mut h, key);
+    h.mark_edited(key);
+    h.demote(key);
+    h.tick();
+    let version =
+        |h: &Harness| h.app.world().resource::<PendingUnloads>().0[&(h.body, key)].version;
+    assert!(version(&h).is_some());
+    h.app.world_mut().spawn_stable((
+        ControlledBy {
+            source: InputSourceId(5),
+        },
+        ChunkAnchor::new(h.body, key),
+    ));
+    flush_store(&h);
+    h.tick();
+    assert_eq!(version(&h), None);
+    assert!(h.will_unload().is_empty());
+    h.upgrade(key);
+    h.tick();
+    assert!(h.volume().contains_chunk(&key));
+    assert_eq!(h.stats().pending_unloads, 0);
+}
+
+#[test]
 fn unload_persists_anchored_entities_in_same_record() {
     let dir = TempDir::new("unload-entities");
     let key = chunk_key(21, 0, 21);
@@ -2048,6 +2141,29 @@ fn hit_with_entities_emits_chunk_entities() {
     assert!(harness.volume().contains_chunk(&key));
     assert_eq!(harness.stats().loaded_from_store, 1);
     assert_eq!(harness.stats().generated, 0);
+}
+
+#[test]
+fn v3_store_hit_loads_terrain_without_replaying_old_subjects() {
+    let key = chunk_key(3, 0, 3);
+    let (bytes, _) = solid_bytes(STONE_BLOCK);
+    let mut h = harness(vec![Answer::Record(ChunkRecord {
+        generator_version: 1,
+        content: Some(bytes),
+        proposals: Vec::new(),
+        entities: vec![EntityRecord {
+            stable_entity_id: 7,
+            stable_type_id: 11,
+            payload: vec![1],
+        }],
+    })]);
+    h.app
+        .insert_resource(crate::rules::RuleSaveSession(None));
+    h.upgrade(key);
+    h.tick();
+    assert_eq!(h.stats().loaded_from_store, 1);
+    assert!(h.volume().contains_chunk(&key));
+    assert!(h.chunk_entities().is_empty());
 }
 
 #[test]

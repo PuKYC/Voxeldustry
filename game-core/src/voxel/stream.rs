@@ -68,7 +68,8 @@
 //!
 //! ## 实体恢复
 //!
-//! 存档命中且记录带实体、整块内容装成功时，[resolve_chunks] 发一条
+//! v3 会话由世界检查点统一恢复实体，流式命中只装体素，避免旧记录复活已死亡主体。
+//! 其余会话存档命中且记录带实体、整块内容装成功时，[advance_proposals] 发一条
 //! [ChunkEntities]（生成路径、空实体、intake 的「块已在容器」快路径都不发——
 //! 启动期的实体已由 `load_world` 应用）。真正的重建由 `WorldChunkPlugin` 的
 //! Lifecycle 阶段消费这条消息完成，流式层只负责把记录递过去。
@@ -523,6 +524,7 @@ pub fn intake_residency_changes(
 pub fn advance_proposals(
     config: Res<VoxelStreamConfig>,
     save_store: Option<Res<SaveStore>>,
+    session: Option<Res<crate::rules::RuleSaveSession>>,
     persistence: Res<ChunkPersistence>,
     world: WorldInputs,
     mut entities_out: MessageWriter<ChunkEntities>,
@@ -554,8 +556,9 @@ pub fn advance_proposals(
         filter_store_version(result, key, config.generator_version)
     };
 
+    let mut restore = session.is_none().then_some(&mut entities_out);
     for (pair, level) in keys {
-        match resolve_request(&mut io, pair, level, lookup, &mut entities_out) {
+        match resolve_request(&mut io, pair, level, lookup, restore.as_deref_mut()) {
             Resolution::Pending => pending_count += 1,
             Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
             Resolution::Generate => stage_chunk(&mut io, pair, &world),
@@ -600,7 +603,7 @@ fn resolve_request(
     pair: (BodyKey, ChunkKey),
     level: Residency,
     lookup: impl FnOnce(BodyKey, ChunkKey) -> StoreLookup,
-    entities_out: &mut MessageWriter<ChunkEntities>,
+    entities_out: Option<&mut MessageWriter<ChunkEntities>>,
 ) -> Resolution {
     let (body, key) = pair;
 
@@ -640,7 +643,7 @@ fn resolve_request(
         dirty.mark_edited_for(Some(body), key, VoxelBox::FULL);
     }
     let entities = record.entities;
-    if !entities.is_empty() {
+    if let Some(entities_out) = entities_out.filter(|_| !entities.is_empty()) {
         entities_out.write(ChunkEntities {
             body,
             key,
@@ -1134,6 +1137,16 @@ pub fn persist_pending_unloads(world: &mut World) {
         return;
     }
 
+    let pinned = crate::world::streaming::resident_chunks(world);
+    if world
+        .resource::<PendingUnloads>()
+        .0
+        .iter()
+        .all(|(pair, entry)| entry.version.is_some() || pinned.contains(pair))
+    {
+        return;
+    }
+
     let snapshot = {
         let world: &World = &*world;
         let (Some(registry), Some(opaque)) = (
@@ -1171,7 +1184,7 @@ pub fn persist_pending_unloads(world: &mut World) {
         let dirty = world.get_resource::<VoxelDirtySet>();
 
         for ((body, key), entry) in pending.0.iter_mut() {
-            if entry.version.is_some() {
+            if entry.version.is_some() || pinned.contains(&(*body, *key)) {
                 // 已经提交过：等确认，不要每 tick 重写。
                 continue;
             }
@@ -1252,6 +1265,8 @@ pub fn release_pending_unloads(world: &mut World) {
         return;
     }
 
+    // 提交后、确认前主体可能移入；无 worker、无存档的立即释放路径也必须复查。
+    let pinned = crate::world::streaming::resident_chunks(world);
     let mut ready = Vec::new();
     let mut kept = BTreeMap::new();
     {
@@ -1260,7 +1275,13 @@ pub fn release_pending_unloads(world: &mut World) {
         // 只读会话永远不会有写入确认（persist_pending_unloads 直接跳过），
         // 不特殊处理的话条目永远留在表里、块永不释放，内存只增不减。
         let read_only = world.contains_resource::<ReadOnlySession>();
-        for (pair, entry) in pending {
+        for (pair, mut entry) in pending {
+            if pinned.contains(&pair) {
+                // 原版本没有覆盖驻留期间的变化。解除保护后必须重新采集。
+                entry.version = None;
+                kept.insert(pair, entry);
+                continue;
+            }
             let release = match store {
                 _ if read_only => true,
                 // 没有存档 / 没有后台线程：永远不会确认，不能无限等。

@@ -222,7 +222,9 @@ impl Plugin for StreamingWorldPlugin {
         configure_tick_sets(app);
         app.add_systems(
             FixedUpdate,
-            block_unsafe_unloads.before(GameTickSet::Streaming),
+            block_unsafe_unloads
+                .after(GameTickSet::Residency)
+                .before(GameTickSet::Streaming),
         );
         app.init_resource::<super::save::EntityChunks>()
             .add_systems(
@@ -580,6 +582,78 @@ fn block_unsafe_unloads(world: &mut World) {
     {
         world.insert_resource(SaveBlocked);
     }
+    if world.contains_resource::<crate::rules::RuleSaveSession>()
+        && !world.contains_resource::<SaveBlocked>()
+        && !world.contains_resource::<ReadOnlySession>()
+    {
+        validate_residents(world);
+    }
+}
+
+// v3 启动时一次性恢复所有实体。Actor 的引用对象也可能只是一个 Persist 宿主，
+// 因此整个会话的实体都由世界检查点管理；流式层只独立提交不含主体的地形。
+type ResidentSubjects = Or<(
+    With<game_engine::save::Persist>,
+    With<game_engine::actor::ActorInstance>,
+    With<crate::gameplay::death::PendingDespawn>,
+    With<crate::input::control::ControlledBy>,
+    With<LocalPlayer>,
+    With<crate::privacy::ExactHealth>,
+    With<crate::rules::Hunger>,
+)>;
+
+fn validate_residents(world: &mut World) {
+    use game_engine::{identity::StableEntityId, residency::ChunkAnchor, save::Persist};
+    let mut ids = BTreeSet::new();
+    let mut subjects = world.query_filtered::<EntityRef, ResidentSubjects>();
+    for subject in subjects.iter(world) {
+        let id = subject.get::<StableEntityId>().map(|id| id.0);
+        // 仅由全局检查点保存的玩家没有 Persist。挂了 Persist 则必须能按块采集。
+        let reason = if !id.is_some_and(|id| id != 0 && ids.insert(id)) {
+            "稳定身份缺失、无效或重复"
+        } else if subject.get::<Persist>().is_some_and(|p| {
+            p.prototype_type_id == 0
+                || !subject
+                    .get::<ChunkAnchor>()
+                    .is_some_and(|a| a.body.is_valid())
+        }) {
+            "Persist 缺少有效原型或区块锚点"
+        } else if (subject.contains::<LocalPlayer>()
+            || subject.contains::<crate::input::control::ControlledBy>())
+            && !subject.contains::<game_engine::actor::ActorInstance>()
+            && !subject.contains::<crate::privacy::ExactHealth>()
+            && !subject.contains::<crate::rules::Hunger>()
+        {
+            // Participant::capture 只为这三类主体保存控制关系。
+            "规则检查点无法恢复控制关系"
+        } else {
+            continue;
+        };
+        error!(
+            "stream: v3 常驻主体 {:?} stable_id={id:?}：{reason}，拒绝写盘",
+            subject.id()
+        );
+        world.insert_resource(SaveBlocked);
+        break;
+    }
+}
+
+pub(crate) fn resident_chunks(
+    world: &mut World,
+) -> BTreeSet<(BodyKey, game_engine::voxel::ChunkKey)> {
+    if !world.contains_resource::<crate::rules::RuleSaveSession>() {
+        return BTreeSet::new();
+    }
+    // 移动或死亡到下一次世界提交之间，旧记录仍被磁盘上的检查点引用。
+    // 此时连 delete 都不能先发给后台，否则中断后旧检查点会丢失宿主。
+    let mut pinned = world
+        .get_resource::<super::save::EntityChunks>()
+        .map(|owned| owned.0.clone())
+        .unwrap_or_default();
+    let mut anchors =
+        world.query_filtered::<&game_engine::residency::ChunkAnchor, ResidentSubjects>();
+    pinned.extend(anchors.iter(world).map(|a| (a.body, a.chunk)));
+    pinned
 }
 
 /// 流式层只在卸载已确认后发出最终释放消息；未确认的写仍归本世界负责。
@@ -587,7 +661,14 @@ fn track_entity_chunks(
     mut arrivals: MessageReader<crate::voxel::stream::ChunkEntities>,
     mut releases: MessageReader<crate::voxel::stream::ChunkWillUnload>,
     mut owned: ResMut<super::save::EntityChunks>,
+    session: Option<Res<crate::rules::RuleSaveSession>>,
 ) {
+    if session.is_some() {
+        // v3 的归属只由 load_world / 全量保存维护，迟到的流式消息不能转移它。
+        arrivals.clear();
+        releases.clear();
+        return;
+    }
     for batch in arrivals.read() {
         owned.0.insert((batch.body, batch.key));
     }
@@ -1529,6 +1610,21 @@ mod tests {
     }
 
     #[test]
+    fn v3_rejects_an_unanchored_persistent_subject_before_streaming() {
+        let mut world = World::new();
+        world.insert_resource(crate::rules::RuleSaveSession(None));
+        world.spawn((
+            StableEntityId(42),
+            game_engine::save::Persist {
+                prototype_type_id: 7,
+            },
+            crate::gameplay::death::PendingDespawn,
+        ));
+        block_unsafe_unloads(&mut world);
+        assert!(world.contains_resource::<SaveBlocked>());
+    }
+
+    #[test]
     fn streaming_v3_player_moves_across_regions_then_dies_without_reappearing() {
         use crate::gameplay::{death::DamageEvent, DeathPlugin, GameplayPlugin};
         use crate::input::control::{ControlledBy, InputSourceId};
@@ -1614,12 +1710,26 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(ids(old.chunk), vec![id.0]);
+        // 强制旧块进入卸载队列，覆盖锚点已迁移、世界检查点尚未更新的窗口。
+        live.world_mut().resource_mut::<PendingUnloads>().0.insert(
+            (old.body, old.chunk),
+            crate::voxel::stream::PendingUnload {
+                from: game_engine::residency::Residency::Data,
+                version: None,
+                failed: false,
+            },
+        );
         live.world_mut()
             .get_mut::<Transform>(player)
             .unwrap()
             .translation
             .x = 60.;
         step(&mut live);
+        assert_eq!(
+            live.world().resource::<PendingUnloads>().0[&(old.body, old.chunk)].version,
+            None,
+            "旧宿主不得先由独立区块写入删除"
+        );
         let new = live.world().get::<ChunkAnchor>(player).unwrap().chunk;
         assert_ne!(
             game_engine::save::region_of(old.chunk),

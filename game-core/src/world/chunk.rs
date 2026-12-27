@@ -397,6 +397,11 @@ pub fn mark_dirty(
 /// - 单个实体应用失败只 `error!` 并跳过，不回滚整块、不 panic；
 /// - 缺 [PersistRegistry] / [OpaqueComponents]（headless 装配）时整条消息 warn 后跳过。
 pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkEntities>>) {
+    if world.contains_resource::<crate::rules::RuleSaveSession>() {
+        // v3 的宿主已在启动时整批恢复。旧区块缓存不能回滚锚点、覆盖组件或复活死者。
+        cursor.clear(world.resource::<Messages<ChunkEntities>>());
+        return;
+    }
     // 先把消息复制出来并释放 `Messages` 借用，后面才能继续改世界。
     let batches: Vec<ChunkEntities> = {
         let messages = world.resource::<Messages<ChunkEntities>>();
@@ -465,6 +470,11 @@ pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkE
 ///   `unregister_removed_stable_ids` 会在 PostUpdate 按 `RemovedComponents` 兜底；
 /// - 确定性：先按 `(StableEntityId, Entity)` 排序再逐个销毁，不依赖查询顺序。
 pub fn unload_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkWillUnload>>) {
+    if world.contains_resource::<crate::rules::RuleSaveSession>() {
+        // 防御迟到的消息；待死亡主体只能由死亡系统在 Cleanup 确认并销毁。
+        cursor.clear(world.resource::<Messages<ChunkWillUnload>>());
+        return;
+    }
     // 同一块可能在同 tick 收到重复消息：按块键去重，只处理一次。
     let mut targets: BTreeSet<(BodyKey, ChunkKey)> = BTreeSet::new();
     {
@@ -1013,6 +1023,44 @@ mod tests {
             key,
             entities,
         });
+    }
+
+    #[test]
+    fn v3_stale_messages_cannot_roll_back_despawn_or_resurrect_a_subject() {
+        let mut app = test_app();
+        attach_restore_registry(&mut app);
+        app.insert_resource(crate::rules::RuleSaveSession(None));
+        let b = body(21);
+        let old = ChunkKey::ZERO;
+        let current = ChunkKey::new(1, 0, 0);
+        let entity = spawn_persisted(&mut app, b, current, 88);
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(crate::gameplay::death::PendingDespawn);
+        let records = capture_records(b, old, 88, 5);
+        write_entities(&mut app, b, old, records.clone());
+        write_unload(&mut app, b, current, Residency::None);
+        app.world_mut().run_schedule(FixedUpdate);
+        let world = app.world_mut();
+        assert_eq!(world.get::<ChunkAnchor>(entity).unwrap().chunk, current);
+        assert!(world.get::<RestoreMarker>(entity).is_none());
+        assert_eq!(
+            world
+                .resource::<StableEntityIndex>()
+                .entity(StableEntityId(88)),
+            Some(entity)
+        );
+        world
+            .resource_mut::<StableEntityIndex>()
+            .remove_by_entity(entity);
+        world.despawn(entity);
+        write_entities(&mut app, b, old, records);
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(app
+            .world()
+            .resource::<StableEntityIndex>()
+            .entity(StableEntityId(88))
+            .is_none());
     }
 
     #[test]
