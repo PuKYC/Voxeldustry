@@ -85,6 +85,39 @@ impl Drop for TempDir {
     }
 }
 
+#[test]
+fn v1_requires_readonly_even_when_decoded_identity_matches_empty_v2() {
+    let dir = TempDir::new("legacy-version");
+    let paths = SavePaths::new(dir.path());
+    let main = paths.world_meta();
+    let recovered = paths.recovered(&main);
+    let v1 = empty_v1_meta();
+    let meta = game_engine::save::decode_world_meta(&v1).unwrap();
+    let v2 = game_engine::save::encode_world_meta(&meta).unwrap();
+    for (primary, recovery) in [(&v2, &v1), (&v1, &v2)] {
+        fs::write(&main, primary).unwrap();
+        fs::write(&recovered, recovery).unwrap();
+        let mut world = test_world(0);
+        let result = load_world(&mut world, &paths, 1);
+        if recovery == &v1 {
+            let error = result.unwrap_err();
+            assert!(error.kind().is_world_rejection());
+            assert_eq!(error.path(), META_VERSION_PATH);
+            assert!(world.contains_resource::<crate::world::save::SaveBlocked>());
+            assert_eq!(world.resource::<WorldSeed>().0, 0);
+        } else {
+            assert_eq!(result.unwrap().unwrap().world_tick, 17);
+            assert_eq!(world.resource::<WorldSeed>().0, 42);
+        }
+        assert_eq!(fs::read(&main).unwrap(), *primary);
+        assert_eq!(fs::read(&recovered).unwrap(), *recovery);
+    }
+    // 恢复文件损坏，store 回退到主档 v1。
+    fs::write(&recovered, b"broken").unwrap();
+    let error = load_world(&mut test_world(0), &paths, 1).unwrap_err();
+    assert_eq!(error.path(), META_VERSION_PATH);
+}
+
 /// 只挂一个带若干实心块的岛 body（岛走唯一生成入口）。
 fn spawn_island_with_chunks(
     world: &mut World,

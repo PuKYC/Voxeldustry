@@ -86,6 +86,10 @@ fn read_slot(
 
 /// 仅用于 Auto 解码失败时区分旧档恢复与 v3 拒绝，不在这里解析模块。
 pub(crate) fn has_frozen_header(paths: &SavePaths) -> bool {
+    has_world_header(paths, |version| version >= 3)
+}
+
+fn has_world_header(paths: &SavePaths, matches_version: impl Fn(u16) -> bool) -> bool {
     use std::io::Read;
     let main = paths.world_meta();
     [paths.recovered(&main), main].iter().any(|path| {
@@ -94,7 +98,7 @@ pub(crate) fn has_frozen_header(paths: &SavePaths) -> bool {
             .and_then(|mut file| file.read_exact(&mut header))
             .is_ok()
             && header[..8] == game_engine::save::WORLD_MAGIC
-            && u16::from_le_bytes([header[8], header[9]]) >= 3
+            && matches_version(u16::from_le_bytes([header[8], header[9]]))
     })
 }
 
@@ -625,40 +629,47 @@ impl CoreGameModule {
         if self.read_only && self.slot_mode == WorldSlotMode::Create {
             return Err(slot_error("save.invalid_slot", "只读模式不能创建存档"));
         }
-        if self.slot_mode == WorldSlotMode::Auto {
-            if let Some(root) = self
-                .save_dir
-                .as_deref()
-                .filter(|_| self.terrain_mode == TerrainMode::Streaming)
-            {
-                let paths = SavePaths::read_only(root);
-                if self.read_only {
-                    // 只读 Auto：有档按 Open 预读，无档返回 None；任何解码/损坏错误都拒绝。
-                    return match read_world_meta_with_frozen(&paths) {
-                        Ok(meta) => Ok(meta),
-                        Err(err) => Err(slot_error(err.kind().code(), err.to_string())),
-                    };
-                }
-                // 保留旧档恢复策略；冻结档解码失败不能回退到可写的新世界。
-                return match read_world_meta_with_frozen(&paths) {
-                    Ok(meta) => Ok(meta),
-                    Err(err) if err.kind().is_world_rejection() || has_frozen_header(&paths) => {
-                        Err(slot_error(err.kind().code(), err.to_string()))
-                    }
-                    Err(_) => Ok(None),
-                };
-            }
-            return Ok(None);
-        }
-        let root = self
+        let Some(root) = self
             .save_dir
             .as_deref()
             .filter(|_| self.terrain_mode == TerrainMode::Streaming)
-            .ok_or_else(|| slot_error("save.invalid_slot", "显式存档操作需要可写流式世界路径"))?;
-        if self.slot_mode == WorldSlotMode::Open {
-            read_slot(root).map(Some)
-        } else {
-            Ok(None)
+        else {
+            return if self.slot_mode == WorldSlotMode::Auto {
+                Ok(None)
+            } else {
+                Err(slot_error(
+                    "save.invalid_slot",
+                    "显式存档操作需要流式世界路径",
+                ))
+            };
+        };
+        if self.slot_mode == WorldSlotMode::Create {
+            return Ok(None);
+        }
+        let paths = SavePaths::read_only(root);
+        match read_world_meta_with_frozen(&paths) {
+            Ok(Some((meta, frozen))) => {
+                if !self.read_only && frozen.is_none() {
+                    crate::world::load::require_writable_meta(&paths, &meta)
+                        .map_err(|err| slot_error(err.kind().code(), err.to_string()))?;
+                }
+                Ok(Some((meta, frozen)))
+            }
+            Ok(None) if self.slot_mode == WorldSlotMode::Open => Err(slot_error(
+                "save.not_found",
+                format!("存档不存在：{}", root.display()),
+            )),
+            Ok(None) => Ok(None),
+            // 保留普通 Auto 的旧恢复策略；可识别的 v1 和冻结档均不得降级新建。
+            Err(err)
+                if self.slot_mode == WorldSlotMode::Auto
+                    && !self.read_only
+                    && !err.kind().is_world_rejection()
+                    && !has_world_header(&paths, |v| v == 1 || v >= 3) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(slot_error(err.kind().code(), err.to_string())),
         }
     }
 
@@ -960,6 +971,55 @@ mod tests {
         walk(root, root, &mut out);
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    #[test]
+    fn v1_open_and_auto_only_allow_readonly_viewing() {
+        use crate::world::streaming::WorldLoadReport;
+
+        let root = survival_path();
+        std::fs::create_dir_all(&root).unwrap();
+        let main = root.join("world.meta");
+        let v1 = crate::world::load::empty_v1_meta();
+        std::fs::write(&main, &v1).unwrap();
+        let original = save_tree(&root);
+        for mode in [WorldSlotMode::Open, WorldSlotMode::Auto] {
+            let mut open = module(TerrainMode::Streaming, Some(root.clone()));
+            open.slot_mode = mode;
+            let mut candidate = assembly_app();
+            open.build(&mut candidate);
+            let failure = candidate.world().resource::<ModuleBuildFailure>();
+            assert_eq!(failure.code, "save.unsupported");
+            assert!(failure.message.contains("只读"));
+            assert!(!candidate
+                .world()
+                .contains_resource::<game_engine::save::SaveStore>());
+            drop(candidate);
+            assert_eq!(save_tree(&root), original);
+
+            open.read_only = true;
+            let mut viewer = assembly_app();
+            open.build(&mut viewer);
+            assert_eq!(viewer.world().get_resource::<ModuleBuildFailure>(), None);
+            viewer.finish();
+            viewer.cleanup();
+            viewer.update();
+            assert!(
+                viewer
+                    .world()
+                    .resource::<WorldLoadReport>()
+                    .loaded_from_save
+            );
+            assert_eq!(viewer.world().resource::<crate::world::WorldSeed>().0, 42);
+            assert!(!viewer.world().contains_resource::<crate::rules::RuleTick>());
+            drop(viewer);
+            assert_eq!(save_tree(&root), original);
+        }
+        std::fs::write(&main, &v1[..10]).unwrap();
+        let auto = module(TerrainMode::Streaming, Some(root.clone()));
+        assert!(auto.prepare_slot().is_err());
+        assert_eq!(std::fs::read(&main).unwrap(), &v1[..10]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1418,10 +1478,14 @@ mod tests {
                 "save.slot_exists"
             );
         }
-        for (name, value) in [("B", 3), ("A", 9)] {
+        for (name, value, mode) in [
+            ("B", 3, WorldSlotMode::Open),
+            ("A", 9, WorldSlotMode::Open),
+            ("A", 9, WorldSlotMode::Auto),
+        ] {
             let path = root.join(name);
             let mut open = module(TerrainMode::Streaming, Some(path.clone()));
-            open.slot_mode = WorldSlotMode::Open;
+            open.slot_mode = mode;
             open.mods = CoreMods::new().push(BackendParamMod);
             open.plugins = Some(vec!["bogus".into()]);
             open.param_overrides

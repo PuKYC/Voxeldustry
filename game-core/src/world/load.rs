@@ -304,16 +304,75 @@ pub fn load_world_with_mode(
     mode: LoadMode,
 ) -> Result<Option<LoadedWorld>, SaveError> {
     let result = load_candidate(world, paths, generator_version, mode);
-    if result.is_err()
-        && (mode == LoadMode::ReadOnly
+    if result.as_ref().is_err_and(|error| {
+        mode == LoadMode::ReadOnly
+            || error.path() == META_VERSION_PATH
             || world.contains_resource::<crate::rules::RuleSaveSession>()
             || world.contains_resource::<super::save::SlotRevision>()
-            || world.contains_resource::<crate::rules::PreparedRules>())
-    {
+            || world.contains_resource::<crate::rules::PreparedRules>()
+    }) {
         // 恢复可能已经创建了部分主体，候选世界不可再写回。
         world.insert_resource(super::save::SaveBlocked);
     }
     result
+}
+
+const META_VERSION_PATH: &str = "load.meta.format_version";
+
+/// v1 解码后与扩展段全空的 v2 相同。仅在这种情况下核对实际选中的文件头；
+/// `.recovered` 解码失败时，store 会隔离写目标并回退主文件。
+pub(crate) fn require_writable_meta(paths: &SavePaths, meta: &WorldMeta) -> Result<(), SaveError> {
+    use std::io::Read;
+    if !meta.mods.is_empty()
+        || !meta.params.is_empty()
+        || !meta.actions.is_empty()
+        || !meta.plugins.is_empty()
+        || meta.saved_with != SavedWith::default()
+    {
+        return Ok(());
+    }
+    let main = paths.world_meta();
+    let selected = if paths.is_quarantined(&main) {
+        main
+    } else {
+        paths.write_target(&main)
+    };
+    let mut header = [0; 10];
+    let verified = fs::File::open(selected)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && header[..8] == game_engine::save::WORLD_MAGIC;
+    let version = u16::from_le_bytes([header[8], header[9]]);
+    if verified && version == 2 {
+        return Ok(());
+    }
+    Err(SaveError::semantic(
+        META_VERSION_PATH,
+        SaveErrorKind::Unsupported {
+            what: if verified && version == 1 {
+                "v1 缺少装配身份，请只读查看或迁移到新槽；format_version"
+            } else {
+                "无法复核可写存档版本；format_version"
+            },
+            value: u64::from(version),
+        },
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn empty_v1_meta() -> Vec<u8> {
+    use game_engine::save::{digest, encode_world_meta, WORLD_HEADER_LEN};
+    let mut bytes = encode_world_meta(&WorldMeta {
+        seed: 42,
+        world_tick: 17,
+        next_stable_entity_id: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    bytes.truncate(usize::from(WORLD_HEADER_LEN));
+    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&digest(&bytes).to_le_bytes());
+    bytes
 }
 
 fn load_candidate(
@@ -357,7 +416,11 @@ fn load_candidate(
         let loaded = if mode == LoadMode::ReadOnly {
             game_engine::save::read_world_meta_with_frozen(read_paths)?
         } else {
-            read_world_meta(read_paths)?.map(|meta| (meta, None))
+            let meta = read_world_meta(read_paths)?;
+            if let Some(meta) = &meta {
+                require_writable_meta(read_paths, meta)?;
+            }
+            meta.map(|meta| (meta, None))
         };
         let Some((meta, frozen)) = loaded else {
             if let Some(expected) = expected {
