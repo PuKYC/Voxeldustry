@@ -91,10 +91,10 @@ pub(super) fn parse(owner: &str, path: &str, text: &str) -> Result<Document, Str
     }
     for (i, rule) in doc.definitions.iter().enumerate() {
         let location = format!("{owner}/{path}: $.definitions[{i}]");
-        if !rule
+        if rule
             .id
             .split_once(':')
-            .is_some_and(|(prefix, _)| prefix == owner)
+            .is_none_or(|(prefix, _)| prefix != owner)
         {
             return Err(format!("{location}.id 命名空间越权：{}", rule.id));
         }
