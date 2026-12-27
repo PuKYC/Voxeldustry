@@ -90,6 +90,10 @@ struct Harness {
 }
 
 fn harness(answers: Vec<Answer>) -> Harness {
+    harness_with_setup(answers, |_| {})
+}
+
+fn harness_with_setup(answers: Vec<Answer>, setup: impl FnOnce(&mut App)) -> Harness {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     app.add_plugins(StableIdPlugin);
@@ -101,6 +105,7 @@ fn harness(answers: Vec<Answer>) -> Harness {
     app.add_plugins(crate::voxel::GameVoxelPlugin);
     app.add_plugins(VoxelStreamPlugin);
     app.insert_resource(ChunkPersistence(Box::new(ScriptedStore::new(answers))));
+    setup(&mut app);
     // 只用 run_schedule 的测试也要 finish：Avian 在 Plugin::finish 注册诊断资源。
     app.finish();
     let (entity, id) = app
@@ -1258,14 +1263,15 @@ fn boundary_voxel_edits_survive_unload_reload_and_world_reopen() {
 
 #[test]
 fn v3_actor_without_real_or_persist_keeps_its_chunk_without_a_store() {
-    let mut h = harness(vec![Answer::Miss]);
+    let mut h = harness_with_setup(vec![Answer::Miss], |app| {
+        app.add_plugins(crate::actor::CoreActorPlugin);
+    });
     let key = chunk_key(3, 0, 0);
     h.upgrade(key);
     h.settle_all();
-    let runtime = crate::actor::runtime();
-    let archetype = crate::actor::archetype_for_player(&runtime);
     let world = h.app.world_mut();
-    world.insert_resource(runtime);
+    let archetype =
+        crate::actor::archetype_for_player(world.resource::<game_engine::actor::ActorRuntime>());
     world.insert_resource(crate::rules::RuleSaveSession(None));
     let (actor, _) = world.spawn_stable(ChunkAnchor::new(h.body, key));
     crate::actor::attach_actor(world, actor, archetype).unwrap();
