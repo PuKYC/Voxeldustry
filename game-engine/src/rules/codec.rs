@@ -198,9 +198,19 @@ impl Node {
 
 impl Plan {
     pub fn canonical_bytes(&self) -> Vec<u8> {
+        self.encode_with_program_fingerprint(self.program_fingerprint)
+    }
+
+    /// 仅用于分模块差异报告：排除另行比较的程序指纹及其对尾部校验值的影响。
+    /// 存档和网络传输仍使用绑定实际程序的 `canonical_bytes`。
+    pub fn schedule_structure_bytes(&self) -> Vec<u8> {
+        self.encode_with_program_fingerprint(0)
+    }
+
+    fn encode_with_program_fingerprint(&self, program_fingerprint: u64) -> Vec<u8> {
         let mut out = SCHEDULE.to_vec();
         out.extend(self.planner_version.to_le_bytes());
-        out.extend(self.program_fingerprint.to_le_bytes());
+        out.extend(program_fingerprint.to_le_bytes());
         length(&mut out, self.batches.len());
         for b in &self.batches {
             out.extend(b.id.to_le_bytes());

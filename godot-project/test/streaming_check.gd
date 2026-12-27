@@ -225,8 +225,10 @@ func _tick_fly_out() -> void:
 		return
 	var before := _int(_dict(_edit, "stream"), "unloaded")
 	var now := _int(stream, "unloaded")
-	if now - before >= 8 and _int(stream, "pending_unloads") == 0:
-		_check(true, "驻留卸档：unloaded %d -> %d，pending_unloads 归 0" % [before, now])
+	# 卸载分批进行，批次之间 pending_unloads 也可能为 0。等已编辑块实际
+	# 释放、编辑标记清除后再返程，否则回程可能直接复用内存中的块。
+	if now - before >= 8 and _int(stream, "pending_unloads") == 0 and diag.get("edited_chunks") == 0:
+		_check(true, "驻留卸档：unloaded %d -> %d，pending_unloads 和 edited_chunks 归 0" % [before, now])
 		_enter(Phase.FLY_BACK)
 
 

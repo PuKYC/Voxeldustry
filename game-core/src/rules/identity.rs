@@ -192,7 +192,7 @@ pub fn module_program(program: &Program) -> DefinitionModule {
 }
 
 pub fn module_schedule(plan: &game_engine::rules::Plan) -> DefinitionModule {
-    let body = plan.canonical_bytes();
+    let body = plan.schedule_structure_bytes();
     DefinitionModule::new(
         MODULE_SCHEDULE,
         IDENTITY_SECTION_SCHEMA,
