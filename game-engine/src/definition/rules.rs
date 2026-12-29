@@ -425,6 +425,10 @@ pub enum TriggerPlan {
 
 /// 类型化动作；动作顺序由 `Vec` 保留。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "冻结计划保留内联操作数，避免改变公开的动作构造接口"
+)]
 pub enum ActionPlan {
     /// `core:step_toward_i32`
     StepTowardI32 {

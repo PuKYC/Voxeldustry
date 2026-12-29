@@ -520,7 +520,7 @@ fn idempotent_bind_and_definition_switch_are_checked() {
             DeclarationFile::new(
                 "lab",
                 "data/components.jsonc",
-                &COMPONENTS_JSON.replace("\"default\": 20000", "\"default\": 20001"),
+                COMPONENTS_JSON.replace("\"default\": 20000", "\"default\": 20001"),
             ),
             DeclarationFile::new("lab", "data/prototypes.jsonc", PROTOTYPES_JSON),
         ],

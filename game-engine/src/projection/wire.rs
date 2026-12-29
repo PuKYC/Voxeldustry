@@ -800,6 +800,10 @@ fn authorize_planned_field<'a>(
     Ok(planned)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "编码时独立借用目录、授权和帧元数据"
+)]
 fn build_wire_frame(
     catalog: &ProjectionCatalog,
     owners: &BTreeMap<u64, BTreeSet<ObserverId>>,
@@ -1147,7 +1151,7 @@ fn encode_chunked_wire_frame(
         let mut lo = 1usize;
         let mut hi = max_take;
         while lo < hi {
-            let mid = lo + (hi - lo + 1) / 2;
+            let mid = lo + (hi - lo).div_ceil(2);
             if size_for(mid)? <= limit {
                 lo = mid;
             } else {
@@ -2255,6 +2259,7 @@ pub(crate) mod test_support {
         )
     }
 
+    #[allow(clippy::too_many_arguments, reason = "测试需要独立构造每个协议字段")]
     pub(crate) fn encode_test_frame_with(
         observer: u64,
         session: u64,

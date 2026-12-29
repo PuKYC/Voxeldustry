@@ -395,38 +395,38 @@ pub fn compare_snapshots(
     let mut collector = DivergenceCollector::new();
     let tick = actual.tick;
 
-    if expected.tick != actual.tick {
-        if !collector.push(divergence(
+    if expected.tick != actual.tick
+        && !collector.push(divergence(
             tick,
             SnapshotDivergenceKind::Tick {
                 expected: expected.tick,
                 actual: actual.tick,
             },
-        )) {
-            return Ok(finish_comparison(expected, actual, collector));
-        }
+        ))
+    {
+        return Ok(finish_comparison(expected, actual, collector));
     }
-    if expected.fixed_hz != actual.fixed_hz {
-        if !collector.push(divergence(
+    if expected.fixed_hz != actual.fixed_hz
+        && !collector.push(divergence(
             tick,
             SnapshotDivergenceKind::FixedHz {
                 expected: expected.fixed_hz,
                 actual: actual.fixed_hz,
             },
-        )) {
-            return Ok(finish_comparison(expected, actual, collector));
-        }
+        ))
+    {
+        return Ok(finish_comparison(expected, actual, collector));
     }
-    if expected.next_entity_id != actual.next_entity_id {
-        if !collector.push(divergence(
+    if expected.next_entity_id != actual.next_entity_id
+        && !collector.push(divergence(
             tick,
             SnapshotDivergenceKind::NextEntityId {
                 expected: expected.next_entity_id,
                 actual: actual.next_entity_id,
             },
-        )) {
-            return Ok(finish_comparison(expected, actual, collector));
-        }
+        ))
+    {
+        return Ok(finish_comparison(expected, actual, collector));
     }
     if expected.definition != actual.definition {
         let mut item = divergence(
@@ -1780,13 +1780,13 @@ pub fn assess_compatibility(
         (left.entity.0, left.rule.as_str()).cmp(&(right.entity.0, right.rule.as_str()))
     });
     for timer in timers {
-        if compiled.rules().rule(&timer.rule).is_none() {
-            if !restore_blockers.push(CompatibilityBlocker::UnknownTimerRule {
+        if compiled.rules().rule(&timer.rule).is_none()
+            && !restore_blockers.push(CompatibilityBlocker::UnknownTimerRule {
                 entity: timer.entity,
                 rule: timer.rule.clone(),
-            }) {
-                break;
-            }
+            })
+        {
+            break;
         }
     }
 
@@ -1795,13 +1795,13 @@ pub fn assess_compatibility(
         (left.entity.0, left.rule.as_str()).cmp(&(right.entity.0, right.rule.as_str()))
     });
     for entry in entered {
-        if compiled.rules().rule(&entry.rule).is_none() {
-            if !restore_blockers.push(CompatibilityBlocker::UnknownEnteredRule {
+        if compiled.rules().rule(&entry.rule).is_none()
+            && !restore_blockers.push(CompatibilityBlocker::UnknownEnteredRule {
                 entity: entry.entity,
                 rule: entry.rule.clone(),
-            }) {
-                break;
-            }
+            })
+        {
+            break;
         }
     }
 

@@ -152,7 +152,15 @@ fn load_rejects_new_simulation_host_before_reading_or_modifying_world_or_slot() 
             world.insert_resource(CompiledSurvivalHost::builtin().expect("内置生存宿主应编译成功"));
         }
         let before_ids = stable_ids(&world);
-        let before_entities = world.iter_entities().count();
+        // 拒绝时新增的 SaveBlocked 资源在 Bevy 中也有实体。
+        let subjects = |world: &World| {
+            world
+                .iter_entities()
+                .filter(|e| !e.contains::<bevy::ecs::resource::IsResource>())
+                .map(|e| e.id())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before_entities = subjects(&world);
 
         let error = load_world_with_mode(&mut world, &paths, 1, mode)
             .expect_err("新版宿主安装后旧读档路径必须 fail closed");
@@ -171,7 +179,7 @@ fn load_rejects_new_simulation_host_before_reading_or_modifying_world_or_slot() 
             "{kind} {mode:?}: 不得恢复存档发号器"
         );
         assert_eq!(stable_ids(&world), before_ids);
-        assert_eq!(world.iter_entities().count(), before_entities);
+        assert_eq!(subjects(&world), before_entities);
         assert!(if kind == "simulation" {
             world.contains_resource::<SimulationState>()
         } else {

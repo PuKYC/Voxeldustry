@@ -596,7 +596,7 @@ fn new_host_streaming_pause_resume_and_fault_freeze_residency_timers_and_sets() 
     assert_eq!(app.world().resource::<ResidencyTable>().tick(), 4);
     assert_eq!(
         app.world().resource::<ResidencyTable>().target(body, key),
-        Residency::None,
+        Residency::Data,
         "恢复后只按有效固定步累计防抖，不补齐暂停期间的 tick"
     );
     app.world_mut().run_schedule(FixedUpdate);

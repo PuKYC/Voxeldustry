@@ -1037,7 +1037,7 @@ fn allocate_stable_id(world: &mut World) -> Result<StableEntityId, DynamicError>
             }
         }
     }
-    if next >= u64::MAX {
+    if next == u64::MAX {
         return Err(DynamicError::StableEntityIdExhausted);
     }
     if world.get_resource::<StableIdAllocator>().is_none() {

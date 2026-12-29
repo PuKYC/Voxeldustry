@@ -639,7 +639,11 @@ mod tests {
         let mut generated = false;
         for _ in 0..24 {
             app.world_mut().run_schedule(FixedUpdate);
-            if app.world().resource::<StreamStats>().generated > 0 {
+            // generated 统计进入暂存区的树，邻块提案完成后才会装入容器。
+            let (terrain, _) = only_terrain(app.world_mut());
+            if app.world().resource::<StreamStats>().generated > 0
+                && app.world().get::<VoxVolume>(terrain).unwrap().chunk_count() > 0
+            {
                 generated = true;
                 break;
             }

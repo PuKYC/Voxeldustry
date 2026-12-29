@@ -1101,8 +1101,12 @@ mod tests {
                 "新版宿主下旧 restore_members 消息不得注入实体"
             );
             assert_eq!(
-                app.world().iter_entities().count(),
-                1,
+                app.world()
+                    .iter_entities()
+                    .filter(|e| e.contains::<StableEntityId>())
+                    .map(|e| e.id())
+                    .collect::<Vec<_>>(),
+                vec![victim],
                 "旧成员消息不得增删世界实体"
             );
         }

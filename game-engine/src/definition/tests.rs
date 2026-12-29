@@ -931,7 +931,7 @@ fn trusted_core_dynamic_component_requires_exact_host_registration_and_switches_
     let declaration = DeclarationFile::new("core", "data/core.jsonc", CORE_GAUGE_DYNAMIC_JSON);
 
     let definition = preflight
-        .compile_declarations(&[declaration.clone()], &host)
+        .compile_declarations(std::slice::from_ref(&declaration), &host)
         .unwrap();
     let gauge = definition.component("core:gauge").unwrap();
     assert_eq!(gauge.type_id, core_gauge_type_id());

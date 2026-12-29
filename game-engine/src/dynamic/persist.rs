@@ -465,7 +465,11 @@ impl DynamicWorld {
     ) -> Result<(), PersistError> {
         self.check_world(world).map_err(PersistError::Dynamic)?;
         for entity_ref in world.iter_entities() {
-            if !entity_ref.contains::<IsResource>() {
+            // 插件通过 add_observer 安装的观察者也占用实体。与资源一样，
+            // 这些基础设施仍须通过下方稳定身份和模拟组件检查。
+            if !entity_ref.contains::<IsResource>()
+                && !entity_ref.contains::<bevy::ecs::observer::Observer>()
+            {
                 return Err(PersistError::WorldNotEmpty);
             }
             let entity = entity_ref.id();
@@ -697,10 +701,13 @@ mod tests {
     use crate::definition::{compile, DeclarationFile, FrozenDefinition, HostAuthorization};
     use crate::snapshot::MAX_DEFINITION_BYTES;
     use bevy::ecs::entity::Entity;
-    use bevy::prelude::{App, MinimalPlugins, Resource};
+    use bevy::prelude::{App, Event, MinimalPlugins, On, Resource};
 
     #[derive(Resource)]
     struct TestResource(u32);
+
+    #[derive(Event)]
+    struct ObserverProbe;
 
     const ENGINE_IDENTITY: &str =
         include_str!("../../tests/fixtures/incubator/engine/data/identity.jsonc");
@@ -1240,6 +1247,46 @@ mod tests {
             .entities
             .windows(2)
             .all(|pair| pair[0].id.0 < pair[1].id.0));
+    }
+
+    #[test]
+    fn restore_allows_bevy_observer_infrastructure_but_rejects_sim_state_on_it() {
+        let definition = fixture();
+        let mut source = World::new();
+        let source_binding = DynamicWorld::bind(&mut source, &definition).unwrap();
+        source_binding
+            .spawn_from_prototype(&mut source, "lab:incubator")
+            .unwrap();
+        let snapshot = snapshot_of(source_binding.capture_entities(&source).unwrap());
+
+        let mut world = World::new();
+        let binding = DynamicWorld::bind(&mut world, &definition).unwrap();
+        let observer = world.add_observer(|_: On<ObserverProbe>| {}).id();
+        assert!(world
+            .get::<bevy::ecs::observer::Observer>(observer)
+            .is_some());
+        binding.restore_entities(&mut world, &snapshot).unwrap();
+        assert_eq!(binding.capture_entities(&world).unwrap(), snapshot.entities);
+
+        let mut with_stable = World::new();
+        let binding = DynamicWorld::bind(&mut with_stable, &definition).unwrap();
+        let observer = with_stable.add_observer(|_: On<ObserverProbe>| {}).id();
+        with_stable.entity_mut(observer).insert(StableEntityId(9));
+        assert_eq!(
+            binding.restore_entities(&mut with_stable, &snapshot),
+            Err(PersistError::ResourceEntityHasStableId(StableEntityId(9)))
+        );
+
+        let mut with_logic = World::new();
+        let binding = DynamicWorld::bind(&mut with_logic, &definition).unwrap();
+        let observer = with_logic.add_observer(|_: On<ObserverProbe>| {}).id();
+        binding
+            .add_component(&mut with_logic, observer, THERMAL)
+            .unwrap();
+        assert_eq!(
+            binding.restore_entities(&mut with_logic, &snapshot),
+            Err(PersistError::ResourceEntityHasDynamicState { type_id: THERMAL })
+        );
     }
 
     #[test]

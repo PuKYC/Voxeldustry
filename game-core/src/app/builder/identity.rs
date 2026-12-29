@@ -845,7 +845,7 @@ mod tests {
         );
 
         let without_actor = CoreGameBuilder::default()
-            .profile(&["death"])
+            .profile(&["stable_id"])
             .read_only(true)
             .prepare()
             .unwrap();

@@ -659,8 +659,13 @@ fn restore_rejects_corrupt_unknown_missing_version_and_clock_modules() {
 #[test]
 fn reverse_stable_id_actor_order_survives_roundtrip_and_recapture() {
     let mut live = live_host();
-    let _high = spawn_actor_player(&mut live, 42, 10, 10, 5);
-    let _low = spawn_actor_player(&mut live, 7, 10, 10, 5);
+    // Bevy 的 Entity 排序不保证与分配顺序相同。
+    let high = spawn_actor_player(&mut live, 42, 10, 10, 5);
+    let low = spawn_actor_player(&mut live, 7, 10, 10, 5);
+    if high > low {
+        live.world_mut().entity_mut(high).insert(StableEntityId(7));
+        live.world_mut().entity_mut(low).insert(StableEntityId(42));
+    }
     step(&mut live);
 
     let snapshot = capture(live.world_mut()).expect("捕获检查点");

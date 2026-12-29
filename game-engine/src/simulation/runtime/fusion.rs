@@ -447,7 +447,7 @@ mod tests {
         fn read(&self, component: StableTypeId, field: u32) -> DynamicValue {
             self.dynamic
                 .read_field(
-                    &self.app.world(),
+                    self.app.world(),
                     self.entity,
                     component,
                     FieldId::new(field),

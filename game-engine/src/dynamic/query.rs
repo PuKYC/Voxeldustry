@@ -183,9 +183,9 @@ impl RuleReadQuery {
         let valid = Arc::new(AtomicBool::new(true));
         let configure_valid = Arc::clone(&valid);
         let configure_plan = Arc::clone(&plan);
-        let query: QueryParamBuilder<
-            Box<dyn FnOnce(&mut QueryBuilder<FilteredEntityRef<'static, 'static>>)>,
-        > = QueryParamBuilder::new_box(move |builder| {
+        type ConfigureQuery =
+            Box<dyn FnOnce(&mut QueryBuilder<FilteredEntityRef<'static, 'static>>)>;
+        let query: QueryParamBuilder<ConfigureQuery> = QueryParamBuilder::new_box(move |builder| {
             if builder.world().id() != configure_plan.schema.world_id {
                 configure_valid.store(false, Ordering::Relaxed);
                 return;
@@ -405,18 +405,15 @@ impl DynamicWorld {
             }
         }
         for action in &rule.actions {
-            #[allow(unreachable_patterns)]
-            match action {
-                ActionPlan::StepTowardI32 {
-                    write,
-                    target,
-                    step,
-                } => {
-                    read_fields.insert((write.component_id, write.field_id));
-                    collect_expression(target, &mut read_fields);
-                    collect_expression(step, &mut read_fields);
-                }
-                _ => {}
+            if let ActionPlan::StepTowardI32 {
+                write,
+                target,
+                step,
+            } = action
+            {
+                read_fields.insert((write.component_id, write.field_id));
+                collect_expression(target, &mut read_fields);
+                collect_expression(step, &mut read_fields);
             }
         }
         self.read_query(required, read_fields)

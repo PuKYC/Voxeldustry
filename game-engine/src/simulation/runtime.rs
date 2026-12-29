@@ -1024,7 +1024,6 @@ fn simulate_observe(world: &mut World) {
         let Some(candidate_tick) = simulation_state.tick.checked_add(1) else {
             simulation_state.in_step = true;
             simulation_state.set_fault(RuntimeFault::TickOverflow);
-            drop(simulation_state);
             trace::record_fault(world, &RuntimeFault::TickOverflow);
             return;
         };
@@ -1378,9 +1377,9 @@ fn evaluate_rule_at(
         };
         let evaluation = match (rule.precompiled.as_ref(), scratch.as_mut()) {
             (Some(compiled), Some(scratch)) => {
-                compiled.evaluate_active_cached(snapshot.tick, active, &read, scratch)
+                compiled.evaluate_active_cached(snapshot.tick, active, read, scratch)
             }
-            _ => evaluate_active(&rule.plan, snapshot.tick, active, &read),
+            _ => evaluate_active(&rule.plan, snapshot.tick, active, read),
         }
         .map_err(|error| RuntimeFault::Evaluation {
             rule: rule.id.clone(),

@@ -457,6 +457,10 @@ fn validate_dynamic_type_id(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "逐项核对宿主保留编号、字段和声明位置"
+)]
 fn authorize_core_dynamic(
     ctx: &FileCtx<'_>,
     host: &HostAuthorization,

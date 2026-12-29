@@ -53,7 +53,7 @@ jobs:
       - name: Lint
         run: |
           cargo fmt --all --check
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --keep-going --workspace --all-targets -- -D warnings
 
   # ---------------------------------------------------------------------------
   # Test：平台矩阵，多 OS 并行跑单元测试。
@@ -86,20 +86,20 @@ jobs:
       # 与本地口径一致：godot-client-ext 依赖 Godot 运行时，测试环境中
       # 无法加载 gdext，故排除；该 crate 由下面 gdext/godot job 构建并做冒烟。
       - name: Test
-        run: cargo test --workspace --exclude godot-client-ext
+        run: cargo test --no-fail-fast --workspace --exclude godot-client-ext
 
       - name: Test game-core with all features
-        if: matrix.name == 'linux-x86_64'
-        run: cargo test --locked -p game-core --all-features --lib --tests
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
+        run: cargo test --no-fail-fast --locked -p game-core --all-features --lib --tests
 
       # net 与无 net 是不同特性组合，分别覆盖；net 只补 projection_loopback，
       # 避免重复跑 incubator 等已在无默认特性步骤覆盖的用例。
       - name: Test game-engine without default features with net
-        if: matrix.name == 'linux-x86_64'
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
         run: cargo test --locked -p game-engine --no-default-features --features net --lib --test projection_loopback
 
       - name: Check game-core without default features
-        if: matrix.name == 'linux-x86_64'
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
         run: |
           cargo check --locked -p game-core --no-default-features
           cargo test --locked -p game-engine --no-default-features --lib

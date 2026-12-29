@@ -1132,21 +1132,14 @@ impl FieldSampler {
         });
 
         for snapshot in snapshots {
-            if !self.entities.contains_key(&snapshot.id.0) {
-                if seed_tick.is_none() {
-                    // 没有固定步、也没有可种的 tick：无需为空字段创建历史条目。
-                    continue;
-                }
-                self.entities.insert(
-                    snapshot.id.0,
-                    EntityTrack {
-                        generation: snapshot.generation,
-                        fields: BTreeMap::new(),
-                    },
-                );
-            }
-            let Some(entity_track) = self.entities.get_mut(&snapshot.id.0) else {
-                continue;
+            use std::collections::btree_map::Entry;
+            let entity_track = match self.entities.entry(snapshot.id.0) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) if seed_tick.is_some() => entry.insert(EntityTrack {
+                    generation: snapshot.generation,
+                    fields: BTreeMap::new(),
+                }),
+                Entry::Vacant(_) => continue,
             };
             let present: BTreeSet<FieldShortId> =
                 snapshot.fields.iter().map(|field| field.short_id).collect();
@@ -1381,11 +1374,11 @@ mod tests {
             .unwrap_or_else(|| panic!("目录中缺少 {alias}"))
     }
 
-    fn sample_for<'a>(
-        batch: &'a SampleBatch,
+    fn sample_for(
+        batch: &SampleBatch,
         entity: StableEntityId,
         field: FieldShortId,
-    ) -> Option<&'a SampledField> {
+    ) -> Option<&SampledField> {
         batch
             .samples
             .iter()

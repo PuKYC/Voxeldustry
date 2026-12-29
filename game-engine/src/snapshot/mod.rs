@@ -952,7 +952,8 @@ mod tests {
     #[test]
     fn validation_rejects_bad_ids_timers_references_and_budgets() {
         let base = fixture();
-        let cases: Vec<(&str, fn(&mut GlobalSnapshot))> = vec![
+        type InvalidCase = (&'static str, fn(&mut GlobalSnapshot));
+        let cases: Vec<InvalidCase> = vec![
             ("fixed_hz=0", |snapshot| snapshot.fixed_hz = 0),
             ("next_entity_id=0", |snapshot| snapshot.next_entity_id = 0),
             ("next_entity_id<=max", |snapshot| {

@@ -583,6 +583,10 @@ mod tests {
             Some(&SimulationRole::ReadOnly)
         );
         assert!(app.world().get_resource::<ActorRuntime>().is_none());
+        app.add_systems(FixedUpdate, |world: &World| {
+            assert!(world.contains_resource::<ReadOnlySession>());
+            assert!(!world.contains_resource::<ActorRuntime>());
+        });
         app.world_mut().run_schedule(FixedUpdate);
     }
 

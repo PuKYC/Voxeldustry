@@ -935,19 +935,20 @@ fn local_projection_single_player_native_and_dynamic_owner_hunger_match() {
     let native = local_survival_projection(false);
     let dynamic = local_survival_projection(true);
     assert_eq!(native, dynamic, "原生与动态单机投影必须一致");
+    // 公共目录仅包含已授权字段，不披露服务端使用的 owner 策略。
     assert_eq!(
         native.catalog,
         vec![
             (
                 HUNGER_COMPONENT.to_string(),
                 "hunger_current".to_string(),
-                Audience::Owner,
+                Audience::Subscribers,
                 SampleMethod::Step,
             ),
             (
                 HUNGER_COMPONENT.to_string(),
                 "hunger_max".to_string(),
-                Audience::Owner,
+                Audience::Subscribers,
                 SampleMethod::Step,
             ),
         ]

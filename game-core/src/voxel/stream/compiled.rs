@@ -1219,13 +1219,14 @@ mod tests {
 
         // 卸载保存失败：不得减 RegionIndex 计数、不得释放/发通知。
         app.world_mut()
-            .insert_resource(SimulationRole::ClientReplica);
-        app.world_mut()
             .resource_mut::<PinRequests>()
             .unpin_all(1, 1);
         for _ in 0..2 {
             fixed(&mut app);
         }
+        // 仅在保存边界撤权，避免在副本状态下推进部分权威时钟。
+        app.world_mut()
+            .insert_resource(SimulationRole::ClientReplica);
         assert!(app
             .world()
             .resource::<PendingUnloads>()
