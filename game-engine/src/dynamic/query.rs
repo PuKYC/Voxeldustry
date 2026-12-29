@@ -49,6 +49,12 @@ struct RequiredComponentPlan {
     local: LocalComponent,
 }
 
+type DirectReadQueryData = (
+    Entity,
+    &'static StableEntityId,
+    super::columns::DynamicColumns,
+);
+
 struct ReadPlan {
     schema: Arc<Schema>,
     required_components: Vec<StableTypeId>,
@@ -59,6 +65,23 @@ struct ReadPlan {
 }
 
 impl ReadPlan {
+    fn markers(
+        &self,
+        world: &World,
+        frozen: &[ComponentId],
+    ) -> Result<Vec<ComponentId>, DynamicError> {
+        if world.id() != self.schema.world_id {
+            return Err(DynamicError::CrossWorld);
+        }
+        let mut markers = frozen.to_vec();
+        for marker in QueryExclusionMarkers::resolve(world)? {
+            if !markers.contains(&marker) {
+                markers.push(marker);
+            }
+        }
+        Ok(markers)
+    }
+
     fn configure(
         &self,
         builder: &mut QueryBuilder<'_, FilteredEntityRef<'static, 'static>>,
@@ -69,6 +92,22 @@ impl ReadPlan {
         }
         for component in &self.required_only {
             component.local.declare_query_required(builder);
+        }
+        for &marker in excluded_markers {
+            builder.without_id(marker);
+        }
+    }
+
+    fn configure_direct(
+        &self,
+        builder: &mut QueryBuilder<'_, DirectReadQueryData>,
+        excluded_markers: &[ComponentId],
+    ) {
+        for component in &self.read_components {
+            builder.ref_id(component.local.query_component_id());
+        }
+        for component in &self.required_only {
+            builder.with_id(component.local.query_component_id());
         }
         for &marker in excluded_markers {
             builder.without_id(marker);
@@ -186,23 +225,10 @@ impl RuleReadQuery {
         type ConfigureQuery =
             Box<dyn FnOnce(&mut QueryBuilder<FilteredEntityRef<'static, 'static>>)>;
         let query: QueryParamBuilder<ConfigureQuery> = QueryParamBuilder::new_box(move |builder| {
-            if builder.world().id() != configure_plan.schema.world_id {
+            let Ok(markers) = configure_plan.markers(builder.world(), &excluded_markers) else {
                 configure_valid.store(false, Ordering::Relaxed);
                 return;
-            }
-            let live_markers = match QueryExclusionMarkers::resolve(builder.world()) {
-                Ok(markers) => markers,
-                Err(_) => {
-                    configure_valid.store(false, Ordering::Relaxed);
-                    return;
-                }
             };
-            let mut markers = excluded_markers.as_ref().clone();
-            for marker in live_markers {
-                if !markers.contains(&marker) {
-                    markers.push(marker);
-                }
-            }
             configure_plan.configure(builder, &markers);
         });
         RuleReadParamBuilder {
@@ -213,6 +239,29 @@ impl RuleReadQuery {
             }),
             world_id: ParamBuilder,
             active: ParamBuilder,
+        }
+    }
+
+    /// 生成预编译 direct 系统专用查询参数构造器。
+    ///
+    /// 与 [`Self::param_builder`] 使用相同的 `WorldId` 核对、冻结排除标记与组件读访问集合；
+    /// 连续列读取不可用时由内部通用读取参数承担回退。
+    pub(crate) fn direct_param_builder(
+        &self,
+    ) -> impl SystemParamBuilder<DirectReadParam<'static, 'static>> + 'static {
+        let configure_plan = self.plan.clone();
+        let excluded_markers = Arc::clone(&self.excluded_markers);
+        type ConfigureQuery = Box<dyn FnOnce(&mut QueryBuilder<DirectReadQueryData>)>;
+        let direct: QueryParamBuilder<ConfigureQuery> =
+            QueryParamBuilder::new_box(move |builder| {
+                let Ok(markers) = configure_plan.markers(builder.world(), &excluded_markers) else {
+                    return;
+                };
+                configure_plan.configure_direct(builder, &markers);
+            });
+        DirectReadParamBuilder {
+            fallback: self.param_builder(),
+            direct,
         }
     }
 }
@@ -239,6 +288,14 @@ pub struct RuleReadParam<'w, 's> {
     state: Local<'s, QueryPlanState>,
     world_id: WorldId,
     active: Option<Res<'w, ActiveBinding>>,
+}
+
+/// 预编译 direct 系统专用查询参数：连续列读取不可用时回退到通用规则读取。
+#[derive(SystemParam)]
+#[system_param(builder)]
+pub(crate) struct DirectReadParam<'w, 's> {
+    fallback: RuleReadParam<'w, 's>,
+    direct: Query<'w, 's, DirectReadQueryData>,
 }
 
 /// 单条匹配实体的已解码读取结果。
@@ -548,6 +605,91 @@ impl RuleReadParam<'_, '_> {
         }
         // 主体记录携带原始偏移，表顺序变化时无需再复制整个字段缓冲区。
         Ok(batch)
+    }
+}
+
+impl DirectReadParam<'_, '_> {
+    /// 直接系统顺序遍历：纯动态且密集查询按表一次取得列并逐行解码，
+    /// 其余情况回退到通用读取语义。
+    pub(crate) fn visit_ordered(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(StableEntityId, Entity, &[DynamicValue]),
+    ) -> Result<bool, DynamicError> {
+        let plan = self.fallback.checked_plan()?;
+        if plan
+            .read_components
+            .iter()
+            .any(|component| match component.kind {
+                ReadComponentKind::Native => true,
+                ReadComponentKind::NativeIdentity => !component.fields.is_empty(),
+                ReadComponentKind::Dynamic => false,
+            })
+        {
+            return self.fallback.visit_ordered(limit, visit);
+        }
+        let Ok(chunks) = self.direct.contiguous_iter() else {
+            return self.fallback.visit_ordered(limit, visit);
+        };
+        let prepared = PreparedRead::prepare(plan)?;
+        let mut values = Vec::new();
+        let mut index = 0usize;
+        let mut previous = 0;
+        for (entities, ids, chunk) in chunks {
+            if entities.is_empty() {
+                continue;
+            }
+            if entities.len() != ids.len() {
+                return Err(DynamicError::MissingComponent {
+                    type_id: plan.identity_type,
+                });
+            }
+            let mut columns = Vec::with_capacity(prepared.components.len());
+            for component in &prepared.components {
+                match component {
+                    PreparedKind::Dynamic {
+                        local,
+                        type_id,
+                        fields,
+                    } => {
+                        let (bytes, stride) = chunk
+                            .column(*local)
+                            .ok_or(DynamicError::MissingComponent { type_id: *type_id })?;
+                        let rows = bytes.chunks_exact(stride);
+                        if rows.len() != entities.len() || !rows.remainder().is_empty() {
+                            return Err(DynamicError::AdapterRejected);
+                        }
+                        columns.push((*type_id, fields, rows));
+                    }
+                    PreparedKind::Identity { .. } => {}
+                    PreparedKind::Native { .. } => unreachable!("原生读取已回退"),
+                }
+            }
+            for (&entity, &stable_id) in entities.iter().zip(ids) {
+                if index >= limit {
+                    return Err(DynamicError::QueryBudgetExceeded { limit });
+                }
+                if stable_id.0 <= previous {
+                    return Ok(false);
+                }
+                previous = stable_id.0;
+                values.clear();
+                for (type_id, fields, rows) in &mut columns {
+                    let bytes = rows.next().ok_or(DynamicError::AdapterRejected)?;
+                    for &(field, field_id) in fields.iter() {
+                        values.push(layout::decode_field(field, *type_id, field_id, bytes)?);
+                    }
+                }
+                visit(stable_id, entity, &values);
+                index += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    /// 乱序或表迁移时回退到通用批量读取，保持原有排序与身份校验语义。
+    pub(crate) fn read_batch_bounded(&self, limit: usize) -> Result<RuleReadBatch, DynamicError> {
+        self.fallback.read_batch_bounded(limit)
     }
 }
 

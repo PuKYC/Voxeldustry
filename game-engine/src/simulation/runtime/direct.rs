@@ -2,7 +2,7 @@
 //! Observe 只按规则序预留主体预算；Evaluate 中各系统并行读 ECS，Commit 统一写回。
 
 use super::*;
-use crate::dynamic::RuleReadQuery;
+use crate::dynamic::{DirectReadParam, RuleReadQuery};
 
 pub(super) fn eligible(indices: &[usize], rules: &[RuleRuntime], fusion: FusionPolicy) -> bool {
     !indices.is_empty()
@@ -34,14 +34,14 @@ pub(super) fn install(
         .expect("all compiled operands must belong to the rule query");
     let budget = runtime.budget;
     let system = (
-        query.param_builder(),
+        query.direct_param_builder(),
         ParamBuilder::resource::<SharedObservation>(),
         ParamBuilder::resource::<SimulationState>(),
         ParamBuilder::resource::<Frame>(),
     )
         .build_state(app.world_mut())
         .build_system(
-            move |param: RuleReadParam<'_, '_>,
+            move |param: DirectReadParam<'_, '_>,
                   observations: Res<SharedObservation>,
                   state: Res<SimulationState>,
                   frame: Res<Frame>| {
@@ -94,7 +94,7 @@ struct DirectSystem<'a> {
 impl DirectSystem<'_> {
     fn run(
         &self,
-        query: &RuleReadParam<'_, '_>,
+        query: &DirectReadParam<'_, '_>,
         count: usize,
         tick: u64,
         state: &SimulationState,

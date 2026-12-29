@@ -16,7 +16,7 @@ mod persist;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use adapter::RuleReadBatch;
+pub(crate) use adapter::{DirectReadParam, RuleReadBatch};
 pub use adapter::{RuleReadParam, RuleReadQuery, RuleReadRow};
 pub use persist::PersistError;
 

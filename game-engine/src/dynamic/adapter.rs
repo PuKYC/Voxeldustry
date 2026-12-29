@@ -14,7 +14,9 @@
 //! - **无引用、无析构**：组件仅由 `i32` 小端字节与 `0/1` 字节组成，不含指针、引用、
 //!   泛型或外部所有权；描述符的 `drop` 为 `None`，克隆行为为 `Ignore`。Bevy 删除、
 //!   覆盖组件时不会对未知布局执行 Rust 析构。
-//! - **短生命周期借用**：读取接收 `&World` 或封闭查询系统内部的 `FilteredEntityRef`，
+//! - **连续列读取**：私有 `columns` 子模块只允许在密集查询的完整表上读取声明的动态列。
+//!   列视图随当前查询借用失效，原生身份使用 Bevy 类型化查询。带稀疏过滤的查询走逐行读取。
+//! - **短生命周期借用**：逐行读取接收 `&World` 或封闭查询系统内部的 `FilteredEntityRef`，
 //!   在适配层内临时构造仅存活于闭包调用期间的 `&[u8]` 视图；闭包返回值不携带该借用，
 //!   字段解码立即产出拥有的 `DynamicValue`。过滤查询读取前先核对 `LocalComponent` 的
 //!   注册 `WorldId` 与 schema 的原始 `WorldId`，且 `get_by_id` 由 Bevy 确认该查询已声明
@@ -43,10 +45,44 @@ use bevy::ecs::world::{FilteredEntityRef, World, WorldId};
 use crate::definition::{NativeWorldBindings, StableTypeId};
 use crate::identity::StableEntityId;
 
+#[path = "columns.rs"]
+mod columns;
 #[path = "query.rs"]
 mod query;
-pub(crate) use query::RuleReadBatch;
+pub(crate) use query::{DirectReadParam, RuleReadBatch};
 pub use query::{RuleReadParam, RuleReadQuery, RuleReadRow};
+
+#[test]
+fn dense_chunks_only_expose_declared_columns_in_the_original_world() {
+    use columns::DynamicColumns;
+    let mut world = World::new();
+    let mut other = World::new();
+    let bytes = LocalComponent::register_dynamic(&mut world, "bytes".into(), 5, true);
+    let foreign = LocalComponent::register_dynamic(&mut other, "foreign".into(), 8, true);
+    let presence = LocalComponent::register_dynamic(&mut world, "presence".into(), 1, true);
+    for id in 1..=3 {
+        let entity = world.spawn(StableEntityId(id)).id();
+        assert!(bytes.insert_bytes(&mut world, entity, vec![id as u8; 5]));
+        if id < 3 {
+            assert!(presence.insert_bytes(&mut world, entity, vec![1]));
+        }
+    }
+    let mut state = QueryBuilder::<(Entity, &StableEntityId, DynamicColumns)>::new(&mut world)
+        .ref_id(bytes.query_component_id())
+        .with_id(presence.query_component_id())
+        .build();
+    let query = state.query(&world);
+    let mut chunks = query.contiguous_iter().unwrap();
+    let (entities, ids, chunk) = chunks.next().unwrap();
+    assert_eq!(entities.len(), 2);
+    assert_eq!(ids, &[StableEntityId(1), StableEntityId(2)]);
+    let (data, stride) = chunk.column(bytes).unwrap();
+    assert_eq!(stride, 5);
+    assert_eq!(data, &[1, 1, 1, 1, 1, 2, 2, 2, 2, 2]);
+    assert!(chunk.column(foreign).is_none());
+    assert!(chunk.column(presence).is_none());
+    assert!(chunks.next().is_none());
+}
 
 #[derive(Clone, Copy, Debug)]
 enum LocalKind {

@@ -535,6 +535,61 @@ fn idempotent_bind_and_definition_switch_are_checked() {
 }
 
 #[test]
+fn direct_columns_match_filtered_rows_with_compact_layout_and_sparse_exclusion() {
+    #[derive(Component)]
+    #[component(storage = "SparseSet")]
+    struct Excluded;
+
+    for sparse in [false, true] {
+        let mut world = World::new();
+        DynamicWorld::enable_compact_layout(&mut world).unwrap();
+        if sparse {
+            DynamicWorld::register_query_exclusion_marker::<Excluded>(&mut world);
+        }
+        let binding = DynamicWorld::bind(&mut world, &fixture()).unwrap();
+        for value in 1..=4 {
+            let (entity, _) = binding
+                .spawn_from_prototype(&mut world, "lab:incubator")
+                .unwrap();
+            binding
+                .write_field(&mut world, entity, HEATER, f(2), FieldValue::I32(value))
+                .unwrap();
+            if value == 2 {
+                world.entity_mut(entity).insert(Excluded);
+            }
+        }
+        let query = binding
+            .read_query([THERMAL, HEATER], [(HEATER, f(2)), (HEATER, f(1))])
+            .unwrap()
+            .with_world_exclusion_markers(&world)
+            .unwrap();
+        let system = (query.direct_param_builder(),)
+            .build_state(&mut world)
+            .build_system(|param: DirectReadParam<'_, '_>| {
+                let mut rows = Vec::new();
+                let ordered = param
+                    .visit_ordered(4, |id, _, values| {
+                        rows.push((id.0, values.to_vec()));
+                    })
+                    .unwrap();
+                assert!(ordered);
+                rows
+            });
+        let rows = world.run_system_once(system).unwrap();
+        let expected: Vec<_> = (1..=4)
+            .filter(|&id| !sparse || id != 2)
+            .map(|id| {
+                (
+                    id,
+                    vec![DynamicValue::Bool(true), DynamicValue::I32(id as i32)],
+                )
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+}
+
+#[test]
 fn batch_commit_preflights_every_field_before_marking_changes() {
     let mut world = World::new();
     let binding = DynamicWorld::bind(&mut world, &fixture()).unwrap();

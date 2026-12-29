@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use bevy::prelude::{App, Entity, FixedUpdate, MinimalPlugins, World};
+use bevy::prelude::{App, Component, Entity, FixedUpdate, MinimalPlugins, World};
 
 use super::*;
 use crate::definition::rules::{
@@ -680,6 +680,12 @@ struct Trace {
     values: Vec<(u64, i32, i32, bool, i32)>,
 }
 
+#[derive(Component)]
+struct TableMarker;
+
+#[derive(Component)]
+struct ExcludedMarker;
+
 fn build_world(
     simulation: CompiledSimulation,
     budget: Budget,
@@ -688,6 +694,7 @@ fn build_world(
 ) -> (App, DynamicWorld, Vec<Entity>) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
+    DynamicWorld::register_query_exclusion_marker::<ExcludedMarker>(app.world_mut());
     let dynamic = match policy {
         Some(policy) => install_with_eval_policy(&mut app, simulation, budget, policy)
             .expect("install policy world"),
@@ -875,6 +882,58 @@ fn direct_query_matches_reference_across_trace_and_table_order_changes() {
             records
         );
     }
+}
+
+#[test]
+fn direct_query_matches_reference_across_markers_and_exclusion() {
+    let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
+    let mut reference = build_world(simulation.clone(), Budget::default(), None, 5);
+    let mut candidate = build_world(
+        simulation,
+        Budget::default(),
+        Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
+        5,
+    );
+    for (app, _, entities) in [&mut reference, &mut candidate] {
+        let world = app.world_mut();
+        world.entity_mut(entities[0]).insert(TableMarker);
+        world.entity_mut(entities[2]).insert(ExcludedMarker);
+    }
+    for tick in 1..=12 {
+        for (app, _, entities) in [&mut reference, &mut candidate] {
+            let world = app.world_mut();
+            match tick {
+                4 => {
+                    world.entity_mut(entities[0]).remove::<TableMarker>();
+                }
+                7 => {
+                    world.entity_mut(entities[0]).insert(TableMarker);
+                }
+                _ => {}
+            }
+            world.run_schedule(FixedUpdate);
+            assert_eq!(state(world).unwrap().tick(), tick);
+        }
+        assert_eq!(
+            capture_trace(reference.0.world(), &reference.1, &reference.2),
+            capture_trace(candidate.0.world(), &candidate.1, &candidate.2),
+            "tick {tick}"
+        );
+    }
+    let reference_trace = capture_trace(reference.0.world(), &reference.1, &reference.2);
+    assert!(reference_trace.dues.iter().all(|(stable, ..)| *stable != 3));
+    assert!(reference_trace
+        .entered
+        .iter()
+        .all(|(stable, entered)| *stable != 3 || !*entered));
+    assert!(reference_trace
+        .values
+        .iter()
+        .any(|(stable, current, ..)| *stable == 3 && *current == 20_000));
+    assert!(reference_trace
+        .values
+        .iter()
+        .any(|(stable, current, ..)| *stable == 1 && *current == 20_500));
 }
 
 #[test]

@@ -562,7 +562,7 @@ fn build_phase_plan(
                     rules: vec![rule.id.clone()],
                     rule_indices: vec![rule_index],
                     system: if direct {
-                        "direct_query（Bevy 查询内执行预编译模板）"
+                        "direct_query（密集动态查询按表连续读取；稀疏过滤与原生字段逐行读取）"
                     } else {
                         "evaluate_rule_at（独立单规则系统）"
                     },
