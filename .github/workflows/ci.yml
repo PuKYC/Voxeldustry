@@ -106,7 +106,29 @@ jobs:
           bash tools/spatial_free_host.sh
           cargo test --locked -p game-core --no-default-features \
             --test guide_acceptance --test survival_rules \
-            --test compiled_survival --test converted_survival
+            --test compiled_survival --test converted_survival \
+            --test simulation_packages --test dynamic_survival \
+            --test survival_storage_parity --test in_flight_death_exclusion \
+            --test compiled_builder --test local_projection
+
+      - name: Check API4 diagnostics, execution plans and schema
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
+        run: |
+          fixture=game-engine/tests/fixtures/production/factory
+          cargo run --locked -p game-engine --no-default-features --example check_simulation -- \
+            --execution-plan --layout-report "$fixture" > "$RUNNER_TEMP/plan.txt"
+          grep -F 'factory:produce' "$RUNNER_TEMP/plan.txt"
+          grep -F 'candidate' "$RUNNER_TEMP/plan.txt"
+          cargo run --locked -p game-engine --no-default-features --example simulation_schema -- \
+            "$fixture" > "$RUNNER_TEMP/schema.json"
+          jq -e '.schema_version == 2 and (.packages | length == 1) and
+            .packages[0].package == "factory" and (.packages[0].field_completions | length > 0)' "$RUNNER_TEMP/schema.json"
+          if cargo run --locked -p game-engine --no-default-features --example check_simulation -- \
+            game-engine/tests/fixtures/incubator/engine 2> "$RUNNER_TEMP/rejected.txt"; then
+            echo "::error::ordinary directory must not grant trusted engine privileges"
+            exit 1
+          fi
+          grep -F '诊断:' "$RUNNER_TEMP/rejected.txt"
 
       - name: Drill snapshot backup, rollback and comparison CLIs
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
@@ -554,6 +576,11 @@ jobs:
           godot --headless --path godot-project --script res://test/voxel_shader_check.gd
           # 端到端：Godot 资源库 -> face_material_map -> gdext mesher -> 逐面材质 id
           godot --headless --path godot-project --script res://test/voxel_binding_check.gd
+
+      - name: Compiled survival GDExtension session (headless)
+        if: matrix.name == 'linux-x86_64'
+        timeout-minutes: 3
+        run: godot --headless --path godot-project --script res://test/compiled_survival_smoke.gd
 
       - name: UI and active Mod world check (headless)
         if: matrix.name == 'linux-x86_64'
