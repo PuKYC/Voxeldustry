@@ -79,9 +79,9 @@ unsafe impl WorldQuery for DynamicColumns {
         fetch
     }
 
-    unsafe fn init_fetch<'w, 's>(
+    unsafe fn init_fetch<'w>(
         world: UnsafeWorldCell<'w>,
-        _state: &'s Self::State,
+        _state: &Self::State,
         _last_run: Tick,
         _this_run: Tick,
     ) -> Self::Fetch<'w> {
@@ -90,9 +90,9 @@ unsafe impl WorldQuery for DynamicColumns {
 
     const IS_DENSE: bool = true;
 
-    unsafe fn set_archetype<'w, 's>(
+    unsafe fn set_archetype<'w>(
         fetch: &mut Self::Fetch<'w>,
-        _state: &'s Self::State,
+        _state: &Self::State,
         _archetype: &'w Archetype,
         _table: &'w Table,
     ) {
@@ -100,11 +100,7 @@ unsafe impl WorldQuery for DynamicColumns {
         fetch.1 = None;
     }
 
-    unsafe fn set_table<'w, 's>(
-        fetch: &mut Self::Fetch<'w>,
-        _state: &'s Self::State,
-        table: &'w Table,
-    ) {
+    unsafe fn set_table<'w>(fetch: &mut Self::Fetch<'w>, _state: &Self::State, table: &'w Table) {
         fetch.1 = Some(table);
     }
 
