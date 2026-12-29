@@ -16,6 +16,7 @@ mod persist;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use adapter::RuleReadBatch;
 pub use adapter::{RuleReadParam, RuleReadQuery, RuleReadRow};
 pub use persist::PersistError;
 
@@ -488,22 +489,11 @@ impl DynamicWorld {
         }
     }
 
-    fn validate_write_parts<'a>(
-        &'a self,
-        world: &World,
-        entity: Entity,
+    fn write_plan(
+        &self,
         type_id: StableTypeId,
         field_id: FieldId,
-        value: FieldValue,
-    ) -> Result<
-        (
-            &'a ComponentBinding,
-            &'a layout::FieldPlan,
-            &'a layout::DynamicLayout,
-        ),
-        DynamicError,
-    > {
-        self.check_world(world)?;
+    ) -> Result<(&ComponentBinding, &layout::FieldPlan), DynamicError> {
         let binding = self.binding(type_id)?;
         let Some(field_plan) = binding.field(field_id) else {
             return Err(DynamicError::UnknownField {
@@ -517,12 +507,25 @@ impl DynamicWorld {
                 field: Some(field_id),
             });
         }
-        let StoragePlan::Dynamic(layout) = &binding.storage else {
+        let StoragePlan::Dynamic(_) = &binding.storage else {
             return Err(DynamicError::ReadOnly {
                 type_id,
                 field: Some(field_id),
             });
         };
+        Ok((binding, field_plan))
+    }
+
+    fn validate_write_parts(
+        &self,
+        world: &World,
+        entity: Entity,
+        type_id: StableTypeId,
+        field_id: FieldId,
+        value: FieldValue,
+    ) -> Result<(&ComponentBinding, &layout::FieldPlan), DynamicError> {
+        self.check_world(world)?;
+        let (binding, field_plan) = self.write_plan(type_id, field_id)?;
         if world.get_entity(entity).is_err() {
             return Err(DynamicError::MissingEntity);
         }
@@ -530,7 +533,73 @@ impl DynamicWorld {
             return Err(DynamicError::MissingComponent { type_id });
         }
         layout::validate_field(field_plan, type_id, field_id, value)?;
-        Ok((binding, field_plan, layout))
+        Ok((binding, field_plan))
+    }
+
+    /// 在一次独占 Bevy 系统调用内预检并提交。只缓存布局引用，绝不跨实体持有 ECS 借用。
+    /// 失败下标对应输入命令顺序；空批也会核对 World 绑定。
+    pub(crate) fn commit_fields(
+        &self,
+        world: &mut World,
+        writes: impl ExactSizeIterator<Item = (Entity, StableTypeId, FieldId, FieldValue)>,
+    ) -> Result<(), (usize, DynamicError)> {
+        self.check_world(world).map_err(|error| (0, error))?;
+        let mut prepared = Vec::with_capacity(writes.len());
+        let mut cached = None;
+        for (index, (entity, ty, field, value)) in writes.enumerate() {
+            let (binding, plan) = match cached {
+                Some((key, parts)) if key == (ty, field) => parts,
+                _ => {
+                    let parts = self.write_plan(ty, field).map_err(|e| (index, e))?;
+                    cached = Some(((ty, field), parts));
+                    parts
+                }
+            };
+            let previous = binding
+                .local
+                .with_bytes(world, entity, |bytes| {
+                    layout::validate_field(plan, ty, field, value)?;
+                    match layout::decode_field(plan, ty, field, bytes)? {
+                        DynamicValue::I32(v) => Ok(FieldValue::I32(v)),
+                        DynamicValue::Bool(v) => Ok(FieldValue::Bool(v)),
+                        DynamicValue::StableEntityId(_) => Err(DynamicError::AdapterRejected),
+                    }
+                })
+                .ok_or_else(|| {
+                    let error = if world.get_entity(entity).is_err() {
+                        DynamicError::MissingEntity
+                    } else {
+                        DynamicError::MissingComponent { type_id: ty }
+                    };
+                    (index, error)
+                })?
+                .map_err(|e| (index, e))?;
+            prepared.push((entity, binding, plan, ty, field, value, previous));
+        }
+        let apply = |world: &mut World, index: usize, rollback: bool| {
+            let (entity, binding, plan, ty, field, value, previous) = prepared[index];
+            binding
+                .local
+                .with_bytes_mut(world, entity, |bytes| {
+                    layout::encode_field(
+                        plan,
+                        ty,
+                        field,
+                        if rollback { previous } else { value },
+                        bytes,
+                    )
+                })
+                .ok_or(DynamicError::AdapterRejected)?
+        };
+        for index in 0..prepared.len() {
+            if let Err(error) = apply(world, index, false) {
+                for back in (0..index).rev() {
+                    let _ = apply(world, back, true);
+                }
+                return Err((index, error));
+            }
+        }
+        Ok(())
     }
 
     /// 无副作用预检写入：类型、范围、只读、实体与组件存在性均与 [`Self::write_field`]
@@ -556,18 +625,14 @@ impl DynamicWorld {
         field_id: FieldId,
         value: FieldValue,
     ) -> Result<(), DynamicError> {
-        let (binding, field_plan, layout) =
+        let (binding, field_plan) =
             self.validate_write_parts(world, entity, type_id, field_id, value)?;
-        let mut bytes = binding
+        binding
             .local
-            .with_bytes(world, entity, <[u8]>::to_vec)
-            .ok_or(DynamicError::MissingComponent { type_id })?;
-        debug_assert_eq!(bytes.len(), layout.size);
-        layout::encode_field(field_plan, type_id, field_id, value, &mut bytes)?;
-        if !binding.local.write_bytes(world, entity, &bytes) {
-            return Err(DynamicError::AdapterRejected);
-        }
-        Ok(())
+            .with_bytes_mut(world, entity, |bytes| {
+                layout::encode_field(field_plan, type_id, field_id, value, bytes)
+            })
+            .ok_or(DynamicError::AdapterRejected)?
     }
 
     /// 以字段默认值添加动态组件；已存在时保持不变并返回 `false`。

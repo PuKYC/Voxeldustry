@@ -4,7 +4,7 @@
 //! 系统，各自通过 `OnceLock` 发布不可变观察快照上的求值结果。
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -15,17 +15,20 @@ use bevy::prelude::*;
 use bevy::time::Fixed;
 
 use super::eval::precompiled::{EvalPolicy, PrecompiledRule};
-use super::eval::{evaluate_active, EvalError, FieldKey, HostRequestIntent, WriteIntent};
+use super::eval::{
+    evaluate_into, ActionResult, EvalError, FieldKey, HostRequestIntent, WriteIntent,
+};
 use crate::definition::rules::HostRequestArgument;
 use crate::definition::{
     CompiledSimulation, FieldId, FieldValue, RulePhase, RulePlan, StableTypeId,
 };
-use crate::dynamic::{DynamicError, DynamicValue, DynamicWorld, RuleReadParam, RuleReadRow};
+use crate::dynamic::{DynamicError, DynamicValue, DynamicWorld, RuleReadBatch, RuleReadParam};
 use crate::identity::StableEntityId;
 use crate::rules::Active;
 use crate::sim::{EngineSet, EngineSetPlugin, DEFAULT_FIXED_HZ};
 
 mod checkpoint;
+mod direct;
 pub mod execution_plan;
 pub mod fusion;
 pub mod trace;
@@ -270,7 +273,7 @@ impl std::error::Error for InstallError {}
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimulationState {
     tick: u64,
-    active: BTreeMap<u64, BTreeMap<String, Active>>,
+    active: BTreeMap<String, Vec<(u64, Active)>>,
     fault: Option<RuntimeFault>,
     paused: bool,
     in_step: bool,
@@ -305,21 +308,33 @@ impl SimulationState {
 
     /// 按稳定主体与规则升序遍历全部活动到期步。
     pub fn dues(&self) -> impl Iterator<Item = (u64, &str, u64)> + '_ {
-        self.active.iter().flat_map(|(&stable_id, rules)| {
-            rules
-                .iter()
-                .filter_map(move |(rule_id, active)| match active {
-                    Active::Due(due) => Some((stable_id, rule_id.as_str(), *due)),
-                    Active::Entered => None,
-                })
-        })
+        let mut dues: Vec<(u64, &str, u64)> = self
+            .active
+            .iter()
+            .flat_map(|(rule_id, entries)| {
+                entries
+                    .iter()
+                    .filter_map(move |&(stable_id, active)| match active {
+                        Active::Due(due) => Some((stable_id, rule_id.as_str(), due)),
+                        Active::Entered => None,
+                    })
+            })
+            .collect();
+        dues.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+        dues.into_iter()
+    }
+
+    /// 指定规则按稳定主体升序的激活切片；未跟踪该规则时为空。
+    fn active_slice(&self, rule_id: &str) -> &[(u64, Active)] {
+        self.active.get(rule_id).map_or(&[], Vec::as_slice)
     }
 
     fn active_for(&self, stable_id: u64, rule_id: &str) -> Option<Active> {
-        self.active
-            .get(&stable_id)
-            .and_then(|rules| rules.get(rule_id))
-            .copied()
+        let entries = self.active_slice(rule_id);
+        entries
+            .binary_search_by_key(&stable_id, |&(id, _)| id)
+            .ok()
+            .map(|index| entries[index].1)
     }
 
     /// 首个故障；`None` 表示健康。
@@ -385,7 +400,11 @@ impl SimulationState {
 
     /// 主体真正离开 World 后清理其全部规则激活状态。
     pub fn forget_subject(&mut self, stable_id: u64) {
-        self.active.remove(&stable_id);
+        for entries in self.active.values_mut() {
+            if let Ok(index) = entries.binary_search_by_key(&stable_id, |&(id, _)| id) {
+                entries.remove(index);
+            }
+        }
     }
 
     fn phase_ready(&self, phase: RulePhase) -> bool {
@@ -407,29 +426,51 @@ impl SimulationState {
     fn set_active(&mut self, stable_id: u64, rule_id: &str, active: Option<Active>) {
         match active {
             Some(active) => {
-                self.active
-                    .entry(stable_id)
-                    .or_default()
-                    .insert(rule_id.to_string(), active);
+                let entries = match self.active.get_mut(rule_id) {
+                    Some(entries) => entries,
+                    None => {
+                        self.active.insert(rule_id.to_string(), Vec::new());
+                        self.active
+                            .get_mut(rule_id)
+                            .expect("inserted rule active buffer")
+                    }
+                };
+                match entries.binary_search_by_key(&stable_id, |&(id, _)| id) {
+                    Ok(index) => entries[index].1 = active,
+                    Err(index) => entries.insert(index, (stable_id, active)),
+                }
             }
             None => {
-                if let Some(rules) = self.active.get_mut(&stable_id) {
-                    rules.remove(rule_id);
-                    if rules.is_empty() {
-                        self.active.remove(&stable_id);
+                if let Some(entries) = self.active.get_mut(rule_id) {
+                    if let Ok(index) = entries.binary_search_by_key(&stable_id, |&(id, _)| id) {
+                        entries.remove(index);
                     }
                 }
             }
         }
     }
 
-    fn retain_rule_matches(&mut self, rule_id: &str, matched: &BTreeSet<u64>) {
-        for (stable_id, rules) in self.active.iter_mut() {
-            if !matched.contains(stable_id) {
-                rules.remove(rule_id);
-            }
+    fn replace_active(&mut self, rule_id: &str, subjects: &[SubjectOutcome]) {
+        if let Some(entries) = self.active.get_mut(rule_id) {
+            entries.clear();
+            entries.extend(subjects.iter().filter_map(|subject| {
+                subject
+                    .next_active
+                    .map(|active| (subject.stable_id, active))
+            }));
+            return;
         }
-        self.active.retain(|_, rules| !rules.is_empty());
+        let entries: Vec<(u64, Active)> = subjects
+            .iter()
+            .filter_map(|subject| {
+                subject
+                    .next_active
+                    .map(|active| (subject.stable_id, active))
+            })
+            .collect();
+        if !entries.is_empty() {
+            self.active.insert(rule_id.to_string(), entries);
+        }
     }
 }
 
@@ -542,30 +583,33 @@ struct ObservationSnapshot {
     rules: Vec<RuleObservation>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct RuleObservation {
-    samples: Vec<SubjectSample>,
+    batch: RuleReadBatch,
+    direct_count: Option<usize>,
 }
 
-#[derive(Clone)]
-struct SubjectSample {
-    stable_id: u64,
-    entity: Entity,
-    fields: BTreeMap<FieldKey, FieldValue>,
+fn field_value(value: DynamicValue) -> Option<FieldValue> {
+    match value {
+        DynamicValue::I32(v) => Some(FieldValue::I32(v)),
+        DynamicValue::Bool(v) => Some(FieldValue::Bool(v)),
+        DynamicValue::StableEntityId(_) => None,
+    }
 }
 
 struct RulePublication {
     rule_index: usize,
     tick: u64,
     subjects: Vec<SubjectOutcome>,
+    actions: ActionResult,
 }
 
 struct SubjectOutcome {
     stable_id: u64,
     entity: Entity,
     next_active: Option<Active>,
-    writes: Vec<WriteIntent>,
-    requests: Vec<HostRequestIntent>,
+    writes: std::ops::Range<usize>,
+    requests: std::ops::Range<usize>,
 }
 
 #[derive(Resource, Default)]
@@ -944,15 +988,26 @@ pub fn install(
     }
     let max_evaluations = budget.max_evaluations;
     for (index, rule_id, phase, query) in observe_specs {
+        let direct = direct::install(app, phase, index, &query);
         let rule_id_for_system = rule_id;
         let observe_system = (
             query.param_builder(),
             ParamBuilder::resource::<ObserveFrame>(),
+            ParamBuilder::resource::<RuleTrace>(),
         )
             .build_state(app.world_mut())
             .build_system(
-                move |param: RuleReadParam<'_, '_>, frame: Res<ObserveFrame>| {
-                    observe_rule(index, &rule_id_for_system, max_evaluations, &param, &frame);
+                move |param: RuleReadParam<'_, '_>,
+                      frame: Res<ObserveFrame>,
+                      trace: Res<RuleTrace>| {
+                    observe_rule(
+                        index,
+                        &rule_id_for_system,
+                        max_evaluations,
+                        &param,
+                        &frame,
+                        direct && !trace.is_enabled(),
+                    );
                 },
             );
         let runtime_set = match phase {
@@ -1212,7 +1267,9 @@ fn validate_identity_census(
         return;
     }
     let limit = data.budget.max_subjects;
-    let mut seen = BTreeSet::new();
+    // 常见的单调 ID 流只需一次扫描。首次乱序时补录前缀，保持原先的首错次序。
+    let mut seen = std::collections::HashSet::new();
+    let mut previous = 0;
     let mut count = 0usize;
     for identifier in ids {
         count = count.saturating_add(1);
@@ -1220,7 +1277,12 @@ fn validate_identity_census(
             frame.halt_with_identity(RuntimeFault::IdentityZero);
             return;
         }
-        if !seen.insert(identifier.0) {
+        if identifier.0 <= previous && seen.is_empty() {
+            seen.reserve(ids.iter().len().min(limit));
+            seen.extend(ids.iter().take(count - 1).map(|id| id.0));
+        }
+        previous = identifier.0;
+        if !seen.is_empty() && !seen.insert(identifier.0) {
             frame.halt_with_identity(RuntimeFault::IdentityDuplicate {
                 stable_id: identifier.0,
             });
@@ -1244,20 +1306,52 @@ fn observe_rule(
     max_evaluations: usize,
     param: &RuleReadParam<'_, '_>,
     frame: &ObserveFrame,
+    direct: bool,
 ) {
     if !frame.is_active() || frame.is_halted() {
         return;
     }
     let remaining = frame.remaining();
-    let result = match param.readings_bounded(remaining) {
-        Ok(rows) => {
-            let count = rows.len();
-            match observation_from_rows(rule_id, rows) {
-                Ok(observation) => {
-                    frame.consume(count);
-                    Ok(observation)
-                }
-                Err(fault) => Err(fault),
+    let read = if direct {
+        param.matched_len().and_then(|count| {
+            if count > remaining {
+                Err(DynamicError::QueryBudgetExceeded { limit: remaining })
+            } else {
+                Ok(RuleObservation {
+                    direct_count: Some(count),
+                    ..Default::default()
+                })
+            }
+        })
+    } else {
+        param
+            .read_batch_bounded(remaining)
+            .map(|batch| RuleObservation {
+                batch,
+                direct_count: None,
+            })
+    };
+    let result = match read {
+        Ok(observation) => {
+            let batch = &observation.batch;
+            let identity = batch
+                .keys
+                .iter()
+                .find(|(component, _)| *component == crate::definition::ENGINE_IDENTITY_TYPE_ID);
+            if let (Some(&(component_id, field_id)), Some(&(stable_id, _, _))) =
+                (identity, batch.subjects.first())
+            {
+                Err(RuntimeFault::UnsupportedValue {
+                    rule: rule_id.to_string(),
+                    stable_id: stable_id.0,
+                    field: FieldKey {
+                        component_id,
+                        field_id,
+                    },
+                })
+            } else {
+                frame.consume(observation.direct_count.unwrap_or(batch.subjects.len()));
+                Ok(observation)
             }
         }
         Err(DynamicError::QueryBudgetExceeded { .. }) => Err(RuntimeFault::BudgetExceeded {
@@ -1296,44 +1390,6 @@ fn observe_rule(
     }
 }
 
-fn observation_from_rows(
-    rule_id: &str,
-    rows: Vec<RuleReadRow>,
-) -> Result<RuleObservation, RuntimeFault> {
-    let mut samples = Vec::with_capacity(rows.len());
-    for row in rows {
-        let stable_id = row.stable_id.0;
-        let mut fields = BTreeMap::new();
-        for ((component_id, field_id), value) in row.fields {
-            let key = FieldKey {
-                component_id,
-                field_id,
-            };
-            match value {
-                DynamicValue::I32(value) => {
-                    fields.insert(key, FieldValue::I32(value));
-                }
-                DynamicValue::Bool(value) => {
-                    fields.insert(key, FieldValue::Bool(value));
-                }
-                DynamicValue::StableEntityId(_) => {
-                    return Err(RuntimeFault::UnsupportedValue {
-                        rule: rule_id.to_string(),
-                        stable_id,
-                        field: key,
-                    });
-                }
-            }
-        }
-        samples.push(SubjectSample {
-            stable_id,
-            entity: row.entity,
-            fields,
-        });
-    }
-    Ok(RuleObservation { samples })
-}
-
 fn dynamic_fault(
     stage: RuntimeStage,
     rule: Option<&str>,
@@ -1362,56 +1418,84 @@ fn evaluate_rule_at(
         .rules
         .get(rule_index)
         .ok_or(RuntimeFault::Internal("rule index out of bounds"))?;
-    let observed = snapshot
+    let observed = &snapshot
         .rules
         .get(rule_index)
-        .ok_or(RuntimeFault::Internal("observation rule mismatch"))?;
-    let mut subjects = Vec::with_capacity(observed.samples.len());
-    let mut command_count = 0usize;
+        .ok_or(RuntimeFault::Internal("observation rule mismatch"))?
+        .batch;
+    evaluate_batch(
+        rule_index,
+        rule,
+        observed,
+        snapshot.tick,
+        state,
+        data.budget,
+    )
+}
+
+fn evaluate_batch(
+    rule_index: usize,
+    rule: &RuleRuntime,
+    observed: &RuleReadBatch,
+    tick: u64,
+    state: &SimulationState,
+    budget: Budget,
+) -> Result<RulePublication, RuntimeFault> {
+    let mut subjects = Vec::with_capacity(observed.subjects.len());
+    let mut actions = ActionResult::default();
     let mut scratch = rule.precompiled.as_ref().map(PrecompiledRule::scratch);
-    for sample in &observed.samples {
-        let active = state.active_for(sample.stable_id, &rule.id);
-        let fields = &sample.fields;
+    let mut timers = state.active_slice(&rule.id).iter().copied().peekable();
+    for &(StableEntityId(stable_id), entity, offset) in &observed.subjects {
+        // 两路均按稳定 ID 升序，跳过已移除主体，避免每主体查树。
+        while timers.peek().is_some_and(|(id, _)| *id < stable_id) {
+            timers.next();
+        }
+        let active = timers
+            .next_if(|(id, _)| *id == stable_id)
+            .map(|(_, active)| active);
+        let writes_start = actions.writes.len();
+        let requests_start = actions.requests.len();
         let read = |address: &crate::definition::FieldAddress| {
-            fields.get(&FieldKey::from_address(address)).copied()
+            let slot = observed
+                .keys
+                .binary_search(&(address.component_id, address.field_id))
+                .ok()?;
+            field_value(observed.values[offset + slot])
         };
-        let evaluation = match (rule.precompiled.as_ref(), scratch.as_mut()) {
+        let next_active = match (rule.precompiled.as_ref(), scratch.as_mut()) {
             (Some(compiled), Some(scratch)) => {
-                compiled.evaluate_active_cached(snapshot.tick, active, read, scratch)
+                compiled.evaluate_into(tick, active, read, scratch, &mut actions.writes)
             }
-            _ => evaluate_active(&rule.plan, snapshot.tick, active, read),
+            _ => evaluate_into(&rule.plan, tick, active, read, &mut actions),
         }
         .map_err(|error| RuntimeFault::Evaluation {
             rule: rule.id.clone(),
-            stable_id: sample.stable_id,
+            stable_id,
             error,
         })?;
-        let produced = evaluation
-            .writes
-            .len()
-            .saturating_add(evaluation.requests.len());
-        command_count = command_count.saturating_add(produced);
+        let command_count = actions.writes.len().saturating_add(actions.requests.len());
         let total = state.step_commands.saturating_add(command_count);
-        if total > data.budget.max_commands {
+        if total > budget.max_commands {
             return Err(RuntimeFault::BudgetExceeded {
                 stage: RuntimeStage::Evaluate,
                 resource: "commands",
-                limit: data.budget.max_commands,
+                limit: budget.max_commands,
                 actual: total,
             });
         }
         subjects.push(SubjectOutcome {
-            stable_id: sample.stable_id,
-            entity: sample.entity,
-            next_active: evaluation.next,
-            writes: evaluation.writes,
-            requests: evaluation.requests,
+            stable_id,
+            entity,
+            next_active,
+            writes: writes_start..actions.writes.len(),
+            requests: requests_start..actions.requests.len(),
         });
     }
     Ok(RulePublication {
         rule_index,
-        tick: snapshot.tick,
+        tick,
         subjects,
+        actions,
     })
 }
 
@@ -1527,52 +1611,38 @@ fn run_commit(world: &mut World, phase: RulePhase) -> Result<(), RuntimeFault> {
         }
     }
     let counts = count_commands(&publications, base_commands, budget.max_commands)?;
-    let mut subject_refs = Vec::new();
-    for (pub_index, publication) in publications.iter().enumerate() {
-        for subject_index in 0..publication.subjects.len() {
-            subject_refs.push((pub_index, subject_index));
-        }
-    }
-    subject_refs.sort_by(|&(pa, sa), &(pb, sb)| {
-        let ra = &rules[publications[pa].rule_index];
-        let rb = &rules[publications[pb].rule_index];
-        Reverse(ra.priority)
-            .cmp(&Reverse(rb.priority))
-            .then_with(|| ra.id.cmp(&rb.id))
-            .then_with(|| {
-                publications[pa].subjects[sa]
-                    .stable_id
-                    .cmp(&publications[pb].subjects[sb].stable_id)
-            })
+    // 每条规则唯一，主体在观察时已经排序。只排列规则批次，无需重排每个主体。
+    publications.sort_unstable_by_key(|publication| {
+        let rule = &rules[publication.rule_index];
+        (Reverse(rule.priority), rule.id.as_str())
     });
     let mut writes = Vec::with_capacity(counts.writes);
     let mut requests = Vec::with_capacity(counts.requests);
-    for &(pub_index, subject_index) in &subject_refs {
-        let publication = &publications[pub_index];
-        let subject = &publication.subjects[subject_index];
-        for write in &subject.writes {
-            writes.push(MergedWrite {
-                rule_index: publication.rule_index,
-                subject,
-                write,
-            });
-        }
-        for request in &subject.requests {
-            requests.push(MergedRequest {
-                rule_index: publication.rule_index,
-                subject,
-                request,
-            });
+    for publication in &publications {
+        for subject in &publication.subjects {
+            if world.get::<StableEntityId>(subject.entity).map(|id| id.0) != Some(subject.stable_id)
+            {
+                return Err(RuntimeFault::StaleSubject {
+                    stable_id: subject.stable_id,
+                });
+            }
+            for write in &publication.actions.writes[subject.writes.clone()] {
+                writes.push(MergedWrite {
+                    rule_index: publication.rule_index,
+                    subject,
+                    write,
+                });
+            }
+            for request in &publication.actions.requests[subject.requests.clone()] {
+                requests.push(MergedRequest {
+                    rule_index: publication.rule_index,
+                    subject,
+                    request,
+                });
+            }
         }
     }
-    validate_writes(
-        world,
-        &rules,
-        &subject_refs,
-        &publications,
-        &writes,
-        &dynamic,
-    )?;
+    validate_write_targets(&rules, &publications, &writes)?;
     apply_writes(world, &rules, &writes, &dynamic)?;
     let records: Vec<HostRequestRecord> = requests
         .iter()
@@ -1591,15 +1661,7 @@ fn run_commit(world: &mut World, phase: RulePhase) -> Result<(), RuntimeFault> {
         let mut state = world.resource_mut::<SimulationState>();
         for publication in &publications {
             let rule_id = &rules[publication.rule_index].id;
-            let matched: BTreeSet<u64> = publication
-                .subjects
-                .iter()
-                .map(|subject| subject.stable_id)
-                .collect();
-            state.retain_rule_matches(rule_id, &matched);
-            for subject in &publication.subjects {
-                state.set_active(subject.stable_id, rule_id, subject.next_active);
-            }
+            state.replace_active(rule_id, &publication.subjects);
         }
         state.step_commands = base_commands.saturating_add(counts.total);
         match phase {
@@ -1640,6 +1702,18 @@ fn count_commands(
     let mut writes = 0usize;
     let mut requests = 0usize;
     for publication in publications {
+        let next_writes = writes.saturating_add(publication.actions.writes.len());
+        let next_requests = requests.saturating_add(publication.actions.requests.len());
+        if base
+            .saturating_add(next_writes)
+            .saturating_add(next_requests)
+            <= limit
+        {
+            writes = next_writes;
+            requests = next_requests;
+            continue;
+        }
+        // 仅超限批次需要逐主体确定首次越界的实际命令数。
         for subject in &publication.subjects {
             writes = writes.saturating_add(subject.writes.len());
             requests = requests.saturating_add(subject.requests.len());
@@ -1661,59 +1735,42 @@ fn count_commands(
     })
 }
 
-fn validate_writes(
-    world: &World,
+fn validate_write_targets(
     rules: &[RuleRuntime],
-    subject_refs: &[(usize, usize)],
     publications: &[RulePublication],
     writes: &[MergedWrite<'_>],
-    dynamic: &DynamicWorld,
 ) -> Result<(), RuntimeFault> {
-    for &(pub_index, subject_index) in subject_refs {
-        let subject = &publications[pub_index].subjects[subject_index];
-        let valid = world
-            .get_entity(subject.entity)
-            .ok()
-            .and_then(|entity_ref| entity_ref.get::<StableEntityId>().copied())
-            .is_some_and(|identifier| identifier.0 == subject.stable_id);
-        if !valid {
-            return Err(RuntimeFault::StaleSubject {
-                stable_id: subject.stable_id,
-            });
-        }
+    if writes.len() < 2 {
+        return Ok(());
     }
-    let mut targets = BTreeSet::new();
-    for write in writes {
-        let key = (
-            write.subject.stable_id,
-            write.write.component_id,
-            write.write.field_id,
-        );
-        if !targets.insert(key) {
-            return Err(RuntimeFault::DuplicateWrite {
-                stable_id: write.subject.stable_id,
-                component_id: write.write.component_id,
-                field_id: write.write.field_id,
-            });
-        }
-    }
-    for write in writes {
-        dynamic
-            .validate_write(
-                world,
-                write.subject.entity,
+    // 每条规则对每个稳定主体只求值一次。仅当多个动作可写同一字段时才需逐命令判重。
+    let mut destinations = std::collections::HashSet::new();
+    let may_overlap = publications.iter().any(|publication| {
+        rules[publication.rule_index]
+            .plan
+            .actions
+            .iter()
+            .any(|action| {
+                matches!(action, crate::definition::ActionPlan::StepTowardI32 { write, .. }
+                if !destinations.insert((write.component_id, write.field_id)))
+            })
+    });
+    if may_overlap {
+        let mut targets = std::collections::HashSet::with_capacity(writes.len());
+        for write in writes {
+            let key = (
+                write.subject.stable_id,
                 write.write.component_id,
                 write.write.field_id,
-                write.write.value,
-            )
-            .map_err(|error| {
-                dynamic_fault(
-                    RuntimeStage::Commit,
-                    Some(&rules[write.rule_index].id),
-                    Some(write.subject.stable_id),
-                    error,
-                )
-            })?;
+            );
+            if !targets.insert(key) {
+                return Err(RuntimeFault::DuplicateWrite {
+                    stable_id: write.subject.stable_id,
+                    component_id: write.write.component_id,
+                    field_id: write.write.field_id,
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -1724,70 +1781,27 @@ fn apply_writes(
     writes: &[MergedWrite<'_>],
     dynamic: &DynamicWorld,
 ) -> Result<(), RuntimeFault> {
-    let mut previous = Vec::with_capacity(writes.len());
-    {
-        let view = dynamic
-            .read_only(world)
-            .map_err(|error| dynamic_fault(RuntimeStage::Commit, None, None, error))?;
-        for write in writes {
-            let value = view
-                .read_field(
-                    write.subject.entity,
-                    write.write.component_id,
-                    write.write.field_id,
-                )
-                .map_err(|error| {
-                    dynamic_fault(
-                        RuntimeStage::Commit,
-                        Some(&rules[write.rule_index].id),
-                        Some(write.subject.stable_id),
-                        error,
-                    )
-                })?;
-            let value = match value {
-                DynamicValue::I32(value) => FieldValue::I32(value),
-                DynamicValue::Bool(value) => FieldValue::Bool(value),
-                DynamicValue::StableEntityId(_) => {
-                    return Err(RuntimeFault::UnsupportedValue {
-                        rule: rules[write.rule_index].id.clone(),
-                        stable_id: write.subject.stable_id,
-                        field: FieldKey {
-                            component_id: write.write.component_id,
-                            field_id: write.write.field_id,
-                        },
-                    });
-                }
-            };
-            previous.push(value);
-        }
-    }
-    for (index, write) in writes.iter().enumerate() {
-        if let Err(error) = dynamic.write_field(
+    dynamic
+        .commit_fields(
             world,
-            write.subject.entity,
-            write.write.component_id,
-            write.write.field_id,
-            write.write.value,
-        ) {
-            for back in (0..index).rev() {
-                let old_write = &writes[back];
-                let _ = dynamic.write_field(
-                    world,
-                    old_write.subject.entity,
-                    old_write.write.component_id,
-                    old_write.write.field_id,
-                    previous[back],
-                );
-            }
-            return Err(dynamic_fault(
+            writes.iter().map(|item| {
+                (
+                    item.subject.entity,
+                    item.write.component_id,
+                    item.write.field_id,
+                    item.write.value,
+                )
+            }),
+        )
+        .map_err(|(index, error)| {
+            let item = writes.get(index);
+            dynamic_fault(
                 RuntimeStage::Commit,
-                Some(&rules[write.rule_index].id),
-                Some(write.subject.stable_id),
+                item.map(|item| rules[item.rule_index].id.as_str()),
+                item.map(|item| item.subject.stable_id),
                 error,
-            ));
-        }
-    }
-    Ok(())
+            )
+        })
 }
 
 fn fail(world: &mut World, fault: RuntimeFault) {

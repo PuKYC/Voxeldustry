@@ -535,6 +535,45 @@ fn idempotent_bind_and_definition_switch_are_checked() {
 }
 
 #[test]
+fn batch_commit_preflights_every_field_before_marking_changes() {
+    let mut world = World::new();
+    let binding = DynamicWorld::bind(&mut world, &fixture()).unwrap();
+    let (entity, _) = binding
+        .spawn_from_prototype(&mut world, "lab:incubator")
+        .unwrap();
+    let ticks = |world: &World| {
+        let subject = world.entity(entity);
+        subject
+            .archetype()
+            .components()
+            .iter()
+            .map(|&id| subject.get_change_ticks_by_id(id).unwrap().changed)
+            .collect::<Vec<_>>()
+    };
+    let before = ticks(&world);
+    world.increment_change_tick();
+    let valid = (entity, HEATER, f(2), FieldValue::I32(500));
+    let invalid = (entity, HEATER, f(2), FieldValue::I32(1001));
+    assert!(matches!(
+        binding.commit_fields(&mut world, [valid, invalid].into_iter()),
+        Err((1, DynamicError::OutOfRange { .. }))
+    ));
+    assert_eq!(ticks(&world), before);
+    assert_eq!(
+        binding.read_field(&world, entity, HEATER, f(2)),
+        Ok(DynamicValue::I32(250))
+    );
+    binding
+        .commit_fields(&mut world, [valid].into_iter())
+        .unwrap();
+    assert_ne!(ticks(&world), before);
+    assert_eq!(
+        binding.read_field(&world, entity, HEATER, f(2)),
+        Ok(DynamicValue::I32(500))
+    );
+}
+
+#[test]
 fn validate_write_is_side_effect_free_and_shared_with_write_field() {
     let definition = fixture();
     let mut world = World::new();

@@ -7,9 +7,9 @@
 //!   `Layout` 对齐倍数天然满足 Bevy 描述符要求。所有原始访问都按字节进行，不把表存储
 //!   强转成含对齐要求的 Rust 类型。
 //! - **长度**：`LocalComponent` 保存注册时的精确 `size`；插入、读取、写入都在进入原始
-//!   操作前检查输入/输出长度等于 `size`，且字段偏移来自同一份已校验布局。
+//!   操作前确认描述符长度，且字段偏移来自同一份已校验布局。
 //! - **初始化**：插入前调用方生成完整 `Vec<u8>`（默认值 + 显式值，所有字节已初始化）；
-//!   写入从完整当前字节开始，只替换字段对应的小段，再整块写回。布尔字节由
+//!   写入只在独占借用期间原位替换字段对应的小段。布尔字节由
 //!   `u8::from(bool)` 生成，解码时再次拒绝非 0/1。
 //! - **无引用、无析构**：组件仅由 `i32` 小端字节与 `0/1` 字节组成，不含指针、引用、
 //!   泛型或外部所有权；描述符的 `drop` 为 `None`，克隆行为为 `Ignore`。Bevy 删除、
@@ -20,7 +20,7 @@
 //!   注册 `WorldId` 与 schema 的原始 `WorldId`，且 `get_by_id` 由 Bevy 确认该查询已声明
 //!   对应读访问；视图存在期间只读且无同时可变访问，指针、切片与借用都不逃出适配层。
 //! - **写入生命周期与无别名**：写入只接收 `&mut World`，通过 Bevy 的 `get_mut_by_id`
-//!   获得独占 `MutUntyped`，在本次调用内复制完整字节并标记变化；插入取得独占
+//!   获得独占 `MutUntyped`，在本次调用内写入字段并标记变化；插入取得独占
 //!   `&mut World`，本地缓冲区在 `insert_by_id` 返回后由 Bevy 完成拷贝，不保留任何指向
 //!   组件存储的引用或指针。全过程没有同时存活的共享/可变别名。
 //! - **World 对应**：`LocalComponent` 为字段私有结构，只能由本适配层的注册函数基于传入
@@ -32,7 +32,7 @@
 //!   其生命周期覆盖整个调用；Bevy 在该调用内将字节移动进表存储，随后局部缓冲区释放。
 
 use std::alloc::Layout;
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 
 use bevy::ecs::component::{ComponentCloneBehavior, ComponentDescriptor, ComponentId, StorageType};
 use bevy::ecs::entity::Entity;
@@ -45,6 +45,7 @@ use crate::identity::StableEntityId;
 
 #[path = "query.rs"]
 mod query;
+pub(crate) use query::RuleReadBatch;
 pub use query::{RuleReadParam, RuleReadQuery, RuleReadRow};
 
 #[derive(Clone, Copy, Debug)]
@@ -209,31 +210,29 @@ impl LocalComponent {
         Some(f(bytes))
     }
 
-    pub(super) fn write_bytes(&self, world: &mut World, entity: Entity, bytes: &[u8]) -> bool {
+    pub(super) fn with_bytes_mut<R>(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        f: impl for<'a> FnOnce(&'a mut [u8]) -> R,
+    ) -> Option<R> {
         if !self.belongs_to(world) {
-            return false;
+            return None;
         }
         let LocalKind::Dynamic { id, size, mutable } = self.kind else {
-            return false;
+            return None;
         };
-        if !mutable || bytes.len() != size || world.get_entity(entity).is_err() {
-            return false;
+        if !mutable || size == 0 {
+            return None;
         }
-        let mut entity_mut = world.entity_mut(entity);
-        let Ok(mut component) = entity_mut.get_mut_by_id(id) else {
-            return false;
-        };
+        let mut component = world.get_mut_by_id(entity, id)?;
         // `as_mut` 触发 Bevy 变更标记，同时给出本次独占调用的可写指针。
         let target = component.as_mut();
-        // SAFETY:
-        // - `target` 指向大小 `size`、对齐 1 的组件存储；
-        // - `bytes` 长度已校验为 `size`，内容为合法初始化字节；
-        // - 独占可变借用期间没有其他引用或指针访问该组件；
-        // - 整块写回保持完全初始化，无析构值与遗漏释放。
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), target.as_ptr(), size);
-        }
-        true
+        // SAFETY: id、size 来自本 World 的同一个动态描述符。存储完全初始化、
+        // 对齐 1、无析构。MutUntyped 排除别名；闭包返回值无法携带切片借用。
+        Some(f(unsafe {
+            std::slice::from_raw_parts_mut(target.as_ptr(), size)
+        }))
     }
 
     pub(super) fn remove(&self, world: &mut World, entity: Entity) -> bool {

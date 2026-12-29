@@ -836,6 +836,48 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
 }
 
 #[test]
+fn direct_query_matches_reference_across_trace_and_table_order_changes() {
+    use crate::simulation::RuleTrace;
+    let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
+    let mut reference = build_world(simulation.clone(), Budget::default(), None, 5);
+    let mut candidate = build_world(
+        simulation,
+        Budget::default(),
+        Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
+        5,
+    );
+    for tick in 1..=13 {
+        for (app, _, entities) in [&mut reference, &mut candidate] {
+            let world = app.world_mut();
+            match tick {
+                3 => world.resource_mut::<RuleTrace>().enable_with_capacity(64),
+                5 => world.resource_mut::<RuleTrace>().disable(),
+                6 => {
+                    // 倒置查询中的稳定 ID 顺序，且已有主体计时即将到期。
+                    world.entity_mut(entities[0]).insert(StableEntityId(5));
+                    world.entity_mut(entities[4]).insert(StableEntityId(1));
+                }
+                _ => {}
+            }
+            world.run_schedule(FixedUpdate);
+            assert_eq!(state(world).unwrap().tick(), tick);
+        }
+        assert_eq!(
+            capture_trace(reference.0.world(), &reference.1, &reference.2),
+            capture_trace(candidate.0.world(), &candidate.1, &candidate.2)
+        );
+        let records = candidate.0.world().resource::<RuleTrace>().records();
+        if tick == 3 {
+            assert!(!records.is_empty());
+        }
+        assert_eq!(
+            reference.0.world().resource::<RuleTrace>().records(),
+            records
+        );
+    }
+}
+
+#[test]
 fn budget_fault_and_unsupported_host_request_fallback_match_reference() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
     let budget = Budget::new(16, 16, 1);

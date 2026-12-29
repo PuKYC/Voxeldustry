@@ -208,6 +208,9 @@ pub(super) fn install_phase(
         let rules = Arc::clone(&world.resource::<RuntimeData>().rules);
         (policy, rules)
     };
+    if super::direct::eligible(indices, &rules, policy) {
+        return;
+    }
     for batch in plan_batches(phase, indices, &rules, policy) {
         match batch {
             EvalBatch::Single(index) => install_single(app, phase, runtime_set, index),

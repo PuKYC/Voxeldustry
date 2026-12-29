@@ -335,7 +335,10 @@ pub(crate) fn prepare_commit(world: &World, phase: RulePhase) -> Option<PendingC
         let Some(rule) = runtime.rules.get(rule_index) else {
             continue;
         };
-        let observed = snapshot.rules.get(rule_index);
+        let observed = snapshot
+            .rules
+            .get(rule_index)
+            .map(|observed| &observed.batch);
         for (subject_index, subject) in publication.subjects.iter().enumerate() {
             if remaining_slots == 0 {
                 break;
@@ -343,9 +346,30 @@ pub(crate) fn prepare_commit(world: &World, phase: RulePhase) -> Option<PendingC
             let before = state.active_for(subject.stable_id, &rule.id);
             let after = subject.next_active;
             let input_digest = observed
-                .and_then(|observation| observation.samples.get(subject_index))
-                .filter(|sample| sample.stable_id == subject.stable_id)
-                .map_or(0, |sample| digest_fields(&sample.fields));
+                .and_then(|batch| {
+                    let &(id, _, offset) = batch.subjects.get(subject_index)?;
+                    if id.0 != subject.stable_id {
+                        return None;
+                    }
+                    // 只为已启用追踪且在容量之内的记录重建规范字段序。
+                    let fields = batch
+                        .keys
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &(component_id, field_id))| {
+                            let value = super::field_value(batch.values[offset + slot])?;
+                            Some((
+                                FieldKey {
+                                    component_id,
+                                    field_id,
+                                },
+                                value,
+                            ))
+                        })
+                        .collect::<Option<BTreeMap<_, _>>>()?;
+                    Some(digest_fields(&fields))
+                })
+                .unwrap_or(0);
             records.push(RuleTraceRecord {
                 tick: snapshot.tick,
                 phase,
@@ -355,7 +379,7 @@ pub(crate) fn prepare_commit(world: &World, phase: RulePhase) -> Option<PendingC
                 trigger_before: before,
                 trigger_after: after,
                 fired: fired(before, after, snapshot.tick),
-                actions: collect_actions(subject),
+                actions: collect_actions(publication, subject),
                 conflict: None,
                 committed: false,
             });
@@ -445,9 +469,12 @@ fn fired(before: Option<Active>, after: Option<Active>, tick: u64) -> bool {
     }
 }
 
-fn collect_actions(subject: &SubjectOutcome) -> Vec<RuleTraceAction> {
+fn collect_actions(
+    publication: &RulePublication,
+    subject: &SubjectOutcome,
+) -> Vec<RuleTraceAction> {
     let mut actions = Vec::new();
-    for write in &subject.writes {
+    for write in &publication.actions.writes[subject.writes.clone()] {
         actions.push(RuleTraceAction {
             action_index: write.action_index,
             command: RuleTraceCommand::Write {
@@ -457,7 +484,7 @@ fn collect_actions(subject: &SubjectOutcome) -> Vec<RuleTraceAction> {
             },
         });
     }
-    for request in &subject.requests {
+    for request in &publication.actions.requests[subject.requests.clone()] {
         actions.push(RuleTraceAction {
             action_index: request.action_index,
             command: RuleTraceCommand::HostRequest {
@@ -499,7 +526,7 @@ fn mark_duplicate_writes(
         watched.iter().map(|key| (*key, 0)).collect();
     for (_, publication) in publications {
         for subject in &publication.subjects {
-            for write in &subject.writes {
+            for write in &publication.actions.writes[subject.writes.clone()] {
                 let key = (subject.stable_id, write.component_id, write.field_id);
                 if let Some(count) = counts.get_mut(&key) {
                     *count = count.saturating_add(1);

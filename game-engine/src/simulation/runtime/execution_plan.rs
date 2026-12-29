@@ -512,13 +512,18 @@ fn build_phase_plan(
             "reaction",
         ),
     };
+    let direct = super::direct::eligible(indices, rules, policy.fusion);
     let observation_systems: Vec<ObservationSystemPlan> = indices
         .iter()
         .enumerate()
         .map(|(serial_order, &rule_index)| ObservationSystemPlan {
             rule_id: rules[rule_index].id.clone(),
             rule_index,
-            system: "observe_rule",
+            system: if direct {
+                "reserve_query_budget（追踪时保留输入）"
+            } else {
+                "observe_rule"
+            },
             rule_set: format!("RuleObserveSet({rule_index})"),
             set: observe_set,
             serial_order,
@@ -556,7 +561,11 @@ fn build_phase_plan(
                     kind: EvaluationKind::Independent,
                     rules: vec![rule.id.clone()],
                     rule_indices: vec![rule_index],
-                    system: "evaluate_rule_at（独立单规则系统）",
+                    system: if direct {
+                        "direct_query（Bevy 查询内执行预编译模板）"
+                    } else {
+                        "evaluate_rule_at（独立单规则系统）"
+                    },
                     set: evaluate_set,
                     decision,
                 });
@@ -649,7 +658,14 @@ fn build_phase_plan(
                 reads: access.reads.clone(),
                 writes: access.writes.clone(),
                 host_requests: access.host_requests.clone(),
-                observe_system: format!("observe_rule[RuleObserveSet({rule_index})]"),
+                observe_system: format!(
+                    "{}[RuleObserveSet({rule_index})]",
+                    if direct {
+                        "reserve_query_budget"
+                    } else {
+                        "observe_rule"
+                    }
+                ),
                 evaluation_system,
                 evaluation_kind,
                 fused_partner,

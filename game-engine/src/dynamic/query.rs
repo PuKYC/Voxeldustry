@@ -20,8 +20,8 @@ use bevy::ecs::system::{
 use bevy::ecs::world::{FilteredEntityRef, FromWorld, World, WorldId};
 
 use crate::definition::{
-    ActionPlan, ConditionPlan, FieldId, FieldValue as DefinitionFieldValue, RulePlan, StableTypeId,
-    ValueExpr, ENGINE_IDENTITY_TYPE_ID,
+    ActionPlan, ConditionPlan, FieldId, FieldValue as DefinitionFieldValue, NativeHostRegistry,
+    RulePlan, StableTypeId, ValueExpr, ENGINE_IDENTITY_TYPE_ID,
 };
 use crate::identity::StableEntityId;
 
@@ -249,7 +249,190 @@ pub struct RuleReadRow {
     pub fields: BTreeMap<(StableTypeId, FieldId), DynamicValue>,
 }
 
+/// 运行时批量读取结果：`values` 按 `keys` 顺序连续存放各主体槽位。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RuleReadBatch {
+    pub(crate) subjects: Vec<(StableEntityId, Entity, usize)>,
+    pub(crate) keys: Vec<(StableTypeId, FieldId)>,
+    pub(crate) values: Vec<DynamicValue>,
+}
+
+enum PreparedKind<'a> {
+    Identity {
+        field_count: usize,
+    },
+    Native {
+        registry: Option<&'a NativeHostRegistry>,
+        type_id: StableTypeId,
+        fields: &'a [FieldId],
+    },
+    Dynamic {
+        local: LocalComponent,
+        type_id: StableTypeId,
+        fields: Vec<(&'a layout::FieldPlan, FieldId)>,
+    },
+}
+
+struct PreparedRead<'a> {
+    components: Vec<PreparedKind<'a>>,
+}
+
+impl<'a> PreparedRead<'a> {
+    fn prepare(plan: &'a ReadPlan) -> Result<Self, DynamicError> {
+        let mut components = Vec::with_capacity(plan.read_components.len());
+        for component in &plan.read_components {
+            let kind = match component.kind {
+                ReadComponentKind::NativeIdentity => PreparedKind::Identity {
+                    field_count: component.fields.len(),
+                },
+                ReadComponentKind::Native => PreparedKind::Native {
+                    registry: plan.schema.native_registry(),
+                    type_id: component.type_id,
+                    fields: &component.fields,
+                },
+                ReadComponentKind::Dynamic => {
+                    let binding = plan
+                        .schema
+                        .components
+                        .get(&component.type_id)
+                        .ok_or(DynamicError::UnknownComponent(component.type_id))?;
+                    let StoragePlan::Dynamic(layout_plan) = &binding.storage else {
+                        return Err(DynamicError::InvalidDefinition(format!(
+                            "组件 {} 不是动态布局",
+                            component.type_id
+                        )));
+                    };
+                    let mut fields = Vec::with_capacity(component.fields.len());
+                    for &field_id in &component.fields {
+                        let field = layout_plan.fields.get(&field_id).ok_or(
+                            DynamicError::UnknownField {
+                                type_id: component.type_id,
+                                field: field_id,
+                            },
+                        )?;
+                        fields.push((field, field_id));
+                    }
+                    PreparedKind::Dynamic {
+                        local: component.local,
+                        type_id: component.type_id,
+                        fields,
+                    }
+                }
+            };
+            components.push(kind);
+        }
+        Ok(Self { components })
+    }
+
+    fn decode_into(
+        &self,
+        world_id: WorldId,
+        entity_ref: &FilteredEntityRef<'_, '_>,
+        stable_id: StableEntityId,
+        values: &mut Vec<DynamicValue>,
+    ) -> Result<(), DynamicError> {
+        for component in &self.components {
+            match component {
+                PreparedKind::Identity { field_count } => {
+                    for _ in 0..*field_count {
+                        values.push(DynamicValue::StableEntityId(stable_id));
+                    }
+                }
+                PreparedKind::Native {
+                    registry,
+                    type_id,
+                    fields,
+                } => {
+                    let registry =
+                        registry.ok_or(DynamicError::MissingNativeBinding { type_id: *type_id })?;
+                    for &field_id in *fields {
+                        let value = registry
+                            .read_filtered(*type_id, *entity_ref, field_id)
+                            .ok_or(DynamicError::NativeReadFailed {
+                                type_id: *type_id,
+                                field: field_id,
+                            })?;
+                        values.push(match value {
+                            DefinitionFieldValue::I32(value) => DynamicValue::I32(value),
+                            DefinitionFieldValue::Bool(value) => DynamicValue::Bool(value),
+                        });
+                    }
+                }
+                PreparedKind::Dynamic {
+                    local,
+                    type_id,
+                    fields,
+                } => {
+                    local
+                        .filtered_bytes(world_id, entity_ref, |bytes| {
+                            for &(field, field_id) in fields {
+                                let value = layout::decode_field(field, *type_id, field_id, bytes)?;
+                                values.push(value);
+                            }
+                            Ok::<_, DynamicError>(())
+                        })
+                        .ok_or(DynamicError::MissingComponent { type_id: *type_id })??;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_keys(plan: &ReadPlan) -> Vec<(StableTypeId, FieldId)> {
+    let capacity = plan
+        .read_components
+        .iter()
+        .map(|component| component.fields.len())
+        .sum();
+    let mut keys = Vec::with_capacity(capacity);
+    for component in &plan.read_components {
+        for &field_id in &component.fields {
+            keys.push((component.type_id, field_id));
+        }
+    }
+    keys
+}
+
 impl RuleReadParam<'_, '_> {
+    /// Bevy 的无逐实体过滤 Query 可从匹配表长度计数，不读取字段。
+    pub(crate) fn matched_len(&self) -> Result<usize, DynamicError> {
+        self.checked_plan()?;
+        Ok(self.query.iter().len())
+    }
+
+    /// 直接系统复用单行暂存区。顺序创建的主体只遍历一次；遇到表迁移导致的
+    /// 乱序时，调用方丢弃私有输出并用规范批次重新求值。
+    pub(crate) fn visit_ordered(
+        &self,
+        limit: usize,
+        mut visit: impl FnMut(StableEntityId, Entity, &[DynamicValue]),
+    ) -> Result<bool, DynamicError> {
+        let plan = self.checked_plan()?;
+        let prepared = PreparedRead::prepare(plan)?;
+        let mut values = Vec::new();
+        let mut previous = 0;
+        for (index, entity) in self.query.iter().enumerate() {
+            if index >= limit {
+                return Err(DynamicError::QueryBudgetExceeded { limit });
+            }
+            let id = plan
+                .identity_local
+                .filtered_identity(self.world_id, &entity)
+                .ok_or(DynamicError::MissingComponent {
+                    type_id: plan.identity_type,
+                })?;
+            if id.0 <= previous {
+                return Ok(false);
+            }
+            previous = id.0;
+            values.clear();
+            prepared.decode_into(self.world_id, &entity, id, &mut values)?;
+            visit(id, entity.id(), &values);
+        }
+        Ok(true)
+    }
+
     fn checked_plan(&self) -> Result<&ReadPlan, DynamicError> {
         let plan = self.state.plan.as_ref().ok_or(DynamicError::CrossWorld)?;
         if !self.state.valid.load(Ordering::Relaxed) || self.world_id != plan.schema.world_id {
@@ -275,6 +458,9 @@ impl RuleReadParam<'_, '_> {
         let world_id = self.world_id;
         let mut rows = Vec::new();
         let mut seen_ids = BTreeSet::new();
+        let mut prepared: Option<PreparedRead<'_>> = None;
+        let mut keys = Vec::new();
+        let mut scratch = Vec::new();
         for entity_ref in &self.query {
             if rows.len() >= limit {
                 return Err(DynamicError::QueryBudgetExceeded { limit });
@@ -291,78 +477,16 @@ impl RuleReadParam<'_, '_> {
             if !seen_ids.insert(stable_id.0) {
                 return Err(DynamicError::DuplicateStableEntityId(stable_id));
             }
+            if prepared.is_none() {
+                keys = read_keys(plan);
+                prepared = Some(PreparedRead::prepare(plan)?);
+            }
+            let prepared = prepared.as_ref().expect("prepared 已初始化");
+            scratch.clear();
+            prepared.decode_into(world_id, &entity_ref, stable_id, &mut scratch)?;
             let mut fields = BTreeMap::new();
-            for component in &plan.read_components {
-                match component.kind {
-                    ReadComponentKind::NativeIdentity => {
-                        let value = DynamicValue::StableEntityId(stable_id);
-                        for &field_id in &component.fields {
-                            fields.insert((component.type_id, field_id), value);
-                        }
-                    }
-                    ReadComponentKind::Native => {
-                        let registry = plan.schema.native_registry().ok_or(
-                            DynamicError::MissingNativeBinding {
-                                type_id: component.type_id,
-                            },
-                        )?;
-                        for &field_id in &component.fields {
-                            let value = registry
-                                .read_filtered(component.type_id, entity_ref, field_id)
-                                .ok_or(DynamicError::NativeReadFailed {
-                                    type_id: component.type_id,
-                                    field: field_id,
-                                })?;
-                            let value = match value {
-                                DefinitionFieldValue::I32(value) => DynamicValue::I32(value),
-                                DefinitionFieldValue::Bool(value) => DynamicValue::Bool(value),
-                            };
-                            fields.insert((component.type_id, field_id), value);
-                        }
-                    }
-                    ReadComponentKind::Dynamic => {
-                        let binding = plan
-                            .schema
-                            .components
-                            .get(&component.type_id)
-                            .ok_or(DynamicError::UnknownComponent(component.type_id))?;
-                        let StoragePlan::Dynamic(layout) = &binding.storage else {
-                            return Err(DynamicError::InvalidDefinition(format!(
-                                "组件 {} 不是动态布局",
-                                component.type_id
-                            )));
-                        };
-                        let decoded = component
-                            .local
-                            .filtered_bytes(world_id, &entity_ref, |bytes| {
-                                let mut values = Vec::with_capacity(component.fields.len());
-                                for &field_id in &component.fields {
-                                    let field = layout.fields.get(&field_id).ok_or(
-                                        DynamicError::UnknownField {
-                                            type_id: component.type_id,
-                                            field: field_id,
-                                        },
-                                    )?;
-                                    values.push((
-                                        field_id,
-                                        layout::decode_field(
-                                            field,
-                                            component.type_id,
-                                            field_id,
-                                            bytes,
-                                        )?,
-                                    ));
-                                }
-                                Ok::<_, DynamicError>(values)
-                            })
-                            .ok_or(DynamicError::MissingComponent {
-                                type_id: component.type_id,
-                            })??;
-                        for (field_id, value) in decoded {
-                            fields.insert((component.type_id, field_id), value);
-                        }
-                    }
-                }
+            for (key, value) in keys.iter().zip(&scratch) {
+                fields.insert(*key, *value);
             }
             rows.push(RuleReadRow {
                 entity: entity_ref.id(),
@@ -372,6 +496,58 @@ impl RuleReadParam<'_, '_> {
         }
         rows.sort_by_key(|row| (row.stable_id.0, row.entity));
         Ok(rows)
+    }
+
+    /// 运行时批量读取：单次扫描按预定槽写入连续 `values`，按 `StableEntityId` 排序后
+    /// 检查零值/重复身份；跨 World、排除标记与预算语义与 [`Self::readings_bounded`] 一致。
+    pub(crate) fn read_batch_bounded(&self, limit: usize) -> Result<RuleReadBatch, DynamicError> {
+        let plan = self.checked_plan()?;
+        let world_id = self.world_id;
+        let keys = read_keys(plan);
+        let block = keys.len();
+        let count = self.query.iter().len().min(limit);
+        let mut subjects = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(count.saturating_mul(block));
+        let mut prepared: Option<PreparedRead<'_>> = None;
+        for entity_ref in &self.query {
+            if subjects.len() >= limit {
+                return Err(DynamicError::QueryBudgetExceeded { limit });
+            }
+            if prepared.is_none() {
+                prepared = Some(PreparedRead::prepare(plan)?);
+            }
+            let prepared = prepared.as_ref().expect("prepared 已初始化");
+            let stable_id = plan
+                .identity_local
+                .filtered_identity(world_id, &entity_ref)
+                .ok_or(DynamicError::MissingComponent {
+                    type_id: plan.identity_type,
+                })?;
+            let offset = values.len();
+            prepared.decode_into(world_id, &entity_ref, stable_id, &mut values)?;
+            debug_assert_eq!(values.len() - offset, block);
+            subjects.push((stable_id, entity_ref.id(), offset));
+        }
+        let mut batch = RuleReadBatch {
+            subjects,
+            keys,
+            values,
+        };
+        batch
+            .subjects
+            .sort_by_key(|&(stable_id, entity, _)| (stable_id.0, entity));
+        let mut previous = None;
+        for &(stable_id, _, _) in &batch.subjects {
+            if stable_id.0 == 0 {
+                return Err(DynamicError::InvalidStableEntityId);
+            }
+            if previous == Some(stable_id) {
+                return Err(DynamicError::DuplicateStableEntityId(stable_id));
+            }
+            previous = Some(stable_id);
+        }
+        // 主体记录携带原始偏移，表顺序变化时无需再复制整个字段缓冲区。
+        Ok(batch)
     }
 }
 
@@ -595,6 +771,17 @@ mod tests {
         let system = (query.param_builder(),)
             .build_state(world)
             .build_system(move |param: RuleReadParam<'_, '_>| param.readings_bounded(limit));
+        world.run_system_once(system).unwrap()
+    }
+
+    fn run_batch_bounded(
+        world: &mut World,
+        query: &RuleReadQuery,
+        limit: usize,
+    ) -> Result<RuleReadBatch, DynamicError> {
+        let system = (query.param_builder(),)
+            .build_state(world)
+            .build_system(move |param: RuleReadParam<'_, '_>| param.read_batch_bounded(limit));
         world.run_system_once(system).unwrap()
     }
 
@@ -823,5 +1010,92 @@ mod tests {
             Err(DynamicError::InvalidStableEntityId)
         );
         let _ = first;
+    }
+
+    #[test]
+    fn read_batch_matches_readings_and_preserves_budget_and_identity_checks() {
+        let simulation = fixture();
+        let mut world = World::new();
+        let binding = DynamicWorld::bind(&mut world, simulation.definition()).unwrap();
+        let (first, first_id) = binding
+            .spawn_from_prototype(&mut world, "lab:incubator")
+            .unwrap();
+        let (second, second_id) = binding
+            .spawn_from_prototype(&mut world, "lab:incubator")
+            .unwrap();
+        let (third, third_id) = binding
+            .spawn_from_prototype(&mut world, "lab:incubator")
+            .unwrap();
+        for (entity, value) in [(first, 11), (second, 22), (third, 33)] {
+            binding
+                .write_field(
+                    &mut world,
+                    entity,
+                    THERMAL,
+                    FieldId::new(1),
+                    FieldValue::I32(value),
+                )
+                .unwrap();
+        }
+        let query = binding
+            .rule_read_query(simulation.rules().rule("lab:heat").unwrap())
+            .unwrap();
+        world.entity_mut(first).insert(second_id);
+        world.entity_mut(second).insert(first_id);
+        let rows = run_query(&mut world, &query).unwrap();
+        let batch = run_batch_bounded(&mut world, &query, 10).unwrap();
+        assert_eq!(batch.subjects.len(), rows.len());
+        assert_eq!(
+            batch.keys,
+            rows[0].fields.keys().copied().collect::<Vec<_>>()
+        );
+        for (index, row) in rows.iter().enumerate() {
+            let (stable_id, entity, offset) = batch.subjects[index];
+            assert_eq!(stable_id, row.stable_id);
+            assert_eq!(entity, row.entity);
+            assert_eq!(offset % batch.keys.len(), 0);
+            let values = &batch.values[offset..offset + batch.keys.len()];
+            assert_eq!(row.fields.len(), values.len());
+            for (key, value) in batch.keys.iter().zip(values) {
+                assert_eq!(row.fields.get(key), Some(value));
+            }
+        }
+        let mut expected_ids = vec![first_id, second_id, third_id];
+        expected_ids.sort_by_key(|id| id.0);
+        assert_eq!(
+            batch
+                .subjects
+                .iter()
+                .map(|subject| subject.0)
+                .collect::<Vec<_>>(),
+            expected_ids
+        );
+
+        assert_eq!(
+            run_batch_bounded(&mut world, &query, 0).unwrap_err(),
+            DynamicError::QueryBudgetExceeded { limit: 0 }
+        );
+        assert_eq!(
+            run_batch_bounded(&mut world, &query, 2).unwrap_err(),
+            DynamicError::QueryBudgetExceeded { limit: 2 }
+        );
+        assert_eq!(
+            run_batch_bounded(&mut world, &query, 3)
+                .unwrap()
+                .subjects
+                .len(),
+            3
+        );
+
+        world.entity_mut(third).insert(first_id);
+        assert_eq!(
+            run_batch_bounded(&mut world, &query, usize::MAX).unwrap_err(),
+            DynamicError::DuplicateStableEntityId(first_id)
+        );
+        world.entity_mut(third).insert(StableEntityId(0));
+        assert_eq!(
+            run_batch_bounded(&mut world, &query, usize::MAX).unwrap_err(),
+            DynamicError::InvalidStableEntityId
+        );
     }
 }

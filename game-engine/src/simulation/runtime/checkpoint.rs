@@ -210,15 +210,23 @@ pub fn capture(world: &World) -> Result<GlobalSnapshot, CheckpointError> {
         .map(|rule| (rule.id.as_str(), rule))
         .collect();
 
+    let mut active_entries: Vec<(u64, &String, Active)> = Vec::new();
+    for (rule_id, entries) in &state.active {
+        for &(stable_id, active) in entries {
+            active_entries.push((stable_id, rule_id, active));
+        }
+    }
+    active_entries
+        .sort_by(|left, right| (left.0, left.1.as_str()).cmp(&(right.0, right.1.as_str())));
     let mut rule_timers = Vec::new();
     let mut entered = Vec::new();
-    for (&stable_id, rules) in &state.active {
+    for (stable_id, rule_id, active) in active_entries {
         let Some(entity) = entities_by_id.get(&stable_id) else {
             return Err(CheckpointError::InvalidState(format!(
                 "rule state references missing entity {stable_id}"
             )));
         };
-        for (rule_id, active) in rules {
+        {
             let Some(rule) = rules_by_id.get(rule_id.as_str()) else {
                 return Err(CheckpointError::InvalidState(format!(
                     "rule state references unknown rule {rule_id}"
@@ -231,7 +239,6 @@ pub fn capture(world: &World) -> Result<GlobalSnapshot, CheckpointError> {
             }
             match (active, &rule.plan.trigger) {
                 (Active::Due(due), TriggerPlan::Interval { ticks }) => {
-                    let due = *due;
                     let remaining = due
                         .checked_sub(state.tick)
                         .filter(|&remaining| remaining > 0)
@@ -514,7 +521,7 @@ fn state_is_pristine(state: &SimulationState) -> bool {
         && !state.simulate_done
         && state.step_evaluations == 0
         && state.step_commands == 0
-        && state.active.is_empty()
+        && state.active.values().all(Vec::is_empty)
         && !state.is_paused()
 }
 
@@ -1728,6 +1735,86 @@ mod tests {
         let snapshot = capture(app.world()).unwrap();
         assert!(snapshot.entities.is_empty());
         assert!(snapshot.entered.is_empty());
+    }
+
+    #[test]
+    fn active_storage_is_rule_major_sorted_and_preserves_due_order() {
+        let mut direct = SimulationState::default();
+        direct.set_active(2, "lab:b", Some(Active::Due(7)));
+        direct.set_active(1, "lab:b", Some(Active::Due(5)));
+        direct.set_active(2, "lab:a", Some(Active::Due(9)));
+        direct.set_active(1, "lab:a", Some(Active::Entered));
+        assert_eq!(
+            direct.active_slice("lab:a"),
+            &[(1, Active::Entered), (2, Active::Due(9))]
+        );
+        assert_eq!(
+            direct.dues().collect::<Vec<_>>(),
+            vec![(1, "lab:b", 5), (2, "lab:a", 9), (2, "lab:b", 7)]
+        );
+        direct.forget_subject(1);
+        assert_eq!(direct.active_slice("lab:a"), &[(2, Active::Due(9))]);
+        assert_eq!(direct.active_slice("lab:b"), &[(2, Active::Due(7))]);
+    }
+
+    #[test]
+    fn commit_replaces_rule_slice_linearly_and_checkpoint_keeps_subject_order() {
+        let (mut app, dynamic, first) =
+            host_with_dynamic(incubator_simulation(), Budget::default());
+        let (_second_entity, second) = dynamic
+            .spawn_from_prototype(app.world_mut(), "lab:incubator")
+            .unwrap();
+        let (_third_entity, third) = dynamic
+            .spawn_from_prototype(app.world_mut(), "lab:incubator")
+            .unwrap();
+        step(&mut app);
+        {
+            let current = state(app.world()).unwrap();
+            assert_eq!(
+                current.active_slice("lab:heat"),
+                &[
+                    (first.0, Active::Due(6)),
+                    (second.0, Active::Due(6)),
+                    (third.0, Active::Due(6)),
+                ]
+            );
+            assert_eq!(
+                current.dues().collect::<Vec<_>>(),
+                vec![
+                    (first.0, "lab:heat", 6),
+                    (second.0, "lab:heat", 6),
+                    (third.0, "lab:heat", 6),
+                ]
+            );
+        }
+
+        let second_entity = subject_entity(app.world(), second);
+        assert!(dynamic
+            .remove_component(app.world_mut(), second_entity, HEATER)
+            .unwrap());
+        step(&mut app);
+        {
+            let current = state(app.world()).unwrap();
+            assert_eq!(
+                current.active_slice("lab:heat"),
+                &[(first.0, Active::Due(6)), (third.0, Active::Due(6))]
+            );
+        }
+        let snapshot = capture(app.world()).unwrap();
+        assert_eq!(
+            snapshot
+                .rule_timers
+                .iter()
+                .map(|timer| (timer.entity.0, timer.rule.as_str(), timer.remaining_ticks))
+                .collect::<Vec<_>>(),
+            vec![(first.0, "lab:heat", 4), (third.0, "lab:heat", 4)]
+        );
+        let (restored, _dynamic) =
+            restore(&snapshot, incubator_simulation(), Budget::default()).unwrap();
+        assert_eq!(
+            state(restored.world()).unwrap().active_slice("lab:heat"),
+            &[(first.0, Active::Due(6)), (third.0, Active::Due(6))]
+        );
     }
 
     #[derive(bevy::prelude::Component)]

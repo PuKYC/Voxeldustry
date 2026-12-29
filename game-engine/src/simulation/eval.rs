@@ -140,10 +140,31 @@ pub fn evaluate_active(
     active: Option<Active>,
     read: impl Fn(&FieldAddress) -> Option<FieldValue>,
 ) -> Result<ActiveEvaluation, EvalError> {
-    match &plan.trigger {
+    let mut output = ActionResult::default();
+    let next = evaluate_into(plan, tick, active, read, &mut output)?;
+    Ok(ActiveEvaluation {
+        next,
+        writes: output.writes,
+        requests: output.requests,
+    })
+}
+
+/// 只追加到当前规则的私有缓冲；任一主体失败时调用者丢弃整个批次。
+pub(super) fn evaluate_into(
+    plan: &RulePlan,
+    tick: u64,
+    active: Option<Active>,
+    read: impl Fn(&FieldAddress) -> Option<FieldValue>,
+    output: &mut ActionResult,
+) -> Result<Option<Active>, EvalError> {
+    let (next, fire) = match &plan.trigger {
         TriggerPlan::Interval { ticks } => evaluate_interval(plan, tick, active, *ticks, &read),
         TriggerPlan::OnEnter => evaluate_on_enter(plan, tick, active, &read),
+    }?;
+    if fire {
+        evaluate_actions(plan, &read, output)?;
     }
+    Ok(next)
 }
 
 fn evaluate_interval(
@@ -152,7 +173,7 @@ fn evaluate_interval(
     active: Option<Active>,
     ticks: u32,
     read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<ActiveEvaluation, EvalError> {
+) -> Result<(Option<Active>, bool), EvalError> {
     if ticks == 0 || ticks > MAX_TICKS {
         return Err(EvalError::InvalidInterval { ticks });
     }
@@ -165,9 +186,8 @@ fn evaluate_interval(
         return Err(EvalError::InvalidTriggerState);
     }
     let matches = conditions_match(plan, read)?;
-    let (next, fire) = advance(active, matches, Trigger::Interval { ticks }, tick)
-        .map_err(|_| EvalError::TimerOverflow { now: tick, ticks })?;
-    finish_evaluation(plan, next, fire, read)
+    advance(active, matches, Trigger::Interval { ticks }, tick)
+        .map_err(|_| EvalError::TimerOverflow { now: tick, ticks })
 }
 
 fn evaluate_on_enter(
@@ -175,32 +195,12 @@ fn evaluate_on_enter(
     tick: u64,
     active: Option<Active>,
     read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<ActiveEvaluation, EvalError> {
+) -> Result<(Option<Active>, bool), EvalError> {
     if matches!(active, Some(Active::Due(_))) {
         return Err(EvalError::InvalidTriggerState);
     }
     let matches = conditions_match(plan, read)?;
-    let (next, fire) = advance(active, matches, Trigger::OnEnter, tick)
-        .map_err(|_| EvalError::InvalidTriggerState)?;
-    finish_evaluation(plan, next, fire, read)
-}
-
-fn finish_evaluation(
-    plan: &RulePlan,
-    next: Option<Active>,
-    fire: bool,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<ActiveEvaluation, EvalError> {
-    let result = if fire {
-        evaluate_actions(plan, read)?
-    } else {
-        ActionResult::default()
-    };
-    Ok(ActiveEvaluation {
-        next,
-        writes: result.writes,
-        requests: result.requests,
-    })
+    advance(active, matches, Trigger::OnEnter, tick).map_err(|_| EvalError::InvalidTriggerState)
 }
 
 fn conditions_match(
@@ -346,16 +346,16 @@ fn field_value_type(value: FieldValue) -> ValueType {
 }
 
 #[derive(Default)]
-struct ActionResult {
-    writes: Vec<WriteIntent>,
-    requests: Vec<HostRequestIntent>,
+pub(super) struct ActionResult {
+    pub(super) writes: Vec<WriteIntent>,
+    pub(super) requests: Vec<HostRequestIntent>,
 }
 
 fn evaluate_actions(
     plan: &RulePlan,
     read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<ActionResult, EvalError> {
-    let mut result = ActionResult::default();
+    result: &mut ActionResult,
+) -> Result<(), EvalError> {
     for (action_index, action) in plan.actions.iter().enumerate() {
         match action {
             ActionPlan::StepTowardI32 { .. } => {
@@ -381,7 +381,7 @@ fn evaluate_actions(
             }
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 fn evaluate_action(

@@ -286,6 +286,36 @@ impl EvalScratch {
 }
 
 impl PrecompiledRule {
+    /// 安装时把预编译槽位映射到 Bevy 查询的字段序，不在主体循环内查字段 ID。
+    pub(in crate::simulation) fn bind_slots(
+        &self,
+        keys: &[(StableTypeId, FieldId)],
+    ) -> Option<Vec<usize>> {
+        self.slots
+            .iter()
+            .map(|slot| {
+                keys.binary_search(&(slot.key.component_id, slot.key.field_id))
+                    .ok()
+            })
+            .collect()
+    }
+
+    pub(in crate::simulation) fn evaluate_slots(
+        &self,
+        tick: u64,
+        active: Option<Active>,
+        fields: impl Iterator<Item = Option<FieldValue>>,
+        scratch: &mut EvalScratch,
+        writes: &mut Vec<WriteIntent>,
+    ) -> Result<Option<Active>, EvalError> {
+        scratch.begin_subject(self.slots.len());
+        for (slot, value) in scratch.states.iter_mut().zip(fields) {
+            slot.epoch = scratch.epoch;
+            slot.value = value;
+        }
+        self.evaluate_prepared(tick, active, |_| None, scratch, writes)
+    }
+
     /// 预编译一条规则；不支持的形态或静态不一致计划返回 `None` 以回退参考路径。
     #[must_use]
     pub fn compile(plan: &RulePlan) -> Option<Self> {
@@ -352,12 +382,48 @@ impl PrecompiledRule {
         read: impl Fn(&FieldAddress) -> Option<FieldValue>,
         scratch: &mut EvalScratch,
     ) -> Result<ActiveEvaluation, EvalError> {
-        match self.trigger {
+        let mut writes = Vec::new();
+        let next = self.evaluate_into(tick, active, read, scratch, &mut writes)?;
+        Ok(ActiveEvaluation {
+            next,
+            writes,
+            requests: Vec::new(),
+        })
+    }
+
+    pub(in crate::simulation) fn evaluate_into(
+        &self,
+        tick: u64,
+        active: Option<Active>,
+        read: impl Fn(&FieldAddress) -> Option<FieldValue>,
+        scratch: &mut EvalScratch,
+        writes: &mut Vec<WriteIntent>,
+    ) -> Result<Option<Active>, EvalError> {
+        scratch.begin_subject(self.slots.len());
+        self.evaluate_prepared(tick, active, read, scratch, writes)
+    }
+
+    fn evaluate_prepared(
+        &self,
+        tick: u64,
+        active: Option<Active>,
+        read: impl Fn(&FieldAddress) -> Option<FieldValue>,
+        scratch: &mut EvalScratch,
+        writes: &mut Vec<WriteIntent>,
+    ) -> Result<Option<Active>, EvalError> {
+        let (next, fire) = match self.trigger {
             CompiledTrigger::Interval(ticks) => {
                 self.evaluate_interval(tick, active, ticks, &read, scratch)
             }
             CompiledTrigger::OnEnter => self.evaluate_on_enter(tick, active, &read, scratch),
+        }?;
+        if fire {
+            writes.reserve(self.actions.len());
+            for action in &self.actions {
+                writes.push(self.evaluate_step_toward(action, &read, scratch)?);
+            }
         }
+        Ok(next)
     }
 
     fn evaluate_interval(
@@ -367,7 +433,7 @@ impl PrecompiledRule {
         ticks: u32,
         read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
         scratch: &mut EvalScratch,
-    ) -> Result<ActiveEvaluation, EvalError> {
+    ) -> Result<(Option<Active>, bool), EvalError> {
         if ticks == 0 || ticks > MAX_TICKS {
             return Err(EvalError::InvalidInterval { ticks });
         }
@@ -380,9 +446,8 @@ impl PrecompiledRule {
             return Err(EvalError::InvalidTriggerState);
         }
         let matched = self.conditions_match(read, scratch)?;
-        let (next, fire) = advance(active, matched, Trigger::Interval { ticks }, tick)
-            .map_err(|_| EvalError::TimerOverflow { now: tick, ticks })?;
-        self.finish(next, fire, read, scratch)
+        advance(active, matched, Trigger::Interval { ticks }, tick)
+            .map_err(|_| EvalError::TimerOverflow { now: tick, ticks })
     }
 
     fn evaluate_on_enter(
@@ -391,36 +456,12 @@ impl PrecompiledRule {
         active: Option<Active>,
         read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
         scratch: &mut EvalScratch,
-    ) -> Result<ActiveEvaluation, EvalError> {
+    ) -> Result<(Option<Active>, bool), EvalError> {
         if matches!(active, Some(Active::Due(_))) {
             return Err(EvalError::InvalidTriggerState);
         }
         let matched = self.conditions_match(read, scratch)?;
-        let (next, fire) = advance(active, matched, Trigger::OnEnter, tick)
-            .map_err(|_| EvalError::InvalidTriggerState)?;
-        self.finish(next, fire, read, scratch)
-    }
-
-    fn finish(
-        &self,
-        next: Option<Active>,
-        fire: bool,
-        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-        scratch: &mut EvalScratch,
-    ) -> Result<ActiveEvaluation, EvalError> {
-        let mut writes = Vec::new();
-        if fire {
-            writes.reserve(self.actions.len());
-            for action in &self.actions {
-                let write = self.evaluate_step_toward(action, read, scratch)?;
-                writes.push(write);
-            }
-        }
-        Ok(ActiveEvaluation {
-            next,
-            writes,
-            requests: Vec::new(),
-        })
+        advance(active, matched, Trigger::OnEnter, tick).map_err(|_| EvalError::InvalidTriggerState)
     }
 
     fn conditions_match(
@@ -428,7 +469,6 @@ impl PrecompiledRule {
         read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
         scratch: &mut EvalScratch,
     ) -> Result<bool, EvalError> {
-        scratch.begin_subject(self.slots.len());
         for condition in &self.conditions {
             if !self.condition_matches(condition, read, scratch)? {
                 return Ok(false);
