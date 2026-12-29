@@ -269,6 +269,71 @@ fn write_and_reopen(
     loaded.snapshot
 }
 
+/// CI 先构建两个示例，在同一 Cargo profile 下用真实固定步生成两代源槽。
+#[test]
+#[ignore = "需要先构建 snapshot_backup 和 snapshot_comparison 示例"]
+fn snapshot_cli_release_drill() {
+    let exe = std::env::current_exe().unwrap();
+    let examples = exe.parent().unwrap().parent().unwrap().join("examples");
+    let tool = |name: &str| {
+        std::process::Command::new(examples.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+    };
+    let source = TempSlotDir::new();
+    let backup = TempSlotDir::new();
+    let rollback = TempSlotDir::new();
+    let mut host = ProductionHost::new(load_production());
+    host.steps(4);
+    let previous = write_and_reopen(&source, &host.snapshot(), 0);
+    host.steps(3);
+    let current = write_and_reopen(&source, &host.snapshot(), 1);
+    assert_ne!(previous.entities, current.entities);
+
+    assert!(tool("snapshot_backup")
+        .arg("drill")
+        .args([&source.path, &backup.path, &rollback.path])
+        .status()
+        .unwrap()
+        .success());
+    let reopen = |dir: &TempSlotDir| {
+        SnapshotSlotStore::open_existing(&dir.path)
+            .unwrap()
+            .expect("演练槽位必须已存在")
+    };
+    let original = reopen(&source);
+    assert_eq!(original.read_current().unwrap().unwrap().snapshot, current);
+    assert_eq!(
+        original.read_previous().unwrap().unwrap().snapshot,
+        previous
+    );
+    for (target, expected, verdict) in [
+        (&backup, &current, "快照比较: 一致"),
+        (&rollback, &previous, "快照比较: 不一致"),
+    ] {
+        let store = reopen(target);
+        let loaded = store.read_current().unwrap().unwrap();
+        assert_eq!(loaded.generation, 1);
+        assert_eq!(&loaded.snapshot, expected);
+        let output = tool("snapshot_comparison")
+            .args([&source.path, &target.path])
+            .arg(factory_fixture())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = String::from_utf8(output.stdout).unwrap();
+        println!("{report}");
+        assert!(report.contains(verdict));
+    }
+    let restored = reopen(&rollback).read_current().unwrap().unwrap();
+    let mut recovered =
+        ProductionHost::from_snapshot(&restored.snapshot, load_production(), host.stable);
+    recovered.steps(3);
+    assert_eq!(recovered.snapshot(), current);
+}
+
 #[test]
 fn package_loaded_production_fixture_runs_fixed_steps_and_disk_restore_matches_uninterrupted() {
     let compiled = load_production();

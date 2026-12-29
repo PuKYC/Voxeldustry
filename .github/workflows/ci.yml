@@ -108,7 +108,14 @@ jobs:
             --test guide_acceptance --test survival_rules \
             --test compiled_survival --test converted_survival
 
+      - name: Drill snapshot backup, rollback and comparison CLIs
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
+        run: |
+          cargo build --locked -p game-engine --no-default-features --example snapshot_backup --example snapshot_comparison
+          cargo test --locked -p game-engine --no-default-features --test production_extension -- --ignored --exact snapshot_cli_release_drill --nocapture
+
       - name: Replay saved rules with 1, 2, 4 and 8 threads
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p game-core --lib rules::tests::performance::replay_thread_counts -- --ignored --exact
 
   # ---------------------------------------------------------------------------

@@ -833,6 +833,10 @@ fn client_resync_and_backlog_rebuild_only_affect_own_connection() {
     assert_eq!(client_projection(&alice).last_error(), None);
     assert_eq!(client_projection(&bob).last_error(), None);
 
+    let bob_handshakes_before_backlog = client_projection(&bob).handshakes_received();
+    let bob_frames_before_backlog = client_projection(&bob).frames_applied();
+    let bob_acks_before_backlog = client_projection(&bob).acks_sent();
+
     // 不交换 ACK 连续推进固定步：单连接未确认积压达到上限后丢弃旧积压并全量重建。
     let rebuild_before = bob_after_resync.backlog_rebuilds;
     let mut during_backlog = bob_after_resync.clone();
@@ -860,22 +864,39 @@ fn client_resync_and_backlog_rebuild_only_affect_own_connection() {
         during_backlog.backlog_rebuilds > rebuild_before,
         "积压超限后应触发全量重建"
     );
-    assert!(during_backlog.resync_pending);
+    // 全量重建与目录刷新在同一 PostUpdate 内完成，resync_pending 只是瞬态标志；
+    // 以持久计数器核对同帧重建确实重发目录与 FullResync。
+    assert!(during_backlog.resyncs_sent > bob_after_resync.resyncs_sent);
+    assert!(during_backlog.handshakes_sent > bob_after_resync.handshakes_sent);
 
-    // 重新交换后客户端通过目录+FullResync 从有界重建恢复。
-    for _ in 0..16 {
+    // 重建后写入最新权威值，留足收包与 ACK 往返的帧数。
+    write_current(&mut host, 21234);
+    for _ in 0..8 {
         pump(&mut host.app, &mut [&mut alice, &mut bob]);
-        if client_entity(&alice, stable).is_some() && client_entity(&bob, stable).is_some() {
-            break;
-        }
     }
+    let recovered = host
+        .app
+        .world()
+        .resource::<ProjectionAuthority>()
+        .connection_status(bob_conn)
+        .unwrap();
+    assert!(recovered.acks_applied > during_backlog.acks_applied);
     let bob_recovered = client_entity(&bob, stable).expect("Bob 积压重建后仍有实体");
     let component = thermal(&bob_recovered).unwrap();
     assert_eq!(
         replication(component, "current_mc").unwrap().value,
-        ProjectedValue::I32(20000)
+        ProjectedValue::I32(21234)
     );
-    assert!(client_entity(&alice, stable).is_some());
+    assert!(client_projection(&bob).handshakes_received() > bob_handshakes_before_backlog);
+    assert!(client_projection(&bob).frames_applied() > bob_frames_before_backlog);
+    assert!(client_projection(&bob).acks_sent() > bob_acks_before_backlog);
+    assert_eq!(client_projection(&bob).last_error(), None);
+    let alice_recovered = client_entity(&alice, stable).expect("Alice 积压重建后仍有实体");
+    let alice_component = thermal(&alice_recovered).unwrap();
+    assert_eq!(
+        replication(alice_component, "current_mc").unwrap().value,
+        ProjectedValue::I32(21234)
+    );
 }
 
 #[test]
