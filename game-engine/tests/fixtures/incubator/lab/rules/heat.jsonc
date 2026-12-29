@@ -1,0 +1,31 @@
+{
+  "schema": 2,
+  "definitions": [
+    {
+      "id": "lab:heat",
+      "phase": "engine:simulate",
+      "priority": 0,
+      "query": { "all": ["lab:thermal", "lab:heater"] },
+      "when": {
+        "all": [
+          { "op": "core:eq", "left": { "field": "lab:heater.enabled" }, "right": true },
+          {
+            "op": "core:lt",
+            "left":  { "field": "lab:thermal.current_mc" },
+            "right": { "field": "lab:thermal.target_mc" }
+          }
+        ]
+      },
+      "trigger": { "kind": "interval", "ticks": 5 },
+      "actions": [
+        {
+          "op": "core:step_toward_i32",
+          "write": "lab:thermal.current_mc",
+          "target": { "field": "lab:thermal.target_mc" },
+          "step": { "field": "lab:heater.step_mc" }
+        }
+      ]
+    }
+  ],
+  "overrides": []
+}

@@ -11,6 +11,7 @@ fixed = { workspace = true }
 rand_pcg = { workspace = true }
 rand_core = { workspace = true }
 serde = { workspace = true }
+serde_json = "1"
 postcard = { workspace = true }
 rstar = { workspace = true }
 crossbeam-channel = { workspace = true }
@@ -33,7 +34,6 @@ voxel = ["dep:voxel"]
 physics = ["dep:avian3d", "voxel"]
 
 [dev-dependencies]
-serde_json = "1"
 criterion = { workspace = true }
 gungraun = { workspace = true }
 
@@ -60,6 +60,12 @@ required-features = ["voxel", "physics"]
 name = "voxel_collider_inst"
 harness = false
 required-features = ["voxel", "physics"]
+
+# 模拟规则结算（真实 incubator FixedUpdate 规则 vs 独立手写 Bevy 系统）
+# 与逻辑快照采集/编码参考基准。
+[[bench]]
+name = "simulation"
+harness = false
 
 [lints]
 workspace = true

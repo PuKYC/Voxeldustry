@@ -45,6 +45,88 @@ pub struct RollbackSystems;
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RenderSampleSystems;
 
+/// 回放模型允许使用的时间步规则。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayTimestep {
+    /// 每个输入精确推进一个调用方传入的固定步长；非有限或非正步长一律拒绝。
+    Fixed,
+}
+
+/// 回放模型允许的副作用范围。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaySideEffects {
+    /// 回放严格纯计算：不发布事件、不推进计时器、不写盘、不发请求或外部 I/O。
+    None,
+    /// 仅允许更新表现采样端点；仍禁止玩法事件、计时器、请求和外部 I/O。
+    PresentationOnly,
+}
+
+/// 回放契约校验失败的原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayViolation {
+    InvalidTimestep,
+    InvalidHistoryCapacity,
+    ForbiddenSideEffects,
+}
+
+/// 可验证的回放契约：模型必须显式声明输入、读写字段、依赖、时间步、历史容量和副作用。
+///
+/// 契约只描述机制；状态类型、输入内容和业务字段名由上层提供。运行时在重演前
+/// 校验时间步、历史容量、依赖与副作用范围，拒绝未声明或越界的预测路径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayContract {
+    pub model: &'static str,
+    pub inputs: &'static [&'static str],
+    pub fields: &'static [&'static str],
+    pub dependencies: &'static [&'static str],
+    pub timestep: ReplayTimestep,
+    pub history_capacity: usize,
+    pub side_effects: ReplaySideEffects,
+}
+
+impl ReplayContract {
+    pub fn validate_timestep(&self, dt: f32) -> Result<(), ReplayViolation> {
+        match self.timestep {
+            ReplayTimestep::Fixed if dt.is_finite() && dt > 0.0 => Ok(()),
+            ReplayTimestep::Fixed => Err(ReplayViolation::InvalidTimestep),
+        }
+    }
+
+    pub fn validate_history_capacity(&self, capacity: usize) -> Result<(), ReplayViolation> {
+        if self.history_capacity == 0 || capacity == 0 || capacity > self.history_capacity {
+            Err(ReplayViolation::InvalidHistoryCapacity)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn validate_pure_replay(&self) -> Result<(), ReplayViolation> {
+        if self.side_effects == ReplaySideEffects::None {
+            Ok(())
+        } else {
+            Err(ReplayViolation::ForbiddenSideEffects)
+        }
+    }
+
+    pub fn validate(&self, dt: f32, capacity: usize) -> Result<(), ReplayViolation> {
+        self.validate_pure_replay()?;
+        self.validate_timestep(dt)?;
+        self.validate_history_capacity(capacity)
+    }
+
+    pub fn allows_input(&self, input: &str) -> bool {
+        self.inputs.contains(&input)
+    }
+
+    pub fn allows_field(&self, field: &str) -> bool {
+        self.fields.contains(&field)
+    }
+
+    pub fn requires_dependency(&self, dependency: &str) -> bool {
+        self.dependencies.contains(&dependency)
+    }
+}
+
 /// 参与预测 / 回滚 / 插值的一帧状态契约。
 ///
 /// step / lerp 必须是纯函数（无时钟、无线程、无全局态），延续确定性约束。
@@ -63,6 +145,11 @@ pub trait RollbackState: Clone + Send + Sync + 'static {
 
     /// 两端点混合（alpha 已由渲染时钟算好）。
     fn lerp(a: &Self::Sample, b: &Self::Sample, alpha: f32) -> Self::Sample;
+
+    /// 该状态的可验证回放契约；未声明的状态不参与预测。
+    fn replay_contract() -> Option<&'static ReplayContract> {
+        None
+    }
 }
 
 /// [`StateHistory::bracket`] 返回的「<= tick 的最近一条 / >= tick 的最近一条」。
@@ -260,6 +347,9 @@ pub fn sample_render_states<S>(
     S: RollbackState<Sample = RenderTransform>,
 {
     for (render_history, mut presented) in &mut query {
+        if render_history.policy == RenderPolicy::Predicted && S::replay_contract().is_none() {
+            continue;
+        }
         let Some((prev, curr)) =
             sample_endpoints(&render_history.history, render_history.policy, &clock)
         else {
@@ -338,6 +428,52 @@ mod tests {
 
     fn state(x: f32) -> TestState {
         TestState { x }
+    }
+
+    #[test]
+    fn replay_contract_validates_timestep_capacity_and_side_effects() {
+        const CONTRACT: ReplayContract = ReplayContract {
+            model: "test.model",
+            inputs: &["input.delta"],
+            fields: &["state.x"],
+            dependencies: &["clock"],
+            timestep: ReplayTimestep::Fixed,
+            history_capacity: 8,
+            side_effects: ReplaySideEffects::None,
+        };
+        assert_eq!(CONTRACT.validate(0.01, 8), Ok(()));
+        assert!(CONTRACT.allows_input("input.delta"));
+        assert!(!CONTRACT.allows_input("input.other"));
+        assert!(CONTRACT.allows_field("state.x"));
+        assert!(CONTRACT.requires_dependency("clock"));
+        for dt in [0.0, -0.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                CONTRACT.validate_timestep(dt),
+                Err(ReplayViolation::InvalidTimestep)
+            );
+        }
+        assert_eq!(CONTRACT.validate_history_capacity(4), Ok(()));
+        assert_eq!(
+            CONTRACT.validate_history_capacity(0),
+            Err(ReplayViolation::InvalidHistoryCapacity)
+        );
+        assert_eq!(
+            CONTRACT.validate_history_capacity(9),
+            Err(ReplayViolation::InvalidHistoryCapacity)
+        );
+        assert_eq!(
+            CONTRACT.validate(0.01, 9),
+            Err(ReplayViolation::InvalidHistoryCapacity)
+        );
+        let mutation = ReplayContract {
+            side_effects: ReplaySideEffects::PresentationOnly,
+            ..CONTRACT
+        };
+        assert_eq!(
+            mutation.validate_pure_replay(),
+            Err(ReplayViolation::ForbiddenSideEffects)
+        );
+        assert_eq!(TestState::replay_contract(), None);
     }
 
     #[test]
@@ -495,6 +631,16 @@ mod tests {
     fn sampler_writes_presented_transform_from_history() {
         use crate::presentation::interp::{PresentedTransform, RenderTransform};
 
+        static RT_CONTRACT: ReplayContract = ReplayContract {
+            model: "test.render",
+            inputs: &[],
+            fields: &["RenderTransform"],
+            dependencies: &[],
+            timestep: ReplayTimestep::Fixed,
+            history_capacity: 8,
+            side_effects: ReplaySideEffects::None,
+        };
+
         #[derive(Clone, Copy, Debug, PartialEq)]
         struct RtState(RenderTransform);
 
@@ -512,6 +658,10 @@ mod tests {
 
             fn lerp(a: &RenderTransform, b: &RenderTransform, alpha: f32) -> RenderTransform {
                 RenderTransform::lerp(a, b, alpha)
+            }
+
+            fn replay_contract() -> Option<&'static ReplayContract> {
+                Some(&RT_CONTRACT)
             }
         }
 
@@ -555,5 +705,59 @@ mod tests {
             .unwrap();
         assert_eq!(presented.prev.position[0], 1.0);
         assert_eq!(presented.curr.position[0], 2.0);
+    }
+
+    #[test]
+    fn predicted_sampler_refuses_state_without_replay_contract() {
+        use crate::presentation::interp::{PresentedTransform, RenderTransform};
+
+        #[derive(Clone, Copy)]
+        struct UnlicensedState(RenderTransform);
+
+        impl RollbackState for UnlicensedState {
+            type Input = ();
+            type Sample = RenderTransform;
+
+            fn step(&self, _input: &(), _dt: f32) -> Self {
+                *self
+            }
+
+            fn sample(&self) -> RenderTransform {
+                self.0
+            }
+
+            fn lerp(a: &RenderTransform, b: &RenderTransform, alpha: f32) -> RenderTransform {
+                RenderTransform::lerp(a, b, alpha)
+            }
+        }
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(RenderClock {
+            tick: 1,
+            ..Default::default()
+        });
+        app.add_systems(FixedPostUpdate, sample_render_states::<UnlicensedState>);
+        let mut history = StateHistory::new(8);
+        history.insert(
+            1,
+            UnlicensedState(RenderTransform::from_translation(Vec3::X)),
+        );
+        let entity = app
+            .world_mut()
+            .spawn((
+                RenderHistory {
+                    history,
+                    policy: RenderPolicy::Predicted,
+                },
+                PresentedTransform::default(),
+            ))
+            .id();
+        app.finish();
+        app.cleanup();
+        app.world_mut().run_schedule(FixedPostUpdate);
+        let presented = app.world().get::<PresentedTransform>(entity).unwrap();
+        assert_eq!(*presented, PresentedTransform::default());
+        assert!(UnlicensedState::replay_contract().is_none());
     }
 }

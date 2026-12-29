@@ -41,6 +41,7 @@ func _run() -> void:
 	_bar = _hud.get_node("Bar") as ProgressBar
 	_value = _hud.get_node("Value") as Label
 
+	_test_bridge_field_channel()
 	var allowed := _test_permission_cycle()
 	if allowed != null:
 		var reattached := _test_detach_and_reattach(allowed)
@@ -48,6 +49,8 @@ func _run() -> void:
 			_test_coalesced_reattach(reattached)
 
 	_test_voxel_target(host)
+	_test_client_field_channel()
+	_test_compiled_survival_mode()
 	_hud.detach()
 	host.free()
 	_client.free()
@@ -255,6 +258,232 @@ func _packed_frame(commands: Array[Dictionary]) -> Dictionary:
 	}
 
 
+func _field_entry(short_id: int, alias_name: String) -> Dictionary:
+	return {
+		"short_id": short_id, "component": "test", "component_type_id": 1,
+		"source_field_id": short_id, "source_name": alias_name, "alias": alias_name,
+		"source_type": 0, "display_type": 0, "source_unit": "",
+		"audience": 2, "sample": 0,
+	}
+
+
+func _field_sample(entity: int, field: int, value: float,
+		generation: int = 1, resolution: int = 0) -> Dictionary:
+	return {
+		"entity": entity, "field": field, "generation": generation,
+		"value": value, "resolution": resolution,
+	}
+
+
+func _field_frame(fields: Array, session: int, catalog_version: int,
+		public_version: int, samples: Array, expired: Array = []) -> Dictionary:
+	return {
+		"catalog": {
+			"version": catalog_version,
+			"public_catalog_version": public_version,
+			"fields": fields,
+		},
+		"batch": {
+			"observer": 1, "session": session, "catalog_version": catalog_version,
+			"public_catalog_version": public_version, "render_tick": 1.0,
+			"samples": samples, "expired": expired,
+		},
+	}
+
+
+func _test_bridge_field_channel() -> void:
+	# 旧扩展没有 take_field_frame()：返回空字典，不影响现有通道。
+	var legacy := LegacyExtensionFixture.new()
+	var old_bridge := BevyBridge.new(legacy)
+	_check(old_bridge.take_field_frame().is_empty(), "field bridge: old extension returns empty")
+	legacy.free()
+
+	if ClassDB.class_exists("BevyAppManager"):
+		var native = ClassDB.instantiate("BevyAppManager")
+		_check(native != null and native.has_method("take_field_frame"),
+			"field bridge: native manager forwards take_field_frame")
+		if native != null:
+			native.free()
+
+	var fixture := FieldFrameFixture.new()
+	root.add_child(fixture)
+	var bridge := BevyBridge.new(fixture)
+	_check(bridge.take_field_frame().is_empty(), "field bridge: no new frame is empty")
+
+	var clear := _field_frame([], -1, 0, -1, [])
+	fixture.next_frame = clear
+	var got := bridge.take_field_frame()
+	_check(not got.is_empty(), "field bridge: cleared frame differs from no frame")
+	_check(got == clear, "field bridge: full frame returned unchanged")
+	_check(got.has("catalog") and got.has("batch"), "field bridge: catalog and batch present")
+	_check(bridge.field_values([ENTITY_ID], ["hunger_current"]).is_empty(),
+		"field bridge: cleared frame exposes no values")
+	_check(bridge.take_field_frame().is_empty(), "field bridge: no stale catalog cached after clear")
+
+	# 键名与 Rust field_catalog_to_dictionary / field_batch_to_dictionary 契约一致；
+	# 编译生存饥饿视图别名来自 game-core views/survival.jsonc。
+	var frame := _field_frame(
+		[_field_entry(1, "hunger_current"), _field_entry(2, "hunger_max")],
+		1, 7, 9,
+		[_field_sample(ENTITY_ID, 1, 7.0), _field_sample(ENTITY_ID, 2, 10.0),
+			_field_sample(77, 1, 4.0)])
+	fixture.next_frame = frame
+	bridge.take_field_frame()
+	_check(bridge.field_values([ENTITY_ID, 999], ["hunger_current", "missing"])
+		== {ENTITY_ID: {"hunger_current": 7.0}},
+		"field bridge: batch read filters entity and alias")
+	_check(bridge.field_values([ENTITY_ID], ["hunger_current", "hunger_max"])
+		== {ENTITY_ID: {"hunger_current": 7.0, "hunger_max": 10.0}},
+		"field bridge: hunger view aliases readable")
+	_check(bridge.take_field_frame().is_empty(), "field bridge: empty dict means no new frame")
+	_check(bridge.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
+		"field bridge: empty dict retains current values")
+
+	# 目录换版本但样本引用旧短 ID：整帧失败关闭，不能留下旧权限值。
+	fixture.next_frame = _field_frame(
+		[_field_entry(9, "hunger_current")], 1, 8, 10,
+		[_field_sample(ENTITY_ID, 1, 99.0)])
+	bridge.take_field_frame()
+	_check(bridge.field_values([ENTITY_ID], ["hunger_current"]).is_empty(),
+		"field bridge: inconsistent catalog and batch fail closed")
+	fixture.free()
+
+
+func _test_client_field_channel() -> void:
+	_manager.next_frame = {}
+	_manager.next_field_frame = _field_frame(
+		[_field_entry(1, "hunger_current"), _field_entry(2, "hunger_max")], 1, 7, 9,
+		[_field_sample(ENTITY_ID, 1, 7.0), _field_sample(ENTITY_ID, 2, 10.0)])
+	_client._process(0.0)
+	_check(_client.field_values([ENTITY_ID], ["hunger_current", "hunger_max"])
+		== {ENTITY_ID: {"hunger_current": 7.0, "hunger_max": 10.0}},
+		"field client: main loop consumes hunger view independently of GPF")
+	_manager.next_field_frame = {}
+	_client._process(0.0)
+	_check(_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
+		"field client: no new frame keeps authorized values")
+	_manager.next_field_frame = _field_frame(
+		[_field_entry(2, "hunger_max")], 2, 11, 13,
+		[_field_sample(ENTITY_ID, 2, 10.0)])
+	_client._process(0.0)
+	_check(_client.field_values([ENTITY_ID], ["hunger_current", "hunger_max"])
+		== {ENTITY_ID: {"hunger_max": 10.0}},
+		"field client: session change replaces catalog and samples")
+	_manager.next_field_frame = _field_frame([], -1, 0, -1, [])
+	_client._process(0.0)
+	_check(_client.field_values([ENTITY_ID], ["hunger_max"]).is_empty(),
+		"field client: explicit clear frame clears values")
+	_manager.next_field_frame = _field_frame(
+		[_field_entry(2, "hunger_max")], 3, 11, 13,
+		[_field_sample(ENTITY_ID, 2, 10.0)])
+	_client._process(0.0)
+	_check(_client.field_values([ENTITY_ID], ["hunger_max"]).has(ENTITY_ID),
+		"field client: values restored after clear")
+	_client._start_backend()
+	_check(_client.field_values([ENTITY_ID], ["hunger_max"]).is_empty(),
+		"field client: reset/start clears values")
+	_manager.next_field_frame = _field_frame(
+		[_field_entry(2, "hunger_max")], 4, 11, 13,
+		[_field_sample(ENTITY_ID, 2, 10.0)])
+	_client._process(0.0)
+	_check(_client.field_values([ENTITY_ID], ["hunger_max"]).has(ENTITY_ID),
+		"field client: values present before stop")
+	_client._on_bevy_stopped(0)
+	_check(_client.field_values([ENTITY_ID], ["hunger_max"]).is_empty(),
+		"field client: stop clears authorized values")
+
+
+func _test_compiled_survival_mode() -> void:
+	# 追加在末尾，旧枚举值及默认模式保持不变。
+	_check(int(CLIENT.Mode.DEMO) == 0 and int(CLIENT.Mode.STREAMING) == 4
+		and int(CLIENT.Mode.COMPILED_SURVIVAL) == 5,
+		"compiled survival: mode appended without renumbering")
+	var saved_mode: int = _client.mode
+	var saved_fixed: float = _client.fixed_hz
+	var saved_runner: float = _client.runner_hz
+	var saved_read_only: bool = _client.read_only
+	var saved_save_dir: String = _client.save_dir
+	var saved_mod_dir: String = _client.mod_dir
+	var saved_compiled: int = _manager.compiled_starts
+	var saved_entity: int = _manager.entity_starts
+	var saved_scans: int = _manager.scan_calls
+
+	# 场景转发：显式模式调用 start_bevy_compiled_survival，且先清空旧字段值。
+	_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
+	_client.fixed_hz = 60.0
+	_client.runner_hz = 60.0
+	_client.read_only = false
+	_client.save_dir = ""
+	_client.mod_dir = ""
+	_manager.next_frame = {}
+	_manager.next_field_frame = _field_frame(
+		[_field_entry(1, "hunger_current")], 5, 17, 19,
+		[_field_sample(ENTITY_ID, 1, 7.0)])
+	_client._process(0.0)
+	_check(_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
+		"compiled survival: field values present before switch")
+	_client._start_backend()
+	_check(_manager.compiled_starts == saved_compiled + 1,
+		"compiled survival: mode forwards to start_bevy_compiled_survival")
+	_check(_manager.entity_starts == saved_entity,
+		"compiled survival: mode does not fall back to old entity backend")
+	_check(_manager.scan_calls == saved_scans,
+		"compiled survival: mode bypasses old mod package preparation")
+	_check(_client.field_values([ENTITY_ID], ["hunger_current"]).is_empty(),
+		"compiled survival: start clears prior field values")
+
+	# 拒绝 read_only / 旧存档 / 旧 mod 包 / 非 60Hz；不能偷偷启动或扫描。
+	_client.read_only = true
+	_client._start_backend()
+	_check(_manager.compiled_starts == saved_compiled + 1,
+		"compiled survival: rejects read_only")
+	_client.read_only = false
+	_client.save_dir = "old_save"
+	_client._start_backend()
+	_check(_manager.compiled_starts == saved_compiled + 1,
+		"compiled survival: rejects old save_dir")
+	_client.save_dir = ""
+	_client.mod_dir = "mods"
+	_client._start_backend()
+	_check(_manager.compiled_starts == saved_compiled + 1
+		and _manager.scan_calls == saved_scans,
+		"compiled survival: rejects old mod_dir without scanning")
+	_client.mod_dir = ""
+	_client.fixed_hz = 30.0
+	_client._start_backend()
+	_check(_manager.compiled_starts == saved_compiled + 1,
+		"compiled survival: rejects non-60 fixed_hz")
+	_client.fixed_hz = 60.0
+	_client.runner_hz = 30.0
+	_client._start_backend()
+	_check(_manager.compiled_starts == saved_compiled + 1,
+		"compiled survival: rejects non-60 runner_hz")
+
+	# 旧扩展缺少 start_bevy_compiled_survival：报错且绝不回退旧入口。
+	var old_manager := LegacyExtensionFixture.new()
+	old_manager.name = "LegacyCompiledFixture"
+	root.add_child(old_manager)
+	var old_client := CLIENT.new()
+	old_client.manager_path = old_manager.get_path()
+	old_client.autostart = false
+	old_client.enable_input = false
+	old_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
+	root.add_child(old_client)
+	old_client.set_process(false)
+	old_client._start_backend()
+	_check(old_manager.entity_starts == 0,
+		"compiled survival: missing extension method never falls back")
+	old_client.free()
+	old_manager.free()
+
+	_client.mode = saved_mode
+	_client.fixed_hz = saved_fixed
+	_client.runner_hz = saved_runner
+	_client.read_only = saved_read_only
+	_client.save_dir = saved_save_dir
+	_client.mod_dir = saved_mod_dir
+
+
 func _check(condition: bool, message: String) -> bool:
 	_checks += 1
 	if not condition:
@@ -272,11 +501,30 @@ class HudHost extends Node:
 
 class StreamFixture extends Node:
 	var next_frame: Dictionary
+	var next_field_frame: Dictionary = {}
+	var compiled_starts := 0
+	var entity_starts := 0
+	var scan_calls := 0
 
 	func take_packed_streams() -> Dictionary:
 		var frame := next_frame
 		next_frame = {}
 		return frame
+
+	func take_field_frame() -> Dictionary:
+		var frame := next_field_frame
+		next_field_frame = {}
+		return frame
+
+	func start_bevy_compiled_survival() -> void:
+		compiled_starts += 1
+
+	func start_bevy_with_config(_fixed_hz: float, _runner_hz: float, _enable_demo: bool) -> void:
+		entity_starts += 1
+
+	func scan_mod_packages(_root: String) -> Dictionary:
+		scan_calls += 1
+		return {"ok": true, "count": 0, "packages": [], "errors": []}
 
 	func get_prototype_table() -> Array:
 		return []
@@ -295,3 +543,46 @@ class StreamFixture extends Node:
 
 	func render_alpha() -> float:
 		return 1.0
+
+
+class LegacyExtensionFixture extends Node:
+	var next_frame: Dictionary
+	var entity_starts := 0
+
+	func take_packed_streams() -> Dictionary:
+		var frame := next_frame
+		next_frame = {}
+		return frame
+
+	func start_bevy_with_config(_fixed_hz: float, _runner_hz: float, _enable_demo: bool) -> void:
+		entity_starts += 1
+
+	func scan_mod_packages(_root: String) -> Dictionary:
+		return {"ok": true, "count": 0, "packages": [], "errors": []}
+
+	func get_prototype_table() -> Array:
+		return []
+
+	func get_action_table() -> Array:
+		return []
+
+	func get_input_channels() -> Array:
+		return []
+
+	func get_semantic_tables() -> Dictionary:
+		return {}
+
+	func drain_presentation_events() -> Array:
+		return []
+
+	func render_alpha() -> float:
+		return 1.0
+
+
+class FieldFrameFixture extends Node:
+	var next_frame: Dictionary = {}
+
+	func take_field_frame() -> Dictionary:
+		var frame := next_frame
+		next_frame = {}
+		return frame

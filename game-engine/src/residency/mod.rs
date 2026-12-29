@@ -17,7 +17,9 @@
 //! - 表一律 `BTreeMap` / `BTreeSet`，**禁止** `HashMap` 参与任何决定结果的遍历；
 //! - 所有来自 `Query` 的变化先收集成集合、按键排序，再应用到表上；
 //! - [`ResidencyChanged`] 的发射顺序由 `(BodyKey, ChunkKey)` 键序决定；
-//! - 块归属只用定点整数（[`chunk_of`]），**禁止 f32 参与**。
+//! - 块归属只用定点整数（[`chunk_of`]），**禁止 f32 参与**；
+//! - 请求聚合、持有引用、脏集与请求代次的唯一权威是通用
+//!   [`crate::partition_demand::PartitionDemand`]；本模块只做体素键适配、防抖与门控。
 //!
 //! ## 门控（[`AwaitingChunks`]）
 //!
@@ -44,13 +46,19 @@ use bevy::prelude::*;
 use crate::body_key::BodyKey;
 use crate::identity::StableEntityId;
 use crate::math::Vec3F;
+use crate::partition_demand::{DemandSlot, PartitionDemand};
 use crate::voxel::ChunkKey;
+
+pub use crate::partition_demand::RequestGeneration;
 
 mod plugin;
 #[cfg(test)]
 mod tests;
 
 pub use plugin::ResidencyPlugin;
+
+/// 体素分区的提供者 ID（与 RFC §12.4 的 `voxel:chunks` 对齐）。
+pub const VOXEL_CHUNKS_PROVIDER: &str = "voxel:chunks";
 
 // ───────────────────────────── 块归属（整数、无 f32） ─────────────────────────────
 
@@ -313,125 +321,107 @@ impl Ord for RequestSource {
 
 /// 一个 `(体, 块)` 的驻留槽。
 ///
+/// 底层直接复用通用 [`DemandSlot`]（`residency` 是体素提供者的薄适配），
 /// 字段私有：外部只能读；改档位只能通过本插件的系统、[`PinRequests`]、[`UnsavedEdit*`]
 /// 消息，从根上杜绝「谁都能改档位」。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ResidencySlot {
-    requests: BTreeMap<RequestSource, Residency>,
-    target: Residency,
-    reached: Residency,
-    last_requested_tick: u64,
-}
-
-impl ResidencySlot {
-    /// 当前全部来源的请求（键序确定）。同一来源同一区块只有一条。
-    #[must_use]
-    pub fn requests(&self) -> &BTreeMap<RequestSource, Residency> {
-        &self.requests
-    }
-
-    /// 汇总并经过防抖后的目标档位；[`ResidencyChanged`] 就是它的变化。
-    #[must_use]
-    pub fn target(&self) -> Residency {
-        self.target
-    }
-
-    /// 流式汇报的实际到达档位（[`ChunkReached`] 更新）。
-    #[must_use]
-    pub fn reached(&self) -> Residency {
-        self.reached
-    }
-
-    /// 防抖计时锚点：最后一次「当前目标档位仍被请求」的 tick。
-    ///
-    /// 降级成功后会被重置为当 tick，实现「每一档重新计时」。
-    #[must_use]
-    pub fn last_requested_tick(&self) -> u64 {
-        self.last_requested_tick
-    }
-}
+pub type ResidencySlot = DemandSlot<Residency, RequestSource>;
 
 /// 驻留总表：所有 `(体, 块)` 的目标档位、请求与到达状态。
 ///
-/// 唯一的写入方是 `GameTickSet::Residency` 里的系统与标签生命周期 observer；
-/// 外部只读（[`ResidencyChanged`] 是唯一的变化出口）。
-#[derive(Resource, Debug, Default)]
+/// 请求聚合、持有者反查、脏集与代次的唯一权威是泛型
+/// [`PartitionDemand`]（固定 provider = [`VOXEL_CHUNKS_PROVIDER`]）；本类型只做
+/// 体素键映射、消息与变化缓冲。唯一的写入方是 `GameTickSet::Residency` 里的系统与
+/// 标签生命周期 observer；外部只读（[`ResidencyChanged`] 是唯一的变化出口）。
+#[derive(Resource, Debug)]
 pub struct ResidencyTable {
-    slots: BTreeMap<(BodyKey, ChunkKey), ResidencySlot>,
-    /// 反查：来源 → 它请求的区块。来源消失时按它清理，不必再去查实体。
-    by_source: BTreeMap<RequestSource, Vec<(BodyKey, ChunkKey)>>,
-    /// 自上次 `Resolve` 以来请求集合被改动的槽位（键序即发射顺序）。
-    dirty: BTreeSet<(BodyKey, ChunkKey)>,
+    demand: PartitionDemand<(BodyKey, ChunkKey), Residency, RequestSource>,
     /// `Resolve` 判定出的档位变化，等 `Emit` 按序写出。
     pending_changes: Vec<ResidencyChanged>,
-    /// 本插件自己的 tick 计数（`FixedUpdate` 每跑一次 +1，不依赖墙钟）。
-    tick: u64,
+}
+
+impl Default for ResidencyTable {
+    fn default() -> Self {
+        Self {
+            demand: PartitionDemand::new(VOXEL_CHUNKS_PROVIDER),
+            pending_changes: Vec::new(),
+        }
+    }
 }
 
 impl ResidencyTable {
     /// 本插件 tick 计数（每跑一次 `FixedUpdate` +1）。
     #[must_use]
     pub fn tick(&self) -> u64 {
-        self.tick
+        self.demand.tick()
     }
 
     /// 某个区块的槽位（只读）。
     #[must_use]
     pub fn slot(&self, body: BodyKey, chunk: ChunkKey) -> Option<&ResidencySlot> {
-        self.slots.get(&(body, chunk))
+        self.demand.slot(&(body, chunk))
     }
 
     /// 全部槽位，按 `(BodyKey, ChunkKey)` 升序。
     pub fn iter(&self) -> impl Iterator<Item = (&(BodyKey, ChunkKey), &ResidencySlot)> + '_ {
-        self.slots.iter()
+        self.demand.iter()
     }
 
     /// 槽位数量（含缓降级中的槽位）。
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.demand.len()
     }
 
     /// 是否没有任何槽位。
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.demand.is_empty()
     }
 
     /// 某个来源当前请求的全部区块（键序确定，空则空切片）。
     #[must_use]
     pub fn requests_of(&self, source: RequestSource) -> &[(BodyKey, ChunkKey)] {
-        self.by_source
-            .get(&source)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.demand.requests_of(&source)
     }
 
     /// 某区块的目标档位；没有槽位时视为 [`Residency::None`]。
     #[must_use]
     pub fn target(&self, body: BodyKey, chunk: ChunkKey) -> Residency {
-        self.slot(body, chunk)
-            .map_or(Residency::None, ResidencySlot::target)
+        self.demand.target(&(body, chunk))
     }
 
     /// 某区块的到达档位；没有槽位时视为 [`Residency::None`]。
     #[must_use]
     pub fn reached(&self, body: BodyKey, chunk: ChunkKey) -> Residency {
-        self.slot(body, chunk)
-            .map_or(Residency::None, ResidencySlot::reached)
+        self.demand.reached(&(body, chunk))
     }
 
     /// 是否该区块仍被任何来源请求（不管档位）。
     #[must_use]
     pub fn is_requested(&self, body: BodyKey, chunk: ChunkKey) -> bool {
-        self.slot(body, chunk)
-            .is_some_and(|s| !s.requests.is_empty())
+        self.demand.is_requested(&(body, chunk))
+    }
+
+    /// 某体素分区的当前请求代次；请求集合发生有效变化时递增。
+    #[must_use]
+    pub fn partition_generation(&self, body: BodyKey, chunk: ChunkKey) -> RequestGeneration {
+        self.demand.generation(&(body, chunk))
+    }
+
+    /// 某来源对某体素分区的当前请求代次。
+    #[must_use]
+    pub fn source_generation(
+        &self,
+        source: RequestSource,
+        body: BodyKey,
+        chunk: ChunkKey,
+    ) -> Option<RequestGeneration> {
+        self.demand.request_generation(&(body, chunk), &source)
     }
 
     /// 推进 tick，返回新 tick。由 `Collect` 每 tick 调一次。
     pub(crate) fn begin_tick(&mut self) -> u64 {
-        self.tick = self.tick.saturating_add(1);
-        self.tick
+        self.demand.begin_tick()
     }
 
     /// 整体替换一个来源的请求集合（空集合 = 清空该来源）。
@@ -443,70 +433,38 @@ impl ResidencyTable {
         snapshot: BTreeMap<(BodyKey, ChunkKey), Residency>,
         tick: u64,
     ) {
-        let old = self.by_source.remove(&source).unwrap_or_default();
-
-        for key in &old {
-            let Some(slot) = self.slots.get_mut(key) else {
-                continue;
-            };
-            slot.requests.remove(&source);
-            if slot.requests.is_empty() {
-                // 最后一次有请求的 tick 就是当前 tick：降级从这一刻开始计时。
-                slot.last_requested_tick = tick;
-            }
-            self.dirty.insert(*key);
-        }
-
-        if snapshot.is_empty() {
-            return;
-        }
-
-        let mut keys = Vec::with_capacity(snapshot.len());
-        for (key, level) in snapshot {
-            debug_assert!(
-                level != Residency::None,
-                "请求集合里不应出现 Residency::None（None 用移除表示）"
-            );
-            if level == Residency::None {
-                continue;
-            }
-            let slot = self.slots.entry(key).or_default();
-            slot.requests.insert(source, level);
-            slot.last_requested_tick = tick;
-            self.dirty.insert(key);
-            keys.push(key);
-        }
-
-        if !keys.is_empty() {
-            // `snapshot` 来自 `BTreeMap` 遍历，`keys` 天然升序。
-            self.by_source.insert(source, keys);
-        }
+        self.demand.apply_snapshot(source, snapshot, tick);
     }
 
     /// 清空一个来源的全部请求（标签移除 / 实体销毁时用）。
     pub(crate) fn clear_source(&mut self, source: RequestSource) {
-        let old = self.by_source.remove(&source).unwrap_or_default();
-
-        for key in old {
-            let Some(slot) = self.slots.get_mut(&key) else {
-                continue;
-            };
-            slot.requests.remove(&source);
-            if slot.requests.is_empty() {
-                slot.last_requested_tick = self.tick;
-            }
-            self.dirty.insert(key);
-        }
+        self.demand.clear_source(&source);
     }
 
-    /// 流式汇报的实际档位。
+    /// 流式汇报的实际档位（兼容未携带代次的旧报告）。
     pub(crate) fn set_reached(&mut self, body: BodyKey, chunk: ChunkKey, level: Residency) {
         if !body.is_valid() {
             debug_assert!(false, "ChunkReached 带 BodyKey::INVALID");
             warn!("residency: ChunkReached 带无效 BodyKey，已忽略（chunk={chunk:?}）");
             return;
         }
-        self.slots.entry((body, chunk)).or_default().reached = level;
+        self.demand.set_reached(&(body, chunk), level);
+    }
+
+    /// 按请求代次接纳到达档位；旧代次返回 `false` 且不写 `reached`。
+    pub(crate) fn accept_reached(
+        &mut self,
+        body: BodyKey,
+        chunk: ChunkKey,
+        level: Residency,
+        generation: RequestGeneration,
+    ) -> bool {
+        if !body.is_valid() {
+            debug_assert!(false, "ChunkReachedAt 带 BodyKey::INVALID");
+            warn!("residency: ChunkReachedAt 带无效 BodyKey，已忽略（chunk={chunk:?}）");
+            return false;
+        }
+        self.demand.accept_result(&(body, chunk), generation, level)
     }
 }
 
@@ -763,6 +721,22 @@ pub struct ChunkReached {
     pub key: ChunkKey,
     /// 实际到达的档位。
     pub level: Residency,
+}
+
+/// 带请求代次的到达汇报；旧代次在固定步 `Collect` 阶段被拒绝。
+///
+/// 生产端在派发任务时记录 [`ResidencyTable::partition_generation`]，完成时
+/// 原样带回；[`ChunkReached`] 保留给未携带代次的旧路径，仍按当前状态兼容接纳。
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkReachedAt {
+    /// 体。
+    pub body: BodyKey,
+    /// 体局部块坐标。
+    pub key: ChunkKey,
+    /// 实际到达的档位。
+    pub level: Residency,
+    /// 任务派发时读取的请求代次。
+    pub generation: RequestGeneration,
 }
 
 /// 标记「编辑过但还没存档」的区块：记一条 [`RequestSource::UnsavedEdit`] 请求。

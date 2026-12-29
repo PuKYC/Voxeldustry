@@ -36,53 +36,13 @@ use bevy::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::identity::StableEntityId;
-use crate::ids::{partition_of, IdPartition};
 use crate::save::snapshot::Persist;
 use crate::save::{
     decode_component_table, encode_component_table, ComponentRecord, EntityRecord, SaveError,
     SaveErrorKind,
 };
 
-/// 组件的稳定类型 ID（`u32`，分区复用 `crate::ids`）。
-///
-/// 0 保留给「无」，任何需要写盘的路径都拒绝 0（§4.1）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StableTypeId(u32);
-
-impl StableTypeId {
-    /// 保留值 0：不是任何组件。
-    pub const INVALID: Self = Self(0);
-
-    /// 由裸 `u32` 构造（调用方保证非 0，或用 [`Self::is_valid`] 校验）。
-    #[must_use]
-    pub const fn new(raw: u32) -> Self {
-        Self(raw)
-    }
-
-    /// 线格式的裸值。
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0
-    }
-
-    /// 是否非 0。
-    #[must_use]
-    pub const fn is_valid(self) -> bool {
-        self.0 != 0
-    }
-
-    /// 所属分区（0 / 核心 / mod / 哈希），见 `crate::ids`。
-    #[must_use]
-    pub const fn partition(self) -> IdPartition {
-        partition_of(self.0)
-    }
-}
-
-impl fmt::Display for StableTypeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+pub use crate::ids::StableTypeId;
 
 /// 可存档组件：组件 + 可序列化 + 稳定的类型 ID。
 ///
@@ -513,6 +473,7 @@ mod tests {
     //! `StableEntityId`、原型 ID 为 0、分区与注册表访问器。
 
     use super::*;
+    use crate::ids::IdPartition;
     use serde::Deserialize;
 
     // -- 测试用组件类型（ID 刻意分散在核心 / mod 区，且互不相同）--------------

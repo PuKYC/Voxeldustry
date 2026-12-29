@@ -75,7 +75,8 @@ impl Plugin for CoreActorPlugin {
         )
         .add_systems(
             FixedPostUpdate,
-            crate::input::adapter::update_actor_input_caps.run_if(crate::rules::simulation_healthy),
+            crate::input::adapter::update_actor_input_caps
+                .run_if(crate::simulation_rules::gate::healthy),
         );
     }
 }

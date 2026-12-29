@@ -15,6 +15,8 @@
 //! 流式层只经 `ChunkPersistence` 这个 `Resource` 包装访问 `ChunkStore`，
 //! 不直接持有 trait 对象；默认值 `NoStore` 保证脱离存档也能单独运行。
 
+use std::path::PathBuf;
+
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
 
@@ -171,18 +173,27 @@ pub enum RecordError {
 /// 语义：
 ///
 /// - `Hit` 且 `content = Some`：装树，直接标记 `Determined`，生成器零调用；
-/// - `Hit` 但 `content = None`：照常提案/裁决/生成，再恢复实体；
-/// - `Miss`：正常生成，没有存档实体；
+/// - `Hit` 但 `content = None`：照常提案/裁决/生成，同时恢复记录里的实体；
+/// - `Miss`：**已确认**没有存档记录（不含损坏/读取失败），可以按生成器走；
 /// - `Pending`：后台 IO 还没读完，留在队列下一 tick 再问，**不阻塞**其他区块、
-///   不启动生成；超时转 `Miss`。
+///   不启动生成；
+/// - `Failed`：读取失败、超时、损坏、生成器版本不匹配等显式错误。调用方不得
+///   生成或覆盖该块，必须保留诊断并等待显式重试。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreLookup {
     /// 命中：以存档为准（内容或实体）。
     Hit(ChunkRecord),
-    /// 没有存档记录（或记录不可用），按生成器走。
+    /// 已确认不存在存档记录，按生成器走。
     Miss,
     /// 还在后台读取；调用方下一 tick 再问。
     Pending,
+    /// 显式读取失败：保留路径与原因用于诊断，不得当作 `Miss` 重新生成。
+    Failed {
+        /// 失败涉及的 region 文件（版本不匹配等上层错误可为空路径）。
+        path: PathBuf,
+        /// 人类可读原因。
+        reason: String,
+    },
 }
 
 impl StoreLookup {
@@ -192,12 +203,18 @@ impl StoreLookup {
         matches!(self, Self::Pending)
     }
 
+    /// 是否是显式读取失败。
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
     /// 命中时借出记录，其余返回 `None`。
     #[must_use]
     pub fn record(&self) -> Option<&ChunkRecord> {
         match self {
             Self::Hit(record) => Some(record),
-            Self::Miss | Self::Pending => None,
+            Self::Miss | Self::Pending | Self::Failed { .. } => None,
         }
     }
 }
@@ -209,8 +226,8 @@ impl StoreLookup {
 pub trait ChunkStore: Send + Sync {
     /// 查询一个区块的存档记录。
     ///
-    /// 优先级：内存未落盘缓冲 > `.recovered` > 主文件 > `Miss`；同一块的 `Miss`
-    /// 在本会话内缓存到该块被写入为止。
+    /// 优先级：内存未落盘缓冲 > `.recovered` > 主文件 > `Miss`；同一块已确认的
+    /// `Miss` 与显式读取失败分别缓存，直到该块被写入或显式重试为止。
     fn lookup(&self, body: BodyKey, key: ChunkKey) -> StoreLookup;
 }
 
@@ -466,7 +483,7 @@ mod tests {
         );
     }
 
-    /// 默认空实现永远 `Miss`；`StoreLookup` 的判据只对 `Hit` / `Pending` 成立。
+    /// 默认空实现永远 `Miss`；`StoreLookup` 的判据对 `Hit` / `Pending` / `Failed` 成立。
     #[test]
     fn no_store_always_misses() {
         assert_eq!(NoStore.lookup(body(), chunk()), StoreLookup::Miss);

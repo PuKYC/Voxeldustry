@@ -63,16 +63,19 @@
 //! 4. [resolve_chunks]（`Wanted` 键序，每 tick 最多
 //!    [VoxelStreamConfig::max_resolve_per_tick] 个）：问存档（见下节
 //!    「持久化来源」）：`Hit` 且有整块内容且版本匹配 → 装树，生成器零调用；
-//!    `Hit` 无内容 / 版本不匹配 / `Miss` → 真正跑 [WorldGenerator]；
-//!    `Pending` → 留在队列，下一 tick 再问。
+//!    `Hit` 无内容（仅实体记录）→ 恢复实体并真正跑 [WorldGenerator]；
+//!    已确认 `Miss` → 真正跑 [WorldGenerator]；`Pending` → 留在队列，下一 tick
+//!    再问；`Failed`（读失败/超时/损坏/有内容但版本不匹配）→ 留在队列并记入
+//!    [ReadFailures]，**阻止生成与覆盖**，直到显式调用 [retry_chunk_read]。
 //!
 //! ## 实体恢复
 //!
 //! v3 会话由世界检查点统一恢复实体，流式命中只装体素，避免旧记录复活已死亡主体。
-//! 其余会话存档命中且记录带实体、整块内容装成功时，[advance_proposals] 发一条
-//! [ChunkEntities]（生成路径、空实体、intake 的「块已在容器」快路径都不发——
-//! 启动期的实体已由 `load_world` 应用）。真正的重建由 `WorldChunkPlugin` 的
-//! Lifecycle 阶段消费这条消息完成，流式层只负责把记录递过去。
+//! 其余会话存档命中且记录带实体时（含 `content = None` 的仅实体记录），
+//! [advance_proposals] 发一条 [ChunkEntities]；仅实体记录随后仍按当前版本生成地形，
+//! 实体记录不会丢。生成路径、空实体、intake 的「块已在容器」快路径不发——启动期
+//! 的实体已由 `load_world` 应用。真正的重建由 `WorldChunkPlugin` 的 Lifecycle
+//! 阶段消费这条消息完成，流式层只负责把记录递过去。
 //!
 //! ## 持久化来源
 //!
@@ -120,6 +123,7 @@
 //! `VoxTree` 没有 `Drop`：每条失败/丢弃路径都必须 [release_tree]。
 
 use std::collections::{btree_map, BTreeMap};
+use std::path::PathBuf;
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -133,6 +137,7 @@ use game_engine::residency::{
 use game_engine::save::{
     capture, export_chunk, EntityRecord, OpaqueComponents, PersistRegistry, SaveStore,
 };
+use game_engine::simulation::SimulationState;
 use game_engine::spatial::Size;
 use game_engine::streaming::{
     ChunkPersistence, ChunkRecord, GenState, GenTable, ProposalRecord, StoreLookup,
@@ -142,8 +147,8 @@ use game_engine::voxel::{
     VoxelDirtySet, VoxelInterner,
 };
 
-use crate::input::ReadOnlySession;
 use crate::presentation::{PresentedTransform, RenderGroupBody, VoxChunkGroupRaw};
+use crate::simulation_rules::checkpoint::UnloadedVoxelEdits;
 use crate::static_data::voxel::{DEFAULT_BIOME, DEFAULT_VOXEL_SIZE};
 use crate::voxel::terrain::blocks::block_origin_meters;
 use crate::voxel::terrain::generation::WorldGenerator;
@@ -162,13 +167,12 @@ pub struct VoxelStreamConfig {
     pub max_resolve_per_tick: usize,
     /// 生成器版本（按块记录在 [ChunkRecord](game_engine::streaming::ChunkRecord) 里）。
     ///
-    /// 读路径用它做运行期过滤：`Hit` 记录的版本与这里不一致时，旧整块内容
-    /// 不再可信，**不装**、改走生成路径。版本不匹配 = 地形生成器换代，是发布
-    /// 新地形时的正常现象，不是错误。
+    /// 读路径用它做运行期过滤：`Hit` 且 `content = Some` 的记录版本与这里不一致时，
+    /// 旧整块内容不再可信；此时转成显式 `Failed` 阻止生成与覆盖，并保留诊断，
+    /// 直到显式重试。不能静默当 `Miss` 重生成，否则会覆盖玩家编辑。
     ///
-    /// 它不决定**实体**是否恢复：实体是玩家造的，与地形版本无关。它也仍然
-    /// 只影响提案能否复用（规格 §6.2）；本轮没有提案管线，这个字段由装配方
-    /// 写入、由存档层读取。
+    /// 它不决定**实体**是否恢复：实体是玩家造的，与地形版本无关；`content = None`
+    /// 的仅实体记录不带地形内容，版本不匹配也不阻止生成地形，实体照常恢复。
     pub generator_version: u32,
 }
 
@@ -247,6 +251,42 @@ pub struct ChunkEntities {
 /// 待结算队列：`(body, key) -> 目标档位`，键序即结算顺序。
 #[derive(Resource, Debug, Default)]
 pub struct StreamWanted(pub BTreeMap<(BodyKey, ChunkKey), Residency>);
+
+/// 一次区块读取的显式失败诊断（读取失败 / 超时 / 损坏 / 版本不匹配）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadFailure {
+    /// 失败涉及的 region 文件（版本不匹配等没有具体路径时为空）。
+    pub path: PathBuf,
+    /// 人类可读原因。
+    pub reason: String,
+}
+
+/// 已被阻止生成/覆盖的区块：`(body, key) -> 失败诊断`。
+///
+/// 这些区块仍留在 [StreamWanted] 里等待显式重试，但不会反复查存档、不会生成，
+/// 也不会覆盖存档。调用 [retry_chunk_read] 清除后下一 tick 才会重新查询。
+#[derive(Resource, Debug, Default)]
+pub struct ReadFailures(pub BTreeMap<(BodyKey, ChunkKey), ReadFailure>);
+
+/// 显式重试一个因读取失败被阻止的区块：清除流式层失败缓存，并清除底层
+/// [SaveStore] 的读失败缓存；下一 tick 会重新发起读取。
+///
+/// 返回是否确实清掉了至少一处失败记录。
+pub fn retry_chunk_read(world: &mut World, body: BodyKey, key: ChunkKey) -> bool {
+    let pair = (body, key);
+    let stream_retried = world
+        .get_resource_mut::<ReadFailures>()
+        .is_some_and(|mut failures| failures.0.remove(&pair).is_some());
+    // 显式新版流式适配器安装后，读路径与旧 SaveStore 完全隔离，不触碰旧读缓存。
+    let store_retried = if world.contains_resource::<CompiledStreamSlot>() {
+        false
+    } else {
+        world
+            .get_resource::<SaveStore>()
+            .is_some_and(|store| store.retry_read(body, key))
+    };
+    stream_retried || store_retried
+}
 
 /// 一条待卸载登记。
 ///
@@ -339,6 +379,7 @@ impl Plugin for VoxelStreamPlugin {
             .init_resource::<GenTable>()
             .init_resource::<ChunkPersistence>()
             .init_resource::<StreamWanted>()
+            .init_resource::<ReadFailures>()
             .init_resource::<WrappedBlockCache>()
             .init_resource::<TerrainGeneratedBlocks>()
             .init_resource::<TerrainNeighborBlocks>()
@@ -410,6 +451,8 @@ pub struct StreamWriters<'w, 's> {
     pub gen: ResMut<'w, GenTable>,
     /// 排队中的目标档位。
     pub wanted: ResMut<'w, StreamWanted>,
+    /// 读取失败、阻止生成与覆盖的区块诊断。
+    pub failures: ResMut<'w, ReadFailures>,
     /// 等待落盘确认的卸载登记。
     pub pending: ResMut<'w, PendingUnloads>,
     /// 稳定实体索引（headless 下缺失）。
@@ -524,8 +567,12 @@ pub fn intake_residency_changes(
 pub fn advance_proposals(
     config: Res<VoxelStreamConfig>,
     save_store: Option<Res<SaveStore>>,
+    compiled: Option<Res<CompiledStreamSlot>>,
     session: Option<Res<crate::rules::RuleSaveSession>>,
     persistence: Res<ChunkPersistence>,
+    mut unloaded_edits: Option<ResMut<UnloadedVoxelEdits>>,
+    mut simulation: Option<ResMut<SimulationState>>,
+    mut compiled_status: Option<ResMut<CompiledStreamSaveStatus>>,
     world: WorldInputs,
     mut entities_out: MessageWriter<ChunkEntities>,
     mut io: StreamWriters,
@@ -533,12 +580,14 @@ pub fn advance_proposals(
     let budget = config.max_resolve_per_tick;
     // 跳过已经暂存的块：它们的树与提案已在 [StagedChunks] 里，再生成一次只会
     // 白烧一棵树、还会把 `observed` 重置成 false（`wanted` 要到 settle 才出队，
-    // 不跳过就永远结算不了）。
+    // 不跳过就永远结算不了）。读取失败的块也跳过：保留诊断，等显式重试。
     let keys: Vec<((BodyKey, ChunkKey), Residency)> = io
         .wanted
         .0
         .iter()
-        .filter(|(pair, _)| !io.staging.staged.0.contains_key(pair))
+        .filter(|(pair, _)| {
+            !io.staging.staged.0.contains_key(pair) && !io.failures.0.contains_key(pair)
+        })
         .take(budget)
         .map(|(pair, level)| (*pair, *level))
         .collect();
@@ -548,6 +597,19 @@ pub fn advance_proposals(
     // 两者同时存在时以真实磁盘为准，免得测试替身把生产读路径挡住（见模块文档
     // 「持久化来源」）。SaveStore::lookup 是固有方法，优先于同名的 trait 方法，
     // 不会递归。
+    // 新版适配器安装后走完全独立的 UnloadedVoxelEdits 路径：不读旧 SaveStore，
+    // 也不读 ChunkPersistence 注入源；未命中索引只生成，不发旧 ChunkEntities。
+    let compiled_active = compiled.is_some();
+    if compiled_active && unloaded_edits.is_none() && !keys.is_empty() {
+        let message = compiled::missing_index_message("加载");
+        error!("stream: {message}");
+        if let Some(status) = compiled_status.as_deref_mut() {
+            status.last_error = Some(message.clone());
+        }
+        if let Some(state) = simulation.as_deref_mut() {
+            state.fail_host(message);
+        }
+    }
     let lookup = |body: BodyKey, key: ChunkKey| {
         let result = match save_store.as_deref() {
             Some(store) => store.lookup(body, key),
@@ -555,10 +617,19 @@ pub fn advance_proposals(
         };
         filter_store_version(result, key, config.generator_version)
     };
+    let mut compiled_edits = unloaded_edits.as_deref_mut();
 
     for (pair, level) in keys {
         let restore = session.is_none().then_some(&mut entities_out);
-        match resolve_request(&mut io, pair, level, lookup, restore) {
+        match resolve_request(
+            &mut io,
+            pair,
+            level,
+            compiled_active,
+            compiled_edits.as_deref_mut(),
+            lookup,
+            restore,
+        ) {
             Resolution::Pending => pending_count += 1,
             Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
             Resolution::Generate => stage_chunk(&mut io, pair, &world),
@@ -566,6 +637,20 @@ pub fn advance_proposals(
             Resolution::Loaded(raw) => {
                 finish_chunk(&mut io, pair, level, raw);
                 io.stats.loaded_from_store += 1;
+            }
+            Resolution::Blocked { path, reason } => {
+                let key = pair.1;
+                if path.as_os_str().is_empty() {
+                    error!(
+                        "stream: 区块 {key:?} 存档读取失败（阻止生成与覆盖，需显式重试）：{reason}"
+                    );
+                } else {
+                    error!(
+                        "stream: 区块 {key:?} 存档读取失败（{}，阻止生成与覆盖，需显式重试）：{reason}",
+                        path.display()
+                    );
+                }
+                io.failures.0.insert(pair, ReadFailure { path, reason });
             }
         }
     }
@@ -582,17 +667,25 @@ enum Resolution {
     Generate,
     Resident(Option<Vec<u8>>),
     Loaded(Option<Vec<u8>>),
+    Blocked { path: PathBuf, reason: String },
 }
 
-// 启动读档已恢复实体。版本不符时只重新生成地形，不重复发送实体。
+/// 有整块内容的记录版本不符时转成显式失败，阻止生成/覆盖并保留诊断。
+///
+/// `content = None` 的仅实体记录没有可被覆盖的旧地形内容，不受版本过滤影响；
+/// 否则会把实体记录一起丢掉。真正不存在的记录（`Miss`）仍走生成。
 fn filter_store_version(result: StoreLookup, key: ChunkKey, generator_version: u32) -> StoreLookup {
     match result {
-        StoreLookup::Hit(record) if record.generator_version != generator_version => {
-            debug!(
-                "stream: 区块 {key:?} 存档版本 {} 与当前生成器版本 {} 不一致，重新生成",
-                record.generator_version, generator_version
-            );
-            StoreLookup::Miss
+        StoreLookup::Hit(record)
+            if record.content.is_some() && record.generator_version != generator_version =>
+        {
+            StoreLookup::Failed {
+                path: PathBuf::new(),
+                reason: format!(
+                    "chunk {key:?} generator version mismatch: saved {}, current {} (blocked to avoid overwriting saved content)",
+                    record.generator_version, generator_version
+                ),
+            }
         }
         other => other,
     }
@@ -602,6 +695,8 @@ fn resolve_request(
     io: &mut StreamWriters,
     pair: (BodyKey, ChunkKey),
     level: Residency,
+    compiled_active: bool,
+    unloaded_edits: Option<&mut UnloadedVoxelEdits>,
     lookup: impl FnOnce(BodyKey, ChunkKey) -> StoreLookup,
     entities_out: Option<&mut MessageWriter<ChunkEntities>>,
 ) -> Resolution {
@@ -620,12 +715,48 @@ fn resolve_request(
     if volume.contains_chunk(&key) {
         return Resolution::Resident(extract_block_raw(&volume, &io.interner, key, level));
     }
+    // 新版流式持久化：只从 UnloadedVoxelEdits 安装；索引缺失直接阻止，
+    // 安装成功后才移除条目，失败保留条目阻止生成；索引未命中只能生成，
+    // 不读任何替代注入源，也不发旧 ChunkEntities。
+    if compiled_active {
+        let Some(edits) = unloaded_edits else {
+            return Resolution::Blocked {
+                path: PathBuf::new(),
+                reason: compiled::missing_index_message("加载"),
+            };
+        };
+        match compiled::install_unloaded_edit(edits, &mut volume, &mut io.interner, body, key) {
+            compiled::UnloadedInstall::Absent => return Resolution::Generate,
+            compiled::UnloadedInstall::Installed => {
+                if let Some(dirty) = io.staging.dirty.as_mut() {
+                    dirty.mark_edited_for(Some(body), key, VoxelBox::FULL);
+                }
+                return Resolution::Loaded(extract_block_raw(&volume, &io.interner, key, level));
+            }
+            compiled::UnloadedInstall::Blocked { reason } => {
+                return Resolution::Blocked {
+                    path: PathBuf::new(),
+                    reason,
+                };
+            }
+        }
+    }
     let record = match lookup(body, key) {
         StoreLookup::Pending => return Resolution::Pending,
         StoreLookup::Miss => return Resolution::Generate,
+        StoreLookup::Failed { path, reason } => return Resolution::Blocked { path, reason },
         StoreLookup::Hit(record) => record,
     };
     let Some(bytes) = record.content else {
+        // 仅实体记录（content = None）：地形按当前生成器生成，但实体记录必须恢复，
+        // 不能在进生成路径时静默丢掉。
+        if let Some(entities_out) = entities_out.filter(|_| !record.entities.is_empty()) {
+            entities_out.write(ChunkEntities {
+                body,
+                key,
+                entities: record.entities,
+            });
+        }
         return Resolution::Generate;
     };
     let old =
@@ -1056,6 +1187,9 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
         return;
     }
 
+    // 降档到 None 会取消这条读取请求：清掉对应的读失败缓存，避免残留诊断。
+    w.failures.0.remove(&pair);
+
     // 暂存块还没进容器、内容也没定稿：直接丢弃，**不**进 [PendingUnloads]、
     // 不落盘（文档 §8：降档时半成品不能进容器）。
     if let Some(chunk) = w.staging.staged.0.remove(&pair) {
@@ -1116,6 +1250,15 @@ pub fn persist_pending_unloads(world: &mut World) {
     if !needs_write {
         return;
     }
+    // 新版模拟宿主安装后，旧卸载落盘路径必须 fail closed：它不采集新版逻辑实体，
+    // 写入会丢失实体的同时改坏旧槽位。新事务由 simulation_rules::checkpoint 负责。
+    if let Err(error) = crate::world::save::check_legacy_save_host(world) {
+        if !world.contains_resource::<SaveBlocked>() {
+            warn!("stream: 新版模拟宿主已安装，旧卸载落盘路径已禁用：{error}");
+            world.insert_resource(SaveBlocked);
+        }
+        return;
+    }
     // 读档被拒绝（SaveBlocked）时磁盘上的档是玩家还要的：块卸载不能写、也不能
     // 删（delete 同样会改档）。条目保持 version == None，释放阶段照常回收内存，
     // 只是内容不进档。warn 每次有实际待写条目的 tick 一条：被拒绝的会话不会
@@ -1124,12 +1267,12 @@ pub fn persist_pending_unloads(world: &mut World) {
         warn!("stream: 卸载落盘已禁用（读档被拒绝，原档保留），本 tick 不写盘");
         return;
     }
-    // 只读会话：磁盘一个字都不能动。条目保持 version == None，释放阶段照常
-    // 回收内存（只读查看不需要把块留在容器里）。
-    if world.contains_resource::<ReadOnlySession>() {
-        // 不写盘；[release_pending_unloads] 在只读会话里把条目当「无需确认」立即
-        // 释放，内存不会积压。刷屏风险高（走动时每 tick 都有卸载），用 debug。
-        debug!("stream: 只读会话不写卸载块，本 tick 跳过落盘");
+    // 只读与副本角色：磁盘一个字都不能动。条目保持 version == None，释放阶段
+    // 照常回收内存（只读查看 / 副本不需要把块留在容器里）。
+    if crate::world::save::legacy_write_blocked_by_role(world) {
+        // 不写盘；[release_pending_unloads] 把条目当「无需确认」立即释放，内存不会
+        // 积压。刷屏风险高（走动时每 tick 都有卸载），用 debug。
+        debug!("stream: 只读或副本角色不写卸载块，本 tick 跳过落盘");
         return;
     }
     // 没有存档（headless / 单测）：跳过写盘，释放阶段会立即释放。
@@ -1253,7 +1396,23 @@ pub fn persist_pending_unloads(world: &mut World) {
 /// [unload_chunk]（顺序与旧实现一致）→ [GenTable::reset] →
 /// `stats.unloaded += 1` → 从表里移除。未确认的条目留在表里，下一 tick 再看。
 /// 每次运行后把 `stats.pending_unloads` 刷成剩余条目数。
+///
+/// 新版模拟宿主安装后同样 fail closed：保留 pending 与统计，不发送
+/// [ChunkWillUnload]，也不销毁任何旧区块或实体。
 pub fn release_pending_unloads(world: &mut World) {
+    if let Err(error) = crate::world::save::check_legacy_save_host(world) {
+        if !world.contains_resource::<SaveBlocked>() {
+            warn!("stream: 新版模拟宿主已安装，旧卸载释放路径已禁用：{error}");
+            world.insert_resource(SaveBlocked);
+        }
+        if let Some(pending) = world.get_resource::<PendingUnloads>() {
+            let remaining = pending.0.len();
+            if let Some(mut stats) = world.get_resource_mut::<StreamStats>() {
+                stats.pending_unloads = remaining;
+            }
+        }
+        return;
+    }
     let pending = {
         let Some(mut table) = world.get_resource_mut::<PendingUnloads>() else {
             return;
@@ -1272,9 +1431,9 @@ pub fn release_pending_unloads(world: &mut World) {
     {
         let store = world.get_resource::<SaveStore>();
         let has_worker = store.is_some_and(|store| store.has_worker());
-        // 只读会话永远不会有写入确认（persist_pending_unloads 直接跳过），
+        // 只读/副本角色永远不会有写入确认（persist_pending_unloads 直接跳过），
         // 不特殊处理的话条目永远留在表里、块永不释放，内存只增不减。
-        let read_only = world.contains_resource::<ReadOnlySession>();
+        let read_only = crate::world::save::legacy_write_blocked_by_role(world);
         for (pair, mut entry) in pending {
             if pinned.contains(&pair) {
                 // 原版本没有覆盖驻留期间的变化。解除保护后必须重新采集。
@@ -1464,6 +1623,7 @@ fn finish_chunk(
     raw: Option<Vec<u8>>,
 ) {
     let (body, key) = pair;
+    w.failures.0.remove(&pair);
     // 顺序：Data 消息在前，渲染实体在后，最后才是 Render 消息。
     settle(&mut w.gen, pair);
     w.reached.write(ChunkReached {
@@ -1636,6 +1796,12 @@ fn release_tree(interner: &mut VoxelInterner, tree: Option<VoxTree<u8>>) {
 fn body_entity(index: Option<&StableEntityIndex>, body: BodyKey) -> Option<Entity> {
     index?.entity(body.stable_id())
 }
+
+pub mod compiled;
+pub use compiled::{
+    install_compiled_stream_slot, save_compiled_stream, CompiledStreamSaveStatus,
+    CompiledStreamSlot,
+};
 
 #[cfg(test)]
 #[path = "stream/tests.rs"]

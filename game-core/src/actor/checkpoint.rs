@@ -63,6 +63,30 @@ impl ActorCheckpoint {
         })
     }
 
+    /// 只读访问：Actor 运行时存在时返回逻辑 tick。
+    pub(crate) fn tick(&self) -> Option<u64> {
+        self.parts.as_ref().map(|parts| parts.runtime.tick)
+    }
+
+    /// 只读访问：按捕获时源 Entity 顺序返回 Actor 主体稳定 ID。
+    pub(crate) fn ordered_entities(&self) -> Result<Vec<StableEntityId>, String> {
+        let Some(parts) = &self.parts else {
+            if !self.inputs.is_empty() {
+                return Err("Actor inputs without runtime".into());
+            }
+            return Ok(Vec::new());
+        };
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::with_capacity(parts.entities.len());
+        for item in &parts.entities {
+            if !seen.insert(item.entity.0) {
+                return Err(format!("duplicate Actor entity {}", item.entity.0));
+            }
+            ordered.push(item.entity);
+        }
+        Ok(ordered)
+    }
+
     /// 只读预检：引用、计时器、初始效果与收件箱必须指向冻结主体集合。
     pub(crate) fn validate_subjects(&self, subjects: &BTreeSet<u64>) -> Result<(), String> {
         let Some(parts) = &self.parts else {

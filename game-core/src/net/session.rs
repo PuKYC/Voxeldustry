@@ -7,6 +7,7 @@ use crate::{
         BuiltinDeathRules, Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleSaveSession,
         RuleTick, SurvivalDefaults,
     },
+    world::ModuleRole,
 };
 use std::time::Duration;
 
@@ -85,7 +86,10 @@ impl RuleRoom {
             },
         ];
         let rules = PreparedRules::from_sections(&sections, self.survival, self.rules)?;
+        // 副本候选在插件安装前必须持有显式 Replica 角色；builder 的单向只读
+        // 收紧仍优先，不能让此入口把只读世界放宽成可写副本。
         let prepared = builder
+            .role(ModuleRole::Replica)
             .prepare_with_rules(Some(rules))
             .map_err(|e| e.to_string())?;
         if prepared.definition().fingerprint() != self.game {

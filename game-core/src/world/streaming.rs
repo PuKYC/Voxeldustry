@@ -90,10 +90,8 @@ use std::collections::BTreeSet;
 use bevy::prelude::*;
 use game_engine::backend::{BackendChannels, BevyLifecycleMsg, FromBevy};
 use game_engine::math::{FixedPoint, Vec3F};
-use game_engine::residency::{
-    BodyRef, GameTickSet, LogicPos, Observer, ResidencyPlugin, ResidencySet,
-};
-use game_engine::save::{PersistPlugin, SaveConfig, SaveError, SavePaths, SavePlugin, SaveStore};
+use game_engine::residency::{BodyRef, GameTickSet, LogicPos, Observer};
+use game_engine::save::{SaveError, SavePaths, SaveStore};
 
 #[cfg(feature = "physics")]
 use crate::gameplay::Velocity;
@@ -102,23 +100,22 @@ use crate::input::ReadOnlySession;
 use crate::spec::CoreSpec;
 use crate::static_data::voxel::DEFAULT_VOXEL_SIZE;
 use crate::voxel::body::BodyKey;
-use crate::voxel::stream::{VoxelStreamConfig, VoxelStreamPlugin};
-use crate::voxel::terrain::{attach_terrain_body, TerrainConfig, TerrainStats, VoxelLodHandle};
-use crate::voxel::{
-    FeaturePlugin, TreeFeature, WorldFeature, WorldFeatureAppExt, WorldFeatureRegistry,
-};
+use crate::voxel::stream::VoxelStreamConfig;
+use crate::voxel::terrain::{TerrainConfig, TerrainStats, VoxelLodHandle};
 use crate::voxel::{GameVoxelPlugin, VoxVolume};
-use crate::world::actor::{grid_floor, ActorAdmissionPlugin};
+use crate::world::actor::grid_floor;
 #[cfg(feature = "physics")]
-use crate::world::actor::{ActorAdmissionSet, ActorFootprint, ActorMotionGate};
-use crate::world::chunk::WorldChunkPlugin;
+use crate::world::actor::{ActorFootprint, ActorMotionGate};
 use crate::world::load::{
     load_world_with_mode, LoadMode, WorldLoadRejection, WorldLoadRejectionHandle,
 };
 use crate::world::save::SaveBlocked;
-use crate::world::save_plugin::{OrphanPolicy, SaveRoot, WorldSaveConfig, WorldSavePlugin};
+use crate::world::save_plugin::{OrphanPolicy, SaveRoot};
 use crate::world::seed::WorldSeed;
 use crate::world::IslandRegistry;
+
+pub mod compiled;
+mod modules;
 
 /// 流式世界的生产自动存档周期（按 [SaveStore] 的固定 tick 计，60 Hz 下 30 s）。
 ///
@@ -188,132 +185,9 @@ impl Plugin for StreamingWorldPlugin {
             "StreamingWorldPlugin 依赖 GameVoxelPlugin"
         );
 
-        // 读档要求 PersistRegistry / OpaqueComponents，落盘也会用它们；WorldSavePlugin
-        // 自己不装 PersistPlugin。重复添加会让 register::<Persist>() 撞同一类型 ID
-        // 而 panic，所以先判重（上层测试可能已经装过）。
-        if !app.is_plugin_added::<PersistPlugin>() {
-            app.add_plugins(PersistPlugin);
-        }
-
-        app.init_resource::<StreamingPlayerConfig>();
-        // 诊断快照读它：重进世界时「是否从档恢复」只有这里知道。
-        app.init_resource::<WorldLoadReport>();
-
-        // 顺序不能反：WorldChunkPlugin 在 build 里断言 ChunkReached / ChunkWillUnload /
-        // ChunkEntities 三条消息已存在，而它们分别由 ResidencyPlugin / VoxelStreamPlugin 注册。
-        app.add_plugins(ResidencyPlugin::default());
-        app.add_plugins(VoxelStreamPlugin);
-        app.add_plugins(WorldChunkPlugin);
-
-        // 世界物体：先补插件（判重，重复添加只是再 init 一次资源也无害），
-        // 再按 TYPE_ID 判重后注册默认的树。上层若已注册同 ID 的自定义物体，
-        // 这里不会撞 panic。
-        if !app.is_plugin_added::<FeaturePlugin>() {
-            app.add_plugins(FeaturePlugin);
-        }
-        if !app
-            .world()
-            .resource::<WorldFeatureRegistry>()
-            .contains(TreeFeature::TYPE_ID)
-        {
-            app.register_world_feature::<TreeFeature>();
-        }
-
-        configure_tick_sets(app);
-        app.add_systems(
-            FixedUpdate,
-            block_unsafe_unloads
-                .after(GameTickSet::Residency)
-                .before(GameTickSet::Streaming),
-        );
-        app.init_resource::<super::save::EntityChunks>()
-            .add_systems(
-                FixedUpdate,
-                track_entity_chunks
-                    .after(GameTickSet::Streaming)
-                    .before(GameTickSet::WorldChunk),
-            );
-
-        // Streaming 的地形体创建已从 TerrainPlugin 挪到这里：有档读档、无档建空
-        // 容器，再由 attach_terrain_body 挂 body 身份。chain 保证顺序，与插件添加
-        // 顺序无关（CoreGame 先加 TerrainPlugin）。
-        app.add_systems(
-            Startup,
-            (
-                bootstrap_streaming_world,
-                attach_terrain_body,
-                persist_new_slot,
-            )
-                .chain(),
-        );
-
-        app.add_plugins(ActorAdmissionPlugin)
-            .init_resource::<StreamingViewTarget>()
-            .add_systems(
-                FixedUpdate,
-                (
-                    sample_streaming_view_target,
-                    attach_local_player_streaming,
-                    sync_streaming_view_anchors,
-                )
-                    .chain()
-                    .in_set(GameTickSet::Residency)
-                    .before(ResidencySet::Anchor),
-            );
-        #[cfg(feature = "physics")]
-        app.add_systems(
-            FixedUpdate,
-            follow_observer_streaming_player
-                .in_set(ActorAdmissionSet)
-                .run_if(resource_exists::<ObserverDrivenStreamingPlayer>),
-        );
-
-        // 存档可选：SaveRoot 是装配方的显式选择；没有它就不碰磁盘。
-        let save_root = app
-            .world()
-            .get_resource::<SaveRoot>()
-            .map(|root| root.0.clone());
-        let Some(root) = save_root else {
-            return;
-        };
-        // 两部分分开判断：重复装 SavePlugin 会重复注册系统与后台线程；重复装
-        // WorldSavePlugin 会同时跑两套存档系统。只判断 SaveStore 的话，
-        //「上层自己装了存档层、却没装世界存档」会让世界存档被静默关掉。
-        let has_save_layer =
-            app.world().contains_resource::<SaveStore>() || app.is_plugin_added::<SavePlugin>();
-        let has_world_save = app.is_plugin_added::<WorldSavePlugin>();
-        if has_save_layer && has_world_save {
-            debug!("StreamingWorldPlugin：已有存档层与世界存档插件，跳过重复装配");
-            return;
-        }
-        // 生产默认开自动存档：崩服最多丢一个周期内的编辑。WorldSavePlugin::build
-        // 会把自己的 config 插入成资源、覆盖已有值，所以必须在 add_plugins 之前
-        // 先读上层可能插入的 WorldSaveConfig，再原样传回去（允许上层覆盖默认值）。
-        let save_config = app
-            .world()
-            .get_resource::<WorldSaveConfig>()
-            .cloned()
-            .unwrap_or(WorldSaveConfig {
-                autosave_interval_ticks: Some(STREAMING_AUTOSAVE_TICKS),
-            });
-        // 只读会话：存档层建只读路径（写操作在 store 层直接拒绝），自动存档仍然
-        // 会跑，但每次都被闸门挡下，不会产生任何磁盘写入。
-        let read_only = app.world().contains_resource::<ReadOnlySession>()
-            || super::save::check_save_session(app.world()).is_err();
-        if !has_save_layer {
-            app.add_plugins(SavePlugin {
-                config: SaveConfig {
-                    root,
-                    read_only,
-                    ..SaveConfig::default()
-                },
-            });
-        }
-        if !has_world_save {
-            app.add_plugins(WorldSavePlugin {
-                config: save_config,
-            });
-        }
+        let role = crate::world::modules::module_role_from_app(app);
+        let selection = modules::streaming_module_selection(role);
+        modules::install_streaming_plan(app, &selection);
     }
 }
 
@@ -510,6 +384,11 @@ pub(super) fn persist_new_slot(world: &mut World) {
         release_reservation(world);
         return;
     }
+    if let Err(error) = super::save::check_legacy_save_host(world) {
+        release_reservation(world);
+        reject_world_load(world, &error);
+        return;
+    }
     let before = world
         .resource::<super::save_plugin::WorldSaveStatus>()
         .saves;
@@ -576,11 +455,15 @@ fn reject_world_load(world: &mut World, error: &SaveError) {
 
 /// 流式卸载先于本步的全量保存，不能等 SaveNow 才关写入。
 fn block_unsafe_unloads(world: &mut World) {
-    if world.contains_resource::<SaveStore>()
-        && !world.contains_resource::<SaveBlocked>()
-        && super::save::check_save_session(world).is_err()
-    {
-        world.insert_resource(SaveBlocked);
+    if !world.contains_resource::<SaveBlocked>() {
+        if let Err(error) = super::save::check_legacy_save_host(world) {
+            warn!("stream: 新版模拟宿主已安装，旧流式存档写入已禁用：{error}");
+            world.insert_resource(SaveBlocked);
+        } else if world.contains_resource::<SaveStore>()
+            && super::save::check_save_session(world).is_err()
+        {
+            world.insert_resource(SaveBlocked);
+        }
     }
     if world.contains_resource::<crate::rules::RuleSaveSession>()
         && !world.contains_resource::<SaveBlocked>()
@@ -638,9 +521,34 @@ fn validate_residents(world: &mut World) {
     }
 }
 
+type CompiledResidentAnchors = (
+    &'static game_engine::identity::StableEntityId,
+    &'static game_engine::residency::ChunkAnchor,
+    Option<&'static crate::simulation_rules::SurvivalSaveOwnership>,
+);
+
 pub(crate) fn resident_chunks(
     world: &mut World,
 ) -> BTreeSet<(BodyKey, game_engine::voxel::ChunkKey)> {
+    if world.contains_resource::<crate::voxel::stream::CompiledStreamSlot>() {
+        // 新版宿主由检查点保存整个活世界，不维护旧 EntityChunks 账本；所有带有效
+        // 稳定身份与区块锚点的活主体都必须锁住当前区块，显式 Transient 除外。
+        let mut pinned = BTreeSet::new();
+        let mut anchors = world.query::<CompiledResidentAnchors>();
+        for (stable, anchor, ownership) in anchors.iter(world) {
+            if stable.0 == 0 || !anchor.is_valid() {
+                continue;
+            }
+            if matches!(
+                ownership,
+                Some(crate::simulation_rules::SurvivalSaveOwnership::Transient)
+            ) {
+                continue;
+            }
+            pinned.insert((anchor.body, anchor.chunk));
+        }
+        return pinned;
+    }
     if !world.contains_resource::<crate::rules::RuleSaveSession>() {
         return BTreeSet::new();
     }
@@ -857,6 +765,7 @@ mod tests {
 
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use game_engine::body_key::BodyKey;
@@ -864,7 +773,7 @@ mod tests {
     use game_engine::residency::{
         BodyRef, ChunkAnchor, ChunkReached, LogicPos, Observer, ResidencyTable,
     };
-    use game_engine::save::{SaveErrorKind, SavePaths, SaveStore};
+    use game_engine::save::{SaveConfig, SaveErrorKind, SavePaths, SavePlugin, SaveStore};
     use game_engine::streaming::{ChunkPersistence, GenTable, StoreLookup};
     use game_engine::voxel::{
         chunk_key, MaxDepth, VoxOpsBulkWrite, VoxTree, VoxVolume, VoxelBox, VoxelDirtySet,
@@ -877,11 +786,16 @@ mod tests {
         VoxelStreamConfig,
     };
     use crate::voxel::terrain::{
-        TerrainConfig, TerrainGroups, TerrainMode, TerrainPlugin, TerrainStats,
+        TerrainConfig, TerrainGroups, TerrainMode, TerrainPlugin, TerrainStats, VoxelLodHandle,
+        VoxelLodRuntime,
+    };
+    use crate::voxel::{
+        FeaturePlugin, TreeFeature, WorldFeature, WorldFeatureAppExt, WorldFeatureRegistry,
     };
     use crate::world::chunk::RegionIndex;
     use crate::world::save_plugin::{
-        OrphanPolicy, SaveNow, SaveRoot, WorldSaveConfig, WorldSavePaths, WorldSaveStatus,
+        OrphanPolicy, SaveNow, SaveRoot, WorldSaveConfig, WorldSavePaths, WorldSavePlugin,
+        WorldSaveStatus,
     };
     use crate::world::{IslandRegistry, WorldPlugin};
 
@@ -969,6 +883,65 @@ mod tests {
         world
             .get::<VoxVolume>(entities[0])
             .expect("地形根实体必须带 VoxVolume")
+    }
+
+    #[test]
+    fn read_only_streaming_keeps_observation_without_dev_follow() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(StableIdPlugin);
+        app.add_plugins(WorldPlugin);
+        app.add_plugins(GameVoxelPlugin);
+        app.insert_resource(TerrainConfig {
+            radius_blocks: 0,
+            max_lod: 0,
+            ..TerrainConfig::default()
+        });
+        app.insert_resource(TerrainMode::Streaming);
+        app.insert_resource(ReadOnlySession);
+        app.add_plugins(TerrainPlugin);
+        app.add_plugins(StreamingWorldPlugin);
+        app.finish();
+        app.cleanup();
+        app.insert_resource(VoxelLodHandle(Arc::new(Mutex::new(VoxelLodRuntime {
+            observer: Some([10.0, 0.0, 0.0]),
+            config: None,
+        }))));
+        app.update();
+
+        let view = {
+            let world = app.world_mut();
+            #[cfg(feature = "physics")]
+            {
+                world
+                    .spawn((
+                        PassiveStreamingView,
+                        Transform::from_xyz(0.0, 0.0, 0.0),
+                        logic_pos_for_transform(Vec3::ZERO),
+                    ))
+                    .id()
+            }
+            #[cfg(not(feature = "physics"))]
+            {
+                world
+                    .spawn((
+                        LocalPlayer,
+                        Transform::from_xyz(0.0, 0.0, 0.0),
+                        logic_pos_for_transform(Vec3::ZERO),
+                    ))
+                    .id()
+            }
+        };
+        app.world_mut().run_schedule(FixedUpdate);
+
+        assert_eq!(
+            app.world()
+                .get::<LogicPos>(view)
+                .expect("只读视图必须保留逻辑位置")
+                .0,
+            logic_pos_for_transform(Vec3::new(10.0, 0.0, 0.0)).0,
+            "只读流式仍需把 LOD 观察者位置同步到观察视图"
+        );
     }
 
     #[test]
@@ -1314,6 +1287,100 @@ mod tests {
         assert!(load_world_with_mode(app.world_mut(), &paths, 1, LoadMode::ReadOnly).is_err());
         assert!(crate::world::save::capture_world(app.world_mut(), 0, 1).is_err());
         assert_eq!(save_tree(dir.path()), original);
+    }
+
+    #[test]
+    fn new_simulation_host_rejects_streaming_boot_and_preserves_slot() {
+        let dir = TempDir::new("new_host_stream");
+        boot_and_save_one_chunk(dir.path());
+        let files_before = save_tree(dir.path());
+
+        for (use_compiled_host, create_mode) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut app =
+                terrain_app_with_root(Some(TerrainMode::Streaming), true, Some(dir.path()));
+            if create_mode {
+                app.insert_resource(crate::bevy_backend::WorldSlotMode::Create);
+            }
+            if use_compiled_host {
+                app.insert_resource(
+                    crate::simulation_rules::CompiledSurvivalHost::builtin()
+                        .expect("内置生存宿主应编译成功"),
+                );
+            } else {
+                app.insert_resource(game_engine::simulation::SimulationState::default());
+            }
+            app.update();
+
+            {
+                let world = app.world_mut();
+                assert!(world.contains_resource::<SaveBlocked>());
+                let rejection = world.resource::<WorldLoadRejection>().clone();
+                assert_eq!(rejection.code, "save.unsupported");
+                assert_eq!(rejection.path, "world.legacy_save");
+                assert!(!world.resource::<WorldLoadReport>().loaded_from_save);
+                let mut query = world.query_filtered::<Entity, With<VoxVolume>>();
+                assert_eq!(
+                    query.iter(world).count(),
+                    0,
+                    "拒绝后不得建空世界或读入旧地形"
+                );
+            }
+            app.world_mut().write_message(SaveNow);
+            app.world_mut().run_schedule(FixedUpdate);
+            assert!(
+                super::super::save::capture_world(app.world_mut(), 0, 1).is_err(),
+                "旧采集入口必须拒绝"
+            );
+            assert_eq!(
+                save_tree(dir.path()),
+                files_before,
+                "旧槽位不得被覆盖或触碰"
+            );
+            app.world_mut()
+                .resource_mut::<SaveStore>()
+                .shutdown_worker();
+        }
+    }
+
+    #[test]
+    fn new_simulation_host_blocks_unload_persist_without_touching_slot() {
+        use crate::voxel::stream::{persist_pending_unloads, PendingUnload};
+
+        let dir = TempDir::new("new_host_unload");
+        let mut app = terrain_app_with_root(Some(TerrainMode::Streaming), true, Some(dir.path()));
+        app.update();
+        app.insert_resource(game_engine::simulation::SimulationState::default());
+
+        let body = BodyKey::new(StableEntityId(77));
+        let key = chunk_key(0, 0, 0);
+        app.world_mut().resource_mut::<PendingUnloads>().0.insert(
+            (body, key),
+            PendingUnload {
+                from: game_engine::residency::Residency::Data,
+                version: None,
+                failed: false,
+            },
+        );
+        let files_before = save_tree(dir.path());
+        persist_pending_unloads(app.world_mut());
+
+        assert!(app.world().contains_resource::<SaveBlocked>());
+        let pending = app.world().resource::<PendingUnloads>();
+        assert!(
+            pending.0[&(body, key)].version.is_none(),
+            "拒绝必须发生在提交卸载版本之前"
+        );
+        assert_eq!(
+            app.world().resource::<SaveStore>().dirty_count(),
+            0,
+            "不得向 SaveStore 提交卸载写入或删除"
+        );
+        assert_eq!(save_tree(dir.path()), files_before);
+        app.world_mut()
+            .resource_mut::<SaveStore>()
+            .shutdown_worker();
     }
 
     #[test]

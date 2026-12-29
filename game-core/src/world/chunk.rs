@@ -397,8 +397,10 @@ pub fn mark_dirty(
 /// - 单个实体应用失败只 `error!` 并跳过，不回滚整块、不 panic；
 /// - 缺 [PersistRegistry] / [OpaqueComponents]（headless 装配）时整条消息 warn 后跳过。
 pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkEntities>>) {
-    if world.contains_resource::<crate::rules::RuleSaveSession>() {
-        // v3 的宿主已在启动时整批恢复。旧区块缓存不能回滚锚点、覆盖组件或复活死者。
+    if world.contains_resource::<crate::rules::RuleSaveSession>()
+        || crate::world::save::check_legacy_save_host(world).is_err()
+    {
+        // v3 或新版模拟宿主的实体由各自检查点恢复；旧区块消息不能回滚锚点、覆盖组件或复活死者。
         cursor.clear(world.resource::<Messages<ChunkEntities>>());
         return;
     }
@@ -470,8 +472,10 @@ pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkE
 ///   `unregister_removed_stable_ids` 会在 PostUpdate 按 `RemovedComponents` 兜底；
 /// - 确定性：先按 `(StableEntityId, Entity)` 排序再逐个销毁，不依赖查询顺序。
 pub fn unload_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkWillUnload>>) {
-    if world.contains_resource::<crate::rules::RuleSaveSession>() {
-        // 防御迟到的消息；待死亡主体只能由死亡系统在 Cleanup 确认并销毁。
+    if world.contains_resource::<crate::rules::RuleSaveSession>()
+        || crate::world::save::check_legacy_save_host(world).is_err()
+    {
+        // 防御迟到消息；v3 待死亡主体由死亡系统确认，新版宿主实体由其检查点管理。
         cursor.clear(world.resource::<Messages<ChunkWillUnload>>());
         return;
     }
@@ -1061,6 +1065,47 @@ mod tests {
             .resource::<StableEntityIndex>()
             .entity(StableEntityId(88))
             .is_none());
+    }
+
+    #[test]
+    fn new_simulation_host_ignores_old_member_messages() {
+        for use_compiled_host in [false, true] {
+            let mut app = test_app();
+            attach_restore_registry(&mut app);
+            let b = body(25);
+            let key = ChunkKey::new(-2, 1, 3);
+            let victim = spawn_persisted(&mut app, b, key, 92);
+            let records = capture_records(b, key, 93, 9);
+            if use_compiled_host {
+                app.insert_resource(
+                    crate::simulation_rules::CompiledSurvivalHost::builtin()
+                        .expect("内置生存宿主应编译成功"),
+                );
+            } else {
+                app.insert_resource(game_engine::simulation::SimulationState::default());
+            }
+
+            write_entities(&mut app, b, key, records);
+            write_unload(&mut app, b, key, Residency::None);
+            app.world_mut().run_schedule(FixedUpdate);
+
+            assert!(
+                app.world().get_entity(victim).is_ok(),
+                "新版宿主下旧 unload_members 消息不得销毁实体"
+            );
+            let index = app.world().resource::<StableEntityIndex>();
+            assert_eq!(index.entity(StableEntityId(92)), Some(victim));
+            assert_eq!(
+                index.entity(StableEntityId(93)),
+                None,
+                "新版宿主下旧 restore_members 消息不得注入实体"
+            );
+            assert_eq!(
+                app.world().iter_entities().count(),
+                1,
+                "旧成员消息不得增删世界实体"
+            );
+        }
     }
 
     #[test]

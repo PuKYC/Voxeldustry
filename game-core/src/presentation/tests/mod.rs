@@ -4,6 +4,7 @@ use super::*;
 
 mod command;
 mod extension_bag;
+mod field_bridge;
 mod mod_payload;
 mod packed;
 

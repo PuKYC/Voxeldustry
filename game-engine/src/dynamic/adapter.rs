@@ -1,0 +1,368 @@
+//! 动态组件的私有 Bevy 适配层：本模块集中全部 `unsafe`。
+//!
+//! # 安全论证
+//!
+//! - **布局与对齐**：动态组件统一使用 `Layout::from_size_align(size, 1)`，对齐恒为 1，
+//!   大小恰好等于规划阶段按 `FieldId` 升序累加的字段字节数，无隐式填充；`size` 与
+//!   `Layout` 对齐倍数天然满足 Bevy 描述符要求。所有原始访问都按字节进行，不把表存储
+//!   强转成含对齐要求的 Rust 类型。
+//! - **长度**：`LocalComponent` 保存注册时的精确 `size`；插入、读取、写入都在进入原始
+//!   操作前检查输入/输出长度等于 `size`，且字段偏移来自同一份已校验布局。
+//! - **初始化**：插入前调用方生成完整 `Vec<u8>`（默认值 + 显式值，所有字节已初始化）；
+//!   写入从完整当前字节开始，只替换字段对应的小段，再整块写回。布尔字节由
+//!   `u8::from(bool)` 生成，解码时再次拒绝非 0/1。
+//! - **无引用、无析构**：组件仅由 `i32` 小端字节与 `0/1` 字节组成，不含指针、引用、
+//!   泛型或外部所有权；描述符的 `drop` 为 `None`，克隆行为为 `Ignore`。Bevy 删除、
+//!   覆盖组件时不会对未知布局执行 Rust 析构。
+//! - **短生命周期借用**：读取接收 `&World` 或封闭查询系统内部的 `FilteredEntityRef`，
+//!   在适配层内临时构造仅存活于闭包调用期间的 `&[u8]` 视图；闭包返回值不携带该借用，
+//!   字段解码立即产出拥有的 `DynamicValue`。过滤查询读取前先核对 `LocalComponent` 的
+//!   注册 `WorldId` 与 schema 的原始 `WorldId`，且 `get_by_id` 由 Bevy 确认该查询已声明
+//!   对应读访问；视图存在期间只读且无同时可变访问，指针、切片与借用都不逃出适配层。
+//! - **写入生命周期与无别名**：写入只接收 `&mut World`，通过 Bevy 的 `get_mut_by_id`
+//!   获得独占 `MutUntyped`，在本次调用内复制完整字节并标记变化；插入取得独占
+//!   `&mut World`，本地缓冲区在 `insert_by_id` 返回后由 Bevy 完成拷贝，不保留任何指向
+//!   组件存储的引用或指针。全过程没有同时存活的共享/可变别名。
+//! - **World 对应**：`LocalComponent` 为字段私有结构，只能由本适配层的注册函数基于传入
+//!   的 `World` 构造，内部记录注册时的 `WorldId`；每个方法在访问存储或执行原始操作前
+//!   先核对当前 `WorldId`，外层不能构造任意 `ComponentId`/大小组合。`ComponentId`
+//!   从不对外暴露或接受外部传入。公开入口另校验 `Schema` 的原始 `WorldId` 与活动绑定
+//!   资源，跨 World 或陈旧绑定不会进入原始操作。
+//! - **所有权转移**：`insert_by_id` 的 `OwningPtr` 指向已初始化、无析构的局部缓冲区，
+//!   其生命周期覆盖整个调用；Bevy 在该调用内将字节移动进表存储，随后局部缓冲区释放。
+
+use std::alloc::Layout;
+use std::ptr::{self, NonNull};
+
+use bevy::ecs::component::{ComponentCloneBehavior, ComponentDescriptor, ComponentId, StorageType};
+use bevy::ecs::entity::Entity;
+use bevy::ecs::ptr::OwningPtr;
+use bevy::ecs::query::QueryBuilder;
+use bevy::ecs::world::{FilteredEntityRef, World, WorldId};
+
+use crate::definition::{NativeWorldBindings, StableTypeId};
+use crate::identity::StableEntityId;
+
+#[path = "query.rs"]
+mod query;
+pub use query::{RuleReadParam, RuleReadQuery, RuleReadRow};
+
+#[derive(Clone, Copy, Debug)]
+enum LocalKind {
+    Dynamic {
+        id: ComponentId,
+        size: usize,
+        mutable: bool,
+    },
+    NativeIdentity {
+        id: ComponentId,
+    },
+    Native {
+        id: ComponentId,
+    },
+}
+
+/// 私有本地组件句柄：字段不对外可见，且自带注册所在 `WorldId`。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LocalComponent {
+    world_id: WorldId,
+    kind: LocalKind,
+}
+
+impl LocalComponent {
+    /// 注册一个对齐 1、无析构、按字节解释的动态组件描述符。
+    pub(super) fn register_dynamic(
+        world: &mut World,
+        name: String,
+        size: usize,
+        mutable: bool,
+    ) -> Self {
+        let world_id = world.id();
+        let layout =
+            Layout::from_size_align(size, 1).expect("plan_component 已校验动态组件布局大小与对齐");
+        // SAFETY:
+        // - `layout` 的对齐为 1、大小为 `size`，且 `size` 是 1 的倍数；
+        // - `drop` 为 `None` 与纯字节、无析构值的表示一致；
+        // - 值只含整数/布尔字节，天然满足 Send + Sync；
+        // - 不注册任何关系访问器。
+        let descriptor = unsafe {
+            ComponentDescriptor::new_with_layout(
+                name,
+                StorageType::Table,
+                layout,
+                None,
+                mutable,
+                ComponentCloneBehavior::Ignore,
+                None,
+            )
+        };
+        let id = world.register_component_with_descriptor(descriptor);
+        Self {
+            world_id,
+            kind: LocalKind::Dynamic { id, size, mutable },
+        }
+    }
+
+    /// 把原生身份绑定到现有 Bevy 组件 [`StableEntityId`]。
+    pub(super) fn register_native_identity(world: &mut World) -> Self {
+        let world_id = world.id();
+        let id = world.register_component::<StableEntityId>();
+        Self {
+            world_id,
+            kind: LocalKind::NativeIdentity { id },
+        }
+    }
+
+    /// 绑定宿主注册表在当前 World 中登记的 typed native 组件 ID。
+    pub(super) fn bind_native(
+        world: &World,
+        bindings: &NativeWorldBindings,
+        type_id: StableTypeId,
+    ) -> Option<Self> {
+        let world_id = world.id();
+        let id = bindings.component_id_in(world, type_id)?;
+        Some(Self {
+            world_id,
+            kind: LocalKind::Native { id },
+        })
+    }
+
+    fn belongs_to(&self, world: &World) -> bool {
+        world.id() == self.world_id
+    }
+
+    pub(super) fn contains(&self, world: &World, entity: Entity) -> bool {
+        if !self.belongs_to(world) {
+            return false;
+        }
+        let id = match self.kind {
+            LocalKind::Dynamic { id, .. }
+            | LocalKind::NativeIdentity { id }
+            | LocalKind::Native { id } => id,
+        };
+        world
+            .get_entity(entity)
+            .is_ok_and(|entity_ref| entity_ref.contains_id(id))
+    }
+
+    pub(super) fn insert_bytes(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        mut bytes: Vec<u8>,
+    ) -> bool {
+        if !self.belongs_to(world) {
+            return false;
+        }
+        let LocalKind::Dynamic { id, size, .. } = self.kind else {
+            return false;
+        };
+        if size == 0 || bytes.len() != size || world.get_entity(entity).is_err() {
+            return false;
+        }
+        let raw = bytes.as_mut_ptr();
+        // SAFETY:
+        // - `raw` 指向长度为 `size` 的完整初始化字节缓冲区，且非空；
+        // - 布局对齐为 1，满足组件布局要求；
+        // - 缓冲区在本调用期间保持存活，所有权由 `insert_by_id` 在调用内移入 World；
+        // - `id` 由同一个 World 注册，且该 World 以独占可变借用传入。
+        let owning = unsafe { OwningPtr::new(NonNull::new_unchecked(raw)) };
+        let mut entity_mut = world.entity_mut(entity);
+        // SAFETY:
+        // - `id` 来自同一个 World；
+        // - `owning` 指向与描述符 `size` 完全一致的有效字节值；
+        // - 该动态组件无析构，覆盖旧值不会遗漏释放。
+        unsafe {
+            entity_mut.insert_by_id(id, owning);
+        }
+        // `bytes` 只释放已由 Bevy 复制到表存储的普通字节缓冲区。
+        true
+    }
+
+    /// 以短生命周期只读字节切片访问动态组件内容。
+    ///
+    /// 闭包只能在本调用内使用切片，返回值不能借用该切片；调用结束后不保留任何指向
+    /// 组件存储的指针或引用。
+    pub(super) fn with_bytes<R>(
+        &self,
+        world: &World,
+        entity: Entity,
+        f: impl for<'a> FnOnce(&'a [u8]) -> R,
+    ) -> Option<R> {
+        if !self.belongs_to(world) {
+            return None;
+        }
+        let LocalKind::Dynamic { id, size, .. } = self.kind else {
+            return None;
+        };
+        if size == 0 {
+            return None;
+        }
+        let entity_ref = world.get_entity(entity).ok()?;
+        let source = entity_ref.get_by_id(id).ok()?;
+        // SAFETY:
+        // - `source` 指向该描述符约定大小 `size` 的已初始化组件存储，对齐 1；
+        // - `size` 非零且来自同一份描述符布局，字节范围为已初始化存储；
+        // - 切片只在闭包 `f` 的本次调用期间存活，闭包返回的 `R` 不携带该借用；
+        // - `&World` 排除同时可变访问，且不向闭包暴露 World 或可变句柄。
+        let bytes = unsafe { std::slice::from_raw_parts(source.as_ptr(), size) };
+        Some(f(bytes))
+    }
+
+    pub(super) fn write_bytes(&self, world: &mut World, entity: Entity, bytes: &[u8]) -> bool {
+        if !self.belongs_to(world) {
+            return false;
+        }
+        let LocalKind::Dynamic { id, size, mutable } = self.kind else {
+            return false;
+        };
+        if !mutable || bytes.len() != size || world.get_entity(entity).is_err() {
+            return false;
+        }
+        let mut entity_mut = world.entity_mut(entity);
+        let Ok(mut component) = entity_mut.get_mut_by_id(id) else {
+            return false;
+        };
+        // `as_mut` 触发 Bevy 变更标记，同时给出本次独占调用的可写指针。
+        let target = component.as_mut();
+        // SAFETY:
+        // - `target` 指向大小 `size`、对齐 1 的组件存储；
+        // - `bytes` 长度已校验为 `size`，内容为合法初始化字节；
+        // - 独占可变借用期间没有其他引用或指针访问该组件；
+        // - 整块写回保持完全初始化，无析构值与遗漏释放。
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), target.as_ptr(), size);
+        }
+        true
+    }
+
+    pub(super) fn remove(&self, world: &mut World, entity: Entity) -> bool {
+        if !self.belongs_to(world) {
+            return false;
+        }
+        let id = match self.kind {
+            LocalKind::Dynamic { id, .. } | LocalKind::NativeIdentity { id } => id,
+            LocalKind::Native { .. } => return false,
+        };
+        let exists = world
+            .get_entity(entity)
+            .is_ok_and(|entity_ref| entity_ref.contains_id(id));
+        if !exists {
+            return false;
+        }
+        world.entity_mut(entity).remove_by_id(id);
+        true
+    }
+
+    pub(super) fn insert_identity(
+        &self,
+        world: &mut World,
+        entity: Entity,
+        value: StableEntityId,
+    ) -> bool {
+        if !self.belongs_to(world) {
+            return false;
+        }
+        let LocalKind::NativeIdentity { id } = self.kind else {
+            return false;
+        };
+        if world.get_entity(entity).is_err() {
+            return false;
+        }
+        debug_assert_eq!(world.component_id::<StableEntityId>(), Some(id));
+        world.entity_mut(entity).insert(value);
+        true
+    }
+
+    pub(super) fn read_identity(&self, world: &World, entity: Entity) -> Option<StableEntityId> {
+        if !self.belongs_to(world) {
+            return None;
+        }
+        let LocalKind::NativeIdentity { id } = self.kind else {
+            return None;
+        };
+        debug_assert_eq!(world.component_id::<StableEntityId>(), Some(id));
+        world
+            .get_entity(entity)
+            .ok()?
+            .get::<StableEntityId>()
+            .copied()
+    }
+
+    fn query_component_id(&self) -> ComponentId {
+        match self.kind {
+            LocalKind::Dynamic { id, .. }
+            | LocalKind::NativeIdentity { id }
+            | LocalKind::Native { id } => id,
+        }
+    }
+
+    /// 向动态过滤查询声明「仅存在」要求（不声明读访问）。
+    fn declare_query_required(
+        &self,
+        builder: &mut QueryBuilder<'_, FilteredEntityRef<'static, 'static>>,
+    ) {
+        if builder.world().id() == self.world_id {
+            builder.with_id(self.query_component_id());
+        }
+    }
+
+    /// 向动态过滤查询声明读访问及存在要求。
+    fn declare_query_read(
+        &self,
+        builder: &mut QueryBuilder<'_, FilteredEntityRef<'static, 'static>>,
+    ) {
+        if builder.world().id() == self.world_id {
+            builder.ref_id(self.query_component_id());
+        }
+    }
+
+    /// 在封闭查询系统内部，以短生命周期只读字节切片访问动态组件。
+    ///
+    /// 私有可见性只对适配层子模块 `query` 开放；`entity_ref` 由封闭查询参数持有且
+    /// 不暴露给外部，`get_by_id` 已确认 Bevy 为该组件声明了读访问。
+    fn filtered_bytes<R>(
+        &self,
+        expected_world_id: WorldId,
+        entity_ref: &FilteredEntityRef<'_, '_>,
+        f: impl for<'a> FnOnce(&'a [u8]) -> R,
+    ) -> Option<R> {
+        if self.world_id != expected_world_id {
+            return None;
+        }
+        let LocalKind::Dynamic { id, size, .. } = self.kind else {
+            return None;
+        };
+        if size == 0 {
+            return None;
+        }
+        let source = entity_ref.get_by_id(id)?;
+        // SAFETY:
+        // - `entity_ref` 只可能由本模块 `query` 子模块的封闭查询参数取得：构建查询时
+        //   校验 WorldId，`readings*` 每次调用又核对运行时 WorldId 与活跃 schema Arc；
+        //   `get_by_id` 只在 Bevy 确认已声明读访问且实体存在该组件时返回 `Some`；
+        // - `LocalComponent` 与 schema 同属一个 World，组件布局大小/对齐与描述符一致；
+        // - 切片长度恰为 `size`，对齐 1，只在闭包 `f` 本次调用期间存活且不可写，
+        //   返回值 `R` 不携带该借用。
+        let bytes = unsafe { std::slice::from_raw_parts(source.as_ptr(), size) };
+        Some(f(bytes))
+    }
+
+    /// 在封闭查询系统内部读取原生身份组件；仅对 `query` 子模块开放。
+    fn filtered_identity(
+        &self,
+        expected_world_id: WorldId,
+        entity_ref: &FilteredEntityRef<'_, '_>,
+    ) -> Option<StableEntityId> {
+        if self.world_id != expected_world_id {
+            return None;
+        }
+        let LocalKind::NativeIdentity { id } = self.kind else {
+            return None;
+        };
+        if !entity_ref.contains_id(id) {
+            return None;
+        }
+        entity_ref.get::<StableEntityId>().copied()
+    }
+}

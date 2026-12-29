@@ -8,7 +8,7 @@ use game_core::{
         terrain::{TerrainConfig, TerrainMode},
         VoxelStreamConfig,
     },
-    world::actor::ActorFootprint,
+    world::actor::{ActorAdmissionConfig, ActorFootprint},
 };
 use game_engine::{
     body_key::BodyKey,
@@ -52,6 +52,10 @@ struct Session {
 
 impl Session {
     fn new() -> Self {
+        Self::with_player_timeout(None)
+    }
+
+    fn with_player_timeout(player_timeout_ticks: Option<u32>) -> Self {
         let mut server = loopback_app_with(CoreNetServerPlugin, |app| {
             app.insert_resource(TerrainMode::Streaming)
                 .insert_resource(TerrainConfig::default())
@@ -59,6 +63,11 @@ impl Session {
                     max_resolve_per_tick: 0,
                     ..default()
                 });
+            if player_timeout_ticks.is_some() {
+                app.insert_resource(ActorAdmissionConfig {
+                    player_timeout_ticks,
+                });
+            }
         });
         let mut client = loopback_app(CoreNetClientPlugin);
         for app in [&mut server, &mut client] {
@@ -331,6 +340,31 @@ fn revoked_pending_avatar_does_not_spawn_after_reauthorization() {
     let next = session
         .queue(6.0)
         .expect("the old reservation was cancelled");
+    assert_ne!(stale, next);
+    session.resolve_floor(FIRST);
+    for _ in 0..16 {
+        session.server_step();
+    }
+    assert!(session.server_avatar(stale).is_none());
+    assert!(session.server_avatar(next).is_some());
+}
+
+#[test]
+fn timed_out_pending_avatar_releases_request_and_blocks_stale_spawn() {
+    let mut session = Session::with_player_timeout(Some(4));
+    let stale = session.queue(6.0).unwrap();
+    for _ in 0..6 {
+        session.server_step();
+    }
+    assert!(session.server_avatar(stale).is_none());
+    session
+        .server
+        .world_mut()
+        .resource_mut::<ActorAdmissionConfig>()
+        .player_timeout_ticks = None;
+    let next = session
+        .queue(6.0)
+        .expect("timeout releases the player admission slot");
     assert_ne!(stale, next);
     session.resolve_floor(FIRST);
     for _ in 0..16 {

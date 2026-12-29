@@ -11,9 +11,9 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use super::Observer as ObserverTag;
 use super::{
     body_key_for, chunk_of, observer_chunks, AwaitingChunks, BodyRef, ChunkAnchor, ChunkReached,
-    GameTickSet, LogicPos, MemoryPressure, MemorySoftLimitOverride, PathCorridor, PinRequests,
-    Real, RequestSource, Residency, ResidencyChanged, ResidencyConfig, ResidencySet, ResidencySlot,
-    ResidencyStats, ResidencyTable, UnsavedEditClear, UnsavedEditMark, WorkSites,
+    ChunkReachedAt, GameTickSet, LogicPos, MemoryPressure, MemorySoftLimitOverride, PathCorridor,
+    PinRequests, Real, RequestSource, Residency, ResidencyChanged, ResidencyConfig, ResidencySet,
+    ResidencySlot, ResidencyStats, ResidencyTable, UnsavedEditClear, UnsavedEditMark, WorkSites,
 };
 use crate::body_key::BodyKey;
 use crate::identity::StableEntityId;
@@ -37,6 +37,7 @@ impl Plugin for ResidencyPlugin {
             .init_resource::<ResidencyStats>()
             .add_message::<ResidencyChanged>()
             .add_message::<ChunkReached>()
+            .add_message::<ChunkReachedAt>()
             .add_message::<UnsavedEditMark>()
             .add_message::<UnsavedEditClear>()
             .configure_sets(
@@ -112,12 +113,19 @@ fn update_anchors(mut anchors: Query<AnchorUpdateData, AnchorUpdateFilter>) {
 fn apply_chunk_reached(
     mut table: ResMut<ResidencyTable>,
     mut reached: MessageReader<ChunkReached>,
+    mut reached_at: MessageReader<ChunkReachedAt>,
 ) {
     // 同一 tick 多条消息时按 (body, key) 稳定排序；同键多条仍保持发送顺序（后者覆盖）。
     let mut messages: Vec<ChunkReached> = reached.read().copied().collect();
     messages.sort_by_key(|m| (m.body, m.key));
     for message in messages {
         table.set_reached(message.body, message.key, message.level);
+    }
+
+    let mut tagged: Vec<ChunkReachedAt> = reached_at.read().copied().collect();
+    tagged.sort_by_key(|m| (m.body, m.key));
+    for message in tagged {
+        table.accept_reached(message.body, message.key, message.level, message.generation);
     }
 }
 
@@ -339,7 +347,7 @@ fn resolve_levels(
     pressure: Option<Res<MemoryPressure>>,
     limit_override: Option<Res<MemorySoftLimitOverride>>,
 ) {
-    let tick = table.tick;
+    let tick = table.tick();
 
     // 运行期覆盖优先于配置：None = 沿用配置 / Some(None) = 关闭 / Some(Some(p)) = 该上限。
     let limit = limit_override
@@ -351,25 +359,25 @@ fn resolve_levels(
         .is_some_and(|(limit, p)| p.is_over(limit));
 
     // 消费本轮的有序集合。重试写入下一轮，不会在同一 tick 连降两档。
-    for key in std::mem::take(&mut table.dirty) {
-        let Some(slot) = table.slots.get_mut(&key) else {
+    for key in table.demand.take_dirty() {
+        let Some(slot) = table.demand.slot(&key) else {
             continue;
         };
-        let from = slot.target;
-        match resolve_slot(slot, tick, config.demote_grace_ticks, blocked) {
+        let from = slot.target();
+        let decision = resolve_slot(slot, tick, config.demote_grace_ticks, blocked);
+        match decision {
             SlotDecision::Stable => {}
             SlotDecision::Blocked => {
                 stats.deferred_upgrades = stats.deferred_upgrades.saturating_add(1);
-                table.dirty.insert(key);
+                table.demand.mark_dirty(&key);
             }
             SlotDecision::WaitForGrace => {
-                table.dirty.insert(key);
+                table.demand.mark_dirty(&key);
             }
             SlotDecision::Change { to, retry } => {
-                slot.target = to;
-                slot.last_requested_tick = tick;
+                table.demand.set_target(&key, to, tick);
                 if retry {
-                    table.dirty.insert(key);
+                    table.demand.mark_dirty(&key);
                 }
                 table.pending_changes.push(ResidencyChanged {
                     body: key.0,
@@ -392,11 +400,12 @@ enum SlotDecision {
 
 /// 单槽只读决策，不写表、不发事件。只有脏槽需要计算精确的最高档位。
 fn resolve_slot(slot: &ResidencySlot, tick: u64, grace: u64, blocked: bool) -> SlotDecision {
-    let desired = slot.requests.values().copied().max().unwrap_or_default();
-    if desired == slot.target {
+    let desired = slot.desired();
+    let target = slot.target();
+    if desired == target {
         return SlotDecision::Stable;
     }
-    if desired > slot.target {
+    if desired > target {
         return if blocked {
             SlotDecision::Blocked
         } else {
@@ -406,10 +415,10 @@ fn resolve_slot(slot: &ResidencySlot, tick: u64, grace: u64, blocked: bool) -> S
             }
         };
     }
-    if tick.saturating_sub(slot.last_requested_tick) < grace {
+    if tick.saturating_sub(slot.last_requested_tick()) < grace {
         return SlotDecision::WaitForGrace;
     }
-    let to = match slot.target {
+    let to = match target {
         Residency::Render => Residency::Data,
         Residency::Data | Residency::None => Residency::None,
     };
@@ -422,29 +431,40 @@ fn resolve_slot(slot: &ResidencySlot, tick: u64, grace: u64, blocked: bool) -> S
 /// 已变档的槽位在提交时重置计时；其余槽位只需判断是否仍有足够高的请求。
 /// 等待降级时所有请求都低于目标，因此不会在这里意外延长宽限期。
 fn refresh_and_count(table: &mut ResidencyTable, stats: &mut ResidencyStats) {
-    let tick = table.tick;
+    let tick = table.tick();
     stats.none_chunks = 0;
     stats.data_chunks = 0;
     stats.render_chunks = 0;
-    table.slots.retain(|_, slot| {
-        if slot.requests.is_empty()
-            && slot.target == Residency::None
-            && slot.reached == Residency::None
+    let mut touches = Vec::new();
+    let mut prune = Vec::new();
+    for (key, slot) in table.demand.iter() {
+        if slot.requests().is_empty()
+            && slot.target() == Residency::None
+            && slot.reached() == Residency::None
         {
-            return false;
+            prune.push(*key);
+            continue;
         }
-        if slot.target == Residency::None
-            || slot.requests.values().any(|&level| level >= slot.target)
+        if slot.target() == Residency::None
+            || slot
+                .requests()
+                .values()
+                .any(|&level| level >= slot.target())
         {
-            slot.last_requested_tick = tick;
+            touches.push(*key);
         }
-        match slot.target {
+        match slot.target() {
             Residency::None => stats.none_chunks += 1,
             Residency::Data => stats.data_chunks += 1,
             Residency::Render => stats.render_chunks += 1,
         }
-        true
-    });
+    }
+    for key in touches {
+        table.demand.set_last_requested_tick(&key, tick);
+    }
+    for key in prune {
+        table.demand.prune_inactive(&key);
+    }
 }
 
 // ───────────────────────────── Emit ─────────────────────────────

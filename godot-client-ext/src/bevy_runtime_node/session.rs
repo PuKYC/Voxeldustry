@@ -42,6 +42,8 @@ pub(super) struct BackendSession {
     save_dir: Option<std::path::PathBuf>,
     tables: SessionTables,
     pending: Option<Receiver<SessionTables>>,
+    /// 编译生存把真实对象表句柄单独回传；不能伪造默认句柄冒充已发布。
+    pending_objects: Option<Receiver<ObjectTablesHandle>>,
     accepting_input: bool,
     pub(super) objects: ObjectTablesHandle,
     candidate_objects: Option<ObjectTablesHandle>,
@@ -134,6 +136,60 @@ impl BackendSession {
         }
     }
 
+    /// 显式启动编译生存会话（仅内存离线 60 Hz，无旧档/旧规则选项/旧 mod UI）。
+    ///
+    /// 仍走候选会话隔离：正在运行时新会话作为候选，失败不会覆盖现有会话。
+    pub(super) fn launch_compiled_survival(&mut self, semantics: SemanticRegistry) {
+        self.candidate.take();
+        if self.is_running() {
+            let mut candidate = Box::<Self>::default();
+            candidate.id = self.id;
+            candidate.spawn_compiled_survival(semantics);
+            self.candidate = Some(candidate);
+        } else {
+            self.spawn_compiled_survival(semantics);
+        }
+    }
+
+    fn spawn_compiled_survival(&mut self, semantics: SemanticRegistry) {
+        assert!(
+            !self.is_running(),
+            "previous backend still owns shared handles"
+        );
+        self.id = self.id.wrapping_add(1);
+        self.save_dir = None;
+        let session = self.id;
+
+        let (ctrl_tx, ctrl_rx) = unbounded();
+        let (life_tx, life_rx) = unbounded();
+        let (tables_tx, tables_rx) = bounded(1);
+        let (objects_tx, objects_rx) = bounded(1);
+        self.rule_trace.clear_snapshot();
+        self.pending = Some(tables_rx);
+        self.candidate_objects = None;
+        self.pending_objects = Some(objects_rx);
+        self.accepting_input = false;
+        self.to_bevy = Some(ctrl_tx);
+        self.from_bevy = Some(life_rx);
+        // 新版编译生存不接旧 mod / 包 UI，保持 Inactive。
+        self.mod_ui = ModUiSession::Inactive;
+
+        let bridge = ClientBridge::with_semantics(session, semantics);
+        let thread_bridge = bridge.clone();
+        self.bridge = Some(bridge);
+
+        self.worker = Some(thread::spawn(move || {
+            let _ = game_core::bevy_backend::run_bevy_backend_compiled_survival_with_tables(
+                ctrl_rx,
+                life_tx,
+                session,
+                thread_bridge,
+                tables_tx,
+                objects_tx,
+            );
+        }));
+    }
+
     fn spawn(
         &mut self,
         mut config: BevyBackendConfig,
@@ -155,6 +211,7 @@ impl BackendSession {
         self.rule_trace.clear_snapshot();
         config.rule_trace = Some(self.rule_trace.clone());
         self.pending = Some(tables_rx);
+        self.pending_objects = None;
         self.candidate_objects = Some(ObjectTablesHandle::default());
         config.object_tables = self.candidate_objects.clone();
         self.accepting_input = false;
@@ -221,9 +278,28 @@ impl BackendSession {
             .find(|msg| msg.session == self.id)?;
         match &msg.payload {
             BevyLifecycleMsg::Started => {
-                let tables = self.pending.take()?.try_recv().ok()?;
-                self.objects = self.candidate_objects.take()?;
-                self.tables = tables;
+                let tables = self.pending.take().and_then(|rx| rx.try_recv().ok());
+                let objects = self
+                    .candidate_objects
+                    .take()
+                    .or_else(|| self.pending_objects.take()?.try_recv().ok());
+                if tables.is_none() || objects.is_none() {
+                    let missing = if tables.is_none() {
+                        "会话动作表"
+                    } else {
+                        "对象表句柄"
+                    };
+                    self.deactivate();
+                    if let Some(tx) = self.to_bevy.take() {
+                        let _ = tx.send(BevyControlMsg::Shutdown);
+                    }
+                    return Some(BevyLifecycleMsg::Error {
+                        code: "compiled_survival.session_tables".into(),
+                        message: format!("编译生存启动未发布{missing}，已停止后台"),
+                    });
+                }
+                self.tables = tables.expect("checked above");
+                self.objects = objects.expect("checked above");
                 self.accepting_input = self.to_bevy.is_some();
                 self.mod_ui.mark_started();
             }
@@ -244,6 +320,7 @@ impl BackendSession {
         // 后台线程可能仍在完成 Last；切断句柄，避免迟到的快照重新出现。
         self.rule_trace = RuleTraceHandle::default();
         self.pending = None;
+        self.pending_objects = None;
         self.candidate_objects = None;
         self.accepting_input = false;
         self.mod_ui = ModUiSession::Inactive;
@@ -377,6 +454,7 @@ mod tests {
             mod_ui: ModUiSession::Inactive,
             tables: Default::default(),
             pending: None,
+            pending_objects: None,
             accepting_input: false,
             objects: Default::default(),
             candidate_objects: None,
@@ -405,6 +483,7 @@ mod tests {
             mod_ui: ModUiSession::Inactive,
             tables: Default::default(),
             pending: None,
+            pending_objects: None,
             accepting_input: false,
             objects: Default::default(),
             candidate_objects: None,
@@ -428,5 +507,113 @@ mod tests {
         assert!(session.bridge().is_some());
         session.shutdown_blocking();
         assert!(session.bridge().is_none());
+    }
+
+    #[test]
+    fn started_consumes_published_tables_and_real_object_handle() {
+        let (events, incoming) = unbounded();
+        let (tables_tx, tables_rx) = bounded(1);
+        let (objects_tx, objects_rx) = bounded(1);
+        tables_tx.send(SessionTables::default()).unwrap();
+        let published_objects = ObjectTablesHandle::default();
+        published_objects.set_reload_enabled(false);
+        objects_tx.send(published_objects).unwrap();
+        events
+            .send(FromBevy {
+                session: 3,
+                payload: BevyLifecycleMsg::Started,
+            })
+            .unwrap();
+        let mut session = BackendSession {
+            rule_trace: RuleTraceHandle::default(),
+            id: 3,
+            candidate: None,
+            save_dir: None,
+            worker: Some(thread::spawn(|| {})),
+            to_bevy: Some(unbounded().0),
+            from_bevy: Some(incoming),
+            bridge: Some(ClientBridge::with_semantics(3, SemanticRegistry::new())),
+            mod_ui: ModUiSession::Inactive,
+            tables: Default::default(),
+            pending: Some(tables_rx),
+            pending_objects: Some(objects_rx),
+            accepting_input: false,
+            objects: Default::default(),
+            candidate_objects: None,
+        };
+        assert!(matches!(session.poll(), Some(BevyLifecycleMsg::Started)));
+        assert!(session.input().is_some());
+        assert!(
+            !session.objects.reload_enabled(),
+            "必须复用后台回传的真实对象表句柄，不能伪造默认句柄"
+        );
+        assert!(
+            matches!(session.mod_ui, ModUiSession::Inactive),
+            "编译生存不暴露旧 mod UI"
+        );
+        session.shutdown_blocking();
+    }
+
+    #[test]
+    fn started_without_published_tables_reports_error_and_stops_backend() {
+        let (events, incoming) = unbounded();
+        let worker_events = events.clone();
+        let (ctrl_tx, ctrl_rx) = unbounded();
+        let (shutdown_seen_tx, shutdown_seen_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            if matches!(
+                ctrl_rx.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(BevyControlMsg::Shutdown)
+            ) {
+                let _ = shutdown_seen_tx.send(());
+                let _ = worker_events.send(FromBevy {
+                    session: 9,
+                    payload: BevyLifecycleMsg::Stopped(0),
+                });
+            }
+        });
+        let (tables_tx, tables_rx) = bounded(1);
+        let (objects_tx, objects_rx) = bounded(1);
+        events
+            .send(FromBevy {
+                session: 9,
+                payload: BevyLifecycleMsg::Started,
+            })
+            .unwrap();
+        let mut session = BackendSession {
+            rule_trace: RuleTraceHandle::default(),
+            id: 9,
+            candidate: None,
+            save_dir: None,
+            worker: Some(worker),
+            to_bevy: Some(ctrl_tx),
+            from_bevy: Some(incoming),
+            bridge: Some(ClientBridge::with_semantics(9, SemanticRegistry::new())),
+            mod_ui: ModUiSession::Inactive,
+            tables: Default::default(),
+            pending: Some(tables_rx),
+            pending_objects: Some(objects_rx),
+            accepting_input: false,
+            objects: Default::default(),
+            candidate_objects: None,
+        };
+        let event = session.poll();
+        assert!(
+            matches!(
+                &event,
+                Some(BevyLifecycleMsg::Error { code, message })
+                    if code == "compiled_survival.session_tables" && message.contains("动作表")
+            ),
+            "缺表必须显式报错：{event:?}"
+        );
+        assert!(
+            shutdown_seen_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_ok(),
+            "缺表后必须请求后台停止"
+        );
+        assert!(matches!(session.poll(), Some(BevyLifecycleMsg::Stopped(0))));
+        assert!(!session.is_running());
+        drop((tables_tx, objects_tx));
     }
 }

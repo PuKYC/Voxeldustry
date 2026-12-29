@@ -1,0 +1,33 @@
+{
+  "components": [
+    {
+      "id": "lab:thermal",
+      "type_id": 7001,
+      "version": 1,
+      "persist": true,
+      "fields": {
+        "current_mc": {
+          "id": 1, "type": "i32", "default": 20000,
+          "unit": "milli_celsius", "audience": "subscribers"
+        },
+        "target_mc": {
+          "id": 2, "type": "i32", "default": 20500,
+          "unit": "milli_celsius", "audience": "owner"
+        }
+      }
+    },
+    {
+      "id": "lab:heater",
+      "type_id": 7002,
+      "version": 1,
+      "persist": true,
+      "fields": {
+        "enabled": { "id": 1, "type": "bool", "default": true },
+        "step_mc": {
+          "id": 2, "type": "i32", "default": 250,
+          "min": 1, "unit": "milli_celsius"
+        }
+      }
+    }
+  ]
+}

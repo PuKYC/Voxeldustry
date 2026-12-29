@@ -1,7 +1,7 @@
 //! 固定步规则：建档时冻结，按分组并行求值，在阶段边界统一提交。
 mod checkpoint;
 mod codec;
-mod fault;
+pub(crate) mod fault;
 mod frozen;
 pub mod identity;
 mod persistence;

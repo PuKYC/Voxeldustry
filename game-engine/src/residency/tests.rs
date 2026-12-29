@@ -591,6 +591,86 @@ fn gate_lags_one_tick_behind_chunk_reached() {
 }
 
 #[test]
+fn chunk_reached_at_rejects_none_and_accepts_current_generation() {
+    let mut harness = Harness::with_grace(5);
+    let id = 32;
+    let entity = harness.spawn_real(id, pos_voxels(0, 0, 0));
+    harness.tick();
+    let current = harness.table().partition_generation(body(id), key(0, 0, 0));
+    assert!(!current.is_none());
+    assert!(harness.awaiting(entity));
+
+    // NONE 不能绕过代次校验（旧 set_reached 创建的空槽也不得误通过）。
+    harness.app.world_mut().write_message(ChunkReachedAt {
+        body: body(id),
+        key: key(0, 0, 0),
+        level: Residency::Data,
+        generation: RequestGeneration::NONE,
+    });
+    harness.tick();
+    assert_eq!(
+        harness.table().reached(body(id), key(0, 0, 0)),
+        Residency::None
+    );
+    assert!(harness.awaiting(entity));
+
+    // 当前代次在固定步 Collect 接纳，Gate 仍按原时序放行。
+    harness.app.world_mut().write_message(ChunkReachedAt {
+        body: body(id),
+        key: key(0, 0, 0),
+        level: Residency::Data,
+        generation: current,
+    });
+    harness.tick();
+    assert_eq!(
+        harness.table().reached(body(id), key(0, 0, 0)),
+        Residency::Data
+    );
+    assert!(!harness.awaiting(entity));
+}
+
+#[test]
+fn chunk_reached_at_rejects_old_generation_after_request_change() {
+    let mut harness = Harness::with_grace(5);
+    let b = body(200);
+    let k = key(5, 0, 0);
+    {
+        let mut pins = harness.app.world_mut().resource_mut::<PinRequests>();
+        pins.pin(1, 1, b, k, Residency::Data);
+    }
+    harness.tick();
+    let first = harness.table().partition_generation(b, k);
+    assert!(!first.is_none());
+
+    harness
+        .app
+        .world_mut()
+        .resource_mut::<PinRequests>()
+        .unpin_all(1, 1);
+    harness.tick();
+    let second = harness.table().partition_generation(b, k);
+    assert!(second > first);
+
+    harness.app.world_mut().write_message(ChunkReachedAt {
+        body: b,
+        key: k,
+        level: Residency::Data,
+        generation: first,
+    });
+    harness.tick();
+    assert_eq!(harness.table().reached(b, k), Residency::None);
+
+    harness.app.world_mut().write_message(ChunkReachedAt {
+        body: b,
+        key: k,
+        level: Residency::Data,
+        generation: second,
+    });
+    harness.tick();
+    assert_eq!(harness.table().reached(b, k), Residency::Data);
+}
+
+#[test]
 fn gate_waits_for_work_site_and_corridor() {
     let mut harness = Harness::with_grace(10);
     let id = 31;

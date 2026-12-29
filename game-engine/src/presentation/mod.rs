@@ -5,6 +5,7 @@
 
 pub mod command;
 pub mod event;
+pub mod field_samples;
 pub mod interp;
 pub mod packed;
 pub mod payload;
@@ -23,6 +24,12 @@ pub use command::{
 };
 pub use event::{
     PresentationEventData, PresentationEventQueue, TimedPresentationEvent, EVENT_QUEUE_CAPACITY,
+};
+pub use field_samples::{
+    ExpiredField, FieldCatalog, FieldCatalogEntry, FieldCatalogError, FieldCatalogVersion,
+    FieldSampleConfig, FieldSampleError, FieldSampler, FieldShortId, SampleBatch, SampleResolution,
+    SampledField, DEFAULT_HISTORY_CAPACITY, DEFAULT_MAX_CATALOG_FIELDS,
+    DEFAULT_MAX_SAMPLE_AGE_TICKS, DEFAULT_MAX_TRACKED_ENTITIES, FIELD_CATALOG_FORMAT_VERSION,
 };
 pub use interp::{
     compute_alpha, monotonic_now_ms, sample_alpha, AlphaSource, PresentedTransform,

@@ -1,0 +1,49 @@
+{
+  // 宿主可信 core 动态生存声明：与原生 ExactHealth / Hunger 使用相同的组件 ID、
+  // 核心保留类型号、字段 ID/名称/类型、schema 版本与受众；真值改存 DynamicWorld。
+  "components": [
+    {
+      "id": "core:health",
+      "type_id": 3,
+      "version": 1,
+      "persist": true,
+      "fields": {
+        "current": {
+          "id": 1,
+          "type": "i32",
+          "default": 1,
+          "audience": "server_only"
+        },
+        "max": {
+          "id": 2,
+          "type": "i32",
+          "default": 1,
+          "min": 1,
+          "audience": "server_only"
+        }
+      }
+    },
+    {
+      "id": "core:hunger",
+      "type_id": 4,
+      "version": 1,
+      "persist": true,
+      "fields": {
+        "current": {
+          "id": 1,
+          "type": "i32",
+          "default": 0,
+          "min": 0,
+          "audience": "owner"
+        },
+        "max": {
+          "id": 2,
+          "type": "i32",
+          "default": 1,
+          "min": 1,
+          "audience": "owner"
+        }
+      }
+    }
+  ]
+}

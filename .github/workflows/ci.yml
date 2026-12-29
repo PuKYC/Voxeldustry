@@ -92,15 +92,107 @@ jobs:
         if: matrix.name == 'linux-x86_64'
         run: cargo test --locked -p game-core --all-features --lib --tests
 
+      # net 与无 net 是不同特性组合，分别覆盖；net 只补 projection_loopback，
+      # 避免重复跑 incubator 等已在无默认特性步骤覆盖的用例。
+      - name: Test game-engine without default features with net
+        if: matrix.name == 'linux-x86_64'
+        run: cargo test --locked -p game-engine --no-default-features --features net --lib --test projection_loopback
+
       - name: Check game-core without default features
         if: matrix.name == 'linux-x86_64'
         run: |
           cargo check --locked -p game-core --no-default-features
           cargo test --locked -p game-engine --no-default-features --lib
-          cargo test --locked -p game-core --no-default-features --test guide_acceptance --test survival_rules
+          bash tools/spatial_free_host.sh
+          cargo test --locked -p game-core --no-default-features \
+            --test guide_acceptance --test survival_rules \
+            --test compiled_survival --test converted_survival
 
       - name: Replay saved rules with 1, 2, 4 and 8 threads
         run: cargo test --locked -p game-core --lib rules::tests::performance::replay_thread_counts -- --ignored --exact
+
+  # ---------------------------------------------------------------------------
+  # 模拟参考数据：push 时在独立 Linux runner 上采集 Criterion 墙钟参考数据并
+  # 上传报告。没有实际产出即失败，禁止在性能数据缺失/未知时放行优化结论。
+  # 采样强度与总时长均显式收紧，避免拖慢普通 CI。
+  # ---------------------------------------------------------------------------
+  simulation_reference:
+    name: Simulation reference Criterion
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          rustflags: ""
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: simulation-criterion
+          cache-on-failure: false
+
+      - name: Self-check simulation report generator
+        shell: bash
+        run: python3 -B tools/simulation_report.py --self-test
+
+      - name: Collect simulation Criterion reference data
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/criterion-reference
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "ref=$GITHUB_REF"
+            echo "runner=$RUNNER_OS/$RUNNER_ARCH"
+            rustc -Vv
+            grep -m1 "model name" /proc/cpuinfo || true
+          } > target/criterion-reference/metadata.txt
+          cargo bench --locked -p game-engine --no-default-features --bench simulation -- \
+            --warm-up-time 1 \
+            --measurement-time 2 \
+            --sample-size 10 \
+            --nresamples 1000 2>&1 | tee target/criterion-reference/bench.log
+          test -f target/criterion/report/index.html
+          test -n "$(find target/criterion -name estimates.json -type f -print -quit)"
+
+      - name: Generate simulation reference summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/simulation_report.py \
+            --criterion-dir target/criterion \
+            --output-dir target/criterion-reference \
+            --strict
+
+      - name: Publish simulation reference job summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f target/criterion-reference/simulation-summary.md ]]; then
+            cat target/criterion-reference/simulation-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "模拟参考摘要缺失：未生成 target/criterion-reference/simulation-summary.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Upload simulation Criterion report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulation-criterion-${{ github.run_id }}
+          path: |
+            target/criterion/
+            target/criterion-reference/
+          if-no-files-found: error
+          retention-days: 30
 
   # ---------------------------------------------------------------------------
   # 流式存档探针的准入：夜间默认分支必跑；PR 只在与运行时代码 / 构建相关时跑。

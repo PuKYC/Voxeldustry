@@ -43,9 +43,11 @@ use game_engine::save::{
     BodyRecord, ChunkRecord, EntitySnapshot, FrozenWorld, ModRecord, OpaqueComponents,
     PersistRegistry, RegionFile, SaveError, SaveErrorKind, SavePaths, SavedWith, WorldMeta,
 };
+use game_engine::simulation::SimulationState;
 use game_engine::voxel::{Attachment, ChunkKey, VoxVolume, VoxelDirtySet, VoxelInterner};
 
 use crate::rules::{PreparedRules, RuleCheckpoint, RuleSaveSession, RuleTick, SimulationRole};
+use crate::simulation_rules::CompiledSurvivalHost;
 use crate::voxel::body::{Body, BodyKind};
 use crate::world::{IslandId, IslandRegistry, WorldSeed};
 
@@ -112,8 +114,36 @@ pub(super) fn rule_error(detail: impl Into<String>) -> SaveError {
     )
 }
 
+/// 新版模拟宿主安装后，旧存档路径必须在采集 / 换入 / 卸载写盘之前 fail closed：
+/// 旧路径只认识旧持久实体与旧规则检查点，会丢失新版逻辑实体或覆盖旧槽位。
+/// 新事务由 `simulation_rules::checkpoint` 负责，暂不支持旧格式迁移。
+pub(crate) fn check_legacy_save_host(world: &World) -> Result<(), SaveError> {
+    let simulation = world.contains_resource::<SimulationState>();
+    let host = world.contains_resource::<CompiledSurvivalHost>();
+    if !simulation && !host {
+        return Ok(());
+    }
+    Err(SaveError::semantic(
+        "world.legacy_save",
+        SaveErrorKind::Unsupported {
+            what: "legacy save/load with SimulationState or CompiledSurvivalHost; use simulation_rules::checkpoint (legacy migration unsupported)",
+            value: u64::from(simulation) | (u64::from(host) << 1),
+        },
+    ))
+}
+
+/// 不写盘的只读/副本角色。流式卸载写盘跳过写、释放阶段仍需照常回收内存。
+pub(crate) fn legacy_write_blocked_by_role(world: &World) -> bool {
+    world.contains_resource::<crate::input::ReadOnlySession>()
+        || matches!(
+            world.get_resource::<SimulationRole>(),
+            Some(SimulationRole::ReadOnly | SimulationRole::ClientReplica)
+        )
+}
+
 /// 规则和 v3 会话必须同时存在。未显式选择 v3 的旧世界继续用原格式。
 pub(super) fn check_save_session(world: &World) -> Result<(), SaveError> {
+    check_legacy_save_host(world)?;
     if let Some(detail) = world
         .get_resource::<crate::rules::RuleFault>()
         .and_then(|fault| fault.0.as_ref())
@@ -126,13 +156,14 @@ pub(super) fn check_save_session(world: &World) -> Result<(), SaveError> {
             },
         ));
     }
+    let role = world.get_resource::<SimulationRole>().copied();
     if world.contains_resource::<crate::input::ReadOnlySession>()
-        || matches!(
-            world.get_resource::<SimulationRole>(),
-            Some(SimulationRole::ReadOnly)
-        )
+        || matches!(role, Some(SimulationRole::ReadOnly))
     {
         return Err(rule_error("read-only worlds cannot save"));
+    }
+    if matches!(role, Some(SimulationRole::ClientReplica)) {
+        return Err(rule_error("client replica worlds cannot save"));
     }
     let rules = world.contains_resource::<PreparedRules>();
     if rules != world.contains_resource::<RuleSaveSession>() {
@@ -143,14 +174,6 @@ pub(super) fn check_save_session(world: &World) -> Result<(), SaveError> {
                 value: 3,
             },
         ));
-    }
-    if rules
-        && matches!(
-            world.get_resource::<SimulationRole>(),
-            Some(SimulationRole::ClientReplica)
-        )
-    {
-        return Err(rule_error("only authoritative worlds can save rules"));
     }
     Ok(())
 }
@@ -1220,6 +1243,95 @@ mod tests {
         assert_eq!(first.meta, second.meta, "WorldMeta 必须逐字段相等");
         assert_eq!(first.regions, second.regions, "regions 必须逐字节相等");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn capture_world_rejects_new_simulation_host_before_collecting() {
+        for use_compiled_host in [false, true] {
+            let mut world = test_world(0x51A7);
+            world.resource_mut::<StableIdAllocator>().restore(50);
+            let (_, body_key) = spawn_island_with_chunks(
+                &mut world,
+                Vec3F::ZERO,
+                true,
+                BiomeId(1),
+                &[ChunkKey::ZERO],
+            );
+            let stable = world.resource_mut::<StableIdAllocator>().allocate();
+            world.spawn((
+                stable,
+                Persist {
+                    prototype_type_id: 3,
+                },
+                ChunkAnchor::new(body_key, ChunkKey::ZERO),
+            ));
+            if use_compiled_host {
+                world.insert_resource(
+                    crate::simulation_rules::CompiledSurvivalHost::builtin()
+                        .expect("内置生存宿主应编译成功"),
+                );
+            } else {
+                world.insert_resource(SimulationState::default());
+            }
+            let next_before = world.resource::<StableIdAllocator>().next_id();
+            let entities_before = world.iter_entities().count();
+
+            let error = capture_world(&mut world, 12, 3)
+                .expect_err("新版宿主安装后旧采集路径必须 fail closed");
+            assert_eq!(error.kind().code(), "save.unsupported");
+            assert!(error.kind().is_world_rejection());
+            assert_eq!(error.path(), "world.legacy_save");
+            assert!(
+                error.to_string().contains("SimulationState")
+                    || error.to_string().contains("CompiledSurvivalHost"),
+                "{error}"
+            );
+            assert_eq!(
+                world.resource::<StableIdAllocator>().next_id(),
+                next_before,
+                "采集拒绝不得推进发号器"
+            );
+            assert_eq!(
+                world.iter_entities().count(),
+                entities_before,
+                "采集拒绝不得增删实体"
+            );
+            assert!(
+                !world.contains_resource::<EntityChunks>(),
+                "拒绝必须在登记实体归属之前返回"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_world_rejects_replica_and_readonly_roles_without_rules() {
+        for (role, expected) in [
+            (SimulationRole::ClientReplica, "replica"),
+            (SimulationRole::ReadOnly, "read-only"),
+        ] {
+            let mut world = test_world(0xA11);
+            world.insert_resource(role);
+            let error =
+                capture_world(&mut world, 1, 1).expect_err("无规则世界也必须拒绝副本与只读角色");
+            assert_eq!(error.path(), "world.rules");
+            assert!(error.to_string().contains(expected), "{role:?}: {error}");
+            assert!(
+                !world.contains_resource::<EntityChunks>(),
+                "角色拒绝必须在登记实体归属之前返回"
+            );
+        }
+        for role in [
+            None,
+            Some(SimulationRole::OfflineAuthority),
+            Some(SimulationRole::ServerAuthority),
+        ] {
+            let mut world = test_world(0xA11);
+            if let Some(role) = role {
+                world.insert_resource(role);
+            }
+            capture_world(&mut world, 1, 1)
+                .expect("合法无规则权威（含未显式设置角色）仍必须可以采集");
+        }
     }
 
     #[test]

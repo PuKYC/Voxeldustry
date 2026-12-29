@@ -17,6 +17,49 @@
 //! 互不合并；共享的只有这张分区表、[`mod_hash_id`] 实现，以及「名字只在表现层，
 //! 逻辑只认 ID」的规则。
 
+use std::fmt;
+
+/// 稳定类型 ID（`u32`，分区复用 [`partition_of`]）。
+///
+/// 0 保留给「无」，任何需要写盘的路径都拒绝 0（《存档格式规格》§4.1）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StableTypeId(u32);
+
+impl StableTypeId {
+    /// 保留值 0：不是任何组件。
+    pub const INVALID: Self = Self(0);
+
+    /// 由裸 `u32` 构造（调用方保证非 0，或用 [`Self::is_valid`] 校验）。
+    #[must_use]
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// 线格式的裸值。
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// 是否非 0。
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+
+    /// 所属分区（0 / 核心 / mod / 哈希）。
+    #[must_use]
+    pub const fn partition(self) -> IdPartition {
+        partition_of(self.0)
+    }
+}
+
+impl fmt::Display for StableTypeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// 一条「id + 稳定名字」的中立表项。
 ///
 /// 表现层的 `SemanticEntry` 与逻辑层的物品标签表 `ITEM_TAG_TABLE` 都复用这个形状。

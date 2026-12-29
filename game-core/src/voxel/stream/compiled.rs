@@ -1,0 +1,1453 @@
+//! 显式新版流式持久化适配器。
+//!
+//! 旧 `SaveStore` / 旧卸载消息路径在新版模拟宿主下按原有约定 fail closed。
+//! 本模块提供显式开关 [`install_compiled_stream_slot`]：调用方已经创建或打开并
+//! 绑定了一个 [`SurvivalSlot`]，安装后由 `Last` 的独占系统在完整步边界处理
+//! [`PendingUnloads`] 以及正常退出自动保存：
+//!
+//! 1. 筛掉重新请求（`StreamWanted` / `ResidencyTable`）与驻留锁定（`resident_chunks`）
+//!    的区块，保留它们的 pending；
+//! 2. 预采集所有即将卸载活区块的编辑字节，并按 `MAX_MODULE_PAYLOAD_BYTES` 限额；
+//! 3. 对整批（含同一帧的 BackendShutdown / AppExit::Success 自动保存）只调用一次
+//!    `slot.save(world)`（同代提交活区块）；
+//! 4. 保存成功后在同一独占系统里把编辑字节转存到 [`UnloadedVoxelEdits`] 并释放
+//!    对应体素；**不发**旧 `ChunkWillUnload` 消息，不销毁旧实体；同步维护
+//!    `RegionIndex` 计数/末块 `WorldChunkUnloading`，并通知驻留层 reached 降回 None；
+//! 5. 保存失败、运行时故障、只读/副本、World 未绑定、缺少
+//!    [`VoxelCheckpointConfig`] 或缺少 [`UnloadedVoxelEdits`] 索引时保留全部 pending
+//!    与活区块，并把错误写入 [`CompiledStreamSaveStatus`] 与日志。
+//!
+//! 新版读路径只从 [`UnloadedVoxelEdits`] 安装（成功后才移除，失败阻止生成），
+//! 未命中索引只生成；完全不读取旧 `SaveStore` 或 `ChunkPersistence` 注入源，
+//! 也不发送旧 `ChunkEntities`。索引只在安装时初始化，运行期缺失视为显式故障。
+
+use std::collections::BTreeMap;
+
+use bevy::ecs::message::MessageCursor;
+use bevy::prelude::*;
+use game_engine::backend::BackendShutdown;
+use game_engine::body_key::BodyKey;
+use game_engine::identity::StableEntityIndex;
+use game_engine::residency::{ChunkReached, Residency, ResidencyTable};
+use game_engine::save::export_chunk;
+use game_engine::simulation::SimulationState;
+use game_engine::snapshot::MAX_MODULE_PAYLOAD_BYTES;
+use game_engine::voxel::{ChunkKey, VoxVolume, VoxelDirtySet, VoxelInterner};
+
+use crate::simulation_rules::checkpoint::{UnloadedVoxelEdits, VoxelCheckpointConfig};
+use crate::simulation_rules::slot::SurvivalSlot;
+use crate::world::chunk::{region_of, RegionIndex, WorldChunkConfig, WorldChunkUnloading};
+use crate::world::streaming::resident_chunks;
+
+use super::{body_entity, PendingUnloads, StreamStats, StreamWanted};
+
+/// 已显式安装的新版流式持久化句柄资源。
+///
+/// 存在即代表已安装适配器；`SurvivalSlot` 由本适配器独占持有与推进代次。
+#[derive(Resource)]
+pub struct CompiledStreamSlot {
+    slot: SurvivalSlot,
+}
+
+/// 新版流式持久化保存状态（可见失败/成功记录）。
+#[derive(Resource, Debug, Default, Clone, PartialEq, Eq)]
+pub struct CompiledStreamSaveStatus {
+    /// 成功落盘的次数。
+    pub saves: u64,
+    /// 最近一次成功落盘的槽位代次。
+    pub last_generation: Option<u64>,
+    /// 最近一次失败的原因；成功后清空。
+    pub last_error: Option<String>,
+}
+
+/// 显式安装新版流式持久化适配器。
+///
+/// `slot` 必须已经通过 `SurvivalSlot::create` / `open` 绑定到 `app` 的 World。
+/// 索引 [`UnloadedVoxelEdits`] 只在这里初始化；运行期缺失不会重建空索引。
+pub fn install_compiled_stream_slot(app: &mut App, slot: SurvivalSlot) -> Result<(), String> {
+    if app.world().contains_resource::<CompiledStreamSlot>() {
+        return Err("新版流式持久化适配器已经安装".to_string());
+    }
+    app.init_resource::<UnloadedVoxelEdits>()
+        .init_resource::<CompiledStreamSaveStatus>()
+        .insert_resource(CompiledStreamSlot { slot })
+        .add_systems(Last, persist_compiled_unloads);
+    Ok(())
+}
+
+/// 显式保存当前编译流式世界（复用适配器持有的同一 `SurvivalSlot::save`）。
+///
+/// 不要求存在待卸载区块；失败返回错误文本、更新 [`CompiledStreamSaveStatus`] 并
+/// 不推进成功计数/槽位代次。故障或缺少 [`UnloadedVoxelEdits`] 索引时拒绝保存。
+pub fn save_compiled_stream(world: &mut World) -> Result<u64, String> {
+    save_compiled_slot(world)
+}
+
+pub(super) fn missing_index_message(action: &str) -> String {
+    format!("编译流式持久化缺少 UnloadedVoxelEdits 索引，禁止{action}")
+}
+
+/// 从 [`UnloadedVoxelEdits`] 安装单个区块的结果。
+pub(super) enum UnloadedInstall {
+    /// 索引里没有该区块，交给后续读源/生成路径。
+    Absent,
+    /// 已成功安装进容器并从索引移除。
+    Installed,
+    /// 安装失败：条目保留，调用方必须阻止生成并记录诊断。
+    Blocked { reason: String },
+}
+
+/// 尝试从卸载编辑索引安装一个区块；只有成功后才移除索引条目。
+pub(super) fn install_unloaded_edit(
+    edits: &mut UnloadedVoxelEdits,
+    volume: &mut VoxVolume,
+    interner: &mut VoxelInterner,
+    body: BodyKey,
+    key: ChunkKey,
+) -> UnloadedInstall {
+    let Some(bytes) = edits.get(body, key).map(<[u8]>::to_vec) else {
+        return UnloadedInstall::Absent;
+    };
+    match game_engine::save::install_chunk(volume, key, &bytes, interner.inner_mut()) {
+        Ok(old) => {
+            super::release_tree(interner, old);
+            edits.take(body, key);
+            UnloadedInstall::Installed
+        }
+        Err(error) => UnloadedInstall::Blocked {
+            reason: format!("卸载编辑索引中的区块 {key:?} 安装失败：{error}"),
+        },
+    }
+}
+
+fn record_save_failure(world: &mut World, message: impl Into<String>) {
+    let message = message.into();
+    error!("stream: {message}");
+    if let Some(mut status) = world.get_resource_mut::<CompiledStreamSaveStatus>() {
+        status.last_error = Some(message);
+    }
+}
+
+fn fail_missing_index(world: &mut World, action: &str) -> String {
+    let message = missing_index_message(action);
+    record_save_failure(world, message.clone());
+    if let Some(mut state) = world.get_resource_mut::<SimulationState>() {
+        state.fail_host(message.clone());
+    }
+    message
+}
+
+fn save_compiled_slot(world: &mut World) -> Result<u64, String> {
+    if !world.contains_resource::<CompiledStreamSlot>() {
+        let message = "新版流式持久化适配器未安装".to_string();
+        record_save_failure(world, message.clone());
+        return Err(message);
+    }
+    if !world.contains_resource::<UnloadedVoxelEdits>() {
+        return Err(fail_missing_index(world, "保存"));
+    }
+    // 故障禁止保存：任何槽位 I/O 之前直接拒绝（slot.save 也会再次校验）。
+    if let Some(fault) = world
+        .get_resource::<SimulationState>()
+        .and_then(|state| state.fault())
+        .cloned()
+    {
+        let message = format!("模拟运行时已故障，禁止保存：{fault}");
+        record_save_failure(world, message.clone());
+        return Err(message);
+    }
+    let result = world.resource_scope::<CompiledStreamSlot, _>(|world, mut compiled| {
+        compiled
+            .slot
+            .save(world)
+            .map(|info| info.generation)
+            .map_err(|error| error.to_string())
+    });
+    match result {
+        Ok(generation) => {
+            if let Some(mut status) = world.get_resource_mut::<CompiledStreamSaveStatus>() {
+                status.saves += 1;
+                status.last_generation = Some(generation);
+                status.last_error = None;
+            }
+            Ok(generation)
+        }
+        Err(error) => {
+            record_save_failure(world, format!("新版流式持久化保存失败：{error}"));
+            Err(error)
+        }
+    }
+}
+
+fn read_app_exits(world: &World, cursor: &mut MessageCursor<AppExit>) -> (bool, bool) {
+    let Some(messages) = world.get_resource::<Messages<AppExit>>() else {
+        return (false, false);
+    };
+    let mut success = false;
+    let mut error = false;
+    for exit in cursor.read(messages) {
+        if exit.is_error() {
+            error = true;
+        } else if exit.is_success() {
+            success = true;
+        }
+    }
+    (success, error)
+}
+
+fn escalate_exit_failure(world: &mut World) {
+    if let Some(mut exits) = world.get_resource_mut::<Messages<AppExit>>() {
+        exits.write(AppExit::error());
+    }
+}
+
+fn notify_chunk_released(world: &mut World, body: BodyKey, key: ChunkKey) {
+    if let Some(mut reached) = world.get_resource_mut::<Messages<ChunkReached>>() {
+        reached.write(ChunkReached {
+            body,
+            key,
+            level: Residency::None,
+        });
+    }
+}
+
+/// 直接在 `RegionIndex` 中幂等记一次区块退出；仅在 WorldChunkPlugin 就绪时执行。
+fn note_region_unloaded(world: &mut World, body: BodyKey, key: ChunkKey) {
+    if !world.contains_resource::<WorldChunkConfig>()
+        || !world.contains_resource::<RegionIndex>()
+        || !world.contains_resource::<Messages<WorldChunkUnloading>>()
+    {
+        return;
+    }
+    let region_size = world.resource::<WorldChunkConfig>().region_size;
+    if region_size == 0 {
+        return;
+    }
+    if !world.resource::<RegionIndex>().is_chunk_loaded(body, key) {
+        return;
+    }
+    let emptied = match world.get_resource_mut::<RegionIndex>() {
+        Some(mut index) => index.chunk_unloaded(body, key, region_size),
+        None => return,
+    };
+    if emptied {
+        if let Some(mut unloading) = world.get_resource_mut::<Messages<WorldChunkUnloading>>() {
+            unloading.write(WorldChunkUnloading {
+                body,
+                region: region_of(key, region_size),
+            });
+        }
+    }
+}
+
+/// `Last` 独占系统：在完整步边界批量提交待卸载区块、正常退出自动保存并转存编辑索引。
+fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCursor<AppExit>>) {
+    let backend_shutdown = world.remove_resource::<BackendShutdown>().is_some();
+    let (exit_success, exit_error) = read_app_exits(world, &mut app_exits);
+    let exit_save = (backend_shutdown || exit_success) && !exit_error;
+
+    if exit_error {
+        // 错误退出即使还有 pending 也不得覆盖上一代：直接保留现场返回。
+        update_pending_stat(world);
+        return;
+    }
+
+    let has_pending = world
+        .get_resource::<PendingUnloads>()
+        .is_some_and(|pending| !pending.0.is_empty());
+    if !has_pending && !exit_save {
+        update_pending_stat(world);
+        return;
+    }
+
+    // 索引只在安装时初始化；运行期缺失不得重建空索引，直接阻止并显式故障。
+    if !world.contains_resource::<UnloadedVoxelEdits>() {
+        let action = if has_pending {
+            "保存/卸载"
+        } else {
+            "保存"
+        };
+        let _ = fail_missing_index(world, action);
+        if exit_save {
+            escalate_exit_failure(world);
+        }
+        update_pending_stat(world);
+        return;
+    }
+    // 缺配置时保留 pending 与活区块，错误必须可见。
+    if !world.contains_resource::<VoxelCheckpointConfig>() {
+        record_save_failure(
+            world,
+            "编译流式持久化缺少 VoxelCheckpointConfig，保留 pending 与活区块",
+        );
+        if exit_save {
+            escalate_exit_failure(world);
+        }
+        update_pending_stat(world);
+        return;
+    }
+
+    let pinned = resident_chunks(world);
+    let mut eligible: Vec<((BodyKey, ChunkKey), Residency)> = Vec::new();
+    if has_pending {
+        let Some(pending) = world.get_resource::<PendingUnloads>() else {
+            update_pending_stat(world);
+            return;
+        };
+        let wanted = world.get_resource::<StreamWanted>();
+        let residency = world.get_resource::<ResidencyTable>();
+        for (&pair, entry) in &pending.0 {
+            let (body, key) = pair;
+            let re_requested = wanted.is_some_and(|wanted| wanted.0.contains_key(&pair))
+                || residency.is_some_and(|table| {
+                    table.is_requested(body, key) || table.target(body, key) != Residency::None
+                });
+            if re_requested || pinned.contains(&pair) {
+                // 重新请求或仍被驻留锁定的区块留在 pending 里，本批不碰。
+                continue;
+            }
+            eligible.push((pair, entry.from));
+        }
+    }
+    if eligible.is_empty() && !exit_save {
+        update_pending_stat(world);
+        return;
+    }
+
+    // 保存前预采集编辑字节；保存成功后用同一份字节转存到 UnloadedVoxelEdits。
+    let collected = if eligible.is_empty() {
+        BTreeMap::new()
+    } else {
+        let result: Result<BTreeMap<(BodyKey, ChunkKey), Option<Vec<u8>>>, String> = (|| {
+            let Some(interner) = world.get_resource::<VoxelInterner>() else {
+                return Err("缺少 VoxelInterner".to_string());
+            };
+            let index = world.get_resource::<StableEntityIndex>();
+            let dirty = world.get_resource::<VoxelDirtySet>();
+            let mut collected = BTreeMap::new();
+            let mut edited_total = 0usize;
+            for &(pair, _) in &eligible {
+                let (body, key) = pair;
+                let Some(volume) =
+                    body_entity(index, body).and_then(|entity| world.get::<VoxVolume>(entity))
+                else {
+                    // 容器里已无该块（请求撤回等）：不预采集，成功后只做释放/清理。
+                    continue;
+                };
+                if !volume.contains_chunk(&key) {
+                    continue;
+                }
+                let edited = dirty.is_none_or(|dirty| dirty.is_edited_for(Some(body), &key));
+                let bytes = if edited {
+                    let bytes = export_chunk(volume, key, interner.inner())
+                        .ok_or_else(|| "无法导出待卸载区块的编辑字节".to_string())?;
+                    edited_total = edited_total
+                        .checked_add(bytes.len())
+                        .ok_or_else(|| "待卸载编辑字节总量溢出".to_string())?;
+                    if edited_total > MAX_MODULE_PAYLOAD_BYTES {
+                        return Err(format!(
+                            "待卸载编辑字节总量 {edited_total} 超过上限 {MAX_MODULE_PAYLOAD_BYTES}"
+                        ));
+                    }
+                    Some(bytes)
+                } else {
+                    None
+                };
+                collected.insert(pair, bytes);
+            }
+            Ok(collected)
+        })();
+        match result {
+            Ok(collected) => collected,
+            Err(reason) => {
+                record_save_failure(
+                    world,
+                    format!("新版流式卸载预采集失败（{reason}），保留 pending 与活区块"),
+                );
+                if exit_save {
+                    escalate_exit_failure(world);
+                }
+                update_pending_stat(world);
+                return;
+            }
+        }
+    };
+
+    // 整批（卸载 + 同帧退出自动保存）只保存一次；失败/故障/副本/未绑定都保留现场。
+    match save_compiled_slot(world) {
+        Ok(generation) => {
+            debug!("stream: 新版流式末步已保存槽位第 {} 代", generation);
+        }
+        Err(_) => {
+            if exit_save {
+                escalate_exit_failure(world);
+            }
+            update_pending_stat(world);
+            return;
+        }
+    }
+
+    // 同一独占系统内立即转存编辑字节并释放体素；不发送旧 ChunkWillUnload。
+    let mut collected = collected;
+    for (pair, from) in eligible {
+        let (body, key) = pair;
+        let bytes = collected.remove(&pair).flatten();
+        super::release_unloaded_chunk(world, body, key, from);
+        if let Some(bytes) = bytes {
+            if let Some(mut edits) = world.get_resource_mut::<UnloadedVoxelEdits>() {
+                edits.insert(body, key, bytes);
+            }
+        }
+        if let Some(mut pending) = world.get_resource_mut::<PendingUnloads>() {
+            pending.0.remove(&pair);
+        }
+        note_region_unloaded(world, body, key);
+        notify_chunk_released(world, body, key);
+    }
+    update_pending_stat(world);
+}
+
+fn update_pending_stat(world: &mut World) {
+    let remaining = world
+        .get_resource::<PendingUnloads>()
+        .map_or(0, |pending| pending.0.len());
+    if let Some(mut stats) = world.get_resource_mut::<StreamStats>() {
+        stats.pending_unloads = remaining;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use bevy::app::AppExit;
+    use game_engine::backend::BackendShutdown;
+    use game_engine::identity::{StableIdPlugin, StableIdWorldExt};
+    use game_engine::math::FixedPoint;
+    use game_engine::residency::{
+        ChunkAnchor, ChunkReached, GameTickSet, PinRequests, ResidencyChanged, ResidencyConfig,
+        ResidencyPlugin, ResidencyTable,
+    };
+    use game_engine::save::export_chunk;
+    use game_engine::snapshot::SnapshotSlotStore;
+    use game_engine::streaming::{
+        ChunkPersistence, ChunkRecord, ChunkStore, EntityRecord, StoreLookup,
+    };
+    use game_engine::voxel::{
+        MaxDepth, VoxInterner, VoxOpsBulkWrite, VoxOpsRead, VoxOpsWrite, VoxTree, VoxelBox,
+        CHUNK_DEPTH,
+    };
+
+    use super::*;
+    use crate::gameplay::{DeathPlugin, GameplayPlugin};
+    use crate::rules::SimulationRole;
+    use crate::simulation_rules::slot::SurvivalSlotBinding;
+    use crate::simulation_rules::CompiledSurvivalHost;
+    use crate::static_data::voxel::DEFAULT_BIOME;
+    use crate::voxel::stream::{
+        retry_chunk_read, ChunkEntities, ChunkWillUnload, ReadFailures, StreamWanted,
+        VoxelStreamConfig, VoxelStreamPlugin,
+    };
+    use crate::voxel::terrain::TerrainConfig;
+    use crate::voxel::GameVoxelPlugin;
+    use crate::world::chunk::{
+        region_of, RegionIndex, WorldChunkConfig, WorldChunkLoaded, WorldChunkPlugin,
+        WorldChunkUnloading,
+    };
+    use crate::world::WorldSeed;
+
+    const SEED: u64 = 0x51EE_D700_7007;
+    const GENERATOR_VERSION: u32 = 3;
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempSlot(PathBuf);
+
+    impl Drop for TempSlot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn temp_root(tag: &str) -> TempSlot {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("系统时钟早于 UNIX_EPOCH")
+            .as_nanos();
+        TempSlot(std::env::temp_dir().join(format!(
+            "voxeldustry-compiled-stream-{tag}-{}-{nanos}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+
+    fn stream_app_impl(world_chunk: bool) -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(StableIdPlugin);
+        app.insert_resource(CompiledSurvivalHost::builtin().expect("内置生存宿主应可编译"));
+        app.add_plugins((GameplayPlugin, DeathPlugin));
+        app.insert_resource(WorldSeed(SEED));
+        app.insert_resource(VoxelStreamConfig {
+            generator_version: GENERATOR_VERSION,
+            ..VoxelStreamConfig::default()
+        });
+        app.insert_resource(TerrainConfig {
+            radius_blocks: 0,
+            max_lod: 0,
+            seed: SEED,
+            biome: DEFAULT_BIOME,
+        });
+        app.add_plugins(GameVoxelPlugin);
+        app.add_plugins(ResidencyPlugin {
+            config: ResidencyConfig {
+                demote_grace_ticks: 0,
+                ..ResidencyConfig::default()
+            },
+        });
+        app.add_plugins(VoxelStreamPlugin);
+        if world_chunk {
+            app.add_plugins(WorldChunkPlugin);
+        }
+        app.insert_resource(VoxelCheckpointConfig::new(SEED, GENERATOR_VERSION));
+        app.insert_resource(VoxelInterner::new(4 * 1024 * 1024));
+        app.init_resource::<VoxelDirtySet>();
+        app.init_resource::<UnloadedVoxelEdits>();
+        app.configure_sets(
+            FixedUpdate,
+            (
+                GameTickSet::Residency,
+                GameTickSet::Streaming,
+                GameTickSet::WorldChunk,
+                GameTickSet::Gameplay,
+                GameTickSet::Save,
+            )
+                .chain(),
+        );
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    fn stream_app() -> App {
+        stream_app_impl(false)
+    }
+
+    fn stream_app_with_world_chunk() -> App {
+        stream_app_impl(true)
+    }
+
+    fn spawn_body(app: &mut App) -> (Entity, BodyKey) {
+        let (entity, id) = app
+            .world_mut()
+            .spawn_stable(VoxVolume::new(FixedPoint::from_num(1)));
+        (entity, BodyKey::new(id))
+    }
+
+    fn install_edit(app: &mut App, entity: Entity, body: BodyKey, key: ChunkKey, material: u8) {
+        let mut tree = VoxTree::<u8>::new(MaxDepth::new(CHUNK_DEPTH));
+        {
+            let mut interner = app.world_mut().resource_mut::<VoxelInterner>();
+            tree.fill(interner.inner_mut(), material);
+            let _ = tree.set(
+                interner.inner_mut(),
+                IVec3::new(1, 2, 3),
+                material.wrapping_add(1),
+            );
+        }
+        app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<VoxVolume>()
+            .expect("body 必须带 VoxVolume")
+            .insert_chunk(key, tree);
+        app.world_mut()
+            .resource_mut::<VoxelDirtySet>()
+            .mark_edited_for(Some(body), key, VoxelBox::FULL);
+    }
+
+    fn exported_bytes(key: ChunkKey, material: u8) -> Vec<u8> {
+        let mut interner = VoxInterner::<u8>::with_memory_budget(64 * 1024);
+        let mut volume = VoxVolume::new(FixedPoint::from_num(1));
+        let mut tree = VoxTree::<u8>::new(MaxDepth::new(CHUNK_DEPTH));
+        tree.fill(&mut interner, material);
+        volume.insert_chunk(key, tree);
+        export_chunk(&volume, key, &interner).expect("临时块应可导出")
+    }
+
+    fn volume_export(app: &App, entity: Entity, key: ChunkKey) -> Vec<u8> {
+        let interner = app.world().resource::<VoxelInterner>();
+        export_chunk(
+            app.world()
+                .get::<VoxVolume>(entity)
+                .expect("body 必须带 VoxVolume"),
+            key,
+            interner.inner(),
+        )
+        .expect("活区块应可导出")
+    }
+
+    fn voxel_at(app: &App, entity: Entity, key: ChunkKey) -> Option<u8> {
+        let volume = app.world().get::<VoxVolume>(entity)?;
+        let tree = volume.get_chunk(&key)?;
+        let interner = app.world().resource::<VoxelInterner>();
+        tree.get(interner.inner(), IVec3::new(1, 2, 3))
+    }
+
+    fn fixed(app: &mut App) {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+
+    fn last(app: &mut App) {
+        app.world_mut().run_schedule(Last);
+    }
+
+    fn demote(app: &mut App, body: BodyKey, key: ChunkKey) {
+        app.world_mut().write_message(ResidencyChanged {
+            body,
+            key,
+            from: Residency::Data,
+            to: Residency::None,
+        });
+        fixed(app);
+    }
+
+    fn upgrade(app: &mut App, body: BodyKey, key: ChunkKey) {
+        app.world_mut().write_message(ResidencyChanged {
+            body,
+            key,
+            from: Residency::None,
+            to: Residency::Data,
+        });
+        fixed(app);
+    }
+
+    fn save_installed_slot(app: &mut App) -> Result<u64, String> {
+        save_compiled_stream(app.world_mut())
+    }
+
+    fn expected_generation(app: &mut App) -> u64 {
+        app.world_mut()
+            .resource_scope::<CompiledStreamSlot, _>(|_, compiled| {
+                compiled.slot.expected_generation()
+            })
+    }
+
+    fn disk_generation(root: &Path) -> Option<u64> {
+        SnapshotSlotStore::open(root)
+            .expect("打开槽位")
+            .read_current()
+            .expect("读取当前代")
+            .map(|loaded| loaded.generation)
+    }
+
+    fn will_unloads(app: &mut App) -> Vec<ChunkWillUnload> {
+        app.world_mut()
+            .resource_mut::<Messages<ChunkWillUnload>>()
+            .drain()
+            .collect()
+    }
+
+    fn drain_reached(app: &mut App) -> Vec<ChunkReached> {
+        app.world_mut()
+            .resource_mut::<Messages<ChunkReached>>()
+            .drain()
+            .collect()
+    }
+
+    fn drain_chunk_entities(app: &mut App) -> Vec<ChunkEntities> {
+        app.world_mut()
+            .resource_mut::<Messages<ChunkEntities>>()
+            .drain()
+            .collect()
+    }
+
+    fn drain_unloading(app: &mut App) -> Vec<WorldChunkUnloading> {
+        app.world_mut()
+            .resource_mut::<Messages<WorldChunkUnloading>>()
+            .drain()
+            .collect()
+    }
+
+    fn drain_loaded(app: &mut App) -> Vec<WorldChunkLoaded> {
+        app.world_mut()
+            .resource_mut::<Messages<WorldChunkLoaded>>()
+            .drain()
+            .collect()
+    }
+
+    struct CountingStore {
+        calls: Arc<AtomicU64>,
+        record: ChunkRecord,
+    }
+
+    impl ChunkStore for CountingStore {
+        fn lookup(&self, _body: BodyKey, _key: ChunkKey) -> StoreLookup {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            StoreLookup::Hit(self.record.clone())
+        }
+    }
+
+    #[test]
+    fn compiled_stream_persists_unloads_saves_again_and_reloads_after_reopen() {
+        let temp = temp_root("roundtrip");
+        let root = temp.0.clone();
+        let key = ChunkKey::new(1, 0, -1);
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, key, 5);
+        let expected = volume_export(&app, entity, key);
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+
+        demote(&mut app, body, key);
+        assert!(app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body, key)));
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(will_unloads(&mut app).is_empty(), "保存前不得发旧卸载消息");
+        assert_eq!(disk_generation(&root), None, "固定步内不应落盘");
+
+        last(&mut app);
+        assert_eq!(
+            app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+            Some(expected.as_slice()),
+            "保存成功后编辑字节必须转存到卸载索引"
+        );
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(
+            will_unloads(&mut app).is_empty(),
+            "新版路径不得发旧卸载消息销毁实体"
+        );
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 1);
+        assert_eq!(app.world().resource::<StreamStats>().pending_unloads, 0);
+        assert_eq!(disk_generation(&root), Some(1));
+
+        // 再次保存：已卸载编辑必须继续随新代槽位持久化。
+        assert_eq!(save_installed_slot(&mut app).expect("再次保存"), 2);
+        assert_eq!(disk_generation(&root), Some(2));
+        drop(app);
+
+        // 复开候选 App：恢复卷与卸载编辑索引，但区块仍不在卷中。
+        let candidate = stream_app();
+        let (mut reopened, _dynamic, reopened_slot) =
+            SurvivalSlot::open(&root, candidate).expect("重新打开槽位");
+        reopened.world_mut().rebuild_stable_index();
+        let restored_entity = reopened
+            .world()
+            .resource::<StableEntityIndex>()
+            .entity(body.stable_id())
+            .expect("恢复 body 的稳定索引");
+        assert!(reopened.world().get::<VoxVolume>(restored_entity).is_some());
+        assert!(!reopened
+            .world()
+            .get::<VoxVolume>(restored_entity)
+            .expect("恢复卷")
+            .contains_chunk(&key));
+        assert_eq!(
+            reopened
+                .world()
+                .resource::<UnloadedVoxelEdits>()
+                .get(body, key),
+            Some(expected.as_slice()),
+            "复开后必须保留卸载编辑索引"
+        );
+        install_compiled_stream_slot(&mut reopened, reopened_slot).expect("重新安装适配器");
+
+        // 重载请求优先从 UnloadedVoxelEdits 安装，成功后才移除条目。
+        upgrade(&mut reopened, body, key);
+        assert!(reopened
+            .world()
+            .get::<VoxVolume>(restored_entity)
+            .expect("恢复卷")
+            .contains_chunk(&key));
+        assert_eq!(voxel_at(&reopened, restored_entity, key), Some(6));
+        assert!(reopened.world().resource::<UnloadedVoxelEdits>().is_empty());
+        assert_eq!(reopened.world().resource::<StreamStats>().generated, 0);
+        assert_eq!(
+            reopened.world().resource::<StreamStats>().loaded_from_store,
+            1
+        );
+        assert!(reopened.world().resource::<ReadFailures>().0.is_empty());
+        assert!(will_unloads(&mut reopened).is_empty());
+
+        // 重载后的块再次卸载保存：安装时补记的编辑态必须让它重新进入卸载索引。
+        demote(&mut reopened, body, key);
+        last(&mut reopened);
+        assert!(!reopened
+            .world()
+            .get::<VoxVolume>(restored_entity)
+            .expect("恢复卷")
+            .contains_chunk(&key));
+        assert_eq!(
+            reopened
+                .world()
+                .resource::<UnloadedVoxelEdits>()
+                .get(body, key),
+            Some(expected.as_slice())
+        );
+        assert_eq!(disk_generation(&root), Some(3));
+        assert!(will_unloads(&mut reopened).is_empty());
+    }
+
+    #[test]
+    fn unloaded_edit_install_failure_blocks_generation_until_retry() {
+        let temp = temp_root("corrupt-index");
+        let root = temp.0.clone();
+        let key = ChunkKey::new(2, 0, 0);
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        let bad = vec![0u8; 8];
+        let _ = app
+            .world_mut()
+            .resource_mut::<UnloadedVoxelEdits>()
+            .insert(body, key, bad.clone());
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+
+        upgrade(&mut app, body, key);
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(app
+            .world()
+            .resource::<ReadFailures>()
+            .0
+            .contains_key(&(body, key)));
+        assert_eq!(app.world().resource::<StreamStats>().generated, 0);
+        assert_eq!(
+            app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+            Some(bad.as_slice()),
+            "安装失败不得移除索引条目"
+        );
+        assert!(
+            app.world()
+                .resource::<StreamWanted>()
+                .0
+                .contains_key(&(body, key)),
+            "失败必须留在队列阻止生成"
+        );
+
+        let valid = exported_bytes(key, 4);
+        let _ = app
+            .world_mut()
+            .resource_mut::<UnloadedVoxelEdits>()
+            .insert(body, key, valid);
+        assert!(retry_chunk_read(app.world_mut(), body, key));
+        fixed(&mut app);
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(app.world().resource::<UnloadedVoxelEdits>().is_empty());
+        assert!(app.world().resource::<ReadFailures>().0.is_empty());
+        assert_eq!(app.world().resource::<StreamStats>().generated, 0);
+        assert_eq!(voxel_at(&app, entity, key), Some(4));
+        assert!(will_unloads(&mut app).is_empty());
+    }
+
+    #[test]
+    fn compiled_batch_skips_re_requested_and_resident_locked_chunks() {
+        let temp = temp_root("skip-locked");
+        let root = temp.0.clone();
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        let re_requested = ChunkKey::new(3, 0, 0);
+        let locked = ChunkKey::new(4, 0, 0);
+        let ready = ChunkKey::new(5, 0, 0);
+        for key in [re_requested, locked, ready] {
+            install_edit(&mut app, entity, body, key, 7);
+        }
+        let expected_ready = volume_export(&app, entity, ready);
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+        for key in [re_requested, locked, ready] {
+            demote(&mut app, body, key);
+        }
+        app.world_mut()
+            .resource_mut::<StreamWanted>()
+            .0
+            .insert((body, re_requested), Residency::Data);
+        // 真实稳定身份 + ChunkAnchor，不借助旧 RuleSaveSession/Persist 模拟驻留锁定。
+        app.world_mut().spawn_stable(ChunkAnchor::new(body, locked));
+
+        last(&mut app);
+        let pending = &app.world().resource::<PendingUnloads>().0;
+        assert!(pending.contains_key(&(body, re_requested)));
+        assert!(pending.contains_key(&(body, locked)));
+        assert!(!pending.contains_key(&(body, ready)));
+        let volume = app.world().get::<VoxVolume>(entity).expect("body volume");
+        assert!(volume.contains_chunk(&re_requested));
+        assert!(volume.contains_chunk(&locked));
+        assert!(!volume.contains_chunk(&ready));
+        let edits = app.world().resource::<UnloadedVoxelEdits>();
+        assert!(edits.get(body, re_requested).is_none());
+        assert!(edits.get(body, locked).is_none());
+        assert_eq!(edits.get(body, ready), Some(expected_ready.as_slice()));
+        assert_eq!(disk_generation(&root), Some(1));
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 1);
+        assert!(will_unloads(&mut app).is_empty());
+    }
+
+    #[test]
+    fn save_without_unload_and_shutdown_merges_single_commit() {
+        let temp = temp_root("save-shutdown");
+        let root = temp.0.clone();
+        let key = ChunkKey::new(8, 0, 0);
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, key, 12);
+        let expected = volume_export(&app, entity, key);
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+
+        assert_eq!(
+            save_compiled_stream(app.world_mut()).expect("无卸载保存"),
+            1
+        );
+        assert_eq!(disk_generation(&root), Some(1));
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 1);
+            assert_eq!(status.last_generation, Some(1));
+            assert!(status.last_error.is_none());
+        }
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app.world().resource::<UnloadedVoxelEdits>().is_empty());
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+
+        // BackendShutdown 无 pending 也自动保存。
+        app.world_mut().insert_resource(BackendShutdown);
+        last(&mut app);
+        assert!(!app.world().contains_resource::<BackendShutdown>());
+        assert_eq!(disk_generation(&root), Some(2));
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 2);
+            assert_eq!(status.last_generation, Some(2));
+            assert!(status.last_error.is_none());
+        }
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+
+        // 退出与卸载同帧必须合并为单次提交。
+        demote(&mut app, body, key);
+        assert!(app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body, key)));
+        let _ = drain_reached(&mut app);
+        app.world_mut().insert_resource(BackendShutdown);
+        last(&mut app);
+        assert_eq!(
+            disk_generation(&root),
+            Some(3),
+            "退出与卸载同帧只能推进一代"
+        );
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 3);
+            assert_eq!(status.last_generation, Some(3));
+            assert!(status.last_error.is_none());
+        }
+        assert!(!app.world().contains_resource::<BackendShutdown>());
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert_eq!(
+            app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+            Some(expected.as_slice())
+        );
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 1);
+        assert!(will_unloads(&mut app).is_empty());
+        let reached = drain_reached(&mut app);
+        assert!(reached.iter().any(|message| {
+            message.body == body && message.key == key && message.level == Residency::None
+        }));
+    }
+
+    #[test]
+    fn app_exit_success_autosaves_and_error_exit_keeps_state() {
+        let temp = temp_root("exit-success");
+        let root = temp.0.clone();
+        let key = ChunkKey::new(9, 0, 0);
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, key, 21);
+        let expected = volume_export(&app, entity, key);
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+
+        app.world_mut().write_message(AppExit::Success);
+        last(&mut app);
+        assert_eq!(disk_generation(&root), Some(1));
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 1);
+            assert_eq!(status.last_generation, Some(1));
+            assert!(status.last_error.is_none());
+        }
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+
+        demote(&mut app, body, key);
+        app.world_mut().write_message(AppExit::Success);
+        last(&mut app);
+        assert_eq!(disk_generation(&root), Some(2));
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 2);
+            assert_eq!(status.last_generation, Some(2));
+            assert!(status.last_error.is_none());
+        }
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert_eq!(
+            app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+            Some(expected.as_slice())
+        );
+        assert!(matches!(app.should_exit(), Some(AppExit::Success)));
+
+        // AppExit::Error 即使有 pending 也不覆盖上一代，保留现场。
+        let temp2 = temp_root("exit-error");
+        let root2 = temp2.0.clone();
+        let key2 = ChunkKey::new(10, 0, 0);
+        let mut error_app = stream_app();
+        let (entity2, body2) = spawn_body(&mut error_app);
+        install_edit(&mut error_app, entity2, body2, key2, 22);
+        let slot2 = SurvivalSlot::create(&root2, error_app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut error_app, slot2).expect("安装适配器");
+        assert_eq!(
+            save_compiled_stream(error_app.world_mut()).expect("先写上一代"),
+            1
+        );
+        demote(&mut error_app, body2, key2);
+        assert!(error_app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body2, key2)));
+        error_app.world_mut().write_message(AppExit::error());
+        last(&mut error_app);
+        assert_eq!(disk_generation(&root2), Some(1), "错误退出不得覆盖上一代");
+        assert!(error_app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body2, key2)));
+        assert!(error_app
+            .world()
+            .get::<VoxVolume>(entity2)
+            .expect("body volume")
+            .contains_chunk(&key2));
+        assert!(error_app
+            .world()
+            .resource::<UnloadedVoxelEdits>()
+            .is_empty());
+        assert_eq!(error_app.world().resource::<StreamStats>().unloaded, 0);
+        {
+            let status = error_app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 1);
+            assert_eq!(status.last_generation, Some(1));
+            assert!(status.last_error.is_none());
+        }
+        assert!(will_unloads(&mut error_app).is_empty());
+        assert!(matches!(error_app.should_exit(), Some(AppExit::Error(_))));
+    }
+
+    #[test]
+    fn compiled_missing_index_blocks_and_ignores_injected_source() {
+        let temp = temp_root("injected-source");
+        let root = temp.0.clone();
+        let key = ChunkKey::new(2, 1, 0);
+        let sentinel = exported_bytes(key, 99);
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+        app.insert_resource(ChunkPersistence(Box::new(CountingStore {
+            calls: calls.clone(),
+            record: ChunkRecord {
+                generator_version: GENERATOR_VERSION,
+                content: Some(sentinel.clone()),
+                proposals: Vec::new(),
+                entities: vec![EntityRecord {
+                    stable_entity_id: 999,
+                    stable_type_id: 7,
+                    payload: vec![1, 2, 3],
+                }],
+            },
+        })));
+
+        // 索引存在但未命中：只能生成，不访问注入源、不发旧 ChunkEntities。
+        upgrade(&mut app, body, key);
+        fixed(&mut app);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "新版不得访问注入源");
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert_ne!(
+            volume_export(&app, entity, key),
+            sentinel,
+            "不得装入注入源旧档内容"
+        );
+        assert_eq!(app.world().resource::<StreamStats>().generated, 1);
+        assert_eq!(app.world().resource::<StreamStats>().loaded_from_store, 0);
+        assert!(drain_chunk_entities(&mut app).is_empty());
+
+        // 索引被移除：不得重建空索引；加载阻止并显式故障，保存也拒绝。
+        let blocked_key = ChunkKey::new(2, 2, 0);
+        let _ = app.world_mut().remove_resource::<UnloadedVoxelEdits>();
+        assert!(!app.world().contains_resource::<UnloadedVoxelEdits>());
+        let generated_before = app.world().resource::<StreamStats>().generated;
+        upgrade(&mut app, body, blocked_key);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "缺索引也不得访问注入源");
+        assert!(
+            !app.world().contains_resource::<UnloadedVoxelEdits>(),
+            "不得在运行期重建空索引"
+        );
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&blocked_key));
+        assert_eq!(
+            app.world().resource::<StreamStats>().generated,
+            generated_before
+        );
+        let failure = app
+            .world()
+            .resource::<ReadFailures>()
+            .0
+            .get(&(body, blocked_key))
+            .expect("缺索引必须阻止加载并记录失败");
+        assert!(failure.reason.contains("UnloadedVoxelEdits"));
+        assert!(
+            game_engine::simulation::state(app.world())
+                .expect("SimulationState")
+                .fault()
+                .is_some(),
+            "缺索引必须显式故障"
+        );
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 0);
+            assert_eq!(status.last_generation, None);
+            assert!(status
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("UnloadedVoxelEdits")));
+        }
+        assert!(drain_chunk_entities(&mut app).is_empty());
+        let error = save_compiled_stream(app.world_mut()).expect_err("缺索引必须阻止保存");
+        assert!(error.contains("UnloadedVoxelEdits"));
+        assert_eq!(disk_generation(&root), None, "缺索引保存不得落盘");
+    }
+
+    #[test]
+    fn compiled_release_updates_region_index_and_reentry() {
+        let temp = temp_root("region-index");
+        let root = temp.0.clone();
+        let key = ChunkKey::new(1, 0, 1);
+        let mut app = stream_app_with_world_chunk();
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, key, 7);
+        let expected = volume_export(&app, entity, key);
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+        let region_size = app.world().resource::<WorldChunkConfig>().region_size;
+        let region = region_of(key, region_size);
+
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .pin(1, 1, body, key, Residency::Data);
+        for _ in 0..4 {
+            fixed(&mut app);
+            if app.world().resource::<ResidencyTable>().reached(body, key) == Residency::Data {
+                break;
+            }
+        }
+        assert_eq!(
+            app.world().resource::<ResidencyTable>().reached(body, key),
+            Residency::Data
+        );
+        {
+            let index = app.world().resource::<RegionIndex>();
+            assert_eq!(index.loaded_count(body, region), 1);
+            assert!(index.is_chunk_loaded(body, key));
+        }
+        let _ = drain_loaded(&mut app);
+        let _ = drain_reached(&mut app);
+
+        // 卸载保存失败：不得减 RegionIndex 计数、不得释放/发通知。
+        app.world_mut()
+            .insert_resource(SimulationRole::ClientReplica);
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .unpin_all(1, 1);
+        for _ in 0..2 {
+            fixed(&mut app);
+        }
+        assert!(app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body, key)));
+        last(&mut app);
+        assert!(app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body, key)));
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        {
+            let index = app.world().resource::<RegionIndex>();
+            assert_eq!(index.loaded_count(body, region), 1, "卸载失败不得减计数");
+            assert!(index.is_chunk_loaded(body, key));
+        }
+        assert!(drain_unloading(&mut app).is_empty());
+        assert!(will_unloads(&mut app).is_empty());
+        assert!(app
+            .world()
+            .resource::<CompiledStreamSaveStatus>()
+            .last_error
+            .is_some());
+
+        // 清除故障角色后重试成功：减计数、末块发 WorldChunkUnloading、通知 reached=None。
+        let _ = app.world_mut().remove_resource::<SimulationRole>();
+        last(&mut app);
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert_eq!(
+            app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+            Some(expected.as_slice())
+        );
+        {
+            let index = app.world().resource::<RegionIndex>();
+            assert_eq!(index.loaded_count(body, region), 0);
+            assert!(!index.is_chunk_loaded(body, key));
+        }
+        assert_eq!(
+            drain_unloading(&mut app),
+            vec![WorldChunkUnloading { body, region }],
+            "最后一块退出必须发 WorldChunkUnloading"
+        );
+        assert!(will_unloads(&mut app).is_empty());
+        fixed(&mut app);
+        assert_eq!(
+            app.world().resource::<ResidencyTable>().reached(body, key),
+            Residency::None,
+            "释放后 ResidencyTable.reached 必须降回 None"
+        );
+        let reached = drain_reached(&mut app);
+        assert!(reached.iter().any(|message| {
+            message.body == body && message.key == key && message.level == Residency::None
+        }));
+
+        // 重入：从卸载索引恢复，RegionIndex 计数只恢复一次，reached 回到 Data。
+        let _ = drain_loaded(&mut app);
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .pin(1, 1, body, key, Residency::Data);
+        for _ in 0..4 {
+            fixed(&mut app);
+            if app.world().resource::<ResidencyTable>().reached(body, key) == Residency::Data {
+                break;
+            }
+        }
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(app.world().resource::<UnloadedVoxelEdits>().is_empty());
+        {
+            let index = app.world().resource::<RegionIndex>();
+            assert_eq!(index.loaded_count(body, region), 1, "重入只能恢复计数一次");
+            assert!(index.is_chunk_loaded(body, key));
+        }
+        assert_eq!(
+            app.world().resource::<ResidencyTable>().reached(body, key),
+            Residency::Data
+        );
+        assert_eq!(
+            drain_loaded(&mut app),
+            vec![WorldChunkLoaded { body, region }]
+        );
+        assert!(will_unloads(&mut app).is_empty());
+    }
+
+    fn pending_app(tag: &str) -> (TempSlot, App, Entity, BodyKey, ChunkKey) {
+        let temp = temp_root(tag);
+        let root = temp.0.clone();
+        let key = ChunkKey::new(6, 0, 0);
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, key, 3);
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+        demote(&mut app, body, key);
+        (temp, app, entity, body, key)
+    }
+
+    fn assert_retained(app: &mut App, entity: Entity, body: BodyKey, key: ChunkKey) {
+        assert!(app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body, key)));
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(will_unloads(app).is_empty(), "失败不得发旧卸载消息");
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 0);
+        assert_eq!(app.world().resource::<StreamStats>().pending_unloads, 1);
+        assert!(app
+            .world()
+            .get_resource::<UnloadedVoxelEdits>()
+            .is_none_or(UnloadedVoxelEdits::is_empty));
+        assert_eq!(expected_generation(app), 0, "失败不得推进槽位代次");
+        let status = app.world().resource::<CompiledStreamSaveStatus>();
+        assert_eq!(status.saves, 0, "失败不得计入成功");
+        assert_eq!(status.last_generation, None, "失败不得报告成功代次");
+        assert!(status.last_error.is_some(), "失败必须有可见错误");
+    }
+
+    #[test]
+    fn compiled_stream_failures_keep_pending_and_live_chunks() {
+        // 运行时故障。
+        {
+            let (temp, mut app, entity, body, key) = pending_app("fault");
+            let root = temp.0.clone();
+            app.world_mut()
+                .resource_mut::<game_engine::simulation::SimulationState>()
+                .fail_host("test fault");
+            last(&mut app);
+            assert_retained(&mut app, entity, body, key);
+            assert_eq!(disk_generation(&root), None);
+        }
+        // 副本角色。
+        {
+            let (temp, mut app, entity, body, key) = pending_app("replica");
+            let root = temp.0.clone();
+            app.world_mut()
+                .insert_resource(SimulationRole::ClientReplica);
+            last(&mut app);
+            assert_retained(&mut app, entity, body, key);
+            assert_eq!(disk_generation(&root), None);
+        }
+        // 未绑定 World。
+        {
+            let (temp, mut app, entity, body, key) = pending_app("unbound");
+            let root = temp.0.clone();
+            let _ = app.world_mut().remove_resource::<SurvivalSlotBinding>();
+            last(&mut app);
+            assert_retained(&mut app, entity, body, key);
+            assert_eq!(disk_generation(&root), None);
+        }
+        // 缺少体素检查点配置。
+        {
+            let (temp, mut app, entity, body, key) = pending_app("missing-config");
+            let root = temp.0.clone();
+            let _ = app.world_mut().remove_resource::<VoxelCheckpointConfig>();
+            last(&mut app);
+            assert_retained(&mut app, entity, body, key);
+            assert_eq!(disk_generation(&root), None);
+        }
+        // 缺少卸载编辑索引：不得重建空索引，阻止卸载并显式故障。
+        {
+            let (temp, mut app, entity, body, key) = pending_app("missing-index");
+            let root = temp.0.clone();
+            let _ = app.world_mut().remove_resource::<UnloadedVoxelEdits>();
+            last(&mut app);
+            assert_retained(&mut app, entity, body, key);
+            assert!(
+                !app.world().contains_resource::<UnloadedVoxelEdits>(),
+                "卸载路径不得重建空索引"
+            );
+            assert!(
+                game_engine::simulation::state(app.world())
+                    .expect("SimulationState")
+                    .fault()
+                    .is_some(),
+                "缺索引必须显式故障"
+            );
+            assert_eq!(disk_generation(&root), None);
+        }
+        // 磁盘写入失败。
+        {
+            let (temp, mut app, entity, body, key) = pending_app("write-failure");
+            let root = temp.0.clone();
+            std::fs::remove_dir_all(&root).expect("清理槽位目录");
+            std::fs::write(&root, b"not a slot").expect("替换为普通文件");
+            last(&mut app);
+            assert_retained(&mut app, entity, body, key);
+            let _ = std::fs::remove_file(&root);
+        }
+        // 退出自动保存失败：可见错误且不报告成功（追加 AppExit 错误）。
+        {
+            let (temp, mut app, entity, body, key) = pending_app("shutdown-fault");
+            let root = temp.0.clone();
+            app.world_mut()
+                .resource_mut::<game_engine::simulation::SimulationState>()
+                .fail_host("shutdown fault");
+            app.world_mut().insert_resource(BackendShutdown);
+            last(&mut app);
+            assert_retained(&mut app, entity, body, key);
+            assert!(!app.world().contains_resource::<BackendShutdown>());
+            assert!(
+                matches!(app.should_exit(), Some(AppExit::Error(_))),
+                "退出保存失败不得报告成功"
+            );
+            assert_eq!(disk_generation(&root), None);
+        }
+    }
+}

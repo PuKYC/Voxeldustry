@@ -1,0 +1,13 @@
+{
+  "prototypes": [
+    {
+      "id": "lab:incubator",
+      "residence": "global",
+      "components": {
+        "engine:identity": {},
+        "lab:thermal": {},
+        "lab:heater": {}
+      }
+    }
+  ]
+}

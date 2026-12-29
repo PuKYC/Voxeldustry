@@ -1,0 +1,10 @@
+{
+  "components": [
+    {
+      "id": "engine:identity",
+      "bind": "engine:stable_entity_id",
+      "expose": ["value"],
+      "access": "read_only"
+    }
+  ]
+}

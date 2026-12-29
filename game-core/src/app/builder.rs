@@ -15,12 +15,16 @@ use crate::{
     input::InputBindingPlan,
     mods::CoreMods,
     package::{PackageMod, RulePackages},
-    rules::{identity::DefinitionModule, source, PreparedRules, RuleCheckpoint},
+    rules::{identity::DefinitionModule, source, PreparedRules, RuleCheckpoint, SimulationRole},
     spec::{CoreSpec, SessionTables},
     static_data::{self, ObjectTableSources, ObjectTables},
-    world::{default_plugin_selection, resolve_plugins, PluginEntry},
+    world::{
+        default_plugin_selection, readonly_plugin_selection, resolve_plugins_for_role, ModuleRole,
+        PluginEntry,
+    },
 };
 
+pub mod compiled;
 mod identity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +109,7 @@ pub struct CoreGameBuilder {
     selection: Option<Vec<String>>,
     sources: ObjectTableSources,
     read_only: bool,
+    role: Option<ModuleRole>,
     offline_rules: Option<source::Options>,
 }
 
@@ -127,9 +132,28 @@ impl CoreGameBuilder {
         self
     }
 
+    /// 只读是单向收紧：进入只读后，后续 `read_only(false)` 不得放宽。
     pub fn read_only(mut self, enabled: bool) -> Self {
-        self.read_only = enabled;
+        self.read_only |= enabled;
         self
+    }
+
+    /// 显式指定模块运行角色；未指定时普通装配按权威角色解析。
+    /// 只读角色或 `read_only(true)` 始终固定为只读，不能被本方法放宽。
+    pub fn role(mut self, role: ModuleRole) -> Self {
+        if role == ModuleRole::ReadOnly {
+            self.read_only = true;
+        }
+        self.role = Some(role);
+        self
+    }
+
+    fn module_role(&self) -> ModuleRole {
+        if self.read_only {
+            ModuleRole::ReadOnly
+        } else {
+            self.role.unwrap_or(ModuleRole::Authority)
+        }
     }
 
     /// 离线新世界显式选择。false 只启用死亡规则。持久化另由会话入口授权。
@@ -162,6 +186,9 @@ impl CoreGameBuilder {
         self,
         archive: &game_engine::save::FrozenWorld,
     ) -> Result<App, WorldBuildError> {
+        if self.module_role() != ModuleRole::Authority {
+            return Err(ModError::Definition("权威模拟恢复不接受副本或只读角色".into()).into());
+        }
         let (prepared, step) = self.prepare_frozen(archive)?;
         let mut candidate = App::new();
         candidate
@@ -178,7 +205,7 @@ impl CoreGameBuilder {
         self,
         archive: &game_engine::save::FrozenWorld,
     ) -> Result<(PreparedGame, std::time::Duration), WorldBuildError> {
-        let read_only = self.read_only;
+        let read_only = self.module_role() == ModuleRole::ReadOnly;
         let (rules, step) =
             RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
         let rules_id = rules.fingerprint();
@@ -212,21 +239,16 @@ impl CoreGameBuilder {
         self,
         saved: Option<PreparedRules>,
     ) -> Result<PreparedGame, PrepareError> {
+        let role = self.module_role();
+        let read_only = role == ModuleRole::ReadOnly;
         let selection: Vec<&str> = match &self.selection {
             Some(ids) => ids.iter().map(String::as_str).collect(),
+            None if role == ModuleRole::ReadOnly => readonly_plugin_selection(),
             None => default_plugin_selection(),
         };
-        // 只读数据视图绝不装会推进模拟或结算的插件，无论调用方给出什么 profile。
-        let selection: Vec<&str> = if self.read_only {
-            let excluded = crate::world::readonly_excluded_plugins();
-            selection
-                .into_iter()
-                .filter(|id| !excluded.contains(id))
-                .collect()
-        } else {
-            selection
-        };
-        let entries = resolve_plugins(&selection).map_err(PrepareError::Profile)?;
+        // 角色校验由 plan_modules 沿显式选择与自动补齐的依赖闭包执行；
+        // 只读下显式或间接选中的玩法插件都会以稳定错误码拒绝，不再静默装载。
+        let entries = resolve_plugins_for_role(&selection, role).map_err(PrepareError::Profile)?;
         let profile: Vec<_> = entries.iter().map(|entry| entry.id).collect();
         let manifests = self.mods.manifests();
         let mut mods = self.mods.prepare().map_err(PrepareError::Mod)?;
@@ -243,7 +265,7 @@ impl CoreGameBuilder {
         }
         let objects = static_data::load_object_tables(&self.sources, &layers, 1)
             .map_err(|error| PrepareError::Mod(ModError::Definition(error)))?;
-        let run_actor = !self.read_only && profile.contains(&"gameplay");
+        let run_actor = !read_only && profile.contains(&"gameplay");
         let actor = (run_actor
             || packages
                 .world()
@@ -264,7 +286,7 @@ impl CoreGameBuilder {
                 )))
             }
             (Some(rules), None) => {
-                if !self.read_only {
+                if !read_only {
                     let missing = rules.binding_diagnostics(&profile);
                     if !missing.is_empty() {
                         return Err(PrepareError::Diagnostics(missing));
@@ -305,7 +327,7 @@ impl CoreGameBuilder {
             params,
             actor,
             packages: packages.world_mut().remove_resource::<RulePackages>(),
-            read_only: self.read_only,
+            role,
         })
     }
 }
@@ -330,12 +352,16 @@ pub struct PreparedGame {
     params: ParamTable,
     actor: Option<ActorRuntime>,
     packages: Option<RulePackages>,
-    read_only: bool,
+    role: ModuleRole,
 }
 
 impl PreparedGame {
     pub fn definition(&self) -> &GameDefinition {
         &self.definition
+    }
+
+    pub fn role(&self) -> ModuleRole {
+        self.role
     }
 
     fn select_legacy_identity(&mut self) {
@@ -345,9 +371,18 @@ impl PreparedGame {
     }
 
     pub fn install(self, app: &mut App) -> u64 {
-        if self.read_only {
-            app.insert_resource(crate::input::ReadOnlySession);
-        }
+        self.try_install(app)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// 角色冲突会在任何资源或插件写入前拒绝，冲突时目标 App 保持不变。
+    pub fn try_install(self, app: &mut App) -> Result<u64, WorldBuildError> {
+        let plan = role_install_plan(self.role, app.world())?;
+        apply_role_install(plan, app);
+        Ok(self.install_after_role(app))
+    }
+
+    fn install_after_role(self, app: &mut App) -> u64 {
         if let Some(actor) = self.actor {
             app.insert_resource(actor);
             app.insert_resource(
@@ -371,5 +406,266 @@ impl PreparedGame {
         let hash = self.mods.install(app, &mut DataRegistry::new());
         add_resolved_plugins(app, &self.entries);
         hash
+    }
+}
+
+struct RoleInstallPlan {
+    read_only_session: bool,
+    role: Option<SimulationRole>,
+}
+
+/// 只读角色/会话优先于显式副本；显式副本与既有 ServerAuthority 冲突时
+/// 在任何写入前拒绝。默认 Authority 兼容路径不覆盖 App 已有角色。
+fn role_install_plan(role: ModuleRole, world: &World) -> Result<RoleInstallPlan, WorldBuildError> {
+    let current = world.get_resource::<SimulationRole>().copied();
+    let has_read_only_session = world.contains_resource::<crate::input::ReadOnlySession>();
+    let replace_default = matches!(current, None | Some(SimulationRole::OfflineAuthority));
+    match role {
+        ModuleRole::Authority => Ok(RoleInstallPlan {
+            read_only_session: false,
+            role: None,
+        }),
+        ModuleRole::ReadOnly => Ok(RoleInstallPlan {
+            read_only_session: true,
+            role: replace_default.then_some(SimulationRole::ReadOnly),
+        }),
+        ModuleRole::Replica => {
+            if has_read_only_session || current == Some(SimulationRole::ReadOnly) {
+                return Ok(RoleInstallPlan {
+                    read_only_session: true,
+                    role: replace_default.then_some(SimulationRole::ReadOnly),
+                });
+            }
+            if current == Some(SimulationRole::ServerAuthority) {
+                return Err(ModError::Definition(
+                    "simulation role conflict: explicit ClientReplica cannot override existing ServerAuthority"
+                        .into(),
+                )
+                .into());
+            }
+            Ok(RoleInstallPlan {
+                read_only_session: false,
+                role: replace_default.then_some(SimulationRole::ClientReplica),
+            })
+        }
+    }
+}
+
+fn apply_role_install(plan: RoleInstallPlan, app: &mut App) {
+    if plan.read_only_session {
+        app.insert_resource(crate::input::ReadOnlySession);
+    }
+    if let Some(role) = plan.role {
+        app.insert_resource(role);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        gameplay::death::{DamageEvent, Deaths},
+        input::ReadOnlySession,
+        privacy::ExactHealth,
+        rules::RuleTick,
+        world::ActivePlugins,
+    };
+    use game_engine::identity::StableEntityId;
+
+    fn minimal_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Time::<Fixed>::from_hz(60.0));
+        app
+    }
+
+    fn install_death(role: Option<ModuleRole>, read_only: bool) -> App {
+        let mut app = minimal_app();
+        let mut builder = CoreGameBuilder::default()
+            .profile(&["death"])
+            .offline_rules(true);
+        if let Some(role) = role {
+            builder = builder.role(role);
+        }
+        builder
+            .read_only(read_only)
+            .prepare()
+            .expect("death profile should prepare")
+            .install(&mut app);
+        app
+    }
+
+    #[test]
+    fn read_only_builder_rejects_explicit_disallowed_profiles() {
+        for profile in [&["gameplay"][..], &["block_edit"][..]] {
+            let error = CoreGameBuilder::default()
+                .read_only(true)
+                .profile(profile)
+                .prepare()
+                .err()
+                .expect("只读装配必须拒绝不允许的玩家插件");
+            assert_eq!(error.code(), "profile.role_rejected");
+        }
+    }
+
+    #[test]
+    fn authority_builder_keeps_legitimate_play_profiles() {
+        let prepared = CoreGameBuilder::default()
+            .profile(&["gameplay"])
+            .prepare()
+            .expect("权威角色必须允许玩法插件");
+        assert_eq!(prepared.definition().profile(), ["gameplay"].as_slice());
+    }
+
+    #[test]
+    fn explicit_replica_sets_client_role_before_plugins_and_blocks_steps() {
+        let mut app = install_death(Some(ModuleRole::Replica), false);
+        assert_eq!(
+            app.world().get_resource::<SimulationRole>(),
+            Some(&SimulationRole::ClientReplica)
+        );
+        let entity = app
+            .world_mut()
+            .spawn((StableEntityId(1), ExactHealth::full(1)))
+            .id();
+        app.world_mut()
+            .write_message(DamageEvent { entity, amount: 2 });
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 1);
+        assert_eq!(app.world().resource::<RuleTick>().0, 0);
+        assert_eq!(app.world().resource::<Deaths>().count, 0);
+    }
+
+    #[test]
+    fn default_authority_host_keeps_original_behavior() {
+        let mut app = install_death(None, false);
+        assert!(app.world().get_resource::<SimulationRole>().is_none());
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(app.world().resource::<RuleTick>().0, 1);
+    }
+
+    #[test]
+    fn read_only_role_and_flag_cannot_be_relaxed() {
+        for builder in [
+            CoreGameBuilder::default()
+                .role(ModuleRole::ReadOnly)
+                .read_only(false),
+            CoreGameBuilder::default()
+                .role(ModuleRole::ReadOnly)
+                .read_only(false)
+                .role(ModuleRole::Replica),
+            CoreGameBuilder::default()
+                .read_only(true)
+                .role(ModuleRole::Replica),
+            CoreGameBuilder::default()
+                .role(ModuleRole::Replica)
+                .read_only(true),
+        ] {
+            let error = builder
+                .profile(&["gameplay"])
+                .prepare()
+                .err()
+                .expect("只读约束不得被后续方法放宽");
+            assert_eq!(error.code(), "profile.role_rejected");
+        }
+
+        let mut app = minimal_app();
+        CoreGameBuilder::default()
+            .role(ModuleRole::ReadOnly)
+            .read_only(false)
+            .profile(&["world"])
+            .prepare()
+            .expect("只读世界档可装配")
+            .install(&mut app);
+        assert!(app.world().contains_resource::<ReadOnlySession>());
+        assert_eq!(
+            app.world().get_resource::<SimulationRole>(),
+            Some(&SimulationRole::ReadOnly)
+        );
+        assert!(app.world().get_resource::<ActorRuntime>().is_none());
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+
+    #[test]
+    fn default_authority_host_does_not_override_existing_network_role() {
+        for role in [
+            SimulationRole::ServerAuthority,
+            SimulationRole::ClientReplica,
+        ] {
+            let mut app = minimal_app();
+            app.insert_resource(role);
+            CoreGameBuilder::default()
+                .profile(&["death"])
+                .prepare()
+                .unwrap()
+                .install(&mut app);
+            assert_eq!(app.world().resource::<SimulationRole>(), &role);
+        }
+    }
+
+    #[test]
+    fn explicit_replica_conflicts_with_server_authority_without_world_changes() {
+        let mut app = minimal_app();
+        app.insert_resource(SimulationRole::ServerAuthority);
+        let before = app.world().entities().len();
+        let error = CoreGameBuilder::default()
+            .profile(&["death"])
+            .role(ModuleRole::Replica)
+            .prepare()
+            .unwrap()
+            .try_install(&mut app)
+            .unwrap_err();
+        assert_eq!(error.code(), "mod.definition");
+        assert_eq!(
+            app.world().resource::<SimulationRole>(),
+            &SimulationRole::ServerAuthority
+        );
+        assert!(app.world().get_resource::<GameDefinition>().is_none());
+        assert!(app.world().get_resource::<ActivePlugins>().is_none());
+        assert_eq!(app.world().entities().len(), before);
+    }
+
+    #[test]
+    #[should_panic(expected = "simulation role conflict")]
+    fn explicit_replica_install_asserts_on_conflicting_server_authority() {
+        let mut app = minimal_app();
+        app.insert_resource(SimulationRole::ServerAuthority);
+        CoreGameBuilder::default()
+            .profile(&["death"])
+            .role(ModuleRole::Replica)
+            .prepare()
+            .unwrap()
+            .install(&mut app);
+    }
+
+    #[test]
+    fn read_only_takes_priority_over_explicit_replica() {
+        for existing in [RoleInstallSeed::Session, RoleInstallSeed::Role] {
+            let mut app = minimal_app();
+            match existing {
+                RoleInstallSeed::Session => {
+                    app.insert_resource(ReadOnlySession);
+                }
+                RoleInstallSeed::Role => {
+                    app.insert_resource(SimulationRole::ReadOnly);
+                }
+            }
+            CoreGameBuilder::default()
+                .profile(&["death"])
+                .role(ModuleRole::Replica)
+                .prepare()
+                .unwrap()
+                .install(&mut app);
+            assert!(app.world().contains_resource::<ReadOnlySession>());
+            assert_eq!(
+                app.world().get_resource::<SimulationRole>(),
+                Some(&SimulationRole::ReadOnly)
+            );
+        }
+    }
+
+    enum RoleInstallSeed {
+        Session,
+        Role,
     }
 }

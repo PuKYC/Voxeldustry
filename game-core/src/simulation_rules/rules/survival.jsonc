@@ -1,0 +1,49 @@
+{
+  "schema": 2,
+  "definitions": [
+    {
+      "id": "core:starvation",
+      "phase": "engine:simulate",
+      "priority": 0,
+      "query": { "all": ["core:health", "core:hunger"] },
+      "when": {
+        "all": [
+          {
+            "op": "core:lte",
+            "left": { "field": "core:hunger.current" },
+            "right": 0
+          }
+        ]
+      },
+      "trigger": { "kind": "interval", "ticks": 60 },
+      "actions": [
+        {
+          "op": "gameplay:damage",
+          "amount": 1
+        }
+      ]
+    },
+    {
+      "id": "core:death",
+      "phase": "engine:reaction",
+      "priority": 0,
+      "query": { "all": ["core:health"] },
+      "when": {
+        "all": [
+          {
+            "op": "core:lte",
+            "left": { "field": "core:health.current" },
+            "right": 0
+          }
+        ]
+      },
+      "trigger": { "kind": "on_enter" },
+      "actions": [
+        {
+          "op": "gameplay:request_death"
+        }
+      ]
+    }
+  ],
+  "overrides": []
+}

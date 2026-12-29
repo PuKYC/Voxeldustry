@@ -1,0 +1,26 @@
+{
+  "views": [
+    {
+      "component": "factory:production",
+      "replication": {
+        "mode": "on_change",
+        "encoding": "delta",
+        "fields": ["progress", "quota"]
+      },
+      "presentation": {
+        "fields": [
+          {
+            "source": "progress", "as": "progress_ratio",
+            "convert": { "op": "core:scale_f32", "factor": 0.001 },
+            "sample": { "method": "linear" }
+          },
+          {
+            "source": "quota", "as": "quota_ratio",
+            "convert": { "op": "core:scale_f32", "factor": 0.001 },
+            "sample": { "method": "step" }
+          }
+        ]
+      }
+    }
+  ]
+}

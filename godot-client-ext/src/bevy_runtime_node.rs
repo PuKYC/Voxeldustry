@@ -202,6 +202,20 @@ impl BevyAppManager {
         });
     }
 
+    /// 显式启动新版编译生存后端：仅内存、离线权威、固定 60 Hz、无体素。
+    ///
+    /// 不读取已扫描 mod 包、参数覆盖、旧规则选项或存档目录，也不复用旧 mod UI；
+    /// 仍复用节点的生命周期信号、会话隔离与暂停 / 停止 / 自定义控制通道。
+    /// 默认入口（[`start_bevy`](Self::start_bevy) 等）保持不变。
+    #[func]
+    fn start_bevy_compiled_survival(&mut self) {
+        // 新会话从零开始：上一次的读档拒绝与错误不能冒充这一次的。
+        self.world_load_rejection.clear();
+        self.last_error = None;
+        self.session
+            .launch_compiled_survival(self.semantics.clone());
+    }
+
     /// 启动性能测试场景：生成 `entity_count` 个每 tick 移动的实体（取代 demo）。
     ///
     /// 用于量化「模拟 → 收集 → 编码 → 发布」各段耗时；Godot 侧可配合
@@ -960,6 +974,36 @@ impl BevyAppManager {
     }
 
     // ─────────────── GPF1 二进制打包（SoA 快通道） ───────────────
+
+    /// 一次取走最新表现字段帧（独立通道，不影响现有表现帧 / GPF 通道）。
+    ///
+    /// 返回 `{ catalog, batch }`，分别由授权短目录与批量采样结果机械转换而来。
+    /// 空 `Dictionary` 只表示**没有新帧**；撤权 / 断线等清空帧仍会返回非空字典，
+    /// 包含空目录与空批次，调用方必须整批替换而不能将其视为无新帧。
+    #[func]
+    fn take_field_frame(&mut self) -> VarDictionary {
+        let Some(bridge) = self.session.bridge() else {
+            return VarDictionary::new();
+        };
+        let Some(frame) = bridge.take_field_frame() else {
+            return VarDictionary::new();
+        };
+        let batch = game_core::presentation::FieldBatch {
+            observer: frame.observer,
+            session: frame.session,
+            catalog_version: frame.batch.catalog_version,
+            public_catalog_version: frame.public_catalog_version,
+            render_tick: frame.batch.render_tick,
+            samples: frame.batch.samples.clone(),
+            expired: frame.batch.expired.clone(),
+        };
+        let catalog = presentation_bridge::field_catalog_to_dictionary(&frame.catalog);
+        let batch = presentation_bridge::field_batch_to_dictionary(&batch);
+        let mut out = VarDictionary::new();
+        out.set("catalog", &catalog);
+        out.set("batch", &batch);
+        out
+    }
 
     /// 一次取走最新表现帧的 GPF1 打包字节。
     ///

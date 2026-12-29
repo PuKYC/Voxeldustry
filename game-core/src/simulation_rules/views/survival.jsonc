@@ -1,0 +1,29 @@
+{
+  // 宿主可信 core 生存视图：仅投影 owner 可见的饥饿，不暴露 server_only 生命。
+  "views": [
+    {
+      "component": "core:hunger",
+      "replication": {
+        "mode": "on_change",
+        "encoding": "delta",
+        "fields": ["current", "max"]
+      },
+      "presentation": {
+        "fields": [
+          {
+            "source": "current",
+            "as": "hunger_current",
+            "convert": { "op": "core:scale_f32", "factor": 1.0 },
+            "sample": { "method": "step" }
+          },
+          {
+            "source": "max",
+            "as": "hunger_max",
+            "convert": { "op": "core:scale_f32", "factor": 1.0 },
+            "sample": { "method": "step" }
+          }
+        ]
+      }
+    }
+  ]
+}

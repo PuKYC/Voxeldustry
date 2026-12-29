@@ -1,0 +1,33 @@
+{
+  "components": [
+    {
+      "id": "factory:production",
+      "type_id": 8101,
+      "version": 1,
+      "persist": true,
+      "fields": {
+        "progress": {
+          "id": 1, "type": "i32", "default": 0, "min": 0,
+          "unit": "units", "audience": "subscribers"
+        },
+        "quota": {
+          "id": 2, "type": "i32", "default": 1000, "min": 1,
+          "unit": "units", "audience": "owner"
+        }
+      }
+    },
+    {
+      "id": "factory:machine",
+      "type_id": 8102,
+      "version": 1,
+      "persist": true,
+      "fields": {
+        "enabled": { "id": 1, "type": "bool", "default": true },
+        "rate": {
+          "id": 2, "type": "i32", "default": 100, "min": 1,
+          "unit": "units_per_cycle"
+        }
+      }
+    }
+  ]
+}

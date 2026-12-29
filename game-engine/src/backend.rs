@@ -289,9 +289,8 @@ fn build_app<S: GameSpec, M: GameModule<S>>(
 
 /// 后台 App 的主循环：处理控制指令、按目标帧率推进 `App::update`。
 ///
-/// 收到 [`BevyControlMsg::Shutdown`] 时插入 [`BackendShutdown`] 并补跑最后一帧，
-/// 然后返回 [`AppExit::Success`]；`App` 自身请求退出（系统里写 `AppExit`，
-/// 例如读档被拒绝）时返回**那个** `AppExit`，错误码一路传到 [`finish_run`]，
+/// 收到 [`BevyControlMsg::Shutdown`] 时插入 [`BackendShutdown`]、以零时长补跑
+/// 最后一帧，避免复用上一帧 delta 多走固定步；随后检查 `AppExit` 并原样返回，
 /// Godot 看到的 `Stopped` 码因此不会把失败伪装成正常退出。
 fn run_app_loop<S: GameSpec>(
     mut app: App,
@@ -333,7 +332,15 @@ fn run_app_loop<S: GameSpec>(
             // 的 Last 里才有机会把「已装块」落盘。FixedUpdate 依赖累计时间，
             // 这一帧可能一步都不走，所以退出保存不能挂在 FixedUpdate 上。
             app.insert_resource(BackendShutdown);
+            // 终帧只做收尾：清零时间输入，避免沿用上一帧 delta 多走固定步。
+            {
+                let mut strategy = app.world_mut().resource_mut::<TimeUpdateStrategy>();
+                *strategy = TimeUpdateStrategy::ManualDuration(Duration::ZERO);
+            }
             app.update();
+            if let Some(requested) = app.should_exit() {
+                exit = requested;
+            }
             break;
         }
 
@@ -472,6 +479,21 @@ fn finish_run(
 mod tests {
     use super::*;
     use crate::spec::{DefaultSpec, NoSemantics};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn test_app(ctrl_rx: Receiver<BevyControlMsg>, life_tx: Sender<FromBevy>) -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(Time::<Fixed>::from_hz(60.0));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+        app.insert_resource(BackendChannels::<DefaultSpec> {
+            ctrl_rx,
+            life_tx,
+            session: 7,
+            _spec: PhantomData,
+        });
+        app
+    }
 
     /// `AppExit::Success` → 0，`AppExit::error()` → 1。
     #[test]
@@ -516,6 +538,121 @@ mod tests {
                 .try_iter()
                 .any(|m| matches!(m.payload, BevyLifecycleMsg::Started)),
             "首帧失败不能先确认启动成功"
+        );
+    }
+
+    /// Shutdown 终帧的 Last 写 `AppExit::error()` 时，错误码必须穿过
+    /// `run_app_loop` 与 `finish_run`，最终以 `Stopped(1)` 告诉前端。
+    #[test]
+    fn final_frame_last_error_propagates_to_stopped_code() {
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (life_tx, life_rx) = crossbeam_channel::unbounded::<FromBevy>();
+        let finish_tx = life_tx.clone();
+        let bridge = ClientBridge::with_semantics(7, NoSemantics);
+        let mut app = test_app(ctrl_rx, life_tx);
+        app.add_systems(
+            Last,
+            |shutdown: Option<Res<BackendShutdown>>, mut exit: MessageWriter<AppExit>| {
+                if shutdown.is_some() {
+                    exit.write(AppExit::error());
+                }
+            },
+        );
+        ctrl_tx.send(BevyControlMsg::Shutdown).unwrap();
+
+        let exit = run_app_loop::<DefaultSpec>(app, &EngineConfig::default(), &bridge);
+        assert!(exit.is_error(), "终帧 Last 的错误 AppExit 必须被捕获");
+        assert_eq!(app_exit_code(&exit), 1);
+
+        let _finish_code = finish_run(Ok(exit), 7, finish_tx);
+        let payloads: Vec<_> = life_rx.try_iter().map(|m| m.payload).collect();
+        assert!(
+            payloads
+                .iter()
+                .any(|p| matches!(p, BevyLifecycleMsg::Started)),
+            "首帧成功后应确认 Started"
+        );
+        assert!(
+            payloads
+                .iter()
+                .any(|p| matches!(p, BevyLifecycleMsg::Stopped(1))),
+            "finish_run 必须把终帧错误码原样回送为 Stopped(1)"
+        );
+    }
+
+    /// 正常 Shutdown：终帧消费 `BackendShutdown` 后仍返回 Success，
+    /// `finish_run` 回送 `Stopped(0)`。
+    #[test]
+    fn shutdown_final_frame_without_error_is_success() {
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (life_tx, life_rx) = crossbeam_channel::unbounded::<FromBevy>();
+        let finish_tx = life_tx.clone();
+        let bridge = ClientBridge::with_semantics(7, NoSemantics);
+        let mut app = test_app(ctrl_rx, life_tx);
+        let saw_shutdown = Arc::new(AtomicBool::new(false));
+        let saw_shutdown_system = Arc::clone(&saw_shutdown);
+        app.add_systems(Last, move |shutdown: Option<Res<BackendShutdown>>| {
+            if shutdown.is_some() {
+                saw_shutdown_system.store(true, Ordering::SeqCst);
+            }
+        });
+        ctrl_tx.send(BevyControlMsg::Shutdown).unwrap();
+
+        let exit = run_app_loop::<DefaultSpec>(app, &EngineConfig::default(), &bridge);
+        assert!(!exit.is_error());
+        assert_eq!(app_exit_code(&exit), 0);
+        assert!(
+            saw_shutdown.load(Ordering::SeqCst),
+            "Shutdown 终帧必须携带 BackendShutdown"
+        );
+
+        let _finish_code = finish_run(Ok(exit), 7, finish_tx);
+        let payloads: Vec<_> = life_rx.try_iter().map(|m| m.payload).collect();
+        assert!(
+            payloads
+                .iter()
+                .any(|p| matches!(p, BevyLifecycleMsg::Stopped(0))),
+            "正常 Shutdown 必须回送 Stopped(0)"
+        );
+    }
+
+    /// Shutdown 终帧必须把时间输入清零：即使上一帧留下巨大 delta，
+    /// 终帧也不能再执行任何 FixedUpdate。
+    #[test]
+    fn shutdown_final_frame_does_not_step_fixed_schedule() {
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (life_tx, _life_rx) = crossbeam_channel::unbounded::<FromBevy>();
+        let bridge = ClientBridge::with_semantics(7, NoSemantics);
+        let mut app = test_app(ctrl_rx, life_tx);
+
+        let fixed_steps = Arc::new(AtomicUsize::new(0));
+        let steps_before_final = Arc::new(AtomicUsize::new(0));
+        let fixed_steps_system = Arc::clone(&fixed_steps);
+        app.add_systems(FixedUpdate, move || {
+            fixed_steps_system.fetch_add(1, Ordering::SeqCst);
+        });
+        let ctrl_tx_system = ctrl_tx.clone();
+        let steps_system = Arc::clone(&fixed_steps);
+        let before_system = Arc::clone(&steps_before_final);
+        app.add_systems(
+            Update,
+            move |mut runs: Local<u32>, mut strategy: ResMut<TimeUpdateStrategy>| {
+                *runs += 1;
+                if *runs == 2 {
+                    before_system.store(steps_system.load(Ordering::SeqCst), Ordering::SeqCst);
+                    // 故意留下上一帧的巨大 delta，终帧必须改回 ZERO。
+                    *strategy = TimeUpdateStrategy::ManualDuration(Duration::from_secs(1));
+                    ctrl_tx_system.send(BevyControlMsg::Shutdown).unwrap();
+                }
+            },
+        );
+
+        let exit = run_app_loop::<DefaultSpec>(app, &EngineConfig::default(), &bridge);
+        assert!(!exit.is_error());
+        assert_eq!(
+            fixed_steps.load(Ordering::SeqCst),
+            steps_before_final.load(Ordering::SeqCst),
+            "Shutdown 终帧沿用了上一帧 delta，额外执行了固定步"
         );
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::world::ModuleRole;
 use crate::{
     app::CoreGame,
     gameplay::death::{DamageEvent, Deaths},
@@ -91,7 +92,12 @@ fn room_public_plan_binds_without_planning_or_private_state() {
     use crate::app::CoreGameBuilder;
     use game_engine::rules::planner_calls_on_current_thread;
     let mut server = room_candidate(60.);
+    assert!(server.world().get_resource::<SimulationRole>().is_none());
     let room = RuleRoom::host(&mut server).unwrap();
+    assert_eq!(
+        *server.world().resource::<SimulationRole>(),
+        SimulationRole::ServerAuthority
+    );
     let original = room.public_plan(&server).unwrap();
     server.world_mut().spawn((
         StableEntityId(777),
@@ -111,9 +117,13 @@ fn room_public_plan_binds_without_planning_or_private_state() {
             original.clone()
         )
         .is_err());
+    assert!(room
+        .prepare_replica(CoreGameBuilder::default().read_only(true), original.clone())
+        .is_err());
     let candidate = room
         .prepare_replica(CoreGameBuilder::default(), original)
         .unwrap();
+    assert_eq!(candidate.role(), ModuleRole::Replica);
     let mut client = App::new();
     client
         .add_plugins((
@@ -123,8 +133,18 @@ fn room_public_plan_binds_without_planning_or_private_state() {
         ))
         .insert_resource(Time::<Fixed>::from_duration(room.timestep()));
     candidate.install(&mut client);
+    assert_eq!(
+        *client.world().resource::<SimulationRole>(),
+        SimulationRole::ClientReplica
+    );
     room.join(&mut client).unwrap();
+    assert_eq!(
+        *client.world().resource::<SimulationRole>(),
+        SimulationRole::ClientReplica
+    );
     assert_eq!(planner_calls_on_current_thread(), before);
+    assert_eq!(client.world().resource::<RuleTick>().0, 0);
+    client.world_mut().run_schedule(FixedUpdate);
     assert_eq!(client.world().resource::<RuleTick>().0, 0);
 }
 

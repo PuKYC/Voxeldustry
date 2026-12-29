@@ -30,7 +30,10 @@ use game_core::presentation::event::{PresentationEvent, TimedPresentationEvent};
 use game_core::presentation::packed;
 use game_core::presentation::payload::{ExtField, ExtValue, ModFieldVis, SyncPayload};
 use game_core::presentation::semantics;
-use game_core::presentation::{PresentationCommand, PresentationFrame};
+use game_core::presentation::{
+    Audience, FieldBatch, FieldCatalog, FieldCatalogEntry, PresentationCommand, PresentationFrame,
+    SampleMethod, SampleResolution, ValueType, ViewValueType,
+};
 use game_core::rules::{
     Action, Attribute, RuleTraceSnapshot, TraceEntry, TraceEvent, TracePhase, TraceSubject, Trigger,
 };
@@ -452,6 +455,242 @@ fn command_to_dictionary(command: &PresentationCommand) -> VarDictionary {
         }
     }
 
+    out
+}
+
+// ─────────────── 通用批量表现字段桥（目录 / 批量采样结果的机械转换） ───────────────
+//
+// 授权过滤、短 ID 分配、采样/插值、撤权重置全部在 game-engine/game-core；本文件只把
+// 纯数据原样搬成 Godot Variant，不做任何玩法分支或二次插值。
+
+fn field_value_type_code(value_type: ValueType) -> i64 {
+    match value_type {
+        ValueType::I32 => 0,
+        ValueType::Bool => 1,
+        ValueType::StableEntityId => 2,
+    }
+}
+
+fn field_display_type_code(display_type: ViewValueType) -> i64 {
+    match display_type {
+        ViewValueType::F32 => 0,
+    }
+}
+
+fn field_audience_code(audience: Audience) -> i64 {
+    match audience {
+        Audience::ServerOnly => 0,
+        Audience::Owner => 1,
+        Audience::Subscribers => 2,
+    }
+}
+
+fn field_sample_code(sample: SampleMethod) -> i64 {
+    match sample {
+        SampleMethod::Linear => 0,
+        SampleMethod::Step => 1,
+    }
+}
+
+fn field_resolution_code(resolution: SampleResolution) -> i64 {
+    match resolution {
+        SampleResolution::Exact => 0,
+        SampleResolution::Interpolated => 1,
+        SampleResolution::Stepped => 2,
+        SampleResolution::Held => 3,
+    }
+}
+
+/// 单一授权短目录条目 → 纯数据契约（便于无 Godot 运行时的单测锁死键与编码）。
+#[derive(Debug, PartialEq)]
+struct FieldCatalogEntryContract {
+    short_id: i64,
+    component: String,
+    component_type_id: i64,
+    source_field_id: i64,
+    source_name: String,
+    alias: String,
+    source_type: i64,
+    display_type: i64,
+    source_unit: String,
+    audience: i64,
+    sample: i64,
+}
+
+fn field_entry_contract(entry: &FieldCatalogEntry) -> FieldCatalogEntryContract {
+    FieldCatalogEntryContract {
+        short_id: i64::from(entry.short_id.get()),
+        component: entry.component.clone(),
+        component_type_id: i64::from(entry.component_type_id.get()),
+        source_field_id: i64::from(entry.source_field_id.get()),
+        source_name: entry.source_name.clone(),
+        alias: entry.alias.clone(),
+        source_type: field_value_type_code(entry.source_type),
+        display_type: field_display_type_code(entry.display_type),
+        source_unit: entry.source_unit.clone().unwrap_or_default(),
+        audience: field_audience_code(entry.audience),
+        sample: field_sample_code(entry.sample),
+    }
+}
+
+/// 授权短目录 → 纯数据契约。
+#[derive(Debug, PartialEq)]
+struct FieldCatalogContract {
+    version: i64,
+    public_catalog_version: i64,
+    fields: Vec<FieldCatalogEntryContract>,
+}
+
+fn field_catalog_contract(catalog: &FieldCatalog) -> FieldCatalogContract {
+    let public_version = catalog.public_catalog_version();
+    FieldCatalogContract {
+        version: i64::from(catalog.version().get()),
+        public_catalog_version: public_version
+            .map_or(-1, |version| rule_trace_u64_to_i64(version.get())),
+        // 只有从逐连接授权公共目录构造的短目录才能跨到 Godot；冻结全目录（无公共
+        // 版本）即使误传也失败关闭为空字段，绝不泄漏其中的私有别名。
+        fields: if public_version.is_some() {
+            catalog.entries().iter().map(field_entry_contract).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// 授权短目录 → `Dictionary`。
+///
+/// ```text
+/// { version, public_catalog_version,
+///   fields: [ { short_id, component, component_type_id, source_field_id,
+///               source_name, alias, source_type, display_type, source_unit,
+///               audience, sample } ] }
+/// ```
+///
+/// `public_catalog_version == -1` 表示目录未绑定逐连接公共目录（或已失败关闭）。
+pub fn field_catalog_to_dictionary(catalog: &FieldCatalog) -> VarDictionary {
+    let contract = field_catalog_contract(catalog);
+    let mut out = VarDictionary::new();
+    out.set("version", contract.version);
+    out.set("public_catalog_version", contract.public_catalog_version);
+    let mut fields: Array<VarDictionary> = Array::new();
+    for entry in &contract.fields {
+        let mut row = VarDictionary::new();
+        row.set("short_id", entry.short_id);
+        row.set("component", entry.component.as_str());
+        row.set("component_type_id", entry.component_type_id);
+        row.set("source_field_id", entry.source_field_id);
+        row.set("source_name", entry.source_name.as_str());
+        row.set("alias", entry.alias.as_str());
+        row.set("source_type", entry.source_type);
+        row.set("display_type", entry.display_type);
+        row.set("source_unit", entry.source_unit.as_str());
+        row.set("audience", entry.audience);
+        row.set("sample", entry.sample);
+        fields.push(&row);
+    }
+    out.set("fields", &fields);
+    out
+}
+
+#[derive(Debug, PartialEq)]
+struct FieldSampleContract {
+    entity: i64,
+    field: i64,
+    generation: i64,
+    value: f32,
+    resolution: i64,
+}
+
+#[derive(Debug, PartialEq)]
+struct ExpiredFieldContract {
+    entity: i64,
+    field: i64,
+    generation: i64,
+}
+
+/// 批量采样结果 → 纯数据契约。
+#[derive(Debug, PartialEq)]
+struct FieldBatchContract {
+    observer: i64,
+    session: i64,
+    catalog_version: i64,
+    public_catalog_version: i64,
+    render_tick: f64,
+    samples: Vec<FieldSampleContract>,
+    expired: Vec<ExpiredFieldContract>,
+}
+
+fn field_batch_contract(batch: &FieldBatch) -> FieldBatchContract {
+    FieldBatchContract {
+        observer: rule_trace_u64_to_i64(batch.observer.get()),
+        session: batch
+            .session
+            .map_or(-1, |session| rule_trace_u64_to_i64(session.get())),
+        catalog_version: i64::from(batch.catalog_version.get()),
+        public_catalog_version: batch
+            .public_catalog_version
+            .map_or(-1, |version| rule_trace_u64_to_i64(version.get())),
+        render_tick: batch.render_tick,
+        samples: batch
+            .samples
+            .iter()
+            .map(|sample| FieldSampleContract {
+                entity: rule_trace_u64_to_i64(sample.entity.0),
+                field: i64::from(sample.field.get()),
+                generation: rule_trace_u64_to_i64(sample.generation.get()),
+                value: sample.value,
+                resolution: field_resolution_code(sample.resolution),
+            })
+            .collect(),
+        expired: batch
+            .expired
+            .iter()
+            .map(|field| ExpiredFieldContract {
+                entity: rule_trace_u64_to_i64(field.entity.0),
+                field: i64::from(field.field.get()),
+                generation: rule_trace_u64_to_i64(field.generation.get()),
+            })
+            .collect(),
+    }
+}
+
+/// 批量字段采样结果 → `Dictionary`。
+///
+/// ```text
+/// { observer, session, catalog_version, public_catalog_version, render_tick,
+///   samples: [ { entity, field, generation, value, resolution } ],
+///   expired: [ { entity, field, generation } ] }
+/// ```
+///
+/// `session == -1` 表示断线/未握手；值已由 Rust 解析完成，Godot 不得二次插值。
+pub fn field_batch_to_dictionary(batch: &FieldBatch) -> VarDictionary {
+    let contract = field_batch_contract(batch);
+    let mut out = VarDictionary::new();
+    out.set("observer", contract.observer);
+    out.set("session", contract.session);
+    out.set("catalog_version", contract.catalog_version);
+    out.set("public_catalog_version", contract.public_catalog_version);
+    out.set("render_tick", contract.render_tick);
+    let mut samples: Array<VarDictionary> = Array::new();
+    for sample in &contract.samples {
+        let mut row = VarDictionary::new();
+        row.set("entity", sample.entity);
+        row.set("field", sample.field);
+        row.set("generation", sample.generation);
+        row.set("value", sample.value);
+        row.set("resolution", sample.resolution);
+        samples.push(&row);
+    }
+    out.set("samples", &samples);
+    let mut expired: Array<VarDictionary> = Array::new();
+    for field in &contract.expired {
+        let mut row = VarDictionary::new();
+        row.set("entity", field.entity);
+        row.set("field", field.field);
+        row.set("generation", field.generation);
+        expired.push(&row);
+    }
+    out.set("expired", &expired);
     out
 }
 
@@ -1467,10 +1706,17 @@ fn rule_trace_entry_to_dictionary(entry: &RuleTraceEntryContract) -> VarDictiona
 #[cfg(test)]
 mod tests {
     use super::{
+        field_audience_code, field_batch_contract, field_catalog_contract, field_display_type_code,
+        field_entry_contract, field_resolution_code, field_sample_code, field_value_type_code,
         rule_diff_contract, rule_schema_to_i64, rule_step_nanos_to_i64, rule_survival_to_i64,
-        rule_trace_contract, voxel_table_data, ModuleDiffContract, RuleDiffContract,
-        RuleFieldDiffContract, RuleTraceEventContract, RuleTraceOperationContract,
-        VOXEL_TABLE_KEYS,
+        rule_trace_contract, voxel_table_data, FieldCatalogEntryContract, ModuleDiffContract,
+        RuleDiffContract, RuleFieldDiffContract, RuleTraceEventContract,
+        RuleTraceOperationContract, VOXEL_TABLE_KEYS,
+    };
+    use game_core::presentation::FieldId;
+    use game_core::presentation::{
+        Audience, FieldBatch, FieldCatalog, FieldCatalogEntry, FieldShortId, ObserverId,
+        SampleMethod, SampleResolution, StableTypeId, ValueType, ViewValueType,
     };
     use game_core::rules::{
         Action, Attribute, Condition, RuleChangeKind, RuleTraceSnapshot, TraceEntry, TraceEvent,
@@ -1837,5 +2083,81 @@ mod tests {
                 operation: None,
             }
         );
+    }
+    #[test]
+    fn field_catalog_entry_contract_maps_metadata_without_business_logic() {
+        let entry = FieldCatalogEntry {
+            short_id: FieldShortId::new(3).unwrap(),
+            component: "lab:thermal".into(),
+            component_type_id: StableTypeId::new(7001),
+            source_field_id: FieldId::new(1),
+            source_name: "current_mc".into(),
+            alias: "temperature_c".into(),
+            source_type: ValueType::I32,
+            display_type: ViewValueType::F32,
+            source_unit: Some("milli_celsius".into()),
+            audience: Audience::Subscribers,
+            sample: SampleMethod::Linear,
+        };
+        let contract = field_entry_contract(&entry);
+        assert_eq!(
+            contract,
+            FieldCatalogEntryContract {
+                short_id: 3,
+                component: "lab:thermal".into(),
+                component_type_id: 7001,
+                source_field_id: 1,
+                source_name: "current_mc".into(),
+                alias: "temperature_c".into(),
+                source_type: 0,
+                display_type: 0,
+                source_unit: "milli_celsius".into(),
+                audience: 2,
+                sample: 0,
+            }
+        );
+        assert_eq!(field_value_type_code(ValueType::I32), 0);
+        assert_eq!(field_value_type_code(ValueType::Bool), 1);
+        assert_eq!(field_value_type_code(ValueType::StableEntityId), 2);
+        assert_eq!(field_display_type_code(ViewValueType::F32), 0);
+        assert_eq!(field_audience_code(Audience::ServerOnly), 0);
+        assert_eq!(field_audience_code(Audience::Owner), 1);
+        assert_eq!(field_audience_code(Audience::Subscribers), 2);
+        assert_eq!(field_sample_code(SampleMethod::Linear), 0);
+        assert_eq!(field_sample_code(SampleMethod::Step), 1);
+        assert_eq!(field_resolution_code(SampleResolution::Exact), 0);
+        assert_eq!(field_resolution_code(SampleResolution::Interpolated), 1);
+        assert_eq!(field_resolution_code(SampleResolution::Stepped), 2);
+        assert_eq!(field_resolution_code(SampleResolution::Held), 3);
+    }
+
+    #[test]
+    fn empty_field_catalog_and_batch_contracts_are_fail_closed_defaults() {
+        let catalog = FieldCatalog::empty();
+        let catalog_contract = field_catalog_contract(&catalog);
+        assert_eq!(
+            catalog_contract,
+            super::FieldCatalogContract {
+                version: i64::from(catalog.version().get()),
+                public_catalog_version: -1,
+                fields: Vec::new(),
+            }
+        );
+
+        let batch = FieldBatch {
+            observer: ObserverId::new(7),
+            session: None,
+            catalog_version: catalog.version(),
+            public_catalog_version: None,
+            render_tick: 0.0,
+            samples: Vec::new(),
+            expired: Vec::new(),
+        };
+        let contract = field_batch_contract(&batch);
+        assert_eq!(contract.observer, 7);
+        assert_eq!(contract.session, -1);
+        assert_eq!(contract.public_catalog_version, -1);
+        assert!(contract.samples.is_empty());
+        assert!(contract.expired.is_empty());
     }
 }

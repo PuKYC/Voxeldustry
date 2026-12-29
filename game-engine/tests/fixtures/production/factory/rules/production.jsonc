@@ -1,0 +1,35 @@
+{
+  "schema": 2,
+  "definitions": [
+    {
+      "id": "factory:produce",
+      "phase": "engine:simulate",
+      "priority": 0,
+      "query": { "all": ["factory:production", "factory:machine"] },
+      "when": {
+        "all": [
+          {
+            "op": "core:eq",
+            "left": { "field": "factory:machine.enabled" },
+            "right": true
+          },
+          {
+            "op": "core:lt",
+            "left": { "field": "factory:production.progress" },
+            "right": { "field": "factory:production.quota" }
+          }
+        ]
+      },
+      "trigger": { "kind": "interval", "ticks": 3 },
+      "actions": [
+        {
+          "op": "core:step_toward_i32",
+          "write": "factory:production.progress",
+          "target": { "field": "factory:production.quota" },
+          "step": { "field": "factory:machine.rate" }
+        }
+      ]
+    }
+  ],
+  "overrides": []
+}

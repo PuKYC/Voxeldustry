@@ -29,8 +29,8 @@ use game_engine::voxel::{
 use crate::gameplay::GameplaySet;
 use crate::voxel::{PendingUnloads, StagedChunks};
 
-use placement::spawn_ready_actors;
-pub use placement::{ActorSpawnQueue, ActorSpawnRequest};
+use placement::{expire_actor_requests, spawn_ready_actors};
+pub use placement::{ActorAdmissionConfig, ActorSpawnQueue, ActorSpawnRequest};
 
 // Include the floor chunk even while the feet are resting just above a chunk boundary.
 const CONTACT_MARGIN: f32 = 0.05;
@@ -49,6 +49,12 @@ impl ActorFootprint {
     /// Both corners must be finite and ordered. Invalid bounds fail closed.
     pub const fn new(min: Vec3, max: Vec3) -> Self {
         Self { min, max }
+    }
+
+    /// Read-only bounds; `None` unless both corners are finite and ordered.
+    pub fn corners(self) -> Option<(Vec3, Vec3)> {
+        (self.min.is_finite() && self.max.is_finite() && self.min.cmple(self.max).all())
+            .then_some((self.min, self.max))
     }
 
     fn chunks(self, volume: &VoxVolume, from: Vec3, to: Vec3) -> Option<ChunkRange> {
@@ -251,11 +257,22 @@ fn pin_actor_chunks(
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ActorAdmissionSet;
 
+/// 直接构造旧插件入口：内部仍走世界二级模块计划，保持旧行为（含物理守卫）。
+#[allow(dead_code)]
 pub(super) struct ActorAdmissionPlugin;
 
 impl Plugin for ActorAdmissionPlugin {
     fn build(&self, app: &mut App) {
+        crate::world::install_actor_admission(app);
+    }
+}
+
+struct ActorAdmissionCorePlugin;
+
+impl Plugin for ActorAdmissionCorePlugin {
+    fn build(&self, app: &mut App) {
         app.init_resource::<ActorSpawnQueue>()
+            .init_resource::<ActorAdmissionConfig>()
             .init_resource::<MotionProbes>()
             .configure_sets(
                 FixedUpdate,
@@ -269,14 +286,121 @@ impl Plugin for ActorAdmissionPlugin {
             )
             .add_systems(
                 FixedUpdate,
-                (
-                    pin_actor_chunks
-                        .in_set(GameTickSet::Residency)
-                        .before(ResidencySet::Collect),
-                    spawn_ready_actors.in_set(ActorAdmissionSet),
-                ),
+                pin_actor_chunks
+                    .in_set(GameTickSet::Residency)
+                    .before(ResidencySet::Collect),
             );
-        #[cfg(feature = "physics")]
+    }
+}
+
+pub(super) fn install_admission_core(app: &mut App) {
+    if !app.is_plugin_added::<ActorAdmissionCorePlugin>() {
+        app.add_plugins(ActorAdmissionCorePlugin);
+    }
+}
+
+struct ActorAdmissionSpawnPlugin;
+
+impl Plugin for ActorAdmissionSpawnPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            FixedUpdate,
+            (
+                expire_actor_requests
+                    .in_set(GameTickSet::Residency)
+                    .before(pin_actor_chunks),
+                spawn_ready_actors.in_set(ActorAdmissionSet),
+            ),
+        );
+    }
+}
+
+pub(super) fn install_admission_spawn(app: &mut App) {
+    if !app.is_plugin_added::<ActorAdmissionSpawnPlugin>() {
+        app.add_plugins(ActorAdmissionSpawnPlugin);
+    }
+}
+
+#[cfg(feature = "physics")]
+struct ActorAdmissionPhysicsPlugin;
+
+#[cfg(feature = "physics")]
+impl Plugin for ActorAdmissionPhysicsPlugin {
+    fn build(&self, app: &mut App) {
         physics::install(app);
+    }
+}
+
+#[cfg(feature = "physics")]
+pub(super) fn install_admission_physics(app: &mut App) {
+    if !app.is_plugin_added::<ActorAdmissionPhysicsPlugin>() {
+        app.add_plugins(ActorAdmissionPhysicsPlugin);
+    }
+}
+
+#[cfg(not(feature = "physics"))]
+pub(super) fn install_admission_physics(_app: &mut App) {}
+
+#[cfg(test)]
+mod module_tests {
+    use super::*;
+
+    #[test]
+    fn actor_admission_plan_installs_core_spawn_and_cfg_physics_plugins() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        crate::world::install_actor_admission(&mut app);
+
+        assert!(app.is_plugin_added::<ActorAdmissionCorePlugin>());
+        assert!(app.is_plugin_added::<ActorAdmissionSpawnPlugin>());
+        assert!(app.world().contains_resource::<ActorSpawnQueue>());
+        assert!(app.world().contains_resource::<ActorAdmissionConfig>());
+        assert!(app.world().contains_resource::<MotionProbes>());
+        #[cfg(feature = "physics")]
+        assert!(app.is_plugin_added::<ActorAdmissionPhysicsPlugin>());
+    }
+
+    #[test]
+    fn direct_actor_admission_plugin_uses_same_plan_and_dedupes() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(ActorAdmissionPlugin);
+        crate::world::install_actor_admission(&mut app);
+
+        assert!(app.is_plugin_added::<ActorAdmissionCorePlugin>());
+        assert!(app.is_plugin_added::<ActorAdmissionSpawnPlugin>());
+        assert!(app.world().contains_resource::<ActorSpawnQueue>());
+        #[cfg(feature = "physics")]
+        assert!(app.is_plugin_added::<ActorAdmissionPhysicsPlugin>());
+    }
+
+    #[test]
+    fn readonly_and_replica_assembly_keep_facts_but_omit_spawn() {
+        for setup in ["readonly_session", "simulation_readonly", "replica"] {
+            let mut app = App::new();
+            match setup {
+                "readonly_session" => {
+                    app.insert_resource(crate::input::ReadOnlySession);
+                }
+                "simulation_readonly" => {
+                    app.insert_resource(crate::rules::SimulationRole::ReadOnly);
+                }
+                "replica" => {
+                    app.insert_resource(crate::rules::SimulationRole::ClientReplica);
+                }
+                _ => unreachable!(),
+            }
+            app.add_plugins(MinimalPlugins);
+            app.add_plugins(ActorAdmissionPlugin);
+
+            assert!(app.is_plugin_added::<ActorAdmissionCorePlugin>());
+            assert!(app.world().contains_resource::<ActorSpawnQueue>());
+            assert!(app.world().contains_resource::<ActorAdmissionConfig>());
+            assert!(app.world().contains_resource::<MotionProbes>());
+            assert!(
+                !app.is_plugin_added::<ActorAdmissionSpawnPlugin>(),
+                "{setup} 实际装配不得安装生成模块"
+            );
+        }
     }
 }

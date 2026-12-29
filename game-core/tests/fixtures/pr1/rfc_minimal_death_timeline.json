@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "source": "docs/待办/Voxeldustry-Simulation-Engine-RFC.md §7.4",
+  "note": "生命1、饥饿0、周期60；首个匹配步为1，第61步伤害并受理死亡，第62步Actor接收并最终移除。",
+  "entity": 42,
+  "actor": "player",
+  "health": 1,
+  "hunger": 0,
+  "period": 60,
+  "changes": [],
+  "split_after": [60, 61, 62],
+  "until": 75,
+  "expected": {
+    "damage_ticks": [61],
+    "death_accepted_ticks": [61],
+    "actor_die_ticks": [62],
+    "removed_ticks": [62],
+    "deaths": 1
+  }
+}

@@ -1,0 +1,509 @@
+//! 新版编译生存的独立后台启动入口（无体素、离线权威、仅内存）。
+//!
+//! 本入口只装配显式固定的非体素 profile，准备阶段仍在内存中冻结生存定义，
+//! 再由 [`PreparedGame::install_compiled_survival`] 转换为可信 API4 生存宿主，
+//! 不接旧存档、流式世界或旧规则执行器。
+//!
+//! 启动时生成一个真实本地玩家（稳定 ID、Actor 实例、生存初值），并复用
+//! `PresentationPlugin` / `CoreRequiredPerception` 的既有权限门控发布可见字段；
+//! 同时以固定本地观察者订阅并独占该玩家所有权，将 `LocalProjection` 经标准
+//! `install_field_publish` 发布到 `ClientBridge` 字段单槽。
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+
+use bevy::prelude::*;
+use crossbeam_channel::{Receiver, Sender};
+use game_engine::actor::ActorRuntime;
+use game_engine::aoi::AoiObserver;
+use game_engine::backend::{
+    self, BevyControlMsg, EngineConfig, FromBevy, GameModule, ModuleBuildFailure,
+};
+use game_engine::bridge::FieldFrameSlot;
+use game_engine::dynamic::DynamicWorld;
+use game_engine::identity::{
+    StableEntityId, StableEntityIndex, StableIdAllocator, StableIdWorldExt,
+};
+use game_engine::projection::ObserverId;
+use game_engine::rollback::RenderHistory;
+use game_engine::spatial::Size;
+
+use crate::actor::{LookDelta, MoveDirection};
+use crate::app::{CoreGameBuilder, GameDefinition};
+use crate::gameplay::Velocity;
+use crate::input::control::{
+    ControlledBy, ControlsEntity, InputSource, InputSourceId, LocalPlayer,
+};
+use crate::input::snapshot::{InputBuffer, PlayerInput};
+use crate::input::ActorInputCaps;
+use crate::mods::default_core_mods;
+use crate::prediction::{Snapshot, HISTORY_CAPACITY};
+use crate::presentation::local_projection::{LocalProjection, LocalProjectionPlugin};
+use crate::presentation::payload::PresentationState;
+use crate::presentation::PresentedTransform;
+use crate::privacy::{CoreRequiredPerception, ExactHealth, PerceptionMask};
+use crate::rules::source::Options as RuleOptions;
+use crate::rules::{Hunger, SurvivalDefaults};
+use crate::simulation_rules::CompiledSurvivalHost;
+use crate::spec::{ClientBridge, CoreSpec, SessionTables};
+use crate::static_data::prototype::{Prototype, PROTOTYPE_PLAYER};
+use crate::static_data::ObjectTablesHandle;
+
+/// 编译生存启动固定步频与渲染帧频（官方 60 Hz）。
+pub const COMPILED_SURVIVAL_HZ: f64 = 60.0;
+
+/// 编译生存固定 profile：只含非体素插件，不加载 world / streaming / 体素保存。
+pub const COMPILED_SURVIVAL_PROFILE: &[&str] = &[
+    "input",
+    "presentation",
+    "stable_id",
+    "spatial",
+    "aoi",
+    "gameplay",
+    "movement",
+    "death",
+    "camera",
+    "prediction",
+    "sync_register",
+];
+
+/// 本地玩家输入源 ID。
+const LOCAL_SOURCE: InputSourceId = InputSourceId(1);
+
+/// 本地玩家观察半径，与既有本地玩家装配保持一致。
+const PLAYER_OBSERVER_RADIUS: f32 = 70.0;
+
+/// 旧式本地玩家只有该感知位；生存组件要求 0b0100，因此血量默认不向本地泄露。
+const LOCAL_PLAYER_PERCEPTION: u32 = 0b0001;
+
+/// 单机权威直通投影的固定本地观察者。
+const LOCAL_OBSERVER: ObserverId = ObserverId::new(1);
+
+struct CompiledSessionOutputs {
+    tables_tx: Sender<SessionTables>,
+    objects_tx: Sender<ObjectTablesHandle>,
+}
+
+struct CompiledSurvivalModule {
+    field_slot: FieldFrameSlot,
+    outputs: Option<CompiledSessionOutputs>,
+}
+
+impl GameModule<CoreSpec> for CompiledSurvivalModule {
+    fn build(&self, app: &mut App) {
+        if let Err(failure) = self.assemble(app) {
+            app.insert_resource(failure);
+        }
+    }
+}
+
+impl CompiledSurvivalModule {
+    fn assemble(&self, app: &mut App) -> Result<(), ModuleBuildFailure> {
+        // 编译生存预检要求目标 App 已有固定步时钟；runner 之后会按同一 60 Hz 写入。
+        app.insert_resource(Time::<Fixed>::from_hz(COMPILED_SURVIVAL_HZ));
+        let prepared = CoreGameBuilder::new(default_core_mods(), &BTreeMap::new())
+            .profile(COMPILED_SURVIVAL_PROFILE)
+            .offline_rule_options(RuleOptions::survival(true))
+            .try_prepare()
+            .map_err(|error| ModuleBuildFailure {
+                code: error.code().to_owned(),
+                message: format!("编译生存准备失败：{error}"),
+            })?;
+        prepared
+            .install_compiled_survival(app)
+            .map_err(|error| ModuleBuildFailure {
+                code: error.code().to_owned(),
+                message: format!("编译生存装配失败：{error}"),
+            })?;
+        let simulation = app
+            .world()
+            .get_resource::<CompiledSurvivalHost>()
+            .ok_or_else(|| ModuleBuildFailure {
+                code: "compiled_survival.missing_host".to_owned(),
+                message: "编译生存装配后缺少 CompiledSurvivalHost".to_string(),
+            })?
+            .simulation()
+            .clone();
+        let dynamic =
+            DynamicWorld::bind_compiled(app.world_mut(), &simulation).map_err(|error| {
+                ModuleBuildFailure {
+                    code: "compiled_survival.dynamic".to_owned(),
+                    message: format!("编译生存动态字段绑定失败：{error}"),
+                }
+            })?;
+        let player_id =
+            spawn_compiled_player(app.world_mut()).map_err(|message| ModuleBuildFailure {
+                code: "compiled_survival.player_spawn".to_owned(),
+                message,
+            })?;
+        // 先预检投影构造，避免插件 build 内的 expect 在后台线程 panic。
+        LocalProjection::new(app.world_mut(), &simulation, &dynamic, LOCAL_OBSERVER).map_err(
+            |error| ModuleBuildFailure {
+                code: "compiled_survival.projection".to_owned(),
+                message: format!("编译生存字段投影装配失败：{error}"),
+            },
+        )?;
+        app.add_plugins(LocalProjectionPlugin::new(
+            simulation,
+            dynamic,
+            LOCAL_OBSERVER,
+        ));
+        let bound = {
+            let mut local = app.world_mut().resource_mut::<LocalProjection>();
+            local.subscribe(player_id) && local.own(player_id)
+        };
+        if !bound {
+            return Err(ModuleBuildFailure {
+                code: "compiled_survival.projection_owner".to_owned(),
+                message: "本地观察者订阅并绑定唯一玩家所有权失败".to_string(),
+            });
+        }
+        // 复用标准字段发布接口并与桥共享同一字段单槽。
+        crate::presentation::install_field_publish(app, self.field_slot.clone());
+        if let Some(outputs) = &self.outputs {
+            let tables = app.world().resource::<GameDefinition>().tables().clone();
+            let _ = outputs.tables_tx.try_send(tables);
+            let objects = app.world().resource::<ObjectTablesHandle>().clone();
+            let _ = outputs.objects_tx.try_send(objects);
+        }
+        Ok(())
+    }
+}
+
+fn spawn_compiled_player(world: &mut World) -> Result<StableEntityId, String> {
+    if !world.contains_resource::<StableIdAllocator>()
+        || !world.contains_resource::<StableEntityIndex>()
+    {
+        return Err("编译生存玩家缺少稳定 ID 资源".to_string());
+    }
+    if !world.contains_resource::<SurvivalDefaults>() {
+        return Err("编译生存玩家缺少 SurvivalDefaults".to_string());
+    }
+    let archetype = world
+        .get_resource::<ActorRuntime>()
+        .and_then(|runtime| runtime.archetype_id("player"))
+        .ok_or_else(|| "编译生存玩家缺少 player 原型".to_string())?;
+
+    let (entity, id) = world.spawn_stable((
+        Transform::from_translation(Vec3::ZERO),
+        Size(None),
+        Prototype::new(PROTOTYPE_PLAYER),
+        PresentationState::idle(),
+        PerceptionMask(LOCAL_PLAYER_PERCEPTION),
+        AoiObserver::new(PLAYER_OBSERVER_RADIUS),
+        MoveDirection::default(),
+        LookDelta::default(),
+        InputBuffer::default(),
+        ActorInputCaps::default(),
+        RenderHistory::<Snapshot>::predicted(HISTORY_CAPACITY),
+        LocalPlayer,
+        ControlledBy {
+            source: LOCAL_SOURCE,
+        },
+    ));
+    if let Err(error) = crate::actor::attach_actor(world, entity, archetype) {
+        world.despawn(entity);
+        world
+            .resource_mut::<StableEntityIndex>()
+            .remove_by_entity(entity);
+        return Err(format!("挂接编译生存玩家 Actor 失败：{error}"));
+    }
+    world.entity_mut(entity).insert((
+        PlayerInput::default(),
+        PresentedTransform::default(),
+        Velocity { linear: Vec3::ZERO },
+    ));
+    crate::gameplay::survival::attach_survival_if_enabled(world, entity);
+    let has_survival = world.get::<ExactHealth>(entity).is_some()
+        && world.get::<Hunger>(entity).is_some()
+        && world.get::<CoreRequiredPerception>(entity).is_some();
+    if !has_survival {
+        world.despawn(entity);
+        world
+            .resource_mut::<StableEntityIndex>()
+            .remove_by_entity(entity);
+        return Err("编译生存玩家缺少生命/饥饿初始化".to_string());
+    }
+    world.spawn((
+        InputSource { id: LOCAL_SOURCE },
+        ControlsEntity { target: id },
+    ));
+    Ok(id)
+}
+
+/// 独立启动编译生存后台 App。
+///
+/// 固定 60 Hz、无体素、离线权威、仅内存；不读旧存档、不安装旧执行器，
+/// 也不改变默认 [`run_bevy_backend`](super::run_bevy_backend) 入口。
+pub fn run_bevy_backend_compiled_survival(
+    ctrl_rx: Receiver<BevyControlMsg>,
+    life_tx: Sender<FromBevy>,
+    session: u64,
+    bridge: ClientBridge,
+) -> ExitCode {
+    run_compiled_survival(ctrl_rx, life_tx, session, bridge, None)
+}
+
+/// 与 [`run_bevy_backend_compiled_survival`] 相同，并在 `Started` 前回传真实会话表
+/// 与已安装对象表句柄（供 Godot 候选会话切换）。
+pub fn run_bevy_backend_compiled_survival_with_tables(
+    ctrl_rx: Receiver<BevyControlMsg>,
+    life_tx: Sender<FromBevy>,
+    session: u64,
+    bridge: ClientBridge,
+    tables_tx: Sender<SessionTables>,
+    objects_tx: Sender<ObjectTablesHandle>,
+) -> ExitCode {
+    run_compiled_survival(
+        ctrl_rx,
+        life_tx,
+        session,
+        bridge,
+        Some(CompiledSessionOutputs {
+            tables_tx,
+            objects_tx,
+        }),
+    )
+}
+
+fn run_compiled_survival(
+    ctrl_rx: Receiver<BevyControlMsg>,
+    life_tx: Sender<FromBevy>,
+    session: u64,
+    bridge: ClientBridge,
+    outputs: Option<CompiledSessionOutputs>,
+) -> ExitCode {
+    let field_slot = bridge.field_frame_slot();
+    backend::run_headless::<CoreSpec, _>(
+        EngineConfig {
+            runner_hz: COMPILED_SURVIVAL_HZ,
+            fixed_hz: COMPILED_SURVIVAL_HZ,
+        },
+        CompiledSurvivalModule {
+            field_slot,
+            outputs,
+        },
+        bridge,
+        ctrl_rx,
+        life_tx,
+        session,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    use game_engine::actor::ActorInstance;
+    use game_engine::backend::BevyLifecycleMsg;
+    use game_engine::simulation::SimulationState;
+
+    use crate::privacy::PerceptionMask;
+    use crate::rules::{RuleFault, RuleSaveSession, RuleTick};
+    use crate::simulation_rules::CompiledSurvivalHost;
+    use crate::world::{ActivePlugins, SaveRoot, StreamingWorldPlugin, WorldPlugin};
+
+    fn assert_no_legacy_runtime(app: &App) {
+        let world = app.world();
+        assert!(world.get_resource::<CompiledSurvivalHost>().is_some());
+        assert!(world.get_resource::<SimulationState>().is_some());
+        assert!(world.get_resource::<RuleTick>().is_none());
+        assert!(world.get_resource::<RuleFault>().is_none());
+        assert!(world.get_resource::<RuleSaveSession>().is_none());
+        assert!(world.get_resource::<SaveRoot>().is_none());
+        assert!(world
+            .get_resource::<game_engine::save::SaveStore>()
+            .is_none());
+        assert!(!app.is_plugin_added::<WorldPlugin>());
+        assert!(!app.is_plugin_added::<StreamingWorldPlugin>());
+        assert!(!app.is_plugin_added::<crate::voxel::GameVoxelPlugin>());
+        assert!(!app.is_plugin_added::<crate::voxel::terrain::TerrainPlugin>());
+    }
+
+    #[test]
+    fn module_builds_fixed_non_voxel_compiled_world_with_real_player() {
+        let session = 7;
+        let bridge = ClientBridge::new(session);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        // 对齐 backend::build_app 在模块组装前预注入的跨边界句柄。
+        app.insert_resource(bridge.input.clone());
+        app.insert_resource(bridge.slot.clone());
+        app.insert_resource(bridge.events.clone());
+        app.insert_resource(bridge.semantics.clone());
+        app.insert_resource(crate::presentation::PresentationRuntime::with_session(
+            session,
+        ));
+
+        CompiledSurvivalModule {
+            field_slot: bridge.field_frame_slot(),
+            outputs: None,
+        }
+        .build(&mut app);
+        if let Some(failure) = app.world().get_resource::<ModuleBuildFailure>() {
+            panic!("编译生存模块装配失败 {}：{}", failure.code, failure.message);
+        }
+        let local = app.world().resource::<LocalProjection>();
+        assert_eq!(local.observer(), LOCAL_OBSERVER);
+        assert!(local.session().is_some(), "本地直通投影必须已建立会话");
+
+        let active = app.world().resource::<ActivePlugins>().ids();
+        for required in COMPILED_SURVIVAL_PROFILE {
+            assert!(
+                active.contains(required),
+                "缺少固定 profile 插件 {required}"
+            );
+        }
+        for legacy in [
+            "world",
+            "game_voxel",
+            "terrain",
+            "streaming",
+            "voxel_mesh_refresh",
+            "block_edit",
+        ] {
+            assert!(!active.contains(&legacy), "固定 profile 不得包含 {legacy}");
+        }
+        assert_no_legacy_runtime(&app);
+
+        let world = app.world_mut();
+        let player = {
+            let mut query = world.query_filtered::<Entity, With<LocalPlayer>>();
+            let players: Vec<_> = query.iter(world).collect();
+            assert_eq!(players.len(), 1, "应生成且仅生成一个真实本地玩家");
+            players[0]
+        };
+        let stable = *world
+            .get::<StableEntityId>(player)
+            .expect("真实玩家必须有稳定 ID");
+        assert_ne!(stable.0, 0);
+        {
+            let index = world.resource::<StableEntityIndex>();
+            assert_eq!(index.entity(stable), Some(player));
+            assert_eq!(index.id(player), Some(stable));
+        }
+        let health = world.get::<ExactHealth>(player).expect("玩家生命初始化");
+        assert_eq!((health.current, health.max), (100, 100));
+        let hunger = world.get::<Hunger>(player).expect("玩家饥饿初始化");
+        assert_eq!((hunger.current(), hunger.max()), (100, 100));
+        assert_eq!(
+            world.get::<PerceptionMask>(player).map(|mask| mask.0),
+            Some(LOCAL_PLAYER_PERCEPTION)
+        );
+        assert_eq!(
+            world
+                .get::<CoreRequiredPerception>(player)
+                .map(|required| required.0),
+            Some(0b0100),
+            "生存字段必须沿用既有权限位，不能裸奔"
+        );
+        assert!(world.get::<ActorInstance>(player).is_some());
+        assert!(world.get::<ControlledBy>(player).is_some());
+    }
+
+    #[test]
+    fn real_headless_startup_reports_started_and_publishes_authorized_fields() {
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (life_tx, life_rx) = crossbeam_channel::unbounded();
+        let (tables_tx, tables_rx) = crossbeam_channel::bounded(1);
+        let (objects_tx, objects_rx) = crossbeam_channel::bounded(1);
+        let bridge = ClientBridge::new(17);
+        let worker_bridge = bridge.clone();
+        let handle = std::thread::spawn(move || {
+            run_bevy_backend_compiled_survival_with_tables(
+                ctrl_rx,
+                life_tx,
+                17,
+                worker_bridge,
+                tables_tx,
+                objects_tx,
+            )
+        });
+
+        let first = life_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("真实启动应回传生命周期消息");
+        let started_ok = matches!(first.payload, BevyLifecycleMsg::Started);
+        let tables = tables_rx.try_recv().ok();
+        let objects = objects_rx.try_recv().ok();
+        let mut frame = None;
+        let mut field_frame = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while started_ok && Instant::now() < deadline {
+            if frame.is_none() {
+                frame = bridge.take_presentation_frame();
+            }
+            if let Some(candidate) = bridge.take_field_frame() {
+                let has_hunger = candidate
+                    .catalog
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.component == "core:hunger");
+                if !candidate.is_clear() && has_hunger && !candidate.batch.samples.is_empty() {
+                    field_frame = Some(candidate);
+                }
+            }
+            if frame.is_some() && field_frame.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = ctrl_tx.send(BevyControlMsg::Shutdown);
+        let stopped = life_rx.recv_timeout(Duration::from_secs(5)).ok();
+        let _ = handle.join();
+
+        assert!(
+            started_ok,
+            "启动必须发送 Started，实际：{:?}",
+            first.payload
+        );
+        let tables = tables.expect("Started 前必须回传真实会话表");
+        assert!(tables.actions().lookup("jump").is_some());
+        let objects = objects.expect("Started 前必须回传已安装对象表句柄");
+        assert!(
+            objects.current().is_some(),
+            "Started 时对象表句柄必须已发布真实对象表"
+        );
+        let frame = frame.expect("真实启动后应发布表现帧");
+        assert_eq!(frame.session, 17);
+        let mut attached_entity = false;
+        let mut visible_payload = false;
+        let mut leaked_health = false;
+        for command in frame.commands.iter() {
+            match command {
+                crate::presentation::PresentationCommand::Attach { id } if id.0 != 0 => {
+                    attached_entity = true;
+                }
+                crate::presentation::PresentationCommand::Add { payload, .. }
+                | crate::presentation::PresentationCommand::Update { payload, .. } => {
+                    if matches!(payload, crate::presentation::SyncPayload::Health(_)) {
+                        leaked_health = true;
+                    } else {
+                        visible_payload = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(attached_entity, "表现层必须附着真实玩家");
+        assert!(visible_payload, "非隐私可见字段必须发布");
+        assert!(
+            !leaked_health,
+            "本地玩家感知位为 0b0001，0b0100 门控的生命值不得发布"
+        );
+        let field_frame = field_frame.expect("桥字段单槽必须能取到 owner 授权字段帧");
+        assert_eq!(field_frame.observer, LOCAL_OBSERVER);
+        assert!(field_frame.session.is_some());
+        assert!(field_frame.public_catalog_version.is_some());
+        assert!(!field_frame.is_clear());
+        assert!(
+            matches!(
+                stopped.map(|message| message.payload),
+                Some(BevyLifecycleMsg::Stopped(0))
+            ),
+            "收到 Shutdown 后应正常停止"
+        );
+    }
+}

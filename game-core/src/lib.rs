@@ -15,6 +15,7 @@
 //! | [`bevy_backend`] | 后台 Bevy 线程入口（FFI） |
 //! | [`diagnostics`] | 流式 / 驻留诊断快照（跨线程只读） |
 //! | `gameplay` | 玩法层（阶段集 + movement / death） |
+//! | [`simulation_rules`] | 新版规则独立模块（RFC §7.4：可信 core 声明/转换冻结与新版宿主） |
 //! | [`input`] | 动作表与能力通道 |
 //! | [`privacy`] | 隐私组件与 `CorePrivacyScope` |
 //! | `prediction` | 预测 / 回滚与权威校正 |
@@ -54,6 +55,8 @@ pub mod rules;
 /// BMS 脚本层（feature = "scripting"）：Lua 脚本作为 ECS 附件。
 #[cfg(feature = "scripting")]
 pub mod scripting;
+/// 新版模拟规则：JSONC 声明、旧组件只读绑定、旧生存定义转换冻结与新版宿主。
+pub mod simulation_rules;
 pub mod spec;
 pub mod static_data;
 /// 世界校验和：确定性验证与回滚等价。

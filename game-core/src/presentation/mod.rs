@@ -8,6 +8,9 @@
 //! 需要的调用方请直接 `use crate::static_data::prototype::*`。
 
 pub mod event;
+pub mod field_bridge;
+pub mod field_publish;
+pub mod local_projection;
 #[cfg(feature = "net")]
 pub mod owner_visual;
 mod synced_components;
@@ -15,6 +18,8 @@ pub use synced_components::register_synced_components;
 pub mod payload;
 #[cfg(feature = "net")]
 pub mod remote;
+#[cfg(feature = "net")]
+pub mod remote_projection;
 pub mod semantics;
 pub mod sync;
 // 体素 mesh 的原始体素组件 + rect -> 四边形几何契约（唯一通道 = RawVoxels）。
@@ -29,6 +34,27 @@ pub mod voxel_mesh;
 // （`interp` 目前没有调用方走模块路径访问，具体类型走下面的顶层重导出即可，
 // 不再额外重导出 `interp` 模块本身。）
 pub use game_engine::presentation::packed;
+
+// 通用批量字段桥及其机械转换所需的纯数据类型（godot-client-ext 只依赖 game-core）。
+pub use field_bridge::{
+    FieldBatch, FieldBatchBridge, FieldBridgeError, DEFAULT_BRIDGE_HISTORY_CAPACITY,
+};
+pub use field_publish::{
+    install_field_publish, publish_field_frame_source, publish_local_projection, FieldFrameSource,
+    FieldPublishTarget,
+};
+pub use game_engine::bridge::{FieldFrame, FieldFrameSlot};
+pub use game_engine::definition::views::{SampleMethod, ViewValueType};
+pub use game_engine::definition::{Audience, FieldId, StableTypeId, ValueType};
+pub use game_engine::presentation::field_samples::{
+    ExpiredField, FieldCatalog, FieldCatalogEntry, FieldCatalogError, FieldCatalogVersion,
+    FieldSampleConfig, FieldSampleError, FieldSampler, FieldShortId, SampleBatch, SampleResolution,
+    SampledField, DEFAULT_HISTORY_CAPACITY, DEFAULT_MAX_CATALOG_FIELDS,
+    DEFAULT_MAX_SAMPLE_AGE_TICKS, DEFAULT_MAX_TRACKED_ENTITIES, FIELD_CATALOG_FORMAT_VERSION,
+};
+pub use game_engine::projection::{
+    CatalogVersion, ObserverId, PublicFieldCatalog, SessionId, VisibilityGeneration,
+};
 
 // 原始体素 halo 通道（RawVoxels 载荷）：给 Godot 侧自行做贪婪 meshing 用。
 // 机制已随网格搬迁到 game_engine::presentation::voxel，但 godot-client-ext 只

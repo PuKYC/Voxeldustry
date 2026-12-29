@@ -261,6 +261,13 @@ fn guard_pending_writes(world: &mut World) {
     let Some(store) = world.get_resource::<SaveStore>() else {
         return;
     };
+    if !store.config().read_only {
+        if let Err(error) = super::save::check_legacy_save_host(world) {
+            world.insert_resource(SaveBlocked);
+            record_error(world, error.to_string());
+            return;
+        }
+    }
     if !store.config().read_only
         && world
             .get_resource::<crate::rules::RuleFault>()
@@ -1489,6 +1496,126 @@ mod tests {
             .contains("failed step"));
         assert_eq!(app.world().resource::<SaveStore>().dirty_count(), 1);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn new_simulation_host_blocks_legacy_save_entries_without_writing() {
+        for use_compiled_host in [false, true] {
+            let tag = if use_compiled_host {
+                "new_host_compiled"
+            } else {
+                "new_host_sim"
+            };
+
+            let dir = TempDir::new(tag);
+            let mut app = test_app(dir.path(), Some(1));
+            let (body, key) = spawn_island_with_chunk(app.world_mut());
+            if use_compiled_host {
+                app.insert_resource(
+                    crate::simulation_rules::CompiledSurvivalHost::builtin()
+                        .expect("内置生存宿主应编译成功"),
+                );
+            } else {
+                app.insert_resource(game_engine::simulation::SimulationState::default());
+            }
+
+            tick(&mut app);
+            assert!(app.world().contains_resource::<SaveBlocked>());
+            {
+                let status = app.world().resource::<WorldSaveStatus>();
+                assert_eq!(status.saves, 0);
+                assert!(status.last_error.as_deref().is_some_and(|error| {
+                    error.contains("SimulationState") || error.contains("CompiledSurvivalHost")
+                }));
+            }
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                0,
+                "屏障必须在任何落盘前失败"
+            );
+
+            app.world()
+                .resource::<SaveStore>()
+                .write(body, key, pending_record(1))
+                .unwrap();
+            app.world_mut().write_message(SaveNow);
+            tick(&mut app);
+            app.insert_resource(BackendShutdown);
+            save_on_shutdown(app.world_mut());
+            assert_eq!(
+                app.world().resource::<SaveStore>().dirty_count(),
+                1,
+                "旧路径不得 Flush 待写块"
+            );
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                0,
+                "手动、自动与退出存档都不得写盘"
+            );
+            app.world_mut()
+                .resource_mut::<SaveStore>()
+                .shutdown_worker();
+        }
+    }
+
+    #[test]
+    fn no_rules_replica_and_runtime_role_switch_block_legacy_save_and_flush() {
+        for (role, expected) in [
+            (crate::rules::SimulationRole::ClientReplica, "replica"),
+            (crate::rules::SimulationRole::ReadOnly, "read-only"),
+        ] {
+            let tag = if expected == "replica" {
+                "role_replica"
+            } else {
+                "role_readonly"
+            };
+            let dir = TempDir::new(tag);
+            let mut app = test_app(dir.path(), Some(1));
+            let (body, key) = spawn_island_with_chunk(app.world_mut());
+            app.insert_resource(crate::rules::SimulationRole::OfflineAuthority);
+            assert!(
+                capture_world(app.world_mut(), 0, GENERATOR_VERSION).is_ok(),
+                "合法无规则权威必须仍可采集"
+            );
+
+            // 运行中从权威切到副本/只读，旧 SaveStore 写句柄仍在。
+            app.insert_resource(role);
+            app.world()
+                .resource::<SaveStore>()
+                .write(body, key, pending_record(1))
+                .unwrap();
+            tick(&mut app);
+
+            assert!(app.world().contains_resource::<SaveBlocked>());
+            {
+                let status = app.world().resource::<WorldSaveStatus>();
+                assert_eq!(status.saves, 0);
+                assert!(status
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(expected)));
+            }
+            assert_eq!(
+                app.world().resource::<SaveStore>().dirty_count(),
+                1,
+                "角色切换后旧写句柄不得被 Flush"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+            app.world_mut().write_message(SaveNow);
+            tick(&mut app);
+            app.insert_resource(BackendShutdown);
+            save_on_shutdown(app.world_mut());
+            assert_eq!(
+                app.world().resource::<SaveStore>().dirty_count(),
+                1,
+                "手动与退出存档也不得写盘"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+            app.world_mut()
+                .resource_mut::<SaveStore>()
+                .shutdown_worker();
+        }
     }
 
     #[test]

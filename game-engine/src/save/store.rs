@@ -30,8 +30,8 @@
 //! - `.recovered` 存在且能解码 → 用它（即使主文件也可读，避免主/恢复分叉）；
 //! - `.recovered` 存在但解码失败 → **保留它不动**，回退主文件，并 quarantine 该文件的写入；
 //! - 主文件解码失败 → 首次把主文件逐字节复制成 `.corrupt`（只留第一份，§5.3），
-//!   然后返回 `Err`：数据按 `Miss` 处理，错误就是调用方要报的
-//!   `SaveFailed { path, reason }`，**主文件一个字节都不改**；
+//!   然后返回 `Err`：调用方按显式读取失败处理（不是 `Miss`，不得生成/覆盖），
+//!   错误就是调用方要报的 `SaveFailed { path, reason }`，**主文件一个字节都不改**；
 //! - 复制失败（磁盘满 / 权限）→ quarantine，之后拒绝写该文件（返回 `Err`，§5.3）。
 //!
 //! `world.meta` 是唯一不能降级为 `Miss` 的文件（§2）：解码失败一律返回 `Err`，
@@ -382,8 +382,8 @@ fn read_with_recovery<T>(
 /// 读 `world.meta`：`Ok(None)` 只表示文件不存在（新世界）。
 /// v3 返回 Unsupported；读取冻结模块请用 [`read_world_meta_with_frozen`]。
 ///
-/// 解码失败**不降级**（§2：唯一不能降级为 `Miss` 的文件）：先按 §5.3 备份
-/// `.corrupt`，然后返回 `Err`，由调用方拒绝打开世界。
+/// 解码失败**不降级**（§2）：先按 §5.3 备份 `.corrupt`，然后返回 `Err`，
+/// 由调用方拒绝打开世界。
 pub fn read_world_meta(paths: &SavePaths) -> Result<Option<WorldMeta>, SaveError> {
     // 在恢复逻辑外拒绝 v3，避免将有效文件标记为损坏。
     read_world_meta_with_frozen(paths)?
@@ -403,11 +403,11 @@ pub fn read_world_meta_with_frozen(
     )
 }
 
-/// 读一个 region：`region_of(key)` 决定文件，返回 `Ok(None)` 即 `Miss`。
+/// 读一个 region：`region_of(key)` 决定文件，返回 `Ok(None)` 即已确认 `Miss`。
 ///
 /// 解码失败时：首次生成 `.corrupt` 备份、本会话之后写 `.recovered`，并返回
-/// `Err`（= 单块失败不阻塞其他块，`lookup` 立即给 `Miss`，同时把原因
-/// 交给调用方发 `SaveFailed { path, reason }`）。
+/// `Err`（= 显式读取失败，`lookup` 给 `Failed` 并保留原因，同时把原因交给
+/// 调用方发 `SaveFailed { path, reason }`；不得按 `Miss` 重新生成）。
 pub fn read_region(
     paths: &SavePaths,
     body: BodyKey,

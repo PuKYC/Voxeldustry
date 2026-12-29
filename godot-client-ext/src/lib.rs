@@ -10,7 +10,7 @@
 //! `game_core::input::actions`，表现载荷在 `game_core::presentation::payload`。
 
 mod bevy_runtime_node;
-mod presentation_bridge;
+pub mod presentation_bridge;
 
 use godot::prelude::*;
 

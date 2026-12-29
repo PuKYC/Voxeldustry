@@ -1,0 +1,26 @@
+{
+  "views": [
+    {
+      "component": "lab:thermal",
+      "replication": {
+        "mode": "on_change",
+        "encoding": "delta",
+        "fields": ["current_mc", "target_mc"]
+      },
+      "presentation": {
+        "fields": [
+          {
+            "source": "current_mc", "as": "temperature_c",
+            "convert": { "op": "core:scale_f32", "factor": 0.001 },
+            "sample": { "method": "linear" }
+          },
+          {
+            "source": "target_mc", "as": "setpoint_c",
+            "convert": { "op": "core:scale_f32", "factor": 0.001 },
+            "sample": { "method": "step" }
+          }
+        ]
+      }
+    }
+  ]
+}

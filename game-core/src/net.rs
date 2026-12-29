@@ -1,9 +1,13 @@
 //! Transport-independent Replicon protocol. Install Replicon and the normal core
 //! simulation first, then exactly one role plugin. Only Replicated entities opt in.
+mod compiled;
+mod compiled_motion;
 #[cfg(feature = "physics")]
 mod player;
 mod session;
 mod survival;
+pub use compiled::{CompiledNetReplicaPlugin, CompiledNetServerPlugin, CompiledServerScope};
+pub use compiled_motion::{CompiledMotionReplicaPlugin, CompiledMotionServerPlugin};
 pub use survival::OwnerHunger;
 #[cfg(test)]
 mod session_tests;
@@ -29,7 +33,9 @@ use bevy_replicon::prelude::*;
 use game_engine::net::AoiReplicationBridgePlugin;
 use game_engine::{
     actor::{ActorInstance, ActorRuntime},
-    input::{ControlsEntity, InputBuffer, InputSet, InputSource, LocalPlayer, SimulationTick},
+    input::{
+        tick_delta, ControlsEntity, InputBuffer, InputSet, InputSource, LocalPlayer, SimulationTick,
+    },
     presentation::{PresentedTransform, RenderTransform},
     rollback::RenderHistory,
 };
@@ -228,7 +234,7 @@ impl Plugin for CoreNetServerPlugin {
                 consume_inputs
                     .after(InputSet::Availability)
                     .before(InputSet::Apply)
-                    .run_if(crate::rules::simulation_healthy),
+                    .run_if(crate::simulation_rules::gate::healthy),
             )
             .add_systems(
                 FixedUpdate,
@@ -255,12 +261,32 @@ struct Inbox {
     queue: VecDeque<ClientInput>,
     continuous: PlayerInput,
     hold_left: u8,
+    lead_balance: u32,
+    budget_used: u16,
 }
 #[derive(Resource, Default)]
 struct Incoming(EntityHashMap<Inbox>);
 const QUEUE_LIMIT: usize = 32;
+/// Initial forward lead available after the first legal packet. Client and
+/// server ticks are not assumed to share an origin or phase.
+const INPUT_INITIAL_LEAD: u32 = 512;
+/// Forward lead replenished by each actual fixed step.
+const INPUT_LEAD_PER_STEP: u32 = 1;
+/// Maximum accumulated lead balance, bounding any single jump as well.
+const INPUT_MAX_LEAD: u32 = 65_536;
+/// Maximum input messages processed for one authorized connection per fixed step.
+const INPUT_RECEIVE_BUDGET: u16 = 64;
 /// Maximum missing fixed ticks bridged after an actual input sample.
 pub const INPUT_HOLD_TICKS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputRejection {
+    Unauthorized,
+    Stale,
+    Window,
+    Budget,
+    Action,
+}
 
 #[derive(Resource, Default, Debug)]
 pub struct ServerInputStats {
@@ -268,24 +294,26 @@ pub struct ServerInputStats {
     pub overflow_drops: u64,
     /// Avatar-ticks on which non-neutral continuous input was reused.
     pub held_ticks: u64,
+    /// All rejected input messages, including unauthorized senders.
+    pub rejected_inputs: u64,
+    pub rejected_unauthorized: u64,
+    pub rejected_stale: u64,
+    pub rejected_window: u64,
+    pub rejected_budget: u64,
+    pub rejected_actions: u64,
 }
 
-impl Inbox {
-    // Ordered transport: duplicates and old ticks must not refresh the hold window.
-    fn push(&mut self, msg: ClientInput) -> bool {
-        if self
-            .last
-            .is_some_and(|last| (msg.tick.wrapping_sub(last) as i32) <= 0)
-        {
-            return false;
-        }
-        self.last = Some(msg.tick);
-        let overflow = self.queue.len() == QUEUE_LIMIT;
-        if overflow {
-            self.queue.pop_front();
-        }
-        self.queue.push_back(msg);
-        overflow
+impl ServerInputStats {
+    fn reject(&mut self, reason: InputRejection) {
+        self.rejected_inputs = self.rejected_inputs.saturating_add(1);
+        let counter = match reason {
+            InputRejection::Unauthorized => &mut self.rejected_unauthorized,
+            InputRejection::Stale => &mut self.rejected_stale,
+            InputRejection::Window => &mut self.rejected_window,
+            InputRejection::Budget => &mut self.rejected_budget,
+            InputRejection::Action => &mut self.rejected_actions,
+        };
+        *counter = counter.saturating_add(1);
     }
 }
 mod input_policy;
@@ -295,6 +323,7 @@ fn receive_inputs(
     mut stats: ResMut<ServerInputStats>,
     owners: Query<(Entity, &NetworkPlayer)>,
     clients: Query<(), With<AuthorizedClient>>,
+    actions: Option<Res<game_engine::input::ResolvedActions>>,
     mut incoming: ResMut<Incoming>,
     mut bound: Local<EntityHashMap<Option<Entity>>>,
 ) {
@@ -309,20 +338,26 @@ fn receive_inputs(
     incoming
         .0
         .retain(|c, q| clients.contains(*c) && bound.get(c) == Some(&q.avatar));
+    let actions = input_policy::action_mask(actions.as_deref());
     for msg in msgs.read() {
         let Some(c) = msg.client_id.entity() else {
+            stats.reject(InputRejection::Unauthorized);
             continue;
         };
         let Some(&Some(avatar)) = bound.get(&c) else {
+            stats.reject(InputRejection::Unauthorized);
             continue;
         };
         if !clients.contains(c) {
+            stats.reject(InputRejection::Unauthorized);
             continue;
         }
         let q = incoming.0.entry(c).or_default();
         q.avatar = Some(avatar);
-        if q.push(msg.message) {
-            stats.overflow_drops = stats.overflow_drops.saturating_add(1);
+        match q.receive(msg.message, actions) {
+            Ok(true) => stats.overflow_drops = stats.overflow_drops.saturating_add(1),
+            Ok(false) => {}
+            Err(reason) => stats.reject(reason),
         }
     }
 }
@@ -347,6 +382,9 @@ fn consume_inputs(
         {
             incoming.0.remove(&owner.client);
         }
+    }
+    for q in incoming.0.values_mut() {
+        q.end_fixed_step();
     }
     for (avatar, owner, mut input) in &mut players {
         *input = PlayerInput::NONE;
@@ -476,7 +514,7 @@ impl Plugin for CoreNetClientPlugin {
             FixedPreUpdate,
             send_input
                 .after(InputSet::Apply)
-                .run_if(crate::rules::simulation_healthy)
+                .run_if(crate::simulation_rules::gate::healthy)
                 .run_if(in_state(ClientState::Connected)),
         );
     }
@@ -525,11 +563,22 @@ type Bindable<'w, 's> = Query<
     Or<(With<AuthoritativeSnapshot>, With<LocalBinding>)>,
 >;
 
-fn bind_local(mut commands: Commands, local: Option<Res<LocalNetworkPlayer>>, players: Bindable) {
+fn bind_local(
+    mut commands: Commands,
+    local: Option<Res<LocalNetworkPlayer>>,
+    tick: Option<Res<SimulationTick>>,
+    players: Bindable,
+) {
     for (e, id, snapshot, binding) in &players {
         if let (Some(l), Some(snapshot)) = (local.as_ref().filter(|l| id == Some(&l.id)), snapshot)
         {
             if binding.is_some_and(|b| b.0 == l.source) {
+                continue;
+            }
+            let valid_watermark = snapshot
+                .input_tick
+                .is_none_or(|ack| tick.as_ref().is_none_or(|now| tick_delta(now.0, ack) >= 0));
+            if !snapshot.state.is_finite() || !valid_watermark {
                 continue;
             }
             let s = snapshot.state;
@@ -664,6 +713,72 @@ mod tests {
         )];
         let instance = ActorInstance::from_parts(runtime, parts).unwrap();
         app.world_mut().entity_mut(entity).insert(instance);
+    }
+
+    #[test]
+    fn bind_local_rejects_invalid_first_snapshot_and_recovers() {
+        let mut app = App::new();
+        let id = StableEntityId(7);
+        app.insert_resource(SimulationTick(10))
+            .insert_resource(LocalNetworkPlayer {
+                id,
+                source: InputSourceId(2),
+            })
+            .add_systems(PreUpdate, bind_local.in_set(BindLocalPlayerSet));
+        let e = app
+            .world_mut()
+            .spawn((
+                id,
+                AuthoritativeSnapshot {
+                    tick: 1,
+                    input_tick: None,
+                    motion: AvatarMotion::Planar,
+                    state: Snapshot {
+                        translation: Vec3::new(f32::NAN, 0.0, 0.0),
+                        velocity: Vec3::Z,
+                        yaw: 0.0,
+                    },
+                },
+            ))
+            .id();
+        app.world_mut().run_schedule(PreUpdate);
+        let entity = app.world().entity(e);
+        assert!(entity.get::<LocalPlayer>().is_none());
+        assert!(entity.get::<LocalBinding>().is_none());
+        assert!(entity.get::<Transform>().is_none());
+        assert!(entity.get::<Velocity>().is_none());
+        assert!(entity.get::<Facing>().is_none());
+
+        app.world_mut().entity_mut(e).insert(AuthoritativeSnapshot {
+            tick: 2,
+            input_tick: Some(11),
+            motion: AvatarMotion::Planar,
+            state: Snapshot {
+                translation: Vec3::X,
+                velocity: Vec3::X,
+                yaw: 0.5,
+            },
+        });
+        app.world_mut().run_schedule(PreUpdate);
+        assert!(app.world().get::<LocalPlayer>(e).is_none());
+        assert!(app.world().get::<Transform>(e).is_none());
+
+        app.world_mut().entity_mut(e).insert(AuthoritativeSnapshot {
+            tick: 3,
+            input_tick: Some(10),
+            motion: AvatarMotion::Planar,
+            state: Snapshot {
+                translation: 3. * Vec3::X,
+                velocity: Vec3::Z,
+                yaw: 0.25,
+            },
+        });
+        app.world_mut().run_schedule(PreUpdate);
+        let entity = app.world().entity(e);
+        assert!(entity.get::<LocalPlayer>().is_some());
+        assert_eq!(entity.get::<Transform>().unwrap().translation, 3. * Vec3::X);
+        assert_eq!(entity.get::<Velocity>().unwrap().linear, Vec3::Z);
+        assert_eq!(entity.get::<Facing>().unwrap().yaw, 0.25);
     }
 
     #[test]
@@ -980,5 +1095,233 @@ mod tests {
             PlayerInput::NONE
         );
         assert!(app.world().resource::<Incoming>().0.is_empty());
+    }
+
+    #[test]
+    fn window_rejects_jumps_without_locking_normal_stream_and_allows_catchup() {
+        let mut q = Inbox::default();
+        q.push(message(10));
+        q.push(message(10 + INPUT_INITIAL_LEAD + 1));
+        assert_eq!(q.last, Some(10));
+        assert_eq!(q.lead_balance, INPUT_INITIAL_LEAD);
+        assert_eq!(q.queue.len(), 1);
+        q.push(message(11));
+        assert_eq!(q.last, Some(11));
+        assert_eq!(q.lead_balance, INPUT_INITIAL_LEAD - 1);
+        assert_eq!(q.queue.len(), 2);
+
+        // A legitimate client that kept ticking through an outage catches up
+        // once enough fixed steps elapsed, without syncing tick origins.
+        let mut q = Inbox::default();
+        q.push(message(1));
+        for _ in 0..100 {
+            q.end_fixed_step();
+        }
+        let catchup = 1 + 100 + INPUT_INITIAL_LEAD;
+        q.push(message(catchup + 1));
+        assert_eq!(q.last, Some(1));
+        q.push(message(catchup));
+        assert_eq!(q.last, Some(catchup));
+        assert_eq!(q.lead_balance, 0);
+        assert_eq!(q.queue.len(), 2);
+        q.push(message(catchup + 1));
+        assert_eq!(q.last, Some(catchup));
+        assert_eq!(q.lead_balance, 0);
+        assert_eq!(q.queue.len(), 2);
+
+        // Tick wraparound preserves the same cumulative boundary.
+        let origin = u32::MAX - 200;
+        let mut q = Inbox::default();
+        q.push(message(origin));
+        q.push(message(origin.wrapping_add(300)));
+        assert_eq!(q.last, Some(origin.wrapping_add(300)));
+        q.push(message(origin.wrapping_add(INPUT_INITIAL_LEAD + 1)));
+        assert_eq!(q.last, Some(origin.wrapping_add(300)));
+        q.push(message(origin.wrapping_add(301)));
+        assert_eq!(q.last, Some(origin.wrapping_add(301)));
+        assert_eq!(q.queue.len(), 3);
+    }
+
+    #[test]
+    fn consecutive_small_jumps_cannot_exceed_cumulative_lead_and_recover() {
+        let mut q = Inbox::default();
+        q.push(message(0));
+        let hop = INPUT_INITIAL_LEAD / 2;
+        for n in 1..=64u32 {
+            q.push(message(n * hop));
+        }
+        // At step zero only 2 hops fit inside the cumulative lead boundary;
+        // the remaining 62 small jumps are rejected without moving last.
+        assert_eq!(q.last, Some(2 * hop));
+        assert_eq!(q.lead_balance, 0);
+        assert_eq!(q.queue.len(), 3);
+
+        // Recovery needs an actual fixed step to replenish the boundary.
+        q.push(message(2 * hop + 1));
+        assert_eq!(q.last, Some(2 * hop));
+        assert_eq!(q.lead_balance, 0);
+        assert_eq!(q.queue.len(), 3);
+        q.end_fixed_step();
+        q.push(message(2 * hop + 1));
+        assert_eq!(q.last, Some(2 * hop + 1));
+        assert_eq!(q.lead_balance, 0);
+        assert_eq!(q.queue.len(), 4);
+    }
+
+    #[test]
+    fn lead_balance_refills_per_step_caps_and_never_overdraws() {
+        let mut q = Inbox::default();
+        q.push(message(0));
+        assert_eq!(q.lead_balance, INPUT_INITIAL_LEAD);
+        for _ in 0..(INPUT_MAX_LEAD as usize + 128) {
+            q.end_fixed_step();
+        }
+        assert_eq!(q.lead_balance, INPUT_MAX_LEAD);
+
+        // A single jump is bounded by the capped balance.
+        q.push(message(INPUT_MAX_LEAD + 1));
+        assert_eq!(q.last, Some(0));
+        assert_eq!(q.lead_balance, INPUT_MAX_LEAD);
+        q.push(message(INPUT_MAX_LEAD));
+        assert_eq!(q.last, Some(INPUT_MAX_LEAD));
+        assert_eq!(q.lead_balance, 0);
+
+        // Empty balance cannot be overdrawn, and rejection is side-effect free.
+        q.push(message(INPUT_MAX_LEAD + 1));
+        assert_eq!(q.last, Some(INPUT_MAX_LEAD));
+        assert_eq!(q.lead_balance, 0);
+        q.end_fixed_step();
+        assert_eq!(q.lead_balance, 1);
+        q.push(message(INPUT_MAX_LEAD + 1));
+        assert_eq!(q.last, Some(INPUT_MAX_LEAD + 1));
+        assert_eq!(q.lead_balance, 0);
+    }
+
+    #[test]
+    fn wrap_and_replay_boundaries_keep_balance_unchanged() {
+        let mut q = Inbox::default();
+        let start = u32::MAX - 2;
+        q.push(message(start));
+        q.push(message(u32::MAX));
+        assert_eq!(q.lead_balance, INPUT_INITIAL_LEAD - 2);
+        q.push(message(0));
+        assert_eq!(q.lead_balance, INPUT_INITIAL_LEAD - 3);
+        q.push(message(1));
+        assert_eq!(q.last, Some(1));
+        assert_eq!(q.lead_balance, INPUT_INITIAL_LEAD - 4);
+
+        let before_last = q.last;
+        let before_balance = q.lead_balance;
+        let before_len = q.queue.len();
+        for replay in [u32::MAX, 0, 1, start] {
+            q.push(message(replay));
+            assert_eq!(q.last, before_last);
+            assert_eq!(q.lead_balance, before_balance);
+            assert_eq!(q.queue.len(), before_len);
+        }
+        q.push(message(2));
+        assert_eq!(q.last, Some(2));
+        assert_eq!(q.lead_balance, before_balance - 1);
+    }
+
+    #[test]
+    fn receive_budget_rejections_and_counters_are_bounded_per_fixed_step() {
+        let mut app = App::new();
+        app.add_plugins(crate::actor::CoreActorPlugin)
+            .init_resource::<Incoming>()
+            .init_resource::<ServerInputStats>()
+            .add_message::<FromClient<ClientInput>>()
+            .add_systems(PreUpdate, receive_inputs)
+            .add_systems(FixedPreUpdate, consume_inputs);
+        let world = app.world_mut();
+        let client = world.spawn(AuthorizedClient).id();
+        let other = world.spawn_empty().id();
+        let avatar = world
+            .spawn((NetworkPlayer { client }, PlayerInput::default()))
+            .id();
+        attach_player(&mut app, avatar);
+
+        let accepted = u64::from(INPUT_RECEIVE_BUDGET);
+        let input = PlayerInput::NONE;
+        {
+            let world = app.world_mut();
+            for tick in 0..u32::try_from(accepted + 2).unwrap() {
+                world.write_message(FromClient {
+                    client_id: ClientId::Client(client),
+                    message: ClientInput { tick, input },
+                });
+            }
+            world.run_schedule(PreUpdate);
+            let stats = world.resource::<ServerInputStats>();
+            assert_eq!(stats.rejected_budget, 2);
+            assert_eq!(stats.rejected_inputs, 2);
+            assert_eq!(stats.overflow_drops, accepted - QUEUE_LIMIT as u64);
+            let q = &world.resource::<Incoming>().0[&client];
+            assert_eq!(q.last, Some(accepted as u32 - 1));
+            assert_eq!(q.queue.len(), QUEUE_LIMIT);
+            assert_eq!(
+                q.queue.front().unwrap().tick,
+                accepted as u32 - QUEUE_LIMIT as u32
+            );
+
+            // The next fixed step clears the receive budget and lets normal input in.
+            world.run_schedule(FixedPreUpdate);
+            world.write_message(FromClient {
+                client_id: ClientId::Client(client),
+                message: ClientInput {
+                    tick: accepted as u32,
+                    input,
+                },
+            });
+            world.run_schedule(PreUpdate);
+            let q = &world.resource::<Incoming>().0[&client];
+            assert_eq!(q.last, Some(accepted as u32));
+            assert_eq!(q.queue.len(), QUEUE_LIMIT);
+
+            // Unauthorized, stale, out-of-window and bad-action messages are
+            // rejected without moving the accepted watermark.
+            let bad_action = ClientInput {
+                tick: accepted as u32 + 1,
+                input: PlayerInput {
+                    held: 1u64 << 63,
+                    ..PlayerInput::NONE
+                },
+            };
+            world.write_message(FromClient {
+                client_id: ClientId::Client(other),
+                message: ClientInput {
+                    tick: accepted as u32 + 1,
+                    input,
+                },
+            });
+            world.write_message(FromClient {
+                client_id: ClientId::Client(client),
+                message: ClientInput {
+                    tick: accepted as u32,
+                    input,
+                },
+            });
+            world.write_message(FromClient {
+                client_id: ClientId::Client(client),
+                message: ClientInput {
+                    tick: accepted as u32 + INPUT_INITIAL_LEAD + 2,
+                    input,
+                },
+            });
+            world.write_message(FromClient {
+                client_id: ClientId::Client(client),
+                message: bad_action,
+            });
+            world.run_schedule(PreUpdate);
+            let stats = world.resource::<ServerInputStats>();
+            assert_eq!(stats.rejected_unauthorized, 1);
+            assert_eq!(stats.rejected_stale, 1);
+            assert_eq!(stats.rejected_window, 1);
+            assert_eq!(stats.rejected_actions, 1);
+            assert_eq!(stats.rejected_inputs, 6);
+            let q = &world.resource::<Incoming>().0[&client];
+            assert_eq!(q.last, Some(accepted as u32));
+            assert_eq!(q.queue.len(), QUEUE_LIMIT);
+        }
     }
 }

@@ -17,20 +17,27 @@
 
 #[cfg(feature = "actor")]
 pub mod actor;
+pub mod admission;
 pub mod aoi;
 pub mod backend;
 pub mod body_key;
 pub mod bridge;
+pub mod definition;
+pub mod dynamic;
 pub mod identity;
 pub mod ids;
 pub mod input;
+pub mod layout_report;
 pub mod math;
 pub mod modding;
+pub mod modules;
 /// 网络适配的 crate 根入口；具体机制在 `perception::net`。仅 feature = "net" 编译。
 #[cfg(feature = "net")]
 pub mod net;
+pub mod partition_demand;
 pub mod perception;
 pub mod presentation;
+pub mod projection;
 #[cfg(feature = "voxel")]
 pub mod residency;
 pub mod rng;
@@ -39,6 +46,8 @@ pub mod rules;
 #[cfg(feature = "voxel")]
 pub mod save;
 pub mod sim;
+pub mod simulation;
+pub mod snapshot;
 pub mod spatial;
 pub mod spec;
 pub mod strategy;

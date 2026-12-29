@@ -12,6 +12,7 @@ enum Mode {
 	VOXEL_PERF,    ## 路径 B 体素性能场景：start_bevy_voxel_perf
 	GAMEPLAY_TEST, ## 游戏内容测试场景：start_bevy_gameplay_test
 	STREAMING,     ## 世界 + 体素流式：start_bevy_streaming
+	COMPILED_SURVIVAL, ## 新版编译生存：仅内存离线 60Hz，start_bevy_compiled_survival
 }
 
 @export var manager_path: NodePath = ^"/root/BevyAppManager"
@@ -24,7 +25,8 @@ enum Mode {
 @export_group("Mode")
 ## 启动模式：demo=实体演示；voxel_demo=路径 B 体素演示；voxel_perf=体素性能场景。
 ## 新入口带 has_method 前向兼容：扩展里没有该方法时回退到实体演示。
-@export_enum("demo", "voxel_demo", "voxel_perf", "gameplay_test", "streaming") var mode: int = Mode.DEMO
+## compiled_survival 仅内存离线 60Hz，缺扩展方法时报错且绝不回退。
+@export_enum("demo", "voxel_demo", "voxel_perf", "gameplay_test", "streaming", "compiled_survival") var mode: int = Mode.DEMO
 ## voxel_perf：水平方向 mesh 块半径（块），传给 start_bevy_voxel_perf。
 @export_range(0, 16, 1) var voxel_radius_blocks: int = 2
 ## voxel_perf：最高 LOD（0..=3），传给 start_bevy_voxel_perf。
@@ -230,7 +232,11 @@ func _ensure_mod_packages() -> bool:
 ## 路径 B 的两个入口用 `has_method` 保护：扩展还没编译进这些方法时回退到实体
 ## 演示，而不是让场景直接起不来（前向兼容）。
 func _start_backend() -> void:
+	if mode == Mode.COMPILED_SURVIVAL:
+		_start_compiled_survival_backend()
+		return
 	_world_load_diff_pending = false
+	_reset_field_state()
 	if not _ensure_mod_packages():
 		return
 	match mode:
@@ -269,6 +275,28 @@ func _start_backend() -> void:
 				_start_entity_backend()
 		_:
 			_start_entity_backend()
+
+
+## 显式编译生存模式：仅内存离线 60 Hz，绕过旧 mod 包准备，绝不回退旧入口。
+func _start_compiled_survival_backend() -> void:
+	_world_load_diff_pending = false
+	_reset_field_state()
+	if read_only:
+		push_error("[BevyClient] COMPILED_SURVIVAL 仅支持可写内存离线后端，拒绝 read_only")
+		return
+	if not save_dir.is_empty():
+		push_error("[BevyClient] COMPILED_SURVIVAL 仅内存离线，拒绝旧存档 save_dir")
+		return
+	if not mod_dir.is_empty():
+		push_error("[BevyClient] COMPILED_SURVIVAL 不准备旧 mod 包，拒绝 mod_dir")
+		return
+	if not is_equal_approx(fixed_hz, 60.0) or not is_equal_approx(runner_hz, 60.0):
+		push_error("[BevyClient] COMPILED_SURVIVAL 仅支持固定 60 Hz（fixed_hz/runner_hz）")
+		return
+	if _mgr == null or not _mgr.has_method("start_bevy_compiled_survival"):
+		push_error("[BevyClient] 扩展缺少 start_bevy_compiled_survival()，拒绝回退旧入口")
+		return
+	_mgr.start_bevy_compiled_survival()
 
 
 ## 只读打开一个世界（不 tick、不写盘）。供主菜单 / 校验界面在「查看」时调用。
@@ -443,6 +471,9 @@ func _sync_gameplay_input_enabled() -> void:
 func _process(_dt: float) -> void:
 	input.collect_and_submit()
 
+	# 字段通道独立于 GPF：每帧都要消费，空字典保留当前授权值；清空帧清空。
+	_bridge.take_field_frame()
+
 	var frame := _bridge.take_frame()
 	if not frame.is_empty() and int(frame["command_count"]) > 0:
 		_tick = int(frame["tick"])
@@ -459,6 +490,14 @@ func _process(_dt: float) -> void:
 
 func get_entity(id: int) -> EntityData:
 	return _registry.find(id)
+
+
+## 只读批量查读当前授权表现值：{ 稳定主体 ID: { 表现别名: 值 } }。
+## 与 GPF 通道独立，每帧由 _bridge 消费字段帧；未授权/过期/清空/停止后不返回。
+func field_values(entities: Variant, aliases: Variant) -> Dictionary:
+	if _bridge == null:
+		return {}
+	return _bridge.field_values(entities, aliases)
 
 
 func entity_count() -> int:
@@ -512,6 +551,8 @@ func _on_bevy_started() -> void:
 	# Started 延后执行：如果同一次 Rust 更新已经停止，不要重新收集输入。
 	if _mgr.has_method("is_bevy_running") and not _mgr.is_bevy_running():
 		return
+	# 新会话可能复用同一节点：先清掉上一会话的授权表现值。
+	_reset_field_state()
 	_backend_started = true
 	if enable_input:
 		input.refresh_actions()
@@ -520,6 +561,7 @@ func _on_bevy_started() -> void:
 
 
 func _on_bevy_error(code: String, message: String) -> void:
+	_reset_field_state()
 	last_error = {"code": code, "message": message}
 	bevy_error.emit(code, message)
 	# 读档拒绝：世界停在「已 Started 但没建世界」的半死状态，必须在这里收尾。
@@ -568,8 +610,14 @@ func _on_input_look_changed(available: bool) -> void:
 func _on_bevy_stopped(exit_code: int) -> void:
 	_backend_started = false
 	input.set_gameplay_input_enabled(false)
-	# 后端停止后不会再有 INPUTCAPS：先清空能力上下文，再通知外部。
+	# 后端停止后不会再有 INPUTCAPS / 字段帧：先清空，再通知外部。
 	_world_load_diff_pending = false
+	_reset_field_state()
 	input_context.reset()
 	_set_mod_ui_snapshot({})
 	bevy_stopped.emit(exit_code)
+
+
+func _reset_field_state() -> void:
+	if _bridge != null:
+		_bridge.clear_field_state()

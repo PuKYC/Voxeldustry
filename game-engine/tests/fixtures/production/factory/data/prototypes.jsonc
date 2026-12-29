@@ -1,0 +1,13 @@
+{
+  "prototypes": [
+    {
+      "id": "factory:line",
+      "residence": "global",
+      "components": {
+        "engine:identity": {},
+        "factory:production": {},
+        "factory:machine": {}
+      }
+    }
+  ]
+}

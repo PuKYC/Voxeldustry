@@ -5,9 +5,11 @@ use game_engine::actor::{
     ExtensionIdAllocator,
 };
 use game_engine::identity::StableEntityId;
-use std::collections::BTreeMap;
+use game_engine::simulation::{self, HostRequestOutput, RuntimeSet, SimulationState};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod checkpoint;
+mod dynamic;
 pub(crate) use checkpoint::DeathCheckpoint;
 
 /// 完整死亡运行时的规范字节：受理步、投递状态、生产者序号与计数。
@@ -17,10 +19,15 @@ pub(crate) fn checksum_bytes(world: &mut World) -> Result<Vec<u8>, String> {
 }
 
 use crate::privacy::ExactHealth;
-use crate::rules::is_authority;
+use crate::simulation_rules::{self, CompiledSurvivalHost};
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DeathDecision;
+
+/// 新版宿主整步共用的权威门控：六个 RuntimeSet 只判定一次。
+/// 暂停与故障仍由运行时的阶段内检查和结算门控分别处理。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AuthorityFixedStep;
 
 #[derive(Message)]
 pub(crate) struct DeathRequest(pub Entity);
@@ -79,7 +86,15 @@ impl Plugin for DeathPlugin {
             .world_mut()
             .resource_mut::<ExtensionIdAllocator>()
             .allocate_producer();
+        let new_host = app.world().get_resource::<CompiledSurvivalHost>().cloned();
+        let dynamic_host = new_host
+            .as_ref()
+            .is_some_and(CompiledSurvivalHost::is_dynamic);
         app.insert_resource(DeathProducer(ActorProducer::new(id)))
+            .configure_sets(
+                FixedUpdate,
+                AuthorityFixedStep.run_if(crate::rules::is_authority),
+            )
             .configure_sets(
                 FixedUpdate,
                 DeathDecision.in_set(super::GameplaySet::Reaction),
@@ -89,21 +104,180 @@ impl Plugin for DeathPlugin {
                 (
                     deliver_deaths
                         .in_set(ActorSet::Collect)
+                        .in_set(AuthorityFixedStep)
                         .before(super::GameplaySet::Combat)
-                        .run_if(is_authority),
-                    damage_system
-                        .in_set(super::GameplaySet::Combat)
-                        .run_if(is_authority),
+                        .run_if(settlement_authority),
                     commit_death_requests
                         .after(DeathDecision)
                         .in_set(super::GameplaySet::Reaction)
-                        .run_if(is_authority),
+                        .in_set(AuthorityFixedStep)
+                        .run_if(settlement_authority),
                     finish_pending_deaths
                         .in_set(super::GameplaySet::Cleanup)
-                        .run_if(is_authority),
+                        .in_set(AuthorityFixedStep)
+                        .run_if(settlement_authority),
                 ),
             );
-        crate::rules::install(app);
+        if !dynamic_host {
+            app.add_systems(
+                FixedUpdate,
+                damage_system
+                    .in_set(super::GameplaySet::Combat)
+                    .in_set(AuthorityFixedStep)
+                    .run_if(settlement_authority),
+            );
+        }
+        if let Some(host) = new_host {
+            // 安装前登记强类型排除标记：在途死亡主体下一步起不再参与规则观察/求值，
+            // 但同一步受理死亡已有的激活状态仍进入快照，下一步再剔除。
+            game_engine::dynamic::DynamicWorld::register_query_exclusion_marker::<PendingDespawn>(
+                app.world_mut(),
+            );
+            if let Err(error) = simulation::install(app, host.simulation().clone(), host.budget()) {
+                panic!("failed to install compiled survival simulation: {error}");
+            }
+            if host.is_dynamic() {
+                let storage = host
+                    .dynamic_storage(app.world_mut())
+                    .unwrap_or_else(|error| {
+                        panic!("failed to bind dynamic survival storage: {error}");
+                    });
+                app.insert_resource(storage);
+                configure_new_host(app);
+                app.add_systems(
+                    FixedUpdate,
+                    dynamic::damage_system
+                        .in_set(super::GameplaySet::Combat)
+                        .in_set(AuthorityFixedStep)
+                        .after(publish_survival_damage_requests)
+                        .before(RuntimeSet::ReactionObserve)
+                        .run_if(settlement_authority),
+                );
+            } else {
+                configure_new_host(app);
+            }
+        } else {
+            crate::rules::install(app);
+        }
+    }
+}
+
+fn settlement_authority(
+    role: Option<Res<crate::rules::SimulationRole>>,
+    read_only: Option<Res<crate::input::ReadOnlySession>>,
+    fault: Option<Res<crate::rules::RuleFault>>,
+    new_host: Option<Res<CompiledSurvivalHost>>,
+    simulation: Option<Res<SimulationState>>,
+) -> bool {
+    if !crate::rules::is_authority(role, read_only, fault) {
+        return false;
+    }
+    if new_host.is_some() {
+        simulation
+            .as_deref()
+            .is_some_and(|state| state.fault().is_none())
+    } else {
+        true
+    }
+}
+
+fn configure_new_host(app: &mut App) {
+    crate::simulation_rules::gate::install(app);
+    app.configure_sets(
+        FixedUpdate,
+        (
+            RuntimeSet::SimulateObserve,
+            RuntimeSet::SimulateEvaluate,
+            RuntimeSet::SimulateCommit,
+            RuntimeSet::ReactionObserve,
+            RuntimeSet::ReactionEvaluate,
+            RuntimeSet::ReactionCommit,
+        )
+            .in_set(AuthorityFixedStep),
+    )
+    .configure_sets(FixedUpdate, DeathDecision.after(RuntimeSet::ReactionCommit))
+    .add_systems(
+        FixedUpdate,
+        publish_survival_damage_requests
+            .in_set(super::GameplaySet::Combat)
+            .in_set(AuthorityFixedStep)
+            .after(RuntimeSet::SimulateCommit)
+            .before(damage_system)
+            .run_if(settlement_authority),
+    )
+    .add_systems(
+        FixedUpdate,
+        publish_survival_death_requests
+            .in_set(super::GameplaySet::Reaction)
+            .in_set(AuthorityFixedStep)
+            .after(RuntimeSet::ReactionCommit)
+            .before(commit_death_requests)
+            .run_if(settlement_authority),
+    );
+}
+
+fn unique_stable_targets<'a>(
+    targets: impl IntoIterator<Item = (Entity, &'a StableEntityId)>,
+) -> BTreeMap<u64, Entity> {
+    let mut by_id = BTreeMap::new();
+    let mut duplicates = BTreeSet::new();
+    for (entity, id) in targets {
+        if id.0 == 0 || duplicates.contains(&id.0) {
+            continue;
+        }
+        if by_id.insert(id.0, entity).is_some() {
+            by_id.remove(&id.0);
+            duplicates.insert(id.0);
+        }
+    }
+    by_id
+}
+
+fn publish_survival_damage_requests(
+    output: Option<Res<HostRequestOutput>>,
+    targets: Query<(Entity, &StableEntityId), Without<PendingDespawn>>,
+    mut damage: MessageWriter<DamageEvent>,
+) {
+    let Some(output) = output else {
+        return;
+    };
+    let requests: Vec<_> = output
+        .simulate()
+        .iter()
+        .filter_map(simulation_rules::host_damage_request)
+        .collect();
+    if requests.is_empty() {
+        return;
+    }
+    let by_id = unique_stable_targets(targets.iter());
+    for (stable_id, amount) in requests {
+        if let Some(&entity) = by_id.get(&stable_id) {
+            damage.write(DamageEvent { entity, amount });
+        }
+    }
+}
+
+fn publish_survival_death_requests(
+    output: Option<Res<HostRequestOutput>>,
+    targets: Query<(Entity, &StableEntityId), Without<PendingDespawn>>,
+    mut deaths: MessageWriter<DeathRequest>,
+) {
+    let Some(output) = output else {
+        return;
+    };
+    let requests: Vec<_> = output
+        .reaction()
+        .iter()
+        .filter_map(simulation_rules::host_death_request)
+        .collect();
+    if requests.is_empty() {
+        return;
+    }
+    let by_id = unique_stable_targets(targets.iter());
+    for stable_id in requests {
+        if let Some(&entity) = by_id.get(&stable_id) {
+            deaths.write(DeathRequest(entity));
+        }
     }
 }
 
@@ -196,6 +370,11 @@ fn finish_pending_deaths(
         commands.queue(move |world: &mut World| {
             if world.try_despawn(entity).is_ok() {
                 world.resource_mut::<Deaths>().count += 1;
+                if let Some(stable_id) = id {
+                    if let Some(mut state) = world.get_resource_mut::<SimulationState>() {
+                        state.forget_subject(stable_id);
+                    }
+                }
             }
         });
         false

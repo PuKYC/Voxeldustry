@@ -19,12 +19,9 @@ use crate::{
     presentation::payload::PresentationState,
     privacy::PerceptionMask,
     static_data::prototype::{Prototype, PROTOTYPE_PLAYER},
-    world::actor::{ActorSpawnQueue, ActorSpawnRequest},
+    world::actor::{ActorAdmissionConfig, ActorSpawnQueue, ActorSpawnRequest},
 };
 use game_engine::actor::ActorRuntime;
-
-#[derive(Component)]
-struct PendingAvatar;
 
 pub(super) fn install(app: &mut App) {
     PhysicsPlayerPlugin::install(app);
@@ -33,13 +30,10 @@ pub(super) fn install(app: &mut App) {
 
 fn cancel_pending_avatar(
     removed: On<Remove, AuthorizedClient>,
-    tickets: Query<(Entity, &ChildOf), With<PendingAvatar>>,
-    mut commands: Commands,
+    mut queue: Option<ResMut<ActorSpawnQueue>>,
 ) {
-    for (ticket, parent) in &tickets {
-        if parent.parent() == removed.entity {
-            commands.entity(ticket).try_despawn();
-        }
+    if let Some(queue) = queue.as_deref_mut() {
+        queue.cancel_player(removed.entity);
     }
 }
 
@@ -61,34 +55,41 @@ pub fn queue_streamed_player(
     if !world.contains_resource::<Incoming>()
         || !world.contains_resource::<ActorSpawnQueue>()
         || world.contains_resource::<ReadOnlySession>()
+        || crate::world::modules::module_role_from_world(world)
+            != game_engine::modules::ModuleRole::Authority
         || !surface_estimate.is_finite()
         || !has_static_terrain(world, body)
         || world.get::<AuthorizedClient>(client).is_none()
         || has_avatar(world, client)
-        || world
-            .query_filtered::<&ChildOf, With<PendingAvatar>>()
-            .iter(world)
-            .any(|parent| parent.parent() == client)
     {
         return None;
     }
+    let timeout_ticks = world
+        .get_resource::<ActorAdmissionConfig>()
+        .copied()
+        .unwrap_or_default()
+        .player_timeout_ticks;
+
+    let ticket = world
+        .resource_mut::<ActorSpawnQueue>()
+        .begin_player(client, timeout_ticks)?;
     let id = world.allocate_stable_id();
-    let ticket = world.spawn((PendingAvatar, ChildOf(client))).id();
     let request = ActorSpawnRequest::try_new(
         body,
         player_footprint(),
         surface_estimate,
         move |world, at| {
-            world.despawn(ticket);
             if world.get::<AuthorizedClient>(client).is_none() || has_avatar(world, client) {
                 return None;
             }
             Some(spawn_avatar(world, client, source, id, at))
         },
     )
-    .while_alive(ticket)
+    .while_alive(client)
     .on_ground();
-    world.resource_mut::<ActorSpawnQueue>().push(request);
+    world
+        .resource_mut::<ActorSpawnQueue>()
+        .attach(ticket, request);
     Some(id)
 }
 

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bevy::time::TimeUpdateStrategy;
@@ -21,7 +23,12 @@ struct Arena {
 
 impl Arena {
     fn new() -> Self {
+        Self::new_with(|_| {})
+    }
+
+    fn new_with(setup: impl FnOnce(&mut App)) -> Self {
         let mut app = App::new();
+        setup(&mut app);
         app.add_plugins((
             MinimalPlugins,
             StableIdPlugin,
@@ -92,6 +99,28 @@ impl Arena {
 
 fn bounds() -> ActorFootprint {
     ActorFootprint::new(Vec3::splat(-0.2), Vec3::splat(0.2))
+}
+
+fn counting_request(arena: &Arena, calls: Arc<AtomicUsize>) -> ActorSpawnRequest {
+    ActorSpawnRequest::new(arena.body, bounds(), Vec3::splat(4.0), move |world, at| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        world
+            .spawn((TestActor, Transform::from_translation(at)))
+            .id()
+    })
+}
+
+#[derive(Resource, Default)]
+struct FlipRoleAfterAdmission(bool);
+
+fn flip_role_after_admission(
+    mut flip: ResMut<FlipRoleAfterAdmission>,
+    mut role: ResMut<crate::rules::SimulationRole>,
+) {
+    if !flip.0 {
+        flip.0 = true;
+        *role = crate::rules::SimulationRole::ClientReplica;
+    }
 }
 
 #[test]
@@ -229,5 +258,257 @@ fn physics_cannot_cross_a_missing_intermediate_chunk() {
     assert!(
         after.x > 2.0 * chunk_voxels_per_axis() as f32,
         "ready path was blocked: {after:?}"
+    );
+}
+
+#[test]
+fn readonly_assembly_keeps_admission_facts_but_never_spawns_or_consumes() {
+    let mut arena = Arena::new_with(|app| {
+        app.insert_resource(crate::input::ReadOnlySession);
+    });
+    assert!(arena.app.world().contains_resource::<ActorSpawnQueue>());
+    assert!(arena
+        .app
+        .world()
+        .contains_resource::<ActorAdmissionConfig>());
+    assert!(!arena.app.is_plugin_added::<ActorAdmissionSpawnPlugin>());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request = counting_request(&arena, calls.clone());
+    arena
+        .app
+        .world_mut()
+        .resource_mut::<ActorSpawnQueue>()
+        .push(request);
+    arena.resolve(0, GenState::Determined);
+    arena.step();
+    arena.step();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "只读不得执行生成回调");
+    assert_eq!(actor_count(&mut arena), 0);
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        1,
+        "只读不得消耗排队请求"
+    );
+}
+
+#[test]
+fn replica_assembly_keeps_admission_facts_but_never_spawns_or_consumes() {
+    let mut arena = Arena::new_with(|app| {
+        app.insert_resource(crate::rules::SimulationRole::ClientReplica);
+    });
+    assert!(arena.app.world().contains_resource::<ActorSpawnQueue>());
+    assert!(arena
+        .app
+        .world()
+        .contains_resource::<ActorAdmissionConfig>());
+    assert!(!arena.app.is_plugin_added::<ActorAdmissionSpawnPlugin>());
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request = counting_request(&arena, calls.clone());
+    arena
+        .app
+        .world_mut()
+        .resource_mut::<ActorSpawnQueue>()
+        .push(request);
+    arena.resolve(0, GenState::Determined);
+    arena.step();
+    arena.step();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "副本不得执行生成回调");
+    assert_eq!(actor_count(&mut arena), 0);
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        1,
+        "副本不得消耗排队请求"
+    );
+}
+
+#[test]
+fn queued_request_survives_role_transfer_and_resumes_only_for_authority() {
+    let mut arena = Arena::new();
+    assert!(arena.app.is_plugin_added::<ActorAdmissionSpawnPlugin>());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request = counting_request(&arena, calls.clone());
+    arena
+        .app
+        .world_mut()
+        .resource_mut::<ActorSpawnQueue>()
+        .push(request);
+    arena.resolve(0, GenState::Determined);
+
+    arena
+        .app
+        .world_mut()
+        .insert_resource(crate::rules::SimulationRole::ClientReplica);
+    arena.step();
+    arena.step();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "转副本后不得生成");
+    assert_eq!(actor_count(&mut arena), 0);
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        1
+    );
+
+    arena
+        .app
+        .world_mut()
+        .insert_resource(crate::input::ReadOnlySession);
+    arena.step();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "转只读后不得生成");
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        1
+    );
+
+    arena
+        .app
+        .world_mut()
+        .remove_resource::<crate::input::ReadOnlySession>();
+    arena
+        .app
+        .world_mut()
+        .insert_resource(crate::rules::SimulationRole::OfflineAuthority);
+    arena.step();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "恢复权威后应继续准入");
+    assert_eq!(actor_count(&mut arena), 1);
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        0
+    );
+}
+
+#[test]
+fn deferred_commit_rechecks_role_changed_after_ready_candidate() {
+    let mut arena = Arena::new();
+    arena
+        .app
+        .insert_resource(crate::rules::SimulationRole::OfflineAuthority);
+    arena.app.init_resource::<FlipRoleAfterAdmission>();
+    arena.app.add_systems(
+        FixedUpdate,
+        flip_role_after_admission.after(ActorAdmissionSet),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request = counting_request(&arena, calls.clone());
+    arena
+        .app
+        .world_mut()
+        .resource_mut::<ActorSpawnQueue>()
+        .push(request);
+    arena.resolve(0, GenState::Determined);
+
+    arena.step();
+    assert_eq!(
+        *arena.app.world().resource::<crate::rules::SimulationRole>(),
+        crate::rules::SimulationRole::ClientReplica
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "排队后转权时延迟提交不得生成"
+    );
+    assert_eq!(actor_count(&mut arena), 0);
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        1,
+        "延迟提交因转权取消时不得消耗请求"
+    );
+
+    arena
+        .app
+        .world_mut()
+        .insert_resource(crate::rules::SimulationRole::OfflineAuthority);
+    arena.step();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(actor_count(&mut arena), 1);
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        0
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn forbidden_roles_do_not_advance_timeout_or_consume_player_request() {
+    let mut arena = Arena::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request = counting_request(&arena, calls.clone());
+    let client = arena.app.world_mut().spawn_empty().id();
+    let ticket = arena
+        .app
+        .world_mut()
+        .resource_mut::<ActorSpawnQueue>()
+        .begin_player(client, Some(1))
+        .expect("fresh player request");
+    arena
+        .app
+        .world_mut()
+        .resource_mut::<ActorSpawnQueue>()
+        .attach(ticket, request);
+    arena.resolve(0, GenState::Determined);
+
+    arena
+        .app
+        .world_mut()
+        .insert_resource(crate::rules::SimulationRole::ClientReplica);
+    arena.step();
+    arena.step();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        1,
+        "副本不得推进超时或消耗请求"
+    );
+
+    arena
+        .app
+        .world_mut()
+        .insert_resource(crate::input::ReadOnlySession);
+    for _ in 0..4 {
+        arena.step();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        arena
+            .app
+            .world()
+            .resource::<ActorSpawnQueue>()
+            .pending_len(),
+        1,
+        "只读不得推进超时或消耗请求"
     );
 }

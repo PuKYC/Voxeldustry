@@ -21,7 +21,8 @@ use bevy::prelude::*;
 
 use game_engine::presentation::RenderTransform;
 use game_engine::rollback::{
-    sample_render_states, RenderHistory, RenderSampleSystems, RollbackPlugin, RollbackState,
+    sample_render_states, RenderHistory, RenderSampleSystems, ReplayContract, ReplaySideEffects,
+    ReplayTimestep, RollbackPlugin, RollbackState,
 };
 
 use crate::actor::MoveDirection;
@@ -57,10 +58,122 @@ mod vec3_wire {
     }
 }
 
+/// 可验证运动回放契约的稳定模型/字段/依赖名称。
+pub const MOTION_TRANSLATION_FIELD: &str = "Snapshot.translation";
+pub const MOTION_VELOCITY_FIELD: &str = "Snapshot.velocity";
+pub const MOTION_YAW_FIELD: &str = "Snapshot.yaw";
+pub const MOTION_MOVE_X_INPUT: &str = "PlayerInput.move_x";
+pub const MOTION_MOVE_Y_INPUT: &str = "PlayerInput.move_y";
+pub const MOTION_LOOK_YAW_INPUT: &str = "PlayerInput.look_yaw";
+pub const MOTION_LOOK_PITCH_INPUT: &str = "PlayerInput.look_pitch";
+pub const MOTION_TIMESTEP_DEPENDENCY: &str = "Time<Fixed>";
+pub const MOTION_INPUT_BUFFER_DEPENDENCY: &str = "InputBuffer";
+pub const MOTION_DECISIONS_DEPENDENCY: &str = "MotionHistory";
+
+/// `Planar` 预测模型：输入驱动位置、速度与 yaw，仅使用已记录的 Actor 运动决策。
+pub const MOTION_REPLAY_CONTRACT: ReplayContract = ReplayContract {
+    model: "core.motion.planar.v1",
+    inputs: &[
+        MOTION_MOVE_X_INPUT,
+        MOTION_MOVE_Y_INPUT,
+        MOTION_LOOK_YAW_INPUT,
+        MOTION_LOOK_PITCH_INPUT,
+    ],
+    fields: &[
+        MOTION_TRANSLATION_FIELD,
+        MOTION_VELOCITY_FIELD,
+        MOTION_YAW_FIELD,
+    ],
+    dependencies: &[
+        MOTION_TIMESTEP_DEPENDENCY,
+        MOTION_INPUT_BUFFER_DEPENDENCY,
+        MOTION_DECISIONS_DEPENDENCY,
+    ],
+    timestep: ReplayTimestep::Fixed,
+    history_capacity: HISTORY_CAPACITY,
+    side_effects: ReplaySideEffects::None,
+};
+
+/// `ServerOnly` 预测模型：位置与速度完全服从权威快照，仅允许预测本地 yaw。
+#[cfg(feature = "net")]
+pub const SERVER_ONLY_REPLAY_CONTRACT: ReplayContract = ReplayContract {
+    model: "core.motion.server_only.v1",
+    inputs: &[MOTION_LOOK_YAW_INPUT, MOTION_LOOK_PITCH_INPUT],
+    fields: &[MOTION_YAW_FIELD],
+    dependencies: &[
+        MOTION_TIMESTEP_DEPENDENCY,
+        MOTION_INPUT_BUFFER_DEPENDENCY,
+        MOTION_DECISIONS_DEPENDENCY,
+    ],
+    timestep: ReplayTimestep::Fixed,
+    history_capacity: HISTORY_CAPACITY,
+    side_effects: ReplaySideEffects::None,
+};
+
+#[cfg(feature = "net")]
+pub fn motion_replay_contract(motion: crate::net::AvatarMotion) -> Option<&'static ReplayContract> {
+    match motion {
+        crate::net::AvatarMotion::Planar => Some(&MOTION_REPLAY_CONTRACT),
+        crate::net::AvatarMotion::ServerOnly => Some(&SERVER_ONLY_REPLAY_CONTRACT),
+    }
+}
+
+/// 只把契约允许的字段从预测结果写回；未授权字段保持权威基线。
+#[cfg(feature = "net")]
+pub(crate) fn restrict_to_replay_fields(
+    contract: &ReplayContract,
+    baseline: Snapshot,
+    predicted: Snapshot,
+) -> Snapshot {
+    Snapshot {
+        translation: if contract.allows_field(MOTION_TRANSLATION_FIELD) {
+            predicted.translation
+        } else {
+            baseline.translation
+        },
+        velocity: if contract.allows_field(MOTION_VELOCITY_FIELD) {
+            predicted.velocity
+        } else {
+            baseline.velocity
+        },
+        yaw: if contract.allows_field(MOTION_YAW_FIELD) {
+            predicted.yaw
+        } else {
+            baseline.yaw
+        },
+    }
+}
+
+fn finite_vec3(value: Vec3) -> Vec3 {
+    if value.is_finite() {
+        value
+    } else {
+        Vec3::ZERO
+    }
+}
+
 impl Snapshot {
+    pub fn is_finite(&self) -> bool {
+        self.translation.is_finite() && self.velocity.is_finite() && self.yaw.is_finite()
+    }
+
+    pub(crate) fn sanitized(self) -> Self {
+        Self {
+            translation: finite_vec3(self.translation),
+            velocity: finite_vec3(self.velocity),
+            yaw: if self.yaw.is_finite() { self.yaw } else { 0.0 },
+        }
+    }
+
     /// 推进一个 tick：先按本 tick 的视角增量转 yaw，再用新 yaw 移动
     /// （与运行期 `facing_system`（Simulate）先于移动（Motion）的顺序一致）。
     pub fn advance(self, input: &PlayerInput, max_speed: f32, accel: f32, dt: f32) -> Self {
+        if MOTION_REPLAY_CONTRACT.validate_timestep(dt).is_err()
+            || !max_speed.is_finite()
+            || !accel.is_finite()
+        {
+            return self.sanitized();
+        }
         let yaw = self.with_look(input).yaw;
         let (translation, velocity) = apply_input(
             self.translation,
@@ -86,15 +199,21 @@ impl Snapshot {
     }
 
     fn with_delta(mut self, look: crate::actor::LookDelta) -> Self {
+        if !self.yaw.is_finite() {
+            self.yaw = 0.0;
+        }
         let d_yaw = look.yaw.to_num::<f32>();
         // 和 facing_system 一样，不在没有视角输入时折回 yaw。
         if d_yaw != 0.0 || look.pitch.to_bits() != 0 {
-            self.yaw = Facing {
+            let yaw = Facing {
                 yaw: self.yaw,
                 pitch: 0.0,
             }
             .turned(-d_yaw * LOOK_SENSITIVITY, 0.0)
             .yaw;
+            if yaw.is_finite() {
+                self.yaw = yaw;
+            }
         }
         self
     }
@@ -141,13 +260,30 @@ fn integrate_axis(
     accel: f32,
     dt: f32,
 ) -> (Vec3, Vec3) {
+    let safe_translation = finite_vec3(translation);
+    let safe_velocity = finite_vec3(velocity);
+    if !translation.is_finite()
+        || !velocity.is_finite()
+        || !yaw.is_finite()
+        || !axis.is_finite()
+        || !max_speed.is_finite()
+        || !accel.is_finite()
+        || !dt.is_finite()
+        || dt <= 0.0
+    {
+        return (safe_translation, safe_velocity);
+    }
     let (sin, cos) = yaw.sin_cos();
     let forward = Vec3::new(-sin, 0.0, -cos);
     let right = Vec3::new(cos, 0.0, -sin);
     let target = (right * axis.x + forward * axis.y) * max_speed;
     let velocity = velocity + (target - velocity) * (accel * dt);
     let translation = translation + velocity * dt;
-    (translation, velocity)
+    if translation.is_finite() && velocity.is_finite() {
+        (translation, velocity)
+    } else {
+        (safe_translation, safe_velocity)
+    }
 }
 
 /// 从快照 + 输入历史重新模拟（回滚重演，L9 Reconciliation 的核心）。
@@ -286,6 +422,10 @@ impl RollbackState for Snapshot {
     fn lerp(a: &Self::Sample, b: &Self::Sample, alpha: f32) -> Self::Sample {
         RenderTransform::lerp(a, b, alpha)
     }
+
+    fn replay_contract() -> Option<&'static ReplayContract> {
+        Some(&MOTION_REPLAY_CONTRACT)
+    }
 }
 
 /// 每个逻辑 tick：从 Transform / Velocity 抽取本地实体的 Snapshot，
@@ -305,14 +445,21 @@ pub fn record_local_history(
         if history.policy != game_engine::rollback::RenderPolicy::Predicted {
             continue;
         }
-        history.history.insert(
-            tick.0,
-            Snapshot {
-                translation: transform.translation,
-                velocity: velocity.linear,
-                yaw: facing.map_or(0.0, |f| f.yaw),
-            },
-        );
+        if MOTION_REPLAY_CONTRACT.validate_pure_replay().is_err()
+            || MOTION_REPLAY_CONTRACT
+                .validate_history_capacity(history.history.capacity())
+                .is_err()
+        {
+            continue;
+        }
+        let snapshot = Snapshot {
+            translation: transform.translation,
+            velocity: velocity.linear,
+            yaw: facing.map_or(0.0, |f| f.yaw),
+        };
+        if snapshot.is_finite() {
+            history.history.insert(tick.0, snapshot);
+        }
     }
 }
 
@@ -326,7 +473,7 @@ impl Plugin for PredictionPlugin {
     fn build(&self, app: &mut App) {
         let record = record_local_history
             .before(RenderSampleSystems)
-            .run_if(crate::rules::simulation_healthy);
+            .run_if(crate::simulation_rules::gate::healthy);
         #[cfg(feature = "physics")]
         let record = record.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
         app.add_plugins(RollbackPlugin).add_systems(
@@ -335,7 +482,7 @@ impl Plugin for PredictionPlugin {
                 record,
                 sample_render_states::<Snapshot>
                     .in_set(RenderSampleSystems)
-                    .run_if(crate::rules::simulation_healthy),
+                    .run_if(crate::simulation_rules::gate::healthy),
             ),
         );
     }
@@ -685,5 +832,112 @@ mod tests {
         assert_eq!(presented.prev.yaw, 0.42);
         assert_eq!(presented.curr.position, [3.0, 0.0, 0.0]);
         assert_eq!(presented.prev.position, [3.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn non_finite_motion_inputs_and_state_stay_finite() {
+        let start = Snapshot {
+            translation: Vec3::new(1.0, 2.0, 3.0),
+            velocity: Vec3::new(0.5, 0.0, -0.5),
+            yaw: 0.25,
+        };
+        for dt in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let next = start.advance(&forward_input(), MAX_SPEED, ACCEL, dt);
+            assert!(next.is_finite(), "dt={dt:?}");
+        }
+        let (translation, velocity) = apply_input(
+            start.translation,
+            start.velocity,
+            f32::NAN,
+            forward_input(),
+            MAX_SPEED,
+            ACCEL,
+            1.0 / 60.0,
+        );
+        assert!(translation.is_finite() && velocity.is_finite());
+        let poisoned = Snapshot {
+            translation: Vec3::new(f32::NAN, 1.0, 2.0),
+            velocity: Vec3::new(f32::INFINITY, 0.0, 0.0),
+            yaw: f32::NEG_INFINITY,
+        };
+        let next = poisoned.advance(&forward_input(), MAX_SPEED, ACCEL, 1.0 / 60.0);
+        assert!(next.is_finite());
+        let next = resimulate(
+            poisoned,
+            [(0, forward_input())].into_iter(),
+            MAX_SPEED,
+            ACCEL,
+            1.0 / 60.0,
+        );
+        assert!(next.is_finite());
+    }
+
+    #[test]
+    fn record_local_history_skips_non_finite_snapshots() {
+        let mut app = App::new();
+        app.insert_resource(SimulationTick(7))
+            .add_systems(FixedUpdate, record_local_history);
+        let entity = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(Vec3::new(f32::NAN, 0.0, 0.0)),
+                Velocity { linear: Vec3::X },
+                RenderHistory::<Snapshot>::predicted(HISTORY_CAPACITY),
+            ))
+            .id();
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(app
+            .world()
+            .get::<RenderHistory<Snapshot>>(entity)
+            .unwrap()
+            .history
+            .is_empty());
+    }
+
+    #[test]
+    fn snapshot_state_is_bound_to_the_planar_replay_contract() {
+        assert_eq!(
+            <Snapshot as RollbackState>::replay_contract(),
+            Some(&MOTION_REPLAY_CONTRACT)
+        );
+        assert_eq!(MOTION_REPLAY_CONTRACT.history_capacity, HISTORY_CAPACITY);
+        assert_eq!(MOTION_REPLAY_CONTRACT.side_effects, ReplaySideEffects::None);
+        assert!(MOTION_REPLAY_CONTRACT.allows_field(MOTION_TRANSLATION_FIELD));
+        assert!(MOTION_REPLAY_CONTRACT.requires_dependency(MOTION_DECISIONS_DEPENDENCY));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn motion_replay_contracts_declare_surface_and_authorize_only_known_models() {
+        use crate::net::AvatarMotion;
+        let planar = motion_replay_contract(AvatarMotion::Planar).unwrap();
+        let server_only = motion_replay_contract(AvatarMotion::ServerOnly).unwrap();
+        assert_eq!(planar, &MOTION_REPLAY_CONTRACT);
+        assert_eq!(server_only, &SERVER_ONLY_REPLAY_CONTRACT);
+        assert_eq!(planar.model, "core.motion.planar.v1");
+        assert_eq!(server_only.model, "core.motion.server_only.v1");
+        for field in [
+            MOTION_TRANSLATION_FIELD,
+            MOTION_VELOCITY_FIELD,
+            MOTION_YAW_FIELD,
+        ] {
+            assert!(planar.allows_field(field));
+        }
+        assert!(!server_only.allows_field(MOTION_TRANSLATION_FIELD));
+        assert!(!server_only.allows_field(MOTION_VELOCITY_FIELD));
+        assert!(server_only.allows_field(MOTION_YAW_FIELD));
+        assert!(server_only.allows_input(MOTION_LOOK_YAW_INPUT));
+        assert!(!server_only.allows_input(MOTION_MOVE_Y_INPUT));
+        for dep in [
+            MOTION_TIMESTEP_DEPENDENCY,
+            MOTION_INPUT_BUFFER_DEPENDENCY,
+            MOTION_DECISIONS_DEPENDENCY,
+        ] {
+            assert!(planar.requires_dependency(dep));
+            assert!(server_only.requires_dependency(dep));
+        }
+        assert_eq!(planar.validate(1.0 / 60.0, HISTORY_CAPACITY), Ok(()));
+        assert!(planar.validate_timestep(f32::NAN).is_err());
+        assert!(planar.validate_history_capacity(0).is_err());
     }
 }

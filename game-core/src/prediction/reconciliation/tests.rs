@@ -1,3 +1,4 @@
+use super::super::{MOTION_TRANSLATION_FIELD, MOTION_VELOCITY_FIELD, SERVER_ONLY_REPLAY_CONTRACT};
 use super::*;
 use crate::input::snapshot::PlayerInput;
 use game_engine::math::FixedPoint;
@@ -15,6 +16,24 @@ fn turn_and_move() -> PlayerInput {
         look_yaw: FixedPoint::from_num(0.04),
         ..PlayerInput::NONE
     }
+}
+
+fn motion_decisions(ticks: impl IntoIterator<Item = u32>) -> MotionHistory {
+    let mut history = MotionHistory::default();
+    for tick in ticks {
+        history.0.insert(
+            tick,
+            MotionFrame {
+                axis: Vec2::Y,
+                speed: super::super::MAX_SPEED,
+                look: crate::actor::LookDelta {
+                    yaw: FixedPoint::from_num(0.04),
+                    pitch: FixedPoint::from_num(0),
+                },
+            },
+        );
+    }
+    history
 }
 
 #[test]
@@ -48,6 +67,7 @@ fn owner_uses_client_ack_and_rewrites_each_endpoint_once() {
                 pitch: 0.75,
             },
             inputs,
+            motion_decisions(101..=104),
             render,
             AuthoritativeSnapshot {
                 tick: 5000,
@@ -207,6 +227,7 @@ fn check_initial_baseline(ticks: &[u32], capacity: usize, now: u32, steps: usize
             Velocity { linear: Vec3::ZERO },
             Facing::default(),
             inputs,
+            motion_decisions(ticks.iter().copied()),
             RenderHistory::<Snapshot>::predicted(4),
             AuthoritativeSnapshot {
                 tick: 1,
@@ -234,6 +255,59 @@ fn no_ack_replays_from_possession_not_start_of_server_session() {
 #[test]
 fn first_ackless_authority_after_eviction_snaps() {
     check_initial_baseline(&[u32::MAX, 0, 1], 2, 1, 0);
+}
+
+#[test]
+fn replay_snaps_beyond_actual_or_contract_window() {
+    let dt = 1.0 / 60.0;
+    let baseline = snapshot(5.0);
+
+    let mut inputs = InputBuffer::new(8);
+    for tick in 1..=2u32 {
+        inputs.push(tick, turn_and_move());
+    }
+    let mut history = StateHistory::new(2);
+    let expected = baseline
+        .step(&turn_and_move(), dt)
+        .step(&turn_and_move(), dt);
+    assert_eq!(
+        rewrite(&mut history, &inputs, 0, 2, baseline, dt, None),
+        (expected, Correction::Replayed)
+    );
+
+    let mut inputs = InputBuffer::new(8);
+    for tick in 1..=3u32 {
+        inputs.push(tick, turn_and_move());
+    }
+    let mut history = StateHistory::new(2);
+    assert_eq!(
+        rewrite(&mut history, &inputs, 0, 3, baseline, dt, None),
+        (baseline, Correction::Snapped)
+    );
+    assert_eq!(history.capacity(), 2);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.latest_tick(), Some(3));
+
+    let mut history = StateHistory::new(super::super::HISTORY_CAPACITY + 1);
+    let mut inputs = InputBuffer::new(4);
+    inputs.push(1, turn_and_move());
+    assert_eq!(
+        rewrite(&mut history, &inputs, 0, 1, baseline, dt, None),
+        (baseline, Correction::Snapped)
+    );
+
+    let max_steps = super::super::HISTORY_CAPACITY as u32;
+    let mut inputs = InputBuffer::new(super::super::HISTORY_CAPACITY + 2);
+    for tick in 1..=max_steps + 1 {
+        inputs.push(tick, turn_and_move());
+    }
+    let mut history = StateHistory::new(super::super::HISTORY_CAPACITY);
+    assert_eq!(
+        rewrite(&mut history, &inputs, 0, max_steps + 1, baseline, dt, None),
+        (baseline, Correction::Snapped)
+    );
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.latest_tick(), Some(max_steps + 1));
 }
 
 #[test]
@@ -274,5 +348,232 @@ fn replay_respects_actor_denials_and_modifiers_and_snaps_on_missing_decisions() 
     assert_eq!(
         rewrite(&mut history, &inputs, 0, 2, start, dt, Some(&decisions)),
         (expected, Correction::Replayed)
+    );
+}
+
+fn snapshot_app(now: u32) -> App {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(NetPredictionPlugin);
+    app.insert_resource(SimulationTick(now));
+    app
+}
+
+fn spawn_owner(
+    app: &mut App,
+    motion: AvatarMotion,
+    state: Snapshot,
+    input_tick: Option<u32>,
+    decisions: Option<MotionHistory>,
+) -> Entity {
+    let mut inputs = InputBuffer::new(8);
+    for tick in 1..=4u32 {
+        inputs.push(tick, turn_and_move());
+    }
+    let mut entity = app.world_mut().spawn((
+        LocalPlayer,
+        Transform::default(),
+        Velocity { linear: Vec3::ZERO },
+        Facing {
+            yaw: state.yaw,
+            pitch: 0.25,
+        },
+        inputs,
+        RenderHistory::<Snapshot>::predicted(8),
+        AuthoritativeSnapshot {
+            tick: 50,
+            input_tick,
+            motion,
+            state,
+        },
+    ));
+    if let Some(decisions) = decisions {
+        entity.insert(decisions);
+    }
+    entity.id()
+}
+
+#[test]
+fn missing_motion_dependency_snaps_and_rebuilds_history() {
+    for motion in [AvatarMotion::Planar, AvatarMotion::ServerOnly] {
+        let mut app = snapshot_app(3);
+        let baseline = snapshot(10.0);
+        let e = spawn_owner(&mut app, motion, baseline, Some(1), None);
+        app.world_mut().run_schedule(PreUpdate);
+        assert_eq!(
+            app.world().get::<Transform>(e).unwrap().translation,
+            baseline.translation
+        );
+        let history = &app
+            .world()
+            .get::<RenderHistory<Snapshot>>(e)
+            .unwrap()
+            .history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.latest_tick(), Some(3));
+        assert_eq!(history.latest(), Some(&baseline));
+    }
+}
+
+#[test]
+fn exhausted_or_non_finite_decisions_snap_without_poisoning_history() {
+    for invalid in [true, false] {
+        let mut app = snapshot_app(3);
+        let baseline = snapshot(10.0);
+        let mut decisions = motion_decisions(1..=3);
+        if invalid {
+            decisions.0.insert(
+                2,
+                MotionFrame {
+                    axis: Vec2::new(f32::NAN, 1.0),
+                    speed: super::super::MAX_SPEED,
+                    look: default(),
+                },
+            );
+        } else {
+            decisions.0 = StateHistory::new(1);
+            decisions.0.insert(
+                3,
+                MotionFrame {
+                    axis: Vec2::Y,
+                    speed: super::super::MAX_SPEED,
+                    look: default(),
+                },
+            );
+        }
+        let e = spawn_owner(
+            &mut app,
+            AvatarMotion::Planar,
+            baseline,
+            Some(1),
+            Some(decisions),
+        );
+        app.world_mut().run_schedule(PreUpdate);
+        assert_eq!(
+            app.world().get::<Transform>(e).unwrap().translation,
+            baseline.translation
+        );
+        let history = &app
+            .world()
+            .get::<RenderHistory<Snapshot>>(e)
+            .unwrap()
+            .history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.latest_tick(), Some(3));
+        assert!(history.latest().unwrap().is_finite());
+    }
+}
+
+#[test]
+fn stale_duplicate_and_future_confirmations_do_not_rewrite_or_count_again() {
+    let mut app = snapshot_app(3);
+    let baseline = snapshot(10.0);
+    let e = spawn_owner(
+        &mut app,
+        AvatarMotion::Planar,
+        baseline,
+        Some(1),
+        Some(motion_decisions(1..=3)),
+    );
+    app.world_mut().run_schedule(PreUpdate);
+    let accepted = app.world().get::<Transform>(e).unwrap().translation;
+    let accepted_history = app
+        .world()
+        .get::<RenderHistory<Snapshot>>(e)
+        .unwrap()
+        .history
+        .clone();
+    let hard = app
+        .world()
+        .resource::<crate::presentation::owner_visual::OwnerCorrectionStats>()
+        .hard_corrections;
+    for (tick, input_tick) in [(49, Some(1)), (50, Some(1)), (51, Some(4))] {
+        app.world_mut().entity_mut(e).insert(AuthoritativeSnapshot {
+            tick,
+            input_tick,
+            motion: AvatarMotion::Planar,
+            state: snapshot(99.0),
+        });
+        app.world_mut().run_schedule(PreUpdate);
+        assert_eq!(
+            app.world().get::<Transform>(e).unwrap().translation,
+            accepted
+        );
+        assert_eq!(
+            app.world()
+                .get::<RenderHistory<Snapshot>>(e)
+                .unwrap()
+                .history
+                .latest(),
+            accepted_history.latest()
+        );
+        assert_eq!(
+            app.world()
+                .resource::<crate::presentation::owner_visual::OwnerCorrectionStats>()
+                .hard_corrections,
+            hard
+        );
+    }
+}
+
+#[test]
+fn server_only_contract_never_predicts_position_or_velocity() {
+    let mut app = snapshot_app(3);
+    let baseline = snapshot(10.0);
+    let e = spawn_owner(
+        &mut app,
+        AvatarMotion::ServerOnly,
+        baseline,
+        Some(1),
+        Some(motion_decisions(1..=3)),
+    );
+    app.world_mut().run_schedule(PreUpdate);
+    let owner = app.world().entity(e);
+    assert_eq!(
+        owner.get::<Transform>().unwrap().translation,
+        baseline.translation
+    );
+    assert_eq!(owner.get::<Velocity>().unwrap().linear, baseline.velocity);
+    assert_ne!(owner.get::<Facing>().unwrap().yaw, baseline.yaw);
+    assert!(owner.get::<Facing>().unwrap().yaw.is_finite());
+    assert!(!SERVER_ONLY_REPLAY_CONTRACT.allows_field(MOTION_TRANSLATION_FIELD));
+    assert!(!SERVER_ONLY_REPLAY_CONTRACT.allows_field(MOTION_VELOCITY_FIELD));
+}
+
+#[test]
+fn rebind_clears_authority_cursor_for_reconnect() {
+    let mut app = snapshot_app(3);
+    let baseline = snapshot(10.0);
+    let e = spawn_owner(
+        &mut app,
+        AvatarMotion::Planar,
+        baseline,
+        Some(1),
+        Some(motion_decisions(1..=3)),
+    );
+    app.world_mut().run_schedule(PreUpdate);
+    assert_eq!(
+        app.world().get::<AppliedAuthority>(e).unwrap().server_tick,
+        50
+    );
+    app.world_mut().entity_mut(e).remove::<LocalPlayer>();
+    app.world_mut().flush();
+    assert!(app.world().get::<AppliedAuthority>(e).is_none());
+    app.world_mut().entity_mut(e).insert(LocalPlayer);
+    let fresh = snapshot(20.0);
+    app.world_mut().entity_mut(e).insert(AuthoritativeSnapshot {
+        tick: 5,
+        input_tick: Some(1),
+        motion: AvatarMotion::Planar,
+        state: fresh,
+    });
+    app.world_mut().run_schedule(PreUpdate);
+    assert_eq!(
+        app.world().get::<AppliedAuthority>(e).unwrap().server_tick,
+        5
+    );
+    assert_ne!(
+        app.world().get::<Transform>(e).unwrap().translation,
+        baseline.translation
     );
 }

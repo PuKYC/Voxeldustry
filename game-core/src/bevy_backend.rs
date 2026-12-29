@@ -27,7 +27,13 @@ use crate::static_data::ObjectTablesHandle;
 use crate::voxel::terrain::{TerrainConfig, TerrainMode, VoxelLodHandle, VoxelLodRuntime};
 use crate::world::streaming::ObserverDrivenStreamingPlayer;
 use crate::world::{
-    default_plugin_selection, intern_plugin_selection, SaveRoot, WorldLoadRejectionHandle,
+    default_plugin_selection, intern_plugin_selection, resolve_plugins_for_role, ModuleRole,
+    SaveRoot, WorldLoadRejectionHandle, PLUGIN_REGISTRY,
+};
+
+pub mod compiled_survival;
+pub use compiled_survival::{
+    run_bevy_backend_compiled_survival, run_bevy_backend_compiled_survival_with_tables,
 };
 
 // 消息类型由引擎定义，重导出保持 godot 侧路径不变。
@@ -71,10 +77,18 @@ fn slot_error(code: &str, message: impl Into<String>) -> ModuleBuildFailure {
     }
 }
 
+fn host_module_role(read_only: bool) -> ModuleRole {
+    if read_only {
+        ModuleRole::ReadOnly
+    } else {
+        ModuleRole::Authority
+    }
+}
+
 /// 规则运行时需要 gameplay 提供阶段/输入、death 提供生命/伤害/死亡绑定。
 /// 裁剪掉这两者的 profile 保持无规则，不能在正式建档时被强制补规则。
 fn profile_supports_rules(selection: &[&str]) -> bool {
-    crate::world::resolve_plugins(selection).is_ok_and(|entries| {
+    resolve_plugins_for_role(selection, ModuleRole::Authority).is_ok_and(|entries| {
         let has = |id: &str| entries.iter().any(|entry| entry.id == id);
         has("gameplay") && has("death")
     })
@@ -294,7 +308,7 @@ fn validate_slot_assembly(
     meta: Option<&game_engine::save::WorldMeta>,
     read_only: bool,
 ) -> Result<(), ModuleBuildFailure> {
-    let entries = crate::world::resolve_plugins(selection)
+    let entries = resolve_plugins_for_role(selection, host_module_role(read_only))
         .map_err(|e| slot_error(e.code(), e.to_string()))?;
     let ids: Vec<_> = entries.iter().map(|p| p.id).collect();
     let required = if mode == WorldSlotMode::Create {
@@ -383,6 +397,22 @@ impl GameModule<CoreSpec> for CoreGameModule {
                 }
             }
             app.insert_resource(failure);
+        }
+    }
+}
+
+/// 实际持有 `ClientBridge<CoreSpec>` 的宿主包装：装配成功后把字段单槽接入
+/// `Last` 字段发布系统（本地/远端投影同步都在其前完成）。
+struct FieldPublishModule {
+    inner: CoreGameModule,
+    slot: game_engine::bridge::FieldFrameSlot,
+}
+
+impl GameModule<CoreSpec> for FieldPublishModule {
+    fn build(&self, app: &mut App) {
+        self.inner.build(app);
+        if !app.world().contains_resource::<ModuleBuildFailure>() {
+            crate::presentation::field_publish::install_field_publish(app, self.slot.clone());
         }
     }
 }
@@ -487,17 +517,18 @@ impl CoreGameModule {
             .map(|m| m.plugins.as_slice())
             .or(self.plugins.as_deref());
         let selection = if self.read_only {
-            let excluded = crate::world::readonly_excluded_plugins();
-            match plugins {
-                Some(ids) => {
-                    let mut saved: Vec<&str> = ids
+            match meta.as_ref() {
+                Some(meta) => {
+                    // 只读查看旧存档时裁剪存档里当前角色不允许的模块与未知 id；
+                    // 这是存档兼容路径，正常显式配置仍按角色解析拒绝。
+                    let mut saved: Vec<&str> = meta
+                        .plugins
                         .iter()
                         .map(String::as_str)
-                        .filter(|id| !excluded.contains(id))
                         .filter(|id| {
-                            crate::world::PLUGIN_REGISTRY
-                                .iter()
-                                .any(|entry| entry.id == *id)
+                            PLUGIN_REGISTRY.iter().any(|entry| {
+                                entry.id == *id && entry.roles.contains(&ModuleRole::ReadOnly)
+                            })
                         })
                         .collect();
                     if saved.is_empty() {
@@ -517,7 +548,11 @@ impl CoreGameModule {
                     )
                     .map_err(|error| slot_error(error.code(), error.to_string()))?
                 }
-                None => crate::world::readonly_plugin_selection(),
+                None => match self.plugins.as_deref() {
+                    Some(ids) => intern_plugin_selection(ids)
+                        .map_err(|error| slot_error(error.code(), error.to_string()))?,
+                    None => crate::world::readonly_plugin_selection(),
+                },
             }
         } else {
             match plugins {
@@ -853,35 +888,39 @@ fn run_backend(
         }
         return;
     };
+    let field_slot = bridge.field_frame_slot();
     let _ = backend::run_headless::<CoreSpec, _>(
         EngineConfig {
             runner_hz: config.runner_hz,
             fixed_hz: config.fixed_hz,
         },
-        CoreGameModule {
-            create_rules,
-            fixed_step,
-            session_tables_tx: config.session_tables_tx,
-            enable_demo: config.enable_demo,
-            perf_entity_count: config.perf_entity_count,
-            terrain: config.terrain,
-            terrain_perf: config.terrain_perf,
-            gameplay_test: config.gameplay_test,
-            voxel_viewer: config.voxel_viewer,
-            voxel_lod: config.voxel_lod,
-            terrain_mode: config.terrain_mode,
-            save_dir: config.save_dir,
-            slot_mode: config.slot_mode,
-            memory_soft_limit: config.memory_soft_limit,
-            object_tables: config.object_tables,
-            mods: config.mods,
-            param_overrides: config.param_overrides,
-            plugins: config.plugins,
-            packages: config.packages,
-            active_mod_ui_tx: config.active_mod_ui_tx,
-            read_only: config.read_only,
-            world_load_rejection: config.world_load_rejection,
-            rule_trace: config.rule_trace,
+        FieldPublishModule {
+            inner: CoreGameModule {
+                create_rules,
+                fixed_step,
+                session_tables_tx: config.session_tables_tx,
+                enable_demo: config.enable_demo,
+                perf_entity_count: config.perf_entity_count,
+                terrain: config.terrain,
+                terrain_perf: config.terrain_perf,
+                gameplay_test: config.gameplay_test,
+                voxel_viewer: config.voxel_viewer,
+                voxel_lod: config.voxel_lod,
+                terrain_mode: config.terrain_mode,
+                save_dir: config.save_dir,
+                slot_mode: config.slot_mode,
+                memory_soft_limit: config.memory_soft_limit,
+                object_tables: config.object_tables,
+                mods: config.mods,
+                param_overrides: config.param_overrides,
+                plugins: config.plugins,
+                packages: config.packages,
+                active_mod_ui_tx: config.active_mod_ui_tx,
+                read_only: config.read_only,
+                world_load_rejection: config.world_load_rejection,
+                rule_trace: config.rule_trace,
+            },
+            slot: field_slot,
         },
         bridge,
         ctrl_rx,
@@ -2236,6 +2275,25 @@ mod tests {
         assert!(
             app.world().get_resource::<ActivePlugins>().is_none(),
             "解析失败必须零写入（不能有 ActivePlugins）"
+        );
+    }
+
+    #[test]
+    fn readonly_explicit_disallowed_plugin_is_rejected_by_role() {
+        let mut app = assembly_app();
+        let mut module = module(TerrainMode::Eager, None);
+        module.read_only = true;
+        module.plugins = Some(vec!["gameplay".to_string()]);
+        module.build(&mut app);
+
+        let failure = app
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .expect("只读显式玩法插件必须留下角色错误");
+        assert_eq!(failure.code, "profile.role_rejected");
+        assert!(
+            app.world().get_resource::<ActivePlugins>().is_none(),
+            "角色拒绝必须零写入（不能有 ActivePlugins）"
         );
     }
 }

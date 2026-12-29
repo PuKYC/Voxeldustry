@@ -15,10 +15,20 @@
 //! 关键判断：Bevy 调度不支持运行期删除 / 替换已注册系统，因此「替换行为」
 //! 一律抽成 Strategy trait 换资源，而不是从调度里抠系统。
 
+pub mod api4;
+pub mod package_source;
 pub mod params;
 pub mod presentation;
 pub mod registry;
 
+pub use api4::{
+    preflight as preflight_api4, preflight_json as preflight_api4_json, Api4Error, Api4Manifest,
+    Api4Preflight, ManifestInput,
+};
+pub use package_source::{
+    load_packages, PackageSet, PackageSourceError, TrustedFile, TrustedPackage, TrustedPackageKind,
+    MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_TOTAL_BYTES, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TOTAL_BYTES,
+};
 pub use params::{
     ModParamsPlugin, ParamEntry, ParamError, ParamRecord, ParamScope, ParamSpec, ParamTable,
     ParamType, VisibleIf, WorldParamsFrozen,

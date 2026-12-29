@@ -1,0 +1,17 @@
+{
+  // 宿主可信 core 声明：字段布局由 Rust 注册，数据包不能重新定义或赋值。
+  "components": [
+    {
+      "id": "core:health",
+      "bind": "core:health",
+      "expose": ["current", "max"],
+      "access": "read_only"
+    },
+    {
+      "id": "core:hunger",
+      "bind": "core:hunger",
+      "expose": ["current", "max"],
+      "access": "read_only"
+    }
+  ]
+}

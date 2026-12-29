@@ -8,13 +8,14 @@
 //! 系统参数需要的资源、`.after(...)` 的目标系统）。注册表本身是唯一来源，
 //! 新增插件时同时补 `requires`，不要只在 `add_default_plugins` 里加一行。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-
 use bevy::prelude::*;
 
-use game_engine::aoi::AoIPlugin;
 use game_engine::identity::StableIdPlugin;
-use game_engine::spatial::{Size, SpatialPlugin};
+use game_engine::modules::{
+    plan_modules, ModulePlanError, ModuleRole, ModuleSpec, SemanticVersion,
+};
+
+use super::modules::{install_spatial_plan, AOI_MODULE, SPATIAL_MODULE};
 
 use crate::gameplay::{BlockEditPlugin, CameraPlugin, DeathPlugin, GameplayPlugin, MovementPlugin};
 use crate::input::GameInputPlugin;
@@ -37,8 +38,75 @@ use crate::world::WorldPlugin;
 pub struct PluginEntry {
     pub id: &'static str,
     pub requires: &'static [&'static str],
+    pub conflicts: &'static [&'static str],
+    pub contract_version: u32,
+    pub version: SemanticVersion,
+    pub available: bool,
+    pub roles: &'static [ModuleRole],
     pub default_on: bool,
     pub build: fn(&mut App),
+}
+
+const HOST_CONTRACT_VERSION: u32 = 1;
+const HOST_MODULE_VERSION: SemanticVersion = SemanticVersion::new(1, 0, 0);
+const NO_CONFLICTS: &[&str] = &[];
+const ALL_ROLES: &[ModuleRole] = &[
+    ModuleRole::Authority,
+    ModuleRole::Replica,
+    ModuleRole::ReadOnly,
+];
+const PLAY_ROLES: &[ModuleRole] = &[ModuleRole::Authority, ModuleRole::Replica];
+
+impl PluginEntry {
+    const fn host(
+        id: &'static str,
+        requires: &'static [&'static str],
+        default_on: bool,
+        roles: &'static [ModuleRole],
+        build: fn(&mut App),
+    ) -> Self {
+        Self {
+            id,
+            requires,
+            conflicts: NO_CONFLICTS,
+            contract_version: HOST_CONTRACT_VERSION,
+            version: HOST_MODULE_VERSION,
+            available: true,
+            roles,
+            default_on,
+            build,
+        }
+    }
+}
+
+impl ModuleSpec for PluginEntry {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn contract_version(&self) -> u32 {
+        self.contract_version
+    }
+
+    fn version(&self) -> SemanticVersion {
+        self.version
+    }
+
+    fn requires(&self) -> &'static [&'static str] {
+        self.requires
+    }
+
+    fn conflicts(&self) -> &'static [&'static str] {
+        self.conflicts
+    }
+
+    fn available(&self) -> bool {
+        self.available
+    }
+
+    fn roles(&self) -> &'static [ModuleRole] {
+        self.roles
+    }
 }
 
 /// 本次装配实际装上的插件 id，按装配顺序保存。
@@ -79,130 +147,73 @@ const REQUIRES_PRESENTATION: &[&str] = &["presentation"];
 /// 顺序刻意保留旧 `add_default_plugins` 的装配次序；解析器只会在依赖允许
 /// 的范围内重排，因此同一 profile 每次得到完全相同的插件序列。
 pub static PLUGIN_REGISTRY: &[PluginEntry] = &[
-    PluginEntry {
-        id: "input",
-        requires: NO_REQUIRES,
-        default_on: true,
-        build: build_input,
-    },
-    PluginEntry {
-        id: "presentation",
-        requires: NO_REQUIRES,
-        default_on: true,
-        build: build_presentation,
-    },
-    PluginEntry {
-        id: "stable_id",
-        requires: NO_REQUIRES,
-        default_on: true,
-        build: build_stable_id,
-    },
-    PluginEntry {
-        id: "spatial",
-        requires: NO_REQUIRES,
-        default_on: true,
-        build: build_spatial,
-    },
-    PluginEntry {
-        id: "aoi",
-        requires: REQUIRES_SPATIAL,
-        default_on: true,
-        build: build_aoi,
-    },
-    PluginEntry {
-        id: "gameplay",
-        requires: NO_REQUIRES,
-        default_on: true,
-        build: build_gameplay,
-    },
-    PluginEntry {
-        id: "movement",
-        requires: REQUIRES_GAMEPLAY,
-        default_on: true,
-        build: build_movement,
-    },
-    PluginEntry {
-        id: "death",
-        requires: REQUIRES_GAMEPLAY,
-        default_on: true,
-        build: build_death,
-    },
-    PluginEntry {
-        id: "camera",
-        requires: REQUIRES_GAMEPLAY,
-        default_on: true,
-        build: build_camera,
-    },
-    PluginEntry {
-        id: "block_edit",
-        // 系统参数要 VoxelInterner / VoxVolume（game_voxel）；方块编辑的落点
-        // 属于世界语义（world）。相机与阶段集是 `.after(camera_system)` 与
-        // `GameplaySet::Reaction` 的显式前提。
-        requires: REQUIRES_BLOCK_EDIT,
-        default_on: true,
-        build: build_block_edit,
-    },
-    PluginEntry {
-        id: "world",
-        requires: NO_REQUIRES,
-        default_on: true,
-        build: build_world,
-    },
-    PluginEntry {
-        id: "game_voxel",
-        requires: NO_REQUIRES,
-        default_on: true,
-        build: build_game_voxel,
-    },
-    PluginEntry {
-        id: "terrain",
-        // TerrainPlugin 的 build 里有 is_plugin_added::<GameVoxelPlugin>() 断言；
-        // Eager 的 Startup 生成还会调用 attach_terrain_body -> attach_island_entity，
-        // 后者硬性要求 StableIdAllocator / StableEntityIndex。
-        requires: REQUIRES_GAME_VOXEL_STABLE_ID,
-        default_on: true,
-        build: build_terrain,
-    },
-    PluginEntry {
-        id: "streaming",
-        // 文档与 build 断言都要求 GameVoxelPlugin；管线本身依赖 TerrainPlugin
-        // 的流式模式，启动引导还要稳定 ID 与 IslandRegistry（WorldPlugin）。
-        requires: REQUIRES_STREAMING,
-        default_on: true,
-        build: build_streaming,
-    },
-    PluginEntry {
-        id: "voxel_mesh_refresh",
-        // 刷新系统直接读写 VoxelInterner / VoxDirtySet 与体素分组组件。
-        requires: REQUIRES_GAME_VOXEL,
-        default_on: true,
-        build: build_voxel_mesh_refresh,
-    },
-    PluginEntry {
-        id: "prediction",
-        // record_local_history 读 SimulationTick（input）；回滚采样接在表现
-        // 管线（presentation）上。
-        requires: REQUIRES_PRESENTATION_INPUT,
-        default_on: true,
-        build: build_prediction,
-    },
+    PluginEntry::host("input", NO_REQUIRES, true, ALL_ROLES, build_input),
+    PluginEntry::host(
+        "presentation",
+        NO_REQUIRES,
+        true,
+        ALL_ROLES,
+        build_presentation,
+    ),
+    PluginEntry::host("stable_id", NO_REQUIRES, true, ALL_ROLES, build_stable_id),
+    PluginEntry::host("spatial", NO_REQUIRES, true, ALL_ROLES, build_spatial),
+    PluginEntry::host("aoi", REQUIRES_SPATIAL, true, ALL_ROLES, build_aoi),
+    PluginEntry::host("gameplay", NO_REQUIRES, true, PLAY_ROLES, build_gameplay),
+    PluginEntry::host(
+        "movement",
+        REQUIRES_GAMEPLAY,
+        true,
+        PLAY_ROLES,
+        build_movement,
+    ),
+    PluginEntry::host("death", REQUIRES_GAMEPLAY, true, PLAY_ROLES, build_death),
+    PluginEntry::host("camera", REQUIRES_GAMEPLAY, true, PLAY_ROLES, build_camera),
+    PluginEntry::host(
+        "block_edit",
+        REQUIRES_BLOCK_EDIT,
+        true,
+        PLAY_ROLES,
+        build_block_edit,
+    ),
+    PluginEntry::host("world", NO_REQUIRES, true, ALL_ROLES, build_world),
+    PluginEntry::host("game_voxel", NO_REQUIRES, true, ALL_ROLES, build_game_voxel),
+    PluginEntry::host(
+        "terrain",
+        REQUIRES_GAME_VOXEL_STABLE_ID,
+        true,
+        ALL_ROLES,
+        build_terrain,
+    ),
+    PluginEntry::host(
+        "streaming",
+        REQUIRES_STREAMING,
+        true,
+        ALL_ROLES,
+        build_streaming,
+    ),
+    PluginEntry::host(
+        "voxel_mesh_refresh",
+        REQUIRES_GAME_VOXEL,
+        true,
+        ALL_ROLES,
+        build_voxel_mesh_refresh,
+    ),
+    PluginEntry::host(
+        "prediction",
+        REQUIRES_PRESENTATION_INPUT,
+        true,
+        PLAY_ROLES,
+        build_prediction,
+    ),
     #[cfg(feature = "scripting")]
-    PluginEntry {
-        id: "scripting",
-        // BMS 的 PreUpdate / PostUpdate 链不依赖其他插件；脚本操作世界靠 ECS 绑定。
-        // 默认关：脚本层目前不参与存档 / 同步，开了也只影响本机表现。
-        requires: NO_REQUIRES,
-        default_on: false,
-        build: build_scripting,
-    },
-    PluginEntry {
-        id: "sync_register",
-        // register_synced_components 往表现管线的 CollectPresentationSet 挂系统，
-        // 并依赖 PresentationPlugin 初始化扩展 schema / 资源。
-        requires: REQUIRES_PRESENTATION,
-        default_on: true,
-        build: build_sync_register,
-    },
+    PluginEntry::host("scripting", NO_REQUIRES, false, ALL_ROLES, build_scripting),
+    PluginEntry::host(
+        "sync_register",
+        REQUIRES_PRESENTATION,
+        true,
+        ALL_ROLES,
+        build_sync_register,
+    ),
 ];
 
 // ── 构造器：函数体就是旧 add_default_plugins 里的对应行 ─────────────────────
@@ -226,11 +237,14 @@ fn build_stable_id(app: &mut App) {
 
 fn build_spatial(app: &mut App) {
     // 空间/AOI 一律用世界位置（GlobalTransform），逻辑位置写在 Transform 上。
-    app.add_plugins(SpatialPlugin::<GlobalTransform, Size>::new(32.0));
+    let role = super::modules::module_role_from_app(app);
+    install_spatial_plan(app, &[SPATIAL_MODULE], Some(role))
+        .expect("内置 Spatial 二级模块计划必须可解析");
 }
 
 fn build_aoi(app: &mut App) {
-    app.add_plugins(AoIPlugin::<GlobalTransform>::default());
+    let role = super::modules::module_role_from_app(app);
+    install_spatial_plan(app, &[AOI_MODULE], Some(role)).expect("内置 AOI 二级模块计划必须可解析");
 }
 
 fn build_gameplay(app: &mut App) {
@@ -294,6 +308,12 @@ pub enum ProfileError {
     MissingDependency { plugin: String, dependency: String },
     /// 依赖图有环；`chain` 形如 `a -> b -> a`。
     Cycle { chain: String },
+    /// 选中集合内存在两个互相冲突的插件。
+    Conflict { plugin: String, conflict: String },
+    /// 选中或其依赖的插件在本次构建中不可用。
+    Unavailable { plugin: String },
+    /// 插件不允许在当前运行角色下装配。
+    RoleRejected { plugin: String, role: ModuleRole },
 }
 
 impl ProfileError {
@@ -303,6 +323,34 @@ impl ProfileError {
             ProfileError::UnknownPlugin { .. } => "profile.unknown_plugin",
             ProfileError::MissingDependency { .. } => "profile.missing_dependency",
             ProfileError::Cycle { .. } => "profile.cycle",
+            ProfileError::Conflict { .. } => "profile.conflict",
+            ProfileError::Unavailable { .. } => "profile.unavailable",
+            ProfileError::RoleRejected { .. } => "profile.role_rejected",
+        }
+    }
+}
+
+impl From<ModulePlanError> for ProfileError {
+    fn from(error: ModulePlanError) -> Self {
+        match error {
+            ModulePlanError::Unknown { id } => Self::UnknownPlugin { id },
+            ModulePlanError::MissingDependency { module, dependency } => Self::MissingDependency {
+                plugin: module,
+                dependency,
+            },
+            ModulePlanError::Cycle { chain } => Self::Cycle { chain },
+            ModulePlanError::Conflict {
+                module,
+                conflicts_with,
+            } => Self::Conflict {
+                plugin: module,
+                conflict: conflicts_with,
+            },
+            ModulePlanError::Unavailable { module } => Self::Unavailable { plugin: module },
+            ModulePlanError::RoleDenied { module, role } => Self::RoleRejected {
+                plugin: module,
+                role,
+            },
         }
     }
 }
@@ -319,17 +367,26 @@ impl std::fmt::Display for ProfileError {
             ProfileError::Cycle { chain } => {
                 write!(f, "插件依赖存在环：{chain}")
             }
+            ProfileError::Conflict { plugin, conflict } => {
+                write!(f, "插件 {plugin} 与 {conflict} 冲突")
+            }
+            ProfileError::Unavailable { plugin } => {
+                write!(f, "插件 {plugin} 在当前构建中不可用")
+            }
+            ProfileError::RoleRejected { plugin, role } => {
+                write!(f, "插件 {plugin} 不允许在 {} 角色下装配", role.as_str())
+            }
         }
     }
 }
 
 impl std::error::Error for ProfileError {}
 
-/// 解析默认 profile：所有 `default_on` 的 id，按注册表顺序。
+/// 解析默认 profile：所有 `default_on` 且可用的 id，按注册表顺序。
 pub fn default_plugin_selection() -> Vec<&'static str> {
     PLUGIN_REGISTRY
         .iter()
-        .filter(|entry| entry.default_on)
+        .filter(|entry| entry.default_on && entry.available)
         .map(|entry| entry.id)
         .collect()
 }
@@ -343,9 +400,12 @@ pub fn default_plugin_selection() -> Vec<&'static str> {
 ///
 /// 依赖不在这里补：调用方把结果交给 [resolve_plugins]，requires 自动补齐。
 pub fn readonly_plugin_selection() -> Vec<&'static str> {
-    default_plugin_selection()
-        .into_iter()
-        .filter(|id| !readonly_excluded_plugins().contains(id))
+    PLUGIN_REGISTRY
+        .iter()
+        .filter(|entry| {
+            entry.default_on && entry.available && entry.roles.contains(&ModuleRole::ReadOnly)
+        })
+        .map(|entry| entry.id)
         .collect()
 }
 
@@ -388,196 +448,94 @@ pub fn intern_plugin_selection(ids: &[String]) -> Result<Vec<&'static str>, Prof
 /// - 未知 id 报 [ProfileError::UnknownPlugin]；
 /// - `requires` 指向注册表外报 [ProfileError::MissingDependency]；
 /// - 有环报 [ProfileError::Cycle]（`chain` 给出闭环）；
+/// - 冲突、不可用或角色不允许分别报 [ProfileError::Conflict] /
+///   [ProfileError::Unavailable] / [ProfileError::RoleRejected]；
 /// - 同一层（当前入度为 0）按 [PLUGIN_REGISTRY] 顺序取，结果确定；
-/// - profile 里重复写同一个 id 只装一次。
+/// - profile 里重复写同一个 id 只装一次；未选中的模块不进入计划。
 pub fn resolve_plugins(selection: &[&str]) -> Result<Vec<&'static PluginEntry>, ProfileError> {
     resolve_with(PLUGIN_REGISTRY, selection)
 }
 
-/// 可注入注册表的解析核心（测试用小型表覆盖环 / 缺依赖 / 重复选择）。
+/// 按指定运行角色解析 profile。
+///
+/// 角色限制由 [`plan_modules`] 沿显式选择与自动补齐的依赖闭包统一校验：
+/// 显式选中或间接依赖不允许的插件都返回 [ProfileError::RoleRejected]。
+pub fn resolve_plugins_for_role(
+    selection: &[&str],
+    role: ModuleRole,
+) -> Result<Vec<&'static PluginEntry>, ProfileError> {
+    resolve_with_role(PLUGIN_REGISTRY, selection, Some(role))
+}
+
+/// 可注入注册表的解析核心（测试用小型表覆盖环 / 缺依赖 / 冲突 / 角色等）。
 fn resolve_with<'a>(
     reg: &'a [PluginEntry],
     selection: &[&str],
 ) -> Result<Vec<&'a PluginEntry>, ProfileError> {
-    let index: HashMap<&str, usize> = reg
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| (entry.id, i))
-        .collect();
-
-    // 1. 先校验 profile 本身，未知 id 直接拒绝（不静默忽略）。
-    let mut roots = Vec::with_capacity(selection.len());
-    for &id in selection {
-        let Some(&i) = index.get(id) else {
-            return Err(ProfileError::UnknownPlugin { id: id.to_string() });
-        };
-        roots.push(i);
-    }
-
-    // 2. DFS 收集闭包，同时检测缺失依赖与环。
-    let mut state = vec![Visit::Unseen; reg.len()];
-    let mut stack = Vec::new();
-    for root in roots {
-        visit(reg, &index, &mut state, &mut stack, root)?;
-    }
-
-    registry_order(reg, &index, &state)
+    resolve_with_role(reg, selection, None)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Visit {
-    Unseen,
-    Active,
-    Included,
-}
-
-// DFS 成功后只剩 Unseen / Included；就绪集合按注册表位置而非 id 取最小值。
-fn registry_order<'a>(
+fn resolve_with_role<'a>(
     reg: &'a [PluginEntry],
-    index: &HashMap<&str, usize>,
-    state: &[Visit],
+    selection: &[&str],
+    role: Option<ModuleRole>,
 ) -> Result<Vec<&'a PluginEntry>, ProfileError> {
-    let mut indegree = vec![0usize; reg.len()];
-    let mut dependents = vec![Vec::new(); reg.len()];
-    for i in 0..reg.len() {
-        if state[i] != Visit::Included {
-            continue;
-        }
-        let mut seen = HashSet::new();
-        for &dependency in reg[i].requires {
-            if !seen.insert(dependency) {
-                continue;
-            }
-            let dependency_index = index[dependency];
-            indegree[i] += 1;
-            dependents[dependency_index].push(i);
-        }
-    }
-
-    let mut ready: BTreeSet<usize> = (0..reg.len())
-        .filter(|&i| state[i] == Visit::Included && indegree[i] == 0)
-        .collect();
-    let count = state.iter().filter(|&&s| s == Visit::Included).count();
-    let mut ordered = Vec::with_capacity(count);
-    while let Some(i) = ready.pop_first() {
-        ordered.push(&reg[i]);
-        for &dependent in &dependents[i] {
-            indegree[dependent] -= 1;
-            if indegree[dependent] == 0 {
-                ready.insert(dependent);
-            }
-        }
-    }
-
-    if ordered.len() != count {
-        // DFS 已先行检测环，这里只是防御性兜底（例如未来改解析器时漏了）。
-        let chain = (0..reg.len())
-            .filter(|&i| state[i] == Visit::Included && indegree[i] > 0)
-            .map(|i| reg[i].id)
-            .collect::<Vec<_>>()
-            .join(" -> ");
-        return Err(ProfileError::Cycle { chain });
-    }
-
-    Ok(ordered)
-}
-
-fn visit(
-    reg: &[PluginEntry],
-    index: &HashMap<&str, usize>,
-    state: &mut [Visit],
-    stack: &mut Vec<usize>,
-    node: usize,
-) -> Result<(), ProfileError> {
-    match state[node] {
-        Visit::Active => {
-            let start = stack.iter().position(|&n| n == node).unwrap_or(0);
-            let mut chain: Vec<&str> = stack[start..].iter().map(|&i| reg[i].id).collect();
-            chain.push(reg[node].id);
-            return Err(ProfileError::Cycle {
-                chain: chain.join(" -> "),
-            });
-        }
-        Visit::Included => return Ok(()),
-        Visit::Unseen => {}
-    }
-
-    state[node] = Visit::Active;
-    stack.push(node);
-
-    for &dependency in reg[node].requires {
-        let Some(&dependency_index) = index.get(dependency) else {
-            return Err(ProfileError::MissingDependency {
-                plugin: reg[node].id.to_string(),
-                dependency: dependency.to_string(),
-            });
-        };
-        visit(reg, index, state, stack, dependency_index)?;
-    }
-
-    stack.pop();
-    state[node] = Visit::Included;
-    Ok(())
+    plan_modules(reg, selection, role).map_err(ProfileError::from)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use super::*;
 
     fn noop(_: &mut App) {}
+
+    const fn entry(
+        id: &'static str,
+        requires: &'static [&'static str],
+        default_on: bool,
+    ) -> PluginEntry {
+        PluginEntry::host(id, requires, default_on, ALL_ROLES, noop)
+    }
 
     const TEST_NONE: &[&str] = &[];
     const TEST_A: &[&str] = &["a"];
     const TEST_B: &[&str] = &["b"];
     const TEST_GHOST: &[&str] = &["ghost"];
 
-    static TEST_CYCLE: &[PluginEntry] = &[
-        PluginEntry {
-            id: "a",
-            requires: TEST_B,
-            default_on: true,
-            build: noop,
-        },
-        PluginEntry {
-            id: "b",
-            requires: TEST_A,
-            default_on: true,
-            build: noop,
-        },
-    ];
+    const fn test_conflict_entry(
+        id: &'static str,
+        requires: &'static [&'static str],
+        conflicts: &'static [&'static str],
+        default_on: bool,
+    ) -> PluginEntry {
+        let mut entry = entry(id, requires, default_on);
+        entry.conflicts = conflicts;
+        entry
+    }
 
-    static TEST_MISSING: &[PluginEntry] = &[PluginEntry {
-        id: "a",
-        requires: TEST_GHOST,
-        default_on: false,
-        build: noop,
-    }];
+    const fn test_unavailable_entry(id: &'static str) -> PluginEntry {
+        let mut entry = entry(id, TEST_NONE, true);
+        entry.available = false;
+        entry
+    }
+
+    const fn test_role_entry(id: &'static str, roles: &'static [ModuleRole]) -> PluginEntry {
+        let mut entry = entry(id, TEST_NONE, true);
+        entry.roles = roles;
+        entry
+    }
+
+    static TEST_CYCLE: &[PluginEntry] = &[entry("a", TEST_B, true), entry("b", TEST_A, true)];
+
+    static TEST_MISSING: &[PluginEntry] = &[entry("a", TEST_GHOST, false)];
 
     static TEST_ORDER: &[PluginEntry] = &[
-        PluginEntry {
-            id: "a",
-            requires: TEST_NONE,
-            default_on: true,
-            build: noop,
-        },
-        PluginEntry {
-            id: "b",
-            requires: TEST_A,
-            default_on: true,
-            build: noop,
-        },
-        PluginEntry {
-            id: "c",
-            requires: TEST_A,
-            default_on: true,
-            build: noop,
-        },
-        PluginEntry {
-            id: "d",
-            requires: TEST_B,
-            default_on: false,
-            build: noop,
-        },
+        entry("a", TEST_NONE, true),
+        entry("b", TEST_A, true),
+        entry("c", TEST_A, true),
+        entry("d", TEST_B, false),
     ];
 
     #[test]
@@ -617,7 +575,7 @@ mod tests {
     fn default_selection_is_all_default_on_entries_in_registry_order() {
         let expected: Vec<&str> = PLUGIN_REGISTRY
             .iter()
-            .filter(|entry| entry.default_on)
+            .filter(|entry| entry.default_on && entry.available)
             .map(|entry| entry.id)
             .collect();
         assert_eq!(default_plugin_selection(), expected);
@@ -731,24 +689,9 @@ mod tests {
     #[test]
     fn ready_plugins_use_registry_position_not_lexical_id() {
         let reg = [
-            PluginEntry {
-                id: "z",
-                requires: &[],
-                default_on: true,
-                build: noop,
-            },
-            PluginEntry {
-                id: "a",
-                requires: &["b", "b"],
-                default_on: true,
-                build: noop,
-            },
-            PluginEntry {
-                id: "b",
-                requires: &[],
-                default_on: true,
-                build: noop,
-            },
+            entry("z", TEST_NONE, true),
+            entry("a", &["b", "b"], true),
+            entry("b", TEST_NONE, true),
         ];
         let order = resolve_with(&reg, &["a", "z"]).unwrap();
         assert_eq!(
@@ -763,5 +706,235 @@ mod tests {
         let resolved = resolve_with(TEST_ORDER, &["c", "b", "a"]).expect("依赖必须自动补齐");
         let ids: Vec<&str> = resolved.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn default_profile_order_is_frozen() {
+        let resolved =
+            resolve_plugins(&default_plugin_selection()).expect("默认 profile 必须可解析");
+        let ids: Vec<&str> = resolved.iter().map(|entry| entry.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "input",
+                "presentation",
+                "stable_id",
+                "spatial",
+                "aoi",
+                "gameplay",
+                "movement",
+                "death",
+                "camera",
+                "world",
+                "game_voxel",
+                "block_edit",
+                "terrain",
+                "streaming",
+                "voxel_mesh_refresh",
+                "prediction",
+                "sync_register",
+            ]
+        );
+    }
+
+    #[test]
+    fn readonly_role_matches_registry_and_real_readonly_profile_resolves() {
+        let excluded: HashSet<&str> = readonly_excluded_plugins().iter().copied().collect();
+        for entry in PLUGIN_REGISTRY.iter().filter(|entry| entry.default_on) {
+            assert_eq!(
+                !entry.roles.contains(&ModuleRole::ReadOnly),
+                excluded.contains(entry.id),
+                "只读角色与 excluded 清单不一致：{}",
+                entry.id
+            );
+        }
+        let selection = readonly_plugin_selection();
+        let resolved = resolve_plugins_for_role(&selection, ModuleRole::ReadOnly)
+            .expect("真实只读 profile 必须能按只读角色解析");
+        let ids: Vec<&str> = resolved.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, selection);
+    }
+
+    #[test]
+    fn role_rejection_is_rejected_with_stable_code() {
+        assert_eq!(
+            resolve_plugins_for_role(&["gameplay"], ModuleRole::ReadOnly).unwrap_err(),
+            ProfileError::RoleRejected {
+                plugin: "gameplay".to_string(),
+                role: ModuleRole::ReadOnly,
+            }
+        );
+        assert_eq!(
+            resolve_plugins_for_role(&["gameplay"], ModuleRole::ReadOnly)
+                .unwrap_err()
+                .code(),
+            "profile.role_rejected"
+        );
+    }
+
+    #[test]
+    fn role_rejection_covers_indirect_dependencies() {
+        let reg = [
+            entry("outer", &["restricted"], true),
+            test_role_entry("restricted", &[ModuleRole::Authority]),
+        ];
+        let error = resolve_with_role(&reg, &["outer"], Some(ModuleRole::ReadOnly)).unwrap_err();
+        assert_eq!(
+            error,
+            ProfileError::RoleRejected {
+                plugin: "restricted".to_string(),
+                role: ModuleRole::ReadOnly,
+            }
+        );
+        assert_eq!(error.code(), "profile.role_rejected");
+    }
+
+    #[test]
+    fn conflict_is_rejected_with_stable_code() {
+        let reg = [
+            test_conflict_entry("a", TEST_NONE, TEST_B, true),
+            entry("b", TEST_NONE, true),
+            entry("c", TEST_NONE, true),
+        ];
+        let resolved = resolve_with(&reg, &["a"]).expect("未选中冲突方时不应报冲突");
+        assert_eq!(
+            resolved.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            ["a"]
+        );
+        let error = resolve_with(&reg, &["a", "b"]).unwrap_err();
+        assert_eq!(
+            error,
+            ProfileError::Conflict {
+                plugin: "a".to_string(),
+                conflict: "b".to_string(),
+            }
+        );
+        assert_eq!(error.code(), "profile.conflict");
+    }
+
+    #[test]
+    fn unavailable_module_is_rejected_and_unselected_is_not_installed() {
+        let reg = [
+            test_unavailable_entry("off"),
+            entry("ok", TEST_NONE, true),
+            test_role_entry("restricted", &[ModuleRole::Authority]),
+        ];
+        let error = resolve_with(&reg, &["off"]).unwrap_err();
+        assert_eq!(
+            error,
+            ProfileError::Unavailable {
+                plugin: "off".to_string(),
+            }
+        );
+        assert_eq!(error.code(), "profile.unavailable");
+        let resolved = resolve_with(&reg, &["ok"]).expect("未选中的不可用模块不应影响计划");
+        assert_eq!(
+            resolved.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            ["ok"]
+        );
+        assert_eq!(
+            resolve_with(&reg, &["restricted"]).unwrap().len(),
+            1,
+            "未指定角色时保留不按角色过滤的旧行为"
+        );
+        assert_eq!(
+            resolve_with_role(&reg, &["restricted"], Some(ModuleRole::ReadOnly)).unwrap_err(),
+            ProfileError::RoleRejected {
+                plugin: "restricted".to_string(),
+                role: ModuleRole::ReadOnly,
+            }
+        );
+        let only_world = resolve_plugins(&["world"]).expect("真实最小 profile 必须可解析");
+        assert_eq!(
+            only_world.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            ["world"]
+        );
+    }
+
+    #[cfg(not(feature = "scripting"))]
+    #[test]
+    fn disabled_scripting_feature_stays_unknown() {
+        assert!(PLUGIN_REGISTRY.iter().all(|entry| entry.id != "scripting"));
+        let error = resolve_plugins(&["scripting"]).unwrap_err();
+        assert_eq!(
+            error,
+            ProfileError::UnknownPlugin {
+                id: "scripting".to_string(),
+            }
+        );
+        assert_eq!(error.code(), "profile.unknown_plugin");
+    }
+
+    fn install_profile(selection: &[&str], role: Option<ModuleRole>) -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        let mut builder = crate::app::CoreGameBuilder::default().profile(selection);
+        if let Some(role) = role {
+            builder = builder.role(role);
+        }
+        builder
+            .prepare()
+            .expect("测试 profile 必须可准备")
+            .install(&mut app);
+        app
+    }
+
+    #[test]
+    fn aoi_profile_installs_spatial_dependency_through_host_plan() {
+        type Spatial =
+            game_engine::spatial::SpatialPlugin<GlobalTransform, game_engine::spatial::Size>;
+        for role in [
+            ModuleRole::Authority,
+            ModuleRole::Replica,
+            ModuleRole::ReadOnly,
+        ] {
+            let app = install_profile(&["aoi"], Some(role));
+            assert!(
+                app.is_plugin_added::<Spatial>(),
+                "aoi 必须自动补齐空间索引模块：{role:?}"
+            );
+            assert!(
+                app.is_plugin_added::<game_engine::aoi::AoIPlugin<GlobalTransform>>(),
+                "aoi 模块必须安装既有 AOI 插件：{role:?}"
+            );
+            assert!(app
+                .world()
+                .contains_resource::<game_engine::spatial::SpatialIndex>());
+            assert!(app
+                .world()
+                .contains_resource::<game_engine::spatial::SpatialChanges>());
+            assert!(app
+                .world()
+                .contains_resource::<game_engine::aoi::AoIManager>());
+        }
+    }
+
+    #[test]
+    fn profile_without_spatial_installs_no_spatial_or_aoi_state() {
+        type Spatial =
+            game_engine::spatial::SpatialPlugin<GlobalTransform, game_engine::spatial::Size>;
+        let app = install_profile(&["world"], None);
+        assert!(!app.is_plugin_added::<Spatial>());
+        assert!(!app.is_plugin_added::<game_engine::aoi::AoIPlugin<GlobalTransform>>());
+        assert!(app
+            .world()
+            .get_resource::<game_engine::spatial::SpatialIndex>()
+            .is_none());
+        assert!(app
+            .world()
+            .get_resource::<game_engine::spatial::SpatialChanges>()
+            .is_none());
+        assert!(app
+            .world()
+            .get_resource::<game_engine::aoi::AoIManager>()
+            .is_none());
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn core_aoi_profile_keeps_network_bridge_isolated() {
+        let app = install_profile(&["aoi"], None);
+        assert!(app.is_plugin_added::<game_engine::aoi::AoIPlugin<GlobalTransform>>());
+        assert!(!app.is_plugin_added::<game_engine::net::AoiReplicationBridgePlugin>());
     }
 }

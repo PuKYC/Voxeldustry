@@ -317,6 +317,11 @@ pub fn load_world_with_mode(
     generator_version: u32,
     mode: LoadMode,
 ) -> Result<Option<LoadedWorld>, SaveError> {
+    if let Err(error) = super::save::check_legacy_save_host(world) {
+        // 新版宿主已安装：旧格式换入会丢新版逻辑实体，且失败后必须禁止旧路径覆盖槽位。
+        world.insert_resource(super::save::SaveBlocked);
+        return Err(error);
+    }
     let result = load_candidate(world, paths, generator_version, mode);
     if result.as_ref().is_err_and(|error| {
         mode == LoadMode::ReadOnly

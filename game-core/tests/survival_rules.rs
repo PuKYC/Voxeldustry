@@ -73,41 +73,47 @@ fn run(case: &Case, cut: Option<u64>) -> Vec<[u8; 32]> {
         .resource::<ActorRuntime>()
         .archetype_id(&case.actor)
         .unwrap();
-    let mut entity = spawn_actor(app.world_mut(), archetype).unwrap();
-    app.world_mut().entity_mut(entity).insert((
+    let spawned = spawn_actor(app.world_mut(), archetype).unwrap();
+    app.world_mut().entity_mut(spawned).insert((
         StableEntityId(case.entity),
         ExactHealth::full(case.health),
         Hunger::new(case.hunger, 10).unwrap(),
     ));
+    let mut entity = Some(spawned);
     let mut events = Events::default();
     let mut hashes = Vec::new();
     for tick in 1..=case.until {
         for change in case.changes.iter().filter(|c| c.tick == tick) {
+            let entity = entity.expect("hunger change requires a live entity");
             app.world_mut()
                 .get_mut::<Hunger>(entity)
                 .unwrap()
                 .set_current(change.hunger);
         }
-        let alive = app.world().get_entity(entity).is_ok();
+        let alive = entity.is_some_and(|entity| app.world().get_entity(entity).is_ok());
         advance(&mut app);
         let world = app.world_mut();
         assert_eq!(world.resource::<RuleTick>().0, tick);
         for event in world.resource_mut::<Messages<DamageEvent>>().drain() {
+            let entity = entity.expect("damage requires a live entity");
             assert_eq!((event.entity, event.amount), (entity, 1));
             events.damage_ticks.push(tick);
         }
         for event in world.resource_mut::<Messages<EventDeath>>().drain() {
+            let entity = entity.expect("death acceptance requires a live entity");
             assert_eq!(event.entity, entity);
             events.death_accepted_ticks.push(tick);
         }
         for event in world.resource_mut::<Messages<ActorMessage>>().drain() {
             if matches!(event.event, ActorEvent::Die) {
+                let entity = entity.expect("actor death requires a live entity");
                 assert_eq!(event.target, entity);
                 events.actor_die_ticks.push(tick);
             }
         }
-        if alive && world.get_entity(entity).is_err() {
+        if alive && entity.is_some_and(|entity| world.get_entity(entity).is_err()) {
             events.removed_ticks.push(tick);
+            entity = None;
         }
         hashes.push(rules_checksum_v2(world));
         if cut == Some(tick) {
@@ -116,12 +122,19 @@ fn run(case: &Case, cut: Option<u64>) -> Vec<[u8; 32]> {
             app = builder().restore_simulation(&saved).unwrap();
             assert_eq!(planner_calls_on_current_thread(), calls);
             let world = app.world_mut();
-            entity = world
+            let expected = usize::from(entity.is_some());
+            let matches: Vec<Entity> = world
                 .query::<(Entity, &StableEntityId)>()
                 .iter(world)
-                .find(|(_, id)| id.0 == case.entity)
-                .unwrap()
-                .0;
+                .filter_map(|(candidate, id)| (id.0 == case.entity).then_some(candidate))
+                .collect();
+            assert_eq!(
+                matches.len(),
+                expected,
+                "cut={cut:?}, tick={tick}, previously_removed={}",
+                entity.is_none()
+            );
+            entity = matches.first().copied();
             assert_eq!(rules_checksum_v2(world), *hashes.last().unwrap());
         }
     }
@@ -144,6 +157,16 @@ fn timeline_and_independent_restarts() {
     case.expected.actor_die_ticks = vec![161];
     case.expected.removed_ticks = vec![161];
     assert_eq!(run(&case, None), run(&case, Some(159)));
+}
+
+#[test]
+fn rfc_minimal_death_timeline_and_boundary_checkpoints() {
+    let case: Case =
+        serde_json::from_str(include_str!("fixtures/pr1/rfc_minimal_death_timeline.json")).unwrap();
+    let baseline = run(&case, None);
+    for &cut in &case.split_after {
+        assert_eq!(run(&case, Some(cut)), baseline, "cut={cut}");
+    }
 }
 
 #[test]

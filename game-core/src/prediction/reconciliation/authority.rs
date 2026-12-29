@@ -2,6 +2,7 @@
 use super::{
     tick_delta, AppliedAuthority, AuthoritativeSnapshot, InputBuffer, OwnerInputAck, Snapshot,
 };
+use crate::prediction::motion_replay_contract;
 
 #[cfg(test)]
 mod tests;
@@ -48,7 +49,7 @@ fn follows_last(
 }
 
 fn finite_pose(state: &Snapshot) -> bool {
-    state.translation.is_finite() && state.velocity.is_finite() && state.yaw.is_finite()
+    state.is_finite()
 }
 
 pub(super) fn accept_authority(
@@ -58,6 +59,10 @@ pub(super) fn accept_authority(
     inputs: &InputBuffer,
     now: u32,
 ) -> Option<AppliedAuthority> {
+    let contract = motion_replay_contract(packet.motion)?;
+    if contract.validate_pure_replay().is_err() || contract.history_capacity == 0 {
+        return None;
+    }
     let advance = paired_advance(packet, advance, now);
     let input_tick = advance.or(packet.input_tick);
     if input_tick.is_some_and(|ack| tick_delta(now, ack) < 0)

@@ -28,8 +28,9 @@ pub use features::TreeFeature;
 pub use lod::{lod_for_distance, LodPolicy, VoxelLodConfig, MAX_LOD};
 pub use pick::{pick_nearest, raycast_volume, VolumeHit, VoxelPickHit, VoxelRay};
 pub use stream::{
-    ChunkWillUnload, PendingUnload, PendingUnloads, ProposalCache, RenderGroups, StagedChunk,
-    StagedChunks, StreamStats, StreamWanted, VoxelStreamConfig, VoxelStreamPlugin,
+    retry_chunk_read, ChunkWillUnload, PendingUnload, PendingUnloads, ProposalCache, ReadFailure,
+    ReadFailures, RenderGroups, StagedChunk, StagedChunks, StreamStats, StreamWanted,
+    VoxelStreamConfig, VoxelStreamPlugin,
 };
 
 // 面向 FFI 的引擎体素类型重导出。godot-client-ext 只依赖 game-core，
@@ -37,17 +38,84 @@ pub use stream::{
 pub use game_engine::voxel::{Attachment, VoxVolume, VoxelChangeBuffer, VoxelEdit, VoxelPlugin};
 
 use bevy::prelude::*;
+#[cfg(test)]
+use game_engine::modules::{ModulePlanError, ModuleRole};
 
-/// 本游戏的体素装配插件：注册 LOD 策略资源与引擎体素机制。
+#[cfg(test)]
+use crate::world::modules::plan_host_modules;
+use crate::world::modules::{
+    available_module_ids, install_host_modules, HostModule, ALL_HOST_ROLES, NO_DEPENDENCIES,
+};
+
+const VOXEL_CORE_MODULE: &str = "voxel_core";
+const VOXEL_COLLISION_MODULE: &str = "voxel_collision";
+const VOXEL_COLLISION_REQUIRES: &[&str] = &[VOXEL_CORE_MODULE];
+
+/// `GameVoxelPlugin` 内部的二级模块计划。
+///
+/// 核心模块保持旧行为：注册 `LodPolicy` 与引擎 `VoxelPlugin`；碰撞模块只在
+/// `physics` cfg 下可用，并显式依赖核心模块（先有 `VoxelSet` 阶段与体素
+/// 资源，再挂碰撞系统）。两者都允许只读角色：只读流式仍依赖碰撞确认事实。
+/// 模块 id 不进入公开 profile 或 `ActivePlugins`。
+pub(crate) static VOXEL_MODULES: &[HostModule] = &[
+    HostModule::new(
+        VOXEL_CORE_MODULE,
+        NO_DEPENDENCIES,
+        true,
+        ALL_HOST_ROLES,
+        install_voxel_core,
+    ),
+    HostModule::new(
+        VOXEL_COLLISION_MODULE,
+        VOXEL_COLLISION_REQUIRES,
+        cfg!(feature = "physics"),
+        ALL_HOST_ROLES,
+        install_voxel_collision,
+    ),
+];
+
+pub(crate) fn voxel_module_selection() -> Vec<&'static str> {
+    available_module_ids(VOXEL_MODULES)
+}
+
+#[cfg(test)]
+pub(crate) fn plan_voxel_modules(
+    selection: &[&str],
+    role: Option<ModuleRole>,
+) -> Result<Vec<&'static HostModule>, ModulePlanError> {
+    plan_host_modules(VOXEL_MODULES, selection, role)
+}
+
+pub(crate) fn install_voxel_plan(app: &mut App, selection: &[&str]) {
+    let role = crate::world::modules::module_role_from_app(app);
+    install_host_modules(app, VOXEL_MODULES, selection, Some(role))
+        .expect("内置 Voxel 二级模块计划必须可解析");
+}
+
+fn install_voxel_core(app: &mut App) {
+    app.init_resource::<LodPolicy>();
+    if !app.is_plugin_added::<VoxelPlugin>() {
+        app.add_plugins(VoxelPlugin::default());
+    }
+}
+
+#[cfg(feature = "physics")]
+fn install_voxel_collision(app: &mut App) {
+    if !app.is_plugin_added::<game_engine::voxel::VoxelCollisionPlugin>() {
+        app.add_plugins(game_engine::voxel::VoxelCollisionPlugin::default());
+    }
+}
+
+#[cfg(not(feature = "physics"))]
+fn install_voxel_collision(_app: &mut App) {}
+
+/// 本游戏的体素装配插件：由二级模块计划安装 LOD 策略与引擎体素机制。
 pub struct GameVoxelPlugin;
 
 impl Plugin for GameVoxelPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<LodPolicy>()
-            .add_plugins(game_engine::voxel::VoxelPlugin::default());
-        // 体素物理碰撞：默认关闭；启用 physics 时补齐 avian PhysicsPlugins。
-        #[cfg(feature = "physics")]
-        app.add_plugins(game_engine::voxel::VoxelCollisionPlugin::default());
+        let selection = voxel_module_selection();
+        install_voxel_plan(app, &selection);
     }
 }
 
@@ -97,5 +165,57 @@ mod tests {
             policy.lod_for_distance(FixedPoint::from_num(10_000)).lod(),
             MAX_LOD
         );
+    }
+
+    #[test]
+    fn voxel_plan_resolves_dependencies_and_cfg_availability() {
+        let selection = voxel_module_selection();
+        assert!(selection.contains(&VOXEL_CORE_MODULE));
+        #[cfg(feature = "physics")]
+        {
+            let plan = plan_voxel_modules(&[VOXEL_COLLISION_MODULE], Some(ModuleRole::ReadOnly))
+                .expect("物理开启时碰撞模块应可规划，且只读允许");
+            assert_eq!(
+                plan.iter().map(|module| module.id).collect::<Vec<_>>(),
+                [VOXEL_CORE_MODULE, VOXEL_COLLISION_MODULE]
+            );
+            assert!(selection.contains(&VOXEL_COLLISION_MODULE));
+        }
+        #[cfg(not(feature = "physics"))]
+        {
+            assert_eq!(
+                plan_voxel_modules(&[VOXEL_COLLISION_MODULE], None).unwrap_err(),
+                ModulePlanError::Unavailable {
+                    module: VOXEL_COLLISION_MODULE.to_string(),
+                }
+            );
+            assert!(!selection.contains(&VOXEL_COLLISION_MODULE));
+        }
+    }
+
+    #[test]
+    fn game_voxel_plugin_installs_planned_plugins() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(GameVoxelPlugin);
+
+        assert!(app.world().contains_resource::<LodPolicy>());
+        assert!(app.is_plugin_added::<VoxelPlugin>());
+        #[cfg(feature = "physics")]
+        assert!(app.is_plugin_added::<game_engine::voxel::VoxelCollisionPlugin>());
+    }
+
+    #[cfg(feature = "physics")]
+    #[test]
+    fn game_voxel_plugin_does_not_duplicate_existing_plugins() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(VoxelPlugin::default());
+        app.add_plugins(game_engine::voxel::VoxelCollisionPlugin::default());
+        app.add_plugins(GameVoxelPlugin);
+
+        assert!(app.is_plugin_added::<VoxelPlugin>());
+        assert!(app.is_plugin_added::<game_engine::voxel::VoxelCollisionPlugin>());
+        assert!(app.world().contains_resource::<LodPolicy>());
     }
 }

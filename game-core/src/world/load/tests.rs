@@ -118,6 +118,95 @@ fn v1_requires_readonly_even_when_decoded_identity_matches_empty_v2() {
     assert_eq!(error.path(), META_VERSION_PATH);
 }
 
+#[test]
+fn load_rejects_new_simulation_host_before_reading_or_modifying_world_or_slot() {
+    use crate::simulation_rules::CompiledSurvivalHost;
+    use game_engine::simulation::SimulationState;
+
+    let mut source = test_world(0x5EED);
+    spawn_island_with_chunks(
+        &mut source,
+        Vec3F::ZERO,
+        true,
+        BiomeId(1),
+        &[ChunkKey::ZERO],
+    );
+    let capture = capture_world(&mut source, 5, 1).expect("采集成功");
+    let dir = TempDir::new("new_host_reject");
+    let paths = SavePaths::new(dir.path());
+    write_capture(&paths, &capture).expect("落盘成功");
+    let files_before = sorted_file_list(dir.path());
+
+    for (kind, mode) in [
+        ("simulation", LoadMode::Normal),
+        ("simulation", LoadMode::ReadOnly),
+        ("host", LoadMode::Normal),
+        ("host", LoadMode::ReadOnly),
+    ] {
+        let mut world = test_world(0x1234);
+        world.spawn(StableEntityId(99));
+        world.resource_mut::<StableIdAllocator>().restore(120);
+        if kind == "simulation" {
+            world.insert_resource(SimulationState::default());
+        } else {
+            world.insert_resource(CompiledSurvivalHost::builtin().expect("内置生存宿主应编译成功"));
+        }
+        let before_ids = stable_ids(&world);
+        let before_entities = world.iter_entities().count();
+
+        let error = load_world_with_mode(&mut world, &paths, 1, mode)
+            .expect_err("新版宿主安装后旧读档路径必须 fail closed");
+        assert_eq!(error.kind().code(), "save.unsupported", "{kind} {mode:?}");
+        assert!(error.kind().is_world_rejection());
+        assert_eq!(error.path(), "world.legacy_save");
+        assert!(world.contains_resource::<crate::world::save::SaveBlocked>());
+        assert_eq!(
+            world.resource::<WorldSeed>().0,
+            0x1234,
+            "{kind} {mode:?}: 不得应用存档 seed"
+        );
+        assert_eq!(
+            world.resource::<StableIdAllocator>().next_id(),
+            120,
+            "{kind} {mode:?}: 不得恢复存档发号器"
+        );
+        assert_eq!(stable_ids(&world), before_ids);
+        assert_eq!(world.iter_entities().count(), before_entities);
+        assert!(if kind == "simulation" {
+            world.contains_resource::<SimulationState>()
+        } else {
+            world.contains_resource::<CompiledSurvivalHost>()
+        });
+        assert_eq!(
+            sorted_file_list(dir.path()),
+            files_before,
+            "{kind} {mode:?}: 拒绝不得改写或新增存档文件"
+        );
+    }
+}
+
+#[test]
+fn load_with_new_host_does_not_quarantine_corrupt_legacy_slot() {
+    use crate::simulation_rules::CompiledSurvivalHost;
+
+    let dir = TempDir::new("new_host_corrupt");
+    let paths = SavePaths::new(dir.path());
+    let meta = paths.world_meta();
+    std::fs::write(&meta, b"not a world").expect("写坏档");
+    let files_before = sorted_file_list(dir.path());
+    let mut world = test_world(0);
+    world.insert_resource(CompiledSurvivalHost::builtin().expect("内置生存宿主应编译成功"));
+
+    let error = load_world(&mut world, &paths, 1).unwrap_err();
+    assert_eq!(error.kind().code(), "save.unsupported");
+    assert_eq!(sorted_file_list(dir.path()), files_before);
+    assert!(!paths.corrupt(&meta).exists(), "旧路径不得生成 .corrupt");
+    assert!(
+        !paths.recovered(&meta).exists(),
+        "旧路径不得生成 .recovered"
+    );
+}
+
 /// 只挂一个带若干实心块的岛 body（岛走唯一生成入口）。
 fn spawn_island_with_chunks(
     world: &mut World,

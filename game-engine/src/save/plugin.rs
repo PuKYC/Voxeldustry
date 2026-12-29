@@ -3,7 +3,7 @@
 //! 本模块把 [`super::store`] 的纯文件 IO 接入 Bevy：
 //!
 //! - [`SaveStore`] 是资源，实现 [`crate::streaming::ChunkStore`]；`lookup` **只查表、
-//!   不阻塞、不做 IO**，返回 `Hit` / `Miss` / `Pending`（§7）；
+//!   不阻塞、不做 IO**，返回 `Hit` / `Miss` / `Pending` / `Failed`（§7）；
 //! - 真正的磁盘读写在**一条** `std::thread` 里（不是 `IoTaskPool`），请求/结果都走
 //!   `crossbeam_channel`；`stop` 通道 + `Drop` 里 join，退出时不留 detached 线程；
 //! - [`SaveSet::Flush`] 推进 tick、按预算把内存缓冲（写或删除）交给后台；[`SaveSet::Poll`] 按
@@ -16,9 +16,10 @@
 //! - 缓冲命中直接 `Hit`，不发 IO（卸载后立刻重载能读到最新内容）；
 //! - 没有缓冲、没有在途读 → 登记在途、把读请求塞进队列、返回 `Pending`；
 //! - 后台结果回来 → 放进 `ready`，下一次 `lookup` 交付 `Hit`（一次性交付）；
-//! - 本会话已知 `Miss` 的块直接 `Miss`，直到该块被 [`SaveStore::write`] 写过（§7）；
+//! - 本会话已确认 `Miss` 的块直接 `Miss`，直到该块被 [`SaveStore::write`] 写过（§7）；
 //! - 墓碑命中也直接 `Miss`：删除过的块在落盘前就不能再把旧内容交回去；
-//! - 超过 `read_timeout_ticks` 还没结果 → `Poll` 里转 `Miss` + `SaveFailed`。
+//! - 读失败、超时、后台线程退出 → 显式 `Failed` + `SaveFailed`，不进入已知 `Miss`，
+//!   直到调用 [`SaveStore::retry_read`] 显式重试；只有 `Ok(None)` 的确认不存在才走生成。
 //!
 //! # 写（§5.1）
 //!
@@ -85,7 +86,7 @@ pub const DEFAULT_FLUSH_INTERVAL_TICKS: u64 = 1;
 pub struct SaveConfig {
     /// 存档根目录（`saves/<world>`，§1）。
     pub root: PathBuf,
-    /// 读超时（tick）：超过仍未回结果 → `Miss` + `SaveFailed`。0 = 立即超时。
+    /// 读超时（tick）：超过仍未回结果 → `Failed` + `SaveFailed`。0 = 立即超时。
     pub read_timeout_ticks: u64,
     /// 每 tick 交给后台线程的块数上限（0 = 本 tick 不发）。
     pub write_budget_per_tick: usize,
@@ -186,7 +187,7 @@ pub struct PollReport {
     pub applied: Vec<(BodyKey, ChunkKey)>,
     /// 因 `epoch` 不匹配被丢弃的迟到结果条数（§7：迟到的读不能回写状态）。
     pub dropped: usize,
-    /// 本 tick 超时转 `Miss` 的读条数。
+    /// 本 tick 超时转显式失败的读条数。
     pub timed_out: usize,
     /// 要发的失败消息。
     pub failures: Vec<SaveFailed>,
@@ -207,8 +208,10 @@ pub struct SaveStats {
     pub in_flight_writes: usize,
     /// 已发出、还没回结果的读条数。
     pub in_flight_reads: usize,
-    /// 本会话已知 `Miss` 的块数。
+    /// 本会话已确认 `Miss` 的块数。
     pub known_misses: usize,
+    /// 本会话读取失败、等待显式重试的块数。
+    pub failed_reads: usize,
     /// 后台已回、还没被 `lookup` 取走的命中数。
     pub ready_hits: usize,
     /// 已标记删除、还没确认落盘的块数（墓碑）。
@@ -274,6 +277,8 @@ pub struct SaveStore {
     paths: SavePaths,
     state: Mutex<StoreState>,
     worker: Option<WorkerThread>,
+    /// 是否曾经启动过真实后台线程；用于区分“线程退出”和测试替身 `worker: None`。
+    worker_was_started: bool,
     results: Option<Receiver<WorkerResult>>,
 }
 
@@ -295,6 +300,7 @@ impl SaveStore {
             config,
             state: Mutex::new(StoreState::default()),
             worker: Some(worker),
+            worker_was_started: true,
             results: Some(results),
         }
     }
@@ -307,6 +313,7 @@ impl SaveStore {
             config,
             state: Mutex::new(StoreState::default()),
             worker: None,
+            worker_was_started: false,
             results: None,
         }
     }
@@ -321,6 +328,7 @@ impl SaveStore {
                 config,
                 state: Mutex::new(StoreState::default()),
                 worker: None,
+                worker_was_started: false,
                 results: Some(receiver),
             },
             sender,
@@ -376,6 +384,7 @@ impl SaveStore {
             in_flight_writes: state.in_flight_writes.len(),
             in_flight_reads: state.in_flight_reads.len(),
             known_misses: state.misses.len(),
+            failed_reads: state.failed_reads.len(),
             ready_hits: state.ready.len(),
             tombstones: state.tombstones.len(),
         }
@@ -431,6 +440,7 @@ impl SaveStore {
             state.buffer.remove(&id);
             state.tombstones.remove(&id);
             state.dirty.remove(&id);
+            state.failed_reads.remove(&id);
             return Ok(version);
         }
         state.buffer.insert(id, record);
@@ -440,6 +450,7 @@ impl SaveStore {
         state.in_flight_reads.remove(&id);
         state.ready.remove(&id);
         state.misses.remove(&id);
+        state.failed_reads.remove(&id);
         Ok(version)
     }
 
@@ -467,6 +478,7 @@ impl SaveStore {
             state.in_flight_reads.remove(&id);
             state.ready.remove(&id);
             state.misses.insert(id);
+            state.failed_reads.remove(&id);
             return Ok(version);
         }
         state.buffer.remove(&id);
@@ -475,12 +487,14 @@ impl SaveStore {
         state.in_flight_reads.remove(&id);
         state.ready.remove(&id);
         state.misses.insert(id);
+        state.failed_reads.remove(&id);
         Ok(version)
     }
 
     /// `ChunkStore::lookup` 的实现（§7）。
     ///
-    /// 只查内存、不阻塞：缓冲 → 墓碑 → 已回结果 → 已知 Miss → 在途 → 新请求。
+    /// 只查内存、不阻塞：缓冲 → 墓碑 → 已回结果 → 已确认 Miss → 显式失败 → 在途 →
+    /// 新请求。失败不会自动重试，调用 [`SaveStore::retry_read`] 后才重新发读请求。
     pub fn lookup(&self, body: BodyKey, key: ChunkKey) -> StoreLookup {
         let id = (body, key);
         let mut state = self.state();
@@ -499,8 +513,24 @@ impl SaveStore {
         if state.misses.contains(&id) {
             return StoreLookup::Miss;
         }
+        if let Some(failure) = state.failed_reads.get(&id) {
+            return StoreLookup::Failed {
+                path: failure.path.clone(),
+                reason: failure.reason.clone(),
+            };
+        }
         if state.in_flight_reads.contains_key(&id) {
             return StoreLookup::Pending;
+        }
+
+        // 真实后台线程已经退出：立刻显式失败，不能等超时后落成 Miss。
+        // 测试替身（从未启动 worker）保持原有 Pending + 手动驱动行为。
+        if self.worker_was_started && !self.worker_running() {
+            let failure = ReadFailure {
+                path: self.paths.region(body, key),
+                reason: "save IO worker exited before read request was issued".to_string(),
+            };
+            return failed_lookup(&mut state, id, failure);
         }
 
         let epoch = state.next_epoch;
@@ -510,12 +540,28 @@ impl SaveStore {
             .in_flight_reads
             .insert(id, ReadTicket { epoch, issued_tick });
         if let Some(worker) = &self.worker {
-            // 发送失败（线程已退出）不算错：请求留在在途表里，走超时 → Miss。
-            let _ = worker
+            if worker
                 .jobs
-                .send(WorkerJob::Read(ReadRequest { body, key, epoch }));
+                .send(WorkerJob::Read(ReadRequest { body, key, epoch }))
+                .is_err()
+            {
+                state.in_flight_reads.remove(&id);
+                let failure = ReadFailure {
+                    path: self.paths.region(body, key),
+                    reason: "save IO worker exited before accepting read request".to_string(),
+                };
+                return failed_lookup(&mut state, id, failure);
+            }
         }
         StoreLookup::Pending
+    }
+
+    /// 清除该块缓存的读取失败，让下一次 [`SaveStore::lookup`] 重新发起后台读。
+    ///
+    /// 返回是否确实清掉了一条失败记录。旧读票的迟到结果仍会按 epoch 丢弃；
+    /// 已确认的 `Miss` 不受影响（确认不存在不是失败）。
+    pub fn retry_read(&self, body: BodyKey, key: ChunkKey) -> bool {
+        self.state().failed_reads.remove(&(body, key)).is_some()
     }
 
     /// `Flush` 系统每 tick 调一次：推进 tick，到周期就按预算发一批。
@@ -665,6 +711,12 @@ impl SaveStore {
         for result in batch {
             apply_result(&mut state, result, &mut report);
         }
+        // 只有结果通道也排空后才判定在途读已无结果可取，避免把已排队但超出本
+        // tick 预算的成功结果误判成 worker 退出失败。
+        let results_drained = self.results.as_ref().is_none_or(Receiver::is_empty);
+        if self.worker_was_started && !self.worker_running() && results_drained {
+            fail_in_flight_reads_for_dead_worker(&self.paths, &mut state, &mut report);
+        }
         sweep_read_timeouts(&self.paths, &self.config, &mut state, &mut report);
         report
     }
@@ -706,6 +758,39 @@ fn poll_system(
 
 // ───────────────────────────── 内存状态机 ─────────────────────────────
 
+/// 一块读失败的诊断状态：路径 + 原因，直到显式重试或该块被写入/删除覆盖。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReadFailure {
+    path: PathBuf,
+    reason: String,
+}
+
+/// 把一块记成显式读取失败，并返回对应的 `lookup` 结果（不写入 `misses`）。
+fn failed_lookup(state: &mut StoreState, id: ChunkId, failure: ReadFailure) -> StoreLookup {
+    let lookup = StoreLookup::Failed {
+        path: failure.path.clone(),
+        reason: failure.reason.clone(),
+    };
+    state.failed_reads.insert(id, failure);
+    lookup
+}
+
+/// 读失败/超时后的状态落点：清在途登记、写显式失败、报 `SaveFailed`，绝不转 Miss。
+fn record_read_failure(
+    state: &mut StoreState,
+    id: ChunkId,
+    failure: ReadFailure,
+    report: &mut PollReport,
+) {
+    state.in_flight_reads.remove(&id);
+    report.failures.push(SaveFailed {
+        path: failure.path.clone(),
+        reason: failure.reason.clone(),
+        chunk: Some(id),
+    });
+    state.failed_reads.insert(id, failure);
+}
+
 /// 在途读的登记项。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadTicket {
@@ -744,8 +829,10 @@ struct StoreState {
     in_flight_writes: BTreeMap<ChunkId, u64>,
     /// 已发出的读：块 → 登记项。
     in_flight_reads: BTreeMap<ChunkId, ReadTicket>,
-    /// 本会话已知 Miss 的块（被 `write` 清除）。
+    /// 本会话已确认 Miss 的块（被 `write` 清除；读取失败不会进这里）。
     misses: BTreeSet<ChunkId>,
+    /// 显式读取失败：块 → 路径与原因，等 `retry_read` / `write` / `delete` 清除。
+    failed_reads: BTreeMap<ChunkId, ReadFailure>,
     /// 后台已回、还没被 lookup 取走的命中。
     ready: BTreeMap<ChunkId, ChunkRecord>,
 }
@@ -777,19 +864,16 @@ fn apply_read(state: &mut StoreState, result: ReadResult, report: &mut PollRepor
     }
     match result.outcome {
         ReadOutcome::Hit(record) => {
+            state.failed_reads.remove(&id);
             state.ready.insert(id, record);
         }
         ReadOutcome::Miss => {
+            state.failed_reads.remove(&id);
             state.misses.insert(id);
         }
         ReadOutcome::Failed { path, reason } => {
-            // 读失败 = 这一块按 Miss 处理，但原因要带到调用方（§5.3 / §7）。
-            state.misses.insert(id);
-            report.failures.push(SaveFailed {
-                path,
-                reason,
-                chunk: Some(id),
-            });
+            // 读失败是显式失败，不是“确认不存在”：绝不写 misses，避免生成覆盖。
+            record_read_failure(state, id, ReadFailure { path, reason }, report);
         }
     }
     report.applied.push(id);
@@ -837,7 +921,8 @@ fn apply_write(state: &mut StoreState, result: WriteResult, report: &mut PollRep
     report.applied.push(id);
 }
 
-/// 读超时：转 `Miss` + `SaveFailed`，并清掉在途登记（迟到结果会被 epoch 丢掉）。
+/// 读超时：转显式失败 + `SaveFailed`，并清掉在途登记（迟到结果会被 epoch 丢掉）。
+/// 不写 `misses`：超时不是“确认不存在”，调用方必须阻止生成/覆盖并显式重试。
 fn sweep_read_timeouts(
     paths: &SavePaths,
     config: &SaveConfig,
@@ -853,15 +938,38 @@ fn sweep_read_timeouts(
         .map(|(id, _)| *id)
         .collect();
     for id in expired {
-        state.in_flight_reads.remove(&id);
-        state.misses.insert(id);
         report.timed_out += 1;
         report.applied.push(id);
-        report.failures.push(SaveFailed {
-            path: paths.region(id.0, id.1),
-            reason: format!("read timeout after {timeout} tick(s)"),
-            chunk: Some(id),
-        });
+        record_read_failure(
+            state,
+            id,
+            ReadFailure {
+                path: paths.region(id.0, id.1),
+                reason: format!("read timeout after {timeout} tick(s)"),
+            },
+            report,
+        );
+    }
+}
+
+/// 真实后台线程退出时，把所有仍在途的读立即转成显式失败（测试替身不触发）。
+fn fail_in_flight_reads_for_dead_worker(
+    paths: &SavePaths,
+    state: &mut StoreState,
+    report: &mut PollReport,
+) {
+    let orphaned: Vec<ChunkId> = state.in_flight_reads.keys().copied().collect();
+    for id in orphaned {
+        report.applied.push(id);
+        record_read_failure(
+            state,
+            id,
+            ReadFailure {
+                path: paths.region(id.0, id.1),
+                reason: "save IO worker exited while read was in flight".to_string(),
+            },
+            report,
+        );
     }
 }
 
@@ -983,14 +1091,25 @@ fn run_read(paths: &SavePaths, request: ReadRequest) -> ReadResult {
 
 /// 后台写：整 region 读改写 + 原子写（§9：v1 不做增量写）。
 ///
-/// 旧档读不出来（主文件与 `.recovered` 都坏）时按空基线写：那些字节本来就读不出来，
-/// 写目标由 §5.3 的粘性规则决定（`.corrupt` 已生成 → 写 `.recovered`，主文件不动）；
-/// 读失败本身已由 `lookup` 那条路径报过 `SaveFailed`。
+/// 只有 `Ok(None)`（region 文件不存在）才按空基线写。读失败（损坏 / IO 错误）
+/// 必须像删除路径一样返回失败：否则整 region 重写会用空基线抹掉同 region 的其它
+/// 块；失败后 `apply_write` 保留内存脏数据与磁盘原字节，等下一次 Flush 重试。
 fn run_write(paths: &SavePaths, request: WriteRequest) -> WriteResult {
     let path = paths.region(request.body, request.key);
     let mut region = match read_region(paths, request.body, request.key) {
         Ok(Some(region)) => region,
-        Ok(None) | Err(_) => RegionFile::default(),
+        Ok(None) => RegionFile::default(),
+        Err(error) => {
+            return WriteResult {
+                body: request.body,
+                key: request.key,
+                version: request.version,
+                outcome: WriteOutcome::Failed {
+                    path,
+                    reason: error.to_string(),
+                },
+            };
+        }
     };
     region.chunks.insert(request.key, request.record);
     let outcome = match write_region(paths, request.body, request.key, &region) {
@@ -1529,7 +1648,7 @@ mod tests {
     }
 
     #[test]
-    fn read_timeout_turns_miss_and_reports_failure() {
+    fn read_timeout_is_explicit_failure_and_retryable() {
         let dir = TempDir::new("timeout");
         let store = SaveStore::offline(SaveConfig {
             read_timeout_ticks: 3,
@@ -1554,9 +1673,22 @@ mod tests {
             "超时要报 region 文件路径"
         );
         assert!(report.failures[0].reason.contains("timeout"));
-        // 超时后按 Miss 处理，且在途登记已清掉。
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        // 超时是显式失败，不是确认不存在的 Miss。
+        match store.lookup(b, k) {
+            StoreLookup::Failed { path, reason } => {
+                assert_eq!(path, SavePaths::new(dir.path()).region(b, k));
+                assert!(reason.contains("timeout"));
+            }
+            other => panic!("超时后必须是 Failed，得到 {other:?}"),
+        }
+        assert_eq!(store.stats().known_misses, 0, "超时不能写进已知 Miss");
+        assert_eq!(store.stats().failed_reads, 1);
         assert_eq!(store.stats().in_flight_reads, 0);
+
+        // 显式重试后才重新发读请求；offline 测试替身继续走 Pending。
+        assert!(store.retry_read(b, k));
+        assert_eq!(store.stats().failed_reads, 0);
+        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
     }
 
     #[test]
@@ -1585,8 +1717,169 @@ mod tests {
         let report = store.poll();
         assert_eq!(report.dropped, 1);
         assert!(report.applied.is_empty());
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        assert!(store.lookup(b, k).is_failed(), "迟到命中不能翻掉显式失败");
         assert_eq!(store.stats().ready_hits, 0);
+
+        // 显式重试后旧代次仍被丢弃，新代次才生效。
+        assert!(store.retry_read(b, k));
+        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        sender
+            .send(WorkerResult::Read(ReadResult {
+                body: b,
+                key: k,
+                epoch: 0,
+                outcome: ReadOutcome::Hit(record(10)),
+            }))
+            .expect("结果通道还开着");
+        assert_eq!(store.poll().dropped, 1, "重试后旧 epoch 仍然迟到");
+        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+    }
+
+    #[test]
+    fn read_failure_is_explicit_and_not_cached_as_miss() {
+        let dir = TempDir::new("read-failure");
+        let (store, sender) = SaveStore::with_results_channel(config(&dir));
+        let b = body(1);
+        let k = key(0, 0, 0);
+        let path = SavePaths::new(dir.path()).region(b, k);
+
+        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        sender
+            .send(WorkerResult::Read(ReadResult {
+                body: b,
+                key: k,
+                epoch: 0,
+                outcome: ReadOutcome::Failed {
+                    path: path.clone(),
+                    reason: "corrupt region".to_string(),
+                },
+            }))
+            .expect("结果通道还开着");
+        let report = store.poll();
+        assert_eq!(report.applied, vec![(b, k)]);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].chunk, Some((b, k)));
+        assert_eq!(report.failures[0].path, path);
+        assert_eq!(report.failures[0].reason, "corrupt region");
+
+        assert_eq!(
+            store.lookup(b, k),
+            StoreLookup::Failed {
+                path: path.clone(),
+                reason: "corrupt region".to_string(),
+            },
+            "读失败必须是显式 Failed，不能当 Miss"
+        );
+        assert_eq!(store.stats().known_misses, 0);
+        assert_eq!(store.stats().failed_reads, 1);
+        assert!(store.lookup(b, k).is_failed());
+
+        assert!(store.retry_read(b, k));
+        assert!(!store.retry_read(b, k), "没有失败记录时返回 false");
+        assert_eq!(store.lookup(b, k), StoreLookup::Pending, "重试会重新发读");
+
+        sender
+            .send(WorkerResult::Read(ReadResult {
+                body: b,
+                key: k,
+                epoch: 1,
+                outcome: ReadOutcome::Miss,
+            }))
+            .expect("结果通道还开着");
+        let report = store.poll();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        assert_eq!(store.stats().known_misses, 1);
+        assert_eq!(store.stats().failed_reads, 0);
+    }
+
+    #[test]
+    fn corrupt_region_read_is_explicit_failure_and_retryable() {
+        let dir = TempDir::new("read-corrupt-region");
+        let b = body(16);
+        let k = key(0, 0, 0);
+        let paths = SavePaths::new(dir.path());
+        let mut region = RegionFile::default();
+        region.chunks.insert(k, record(4));
+        write_region_to_disk(&paths, b, k, &region).expect("预写 region");
+        let path = paths.region(b, k);
+        let good = fs::read(&path).expect("读主文件");
+        let mut damaged = good.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xFF;
+        fs::write(&path, &damaged).expect("写坏主文件");
+
+        let store = SaveStore::new(config(&dir));
+        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        let report = pump(&store);
+        assert_eq!(report.failures.len(), 1, "损坏必须报 SaveFailed");
+        assert_eq!(report.failures[0].chunk, Some((b, k)));
+        assert_eq!(report.failures[0].path, path);
+        assert!(!report.failures[0].reason.is_empty());
+        match store.lookup(b, k) {
+            StoreLookup::Failed {
+                path: error_path,
+                reason,
+            } => {
+                assert_eq!(error_path, path);
+                assert!(!reason.is_empty());
+            }
+            other => panic!("损坏读取后必须是 Failed，得到 {other:?}"),
+        }
+        assert_eq!(store.stats().known_misses, 0, "损坏不能变成已知 Miss");
+        assert_eq!(store.stats().failed_reads, 1);
+        assert_eq!(fs::read(&path).expect("主文件仍可读"), damaged);
+
+        // 修复文件后必须显式重试才会重新读取。
+        fs::write(&path, &good).expect("恢复主文件");
+        assert!(store.lookup(b, k).is_failed(), "未重试前仍保持失败");
+        assert!(store.retry_read(b, k));
+        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        let report = pump(&store);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(store.lookup(b, k), StoreLookup::Hit(record(4)));
+    }
+
+    #[test]
+    fn corrupt_region_write_fails_without_overwriting_existing_bytes() {
+        let dir = TempDir::new("write-corrupt-region");
+        let b = body(15);
+        let k1 = key(0, 0, 0);
+        let k2 = key(1, 0, 0);
+        let k3 = key(2, 0, 0);
+        let paths = SavePaths::new(dir.path());
+        let mut region = RegionFile::default();
+        region.chunks.insert(k1, record(1));
+        region.chunks.insert(k2, record(2));
+        write_region_to_disk(&paths, b, k1, &region).expect("预写 region");
+        let path = paths.region(b, k3);
+        assert_eq!(path, paths.region(b, k1), "三块必须在同一 region");
+
+        // 破坏主文件：读取失败时写路径绝不能拿空基线覆盖同 region 的其它块。
+        let mut damaged = fs::read(&path).expect("读主文件");
+        let last = damaged.len() - 1;
+        damaged[last] ^= 0xFF;
+        fs::write(&path, &damaged).expect("写坏主文件");
+        let on_disk_before = fs::read(&path).expect("读坏主文件");
+
+        let store = SaveStore::new(config(&dir));
+        store.write(b, k3, record(3)).expect("写缓冲");
+        assert_eq!(store.flush(), 1);
+        let report = pump(&store);
+        assert_eq!(report.failures.len(), 1, "读坏 region 的写必须报失败");
+        assert_eq!(report.failures[0].chunk, Some((b, k3)));
+        assert!(
+            !report.failures[0].reason.is_empty(),
+            "失败必须带可诊断原因"
+        );
+        assert_eq!(
+            fs::read(&path).expect("再读主文件"),
+            on_disk_before,
+            "写失败必须保持磁盘原字节，不得清空/覆盖 region"
+        );
+        assert_eq!(store.stats().buffered, 1, "失败不能丢缓冲");
+        assert_eq!(store.stats().dirty, 1, "失败必须重新标脏等待重试");
+        assert_eq!(store.stats().in_flight_writes, 0);
     }
 
     #[test]
@@ -1947,27 +2240,39 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_worker_stops_reads_and_they_time_out() {
+    fn shutdown_worker_fails_reads_explicitly() {
         let dir = TempDir::new("shutdown");
         let b = body(4);
         let k = key(0, 0, 0);
-        let mut store = SaveStore::new(SaveConfig {
-            read_timeout_ticks: 2,
-            ..config(&dir)
-        });
+        let mut store = SaveStore::new(config(&dir));
         let alive = Arc::clone(&store.worker.as_ref().expect("默认就有后台线程").alive);
 
+        // 在途读遇到 worker 退出：poll 立刻转显式失败，不等超时也不落成 Miss。
+        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
         store.shutdown_worker();
         assert!(!alive.load(Ordering::Acquire), "shutdown_worker 必须 join");
         assert!(!store.worker_running());
-
-        // 没有后台线程：读请求没人取 → 到点转 Miss。
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
-        store.on_tick();
-        store.on_tick();
         let report = store.poll();
-        assert_eq!(report.timed_out, 1);
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        assert_eq!(report.applied, vec![(b, k)]);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].chunk, Some((b, k)));
+        assert!(report.failures[0].reason.contains("worker"));
+        match store.lookup(b, k) {
+            StoreLookup::Failed { reason, .. } => assert!(reason.contains("worker")),
+            other => panic!("worker 退出后必须是 Failed，得到 {other:?}"),
+        }
+        assert_eq!(store.stats().known_misses, 0);
+        assert_eq!(store.stats().failed_reads, 1);
+
+        // worker 已退出后新发起读：直接显式失败，不能挂成 Pending 后超时。
+        let k2 = key(1, 0, 0);
+        match store.lookup(b, k2) {
+            StoreLookup::Failed { path, reason } => {
+                assert_eq!(path, SavePaths::new(dir.path()).region(b, k2));
+                assert!(reason.contains("worker"));
+            }
+            other => panic!("无 worker 的已启动 store 必须 Failed，得到 {other:?}"),
+        }
     }
 
     #[test]
@@ -1975,7 +2280,7 @@ mod tests {
         let dir = TempDir::new("plugin");
         let b = body(5);
         let k = key(0, 0, 0);
-        // 0 = 立即超时：Poll 在同一 tick 就能把在途读转成 Miss。
+        // 0 = 立即超时：Poll 在同一 tick 就能把在途读转成显式失败。
         let config = SaveConfig {
             read_timeout_ticks: 0,
             ..config(&dir)
