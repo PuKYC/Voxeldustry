@@ -697,7 +697,9 @@ mod tests {
             },
             FieldValue::I32(3000),
         );
-        let reverse = evaluate(&plan, 20, Some(20), read(&map)).unwrap();
+        let mut reverse_plan = plan.clone();
+        reverse_plan.when.clear();
+        let reverse = evaluate(&reverse_plan, 20, Some(20), read(&map)).unwrap();
         assert_eq!(reverse.writes[0].value, FieldValue::I32(20000));
     }
 
@@ -826,7 +828,7 @@ mod tests {
             },
             FieldValue::I32(100),
         );
-        let plan = thermal_plan(vec![
+        let mut plan = thermal_plan(vec![
             step_action(
                 write.clone(),
                 ValueExpr::Const(ConstValue::I32(200)),
@@ -838,13 +840,14 @@ mod tests {
                 ValueExpr::Const(ConstValue::I32(50)),
             ),
         ]);
+        plan.when.clear();
         let result = evaluate(&plan, 5, Some(5), read(&map)).unwrap();
         assert_eq!(
             result.writes.iter().map(|w| w.value).collect::<Vec<_>>(),
             vec![FieldValue::I32(200), FieldValue::I32(150)]
         );
 
-        let failing = thermal_plan(vec![
+        let mut failing = thermal_plan(vec![
             step_action(
                 write.clone(),
                 ValueExpr::Const(ConstValue::I32(200)),
@@ -856,6 +859,7 @@ mod tests {
                 ValueExpr::Const(ConstValue::I32(0)),
             ),
         ]);
+        failing.when.clear();
         let error = evaluate(&failing, 5, Some(5), read(&map)).unwrap_err();
         assert_eq!(
             error,
@@ -876,11 +880,12 @@ mod tests {
             Some(150),
             Some(250),
         );
-        let plan = thermal_plan(vec![step_action(
+        let mut plan = thermal_plan(vec![step_action(
             bounded.clone(),
             ValueExpr::Const(ConstValue::I32(300)),
             ValueExpr::Const(ConstValue::I32(10)),
         )]);
+        plan.when.clear();
         let mut map = BTreeMap::new();
         map.insert(FieldKey::from_address(&bounded), FieldValue::I32(200));
         let out_of_range = evaluate(&plan, 5, Some(5), read(&map)).unwrap_err();
@@ -904,11 +909,12 @@ mod tests {
 
         let read_only = address(THERMAL, 1, ValueType::I32, Access::ReadOnly, None, None);
         map.insert(FieldKey::from_address(&read_only), FieldValue::I32(1));
-        let plan = thermal_plan(vec![step_action(
+        let mut plan = thermal_plan(vec![step_action(
             read_only.clone(),
             ValueExpr::Const(ConstValue::I32(2)),
             ValueExpr::Const(ConstValue::I32(1)),
         )]);
+        plan.when.clear();
         let error = evaluate(&plan, 5, Some(5), read(&map)).unwrap_err();
         assert_eq!(
             error,

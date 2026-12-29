@@ -198,8 +198,17 @@ fn interval_and_on_enter_timing_directions_match_reference() {
     map.insert(key(THERMAL, 1), FieldValue::I32(20_500));
     map.insert(key(THERMAL, 2), FieldValue::I32(20_000));
     map.insert(key(HEATER, 2), FieldValue::I32(3_000));
-    assert_equiv(&plan, &compiled, 20, Some(Active::Due(20)), &map);
-    let reverse = compiled
+    let mut reverse_plan = plan.clone();
+    reverse_plan.when.clear();
+    let compiled_reverse = PrecompiledRule::compile(&reverse_plan).unwrap();
+    assert_equiv(
+        &reverse_plan,
+        &compiled_reverse,
+        20,
+        Some(Active::Due(20)),
+        &map,
+    );
+    let reverse = compiled_reverse
         .evaluate_active(20, Some(Active::Due(20)), read_map(&map))
         .unwrap();
     assert_eq!(reverse.writes[0].value, FieldValue::I32(20_000));
@@ -287,14 +296,14 @@ fn all_condition_operators_constants_and_slot_cache_reuse_are_equivalent() {
     map.insert(key(TEMP, 1), FieldValue::I32(6));
     assert_equiv(&plan, &compiled, 2, Some(Active::Due(2)), &map);
 
-    let read_calls = Cell::new(0usize);
-    let counted = |address: &FieldAddress| {
-        read_calls.set(read_calls.get() + 1);
-        map.get(&FieldKey::from_address(address)).copied()
-    };
     let heat = fixture_plan();
     let compiled_heat = PrecompiledRule::compile(&heat).unwrap();
     let heat_map = fixture_map(20_000, 20_500, 250, true);
+    let read_calls = Cell::new(0usize);
+    let counted = |address: &FieldAddress| {
+        read_calls.set(read_calls.get() + 1);
+        heat_map.get(&FieldKey::from_address(address)).copied()
+    };
     let reference_reads = Cell::new(0usize);
     let reference = |address: &FieldAddress| {
         reference_reads.set(reference_reads.get() + 1);
@@ -324,6 +333,7 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
         }
     };
     let write = i32_rw(THERMAL, 1);
+    let due = Some(Active::Due(5));
     let plan = always(vec![step_action(
         write.clone(),
         Expr::Field(i32_rw(THERMAL, 2)),
@@ -334,10 +344,10 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
     map.insert(key(THERMAL, 1), FieldValue::I32(0));
     map.insert(key(THERMAL, 2), FieldValue::I32(10));
     map.remove(&key(THERMAL, 1));
-    assert_equiv(&plan, &compiled, 5, None, &map);
+    assert_equiv(&plan, &compiled, 5, due, &map);
     assert_eq!(
         compiled
-            .evaluate_active(5, None, read_map(&map))
+            .evaluate_active(5, due, read_map(&map))
             .unwrap_err(),
         EvalError::MissingField {
             field: key(THERMAL, 1)
@@ -345,10 +355,10 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
     );
 
     map.insert(key(THERMAL, 1), FieldValue::Bool(true));
-    assert_equiv(&plan, &compiled, 5, None, &map);
+    assert_equiv(&plan, &compiled, 5, due, &map);
     map.insert(key(THERMAL, 1), FieldValue::I32(0));
     map.remove(&key(THERMAL, 2));
-    assert_equiv(&plan, &compiled, 5, None, &map);
+    assert_equiv(&plan, &compiled, 5, due, &map);
 
     let zero_step = always(vec![
         step_action(
@@ -367,14 +377,14 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
     values.insert(key(THERMAL, 1), FieldValue::I32(0));
     assert_eq!(
         compiled_zero
-            .evaluate_active(5, None, read_map(&values))
+            .evaluate_active(5, due, read_map(&values))
             .unwrap_err(),
         EvalError::NonPositiveStep {
             action: 1,
             value: 0
         }
     );
-    assert_equiv(&zero_step, &compiled_zero, 5, None, &values);
+    assert_equiv(&zero_step, &compiled_zero, 5, due, &values);
 
     let bounded = address(
         THERMAL,
@@ -392,10 +402,10 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
     let compiled_target = PrecompiledRule::compile(&target_out).unwrap();
     let mut bounded_map = BTreeMap::new();
     bounded_map.insert(key(THERMAL, 1), FieldValue::I32(200));
-    assert_equiv(&target_out, &compiled_target, 5, None, &bounded_map);
+    assert_equiv(&target_out, &compiled_target, 5, due, &bounded_map);
     assert_eq!(
         compiled_target
-            .evaluate_active(5, None, read_map(&bounded_map))
+            .evaluate_active(5, due, read_map(&bounded_map))
             .unwrap_err(),
         EvalError::TargetOutOfRange {
             action: 0,
@@ -412,10 +422,10 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
     )]);
     let compiled_result = PrecompiledRule::compile(&result_out).unwrap();
     bounded_map.insert(key(THERMAL, 1), FieldValue::I32(0));
-    assert_equiv(&result_out, &compiled_result, 5, None, &bounded_map);
+    assert_equiv(&result_out, &compiled_result, 5, due, &bounded_map);
     assert_eq!(
         compiled_result
-            .evaluate_active(5, None, read_map(&bounded_map))
+            .evaluate_active(5, due, read_map(&bounded_map))
             .unwrap_err(),
         EvalError::ResultOutOfRange {
             action: 0,
@@ -456,7 +466,7 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
     )]);
     assert!(PrecompiledRule::compile(&readonly_plan).is_none());
     assert_eq!(
-        evaluate_active(&readonly_plan, 5, None, read_map(&map)).unwrap_err(),
+        evaluate_active(&readonly_plan, 5, due, read_map(&map)).unwrap_err(),
         EvalError::ReadOnlyField {
             field: FieldKey::from_address(&read_only)
         }
@@ -469,7 +479,7 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
     )]);
     assert!(PrecompiledRule::compile(&bool_target).is_none());
     assert!(matches!(
-        evaluate_active(&bool_target, 5, None, read_map(&map)).unwrap_err(),
+        evaluate_active(&bool_target, 5, due, read_map(&map)).unwrap_err(),
         EvalError::TypeMismatch { .. }
     ));
 
@@ -481,7 +491,7 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
         argument: HostRequestArgument::PositiveI32(3),
     }]);
     assert!(PrecompiledRule::compile(&host_request).is_none());
-    let request_result = evaluate_active(&host_request, 5, None, read_map(&map)).unwrap();
+    let request_result = evaluate_active(&host_request, 5, due, read_map(&map)).unwrap();
     assert_eq!(request_result.writes.len(), 0);
     assert_eq!(request_result.requests.len(), 1);
     assert_eq!(request_result.requests[0].op, "lab:settle");
@@ -829,13 +839,14 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
 fn budget_fault_and_unsupported_host_request_fallback_match_reference() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
     let budget = Budget::new(16, 16, 1);
+    // 3 个主体中 2 个启用，到期步产生 2 条命令，超过上限 1。
     let (mut reference, reference_dynamic, reference_entities) =
-        build_world(simulation.clone(), budget, None, 2);
+        build_world(simulation.clone(), budget, None, 3);
     let (mut candidate, candidate_dynamic, candidate_entities) = build_world(
         simulation,
         budget,
         Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
-        2,
+        3,
     );
     for _ in 0..6 {
         reference.world_mut().run_schedule(FixedUpdate);

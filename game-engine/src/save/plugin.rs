@@ -2252,6 +2252,8 @@ mod tests {
         store.shutdown_worker();
         assert!(!alive.load(Ordering::Acquire), "shutdown_worker 必须 join");
         assert!(!store.worker_running());
+        // 模拟在途请求丢失结果。线程可能已在 stop 前完成读取并排入 Miss。
+        store.results = None;
         let report = store.poll();
         assert_eq!(report.applied, vec![(b, k)]);
         assert_eq!(report.failures.len(), 1);

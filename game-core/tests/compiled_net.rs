@@ -1010,17 +1010,13 @@ fn preset_roles_host_identity_and_protocol_identity_are_checked() {
         "CompiledSurvivalHost 规则身份不一致必须拒绝"
     );
 
-    // 仅用 definition 绑定的 World 缺少编译原生签名，必须由 bind_compiled 拒绝。
+    // 缺少编译原生签名，在绑定定义时即拒绝。
     let survival = compile_survival_simulation().expect("可信生存模拟可编译");
     let mut app = replicon_app();
-    let dynamic = DynamicWorld::bind(app.world_mut(), survival.definition()).expect("仅按定义绑定");
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        app.add_plugins(CompiledNetServerPlugin::new(
-            survival.clone(),
-            dynamic.clone(),
-        ));
-    }));
-    assert!(result.is_err(), "缺少原生签名的动态绑定必须被拒绝");
+    assert!(matches!(
+        DynamicWorld::bind(app.world_mut(), survival.definition()),
+        Err(game_engine::dynamic::DynamicError::MissingNativeBinding { .. })
+    ));
 
     // 规则/视图/固定步任一不一致都不能完成协议校验与授权绑定。
     for wrong in [modified_rules, modified_views] {

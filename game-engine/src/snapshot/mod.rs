@@ -1262,11 +1262,7 @@ mod tests {
 
         // 模块记录乱序必须拒绝，而不是在解码时悄悄重排。
         let mut swapped = bytes.clone();
-        let first = bytes[first_start..first_start + first_len].to_vec();
-        let second = bytes[first_start + first_len..first_start + first_len + second_len].to_vec();
-        swapped[first_start..first_start + first_len].copy_from_slice(&second);
-        swapped[first_start + first_len..first_start + first_len + second_len]
-            .copy_from_slice(&first);
+        swapped[first_start..first_start + first_len + second_len].rotate_left(first_len);
         assert_eq!(
             GlobalSnapshot::decode(&swapped).unwrap_err(),
             SnapshotError::Corrupt("module order")

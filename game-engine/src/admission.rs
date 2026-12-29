@@ -321,6 +321,8 @@ mod tests {
         assert!(!table.remove(&active));
         assert!(table.reject(&active));
         let replacement = table.request(4, None).unwrap();
+        assert!(!table.remove(&replacement));
+        assert!(table.cancel(&replacement));
         assert!(
             !table.remove(&active),
             "old ticket cannot remove replacement"

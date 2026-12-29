@@ -2011,9 +2011,6 @@ impl WireReceiver {
         }
         let kind = chunk.kind.to_kind();
         let sequence = FrameSequence(chunk.sequence);
-        self.state
-            .validate_sequence(kind, sequence)
-            .map_err(WireError::Apply)?;
         let chunk_count =
             usize::try_from(chunk.chunk_count).map_err(|_| WireError::LimitExceeded("chunks"))?;
         let chunk_index =
@@ -2040,6 +2037,10 @@ impl WireReceiver {
                 });
             }
         }
+        // 先按暂存帧元数据拒绝混入的其他帧分片，再校验新帧序号连续性。
+        self.state
+            .validate_sequence(kind, sequence)
+            .map_err(WireError::Apply)?;
         let updates = {
             let catalog = self.catalog.as_ref().ok_or(WireError::HandshakeRequired)?;
             decode_wire_update_slice(&chunk.updates, catalog)?

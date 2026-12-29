@@ -637,12 +637,21 @@ mod tests {
             .rules()
             .map(|plan| super::super::build_rule_runtime(plan, EvalPolicy::default()))
             .collect();
+        assert_eq!(
+            rules
+                .iter()
+                .map(|rule| rule.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["lab:react_a", "lab:sim_a", "lab:sim_b", "lab:sim_c"]
+        );
         let simulate_indices: Vec<usize> = (0..rules.len())
             .filter(|&index| rules[index].phase == RulePhase::EngineSimulate)
             .collect();
         let reaction_indices: Vec<usize> = (0..rules.len())
             .filter(|&index| rules[index].phase == RulePhase::EngineReaction)
             .collect();
+        assert_eq!(simulate_indices, vec![1, 2, 3]);
+        assert_eq!(reaction_indices, vec![0]);
         assert_eq!(
             plan_batches(
                 RulePhase::EngineSimulate,
@@ -650,7 +659,7 @@ mod tests {
                 &rules,
                 FusionPolicy::FUSED,
             ),
-            vec![EvalBatch::Pair(0, 1), EvalBatch::Single(2)]
+            vec![EvalBatch::Pair(1, 2), EvalBatch::Single(3)]
         );
         assert_eq!(
             plan_batches(
@@ -659,7 +668,7 @@ mod tests {
                 &rules,
                 FusionPolicy::FUSED,
             ),
-            vec![EvalBatch::Single(3)]
+            vec![EvalBatch::Single(0)]
         );
         assert_eq!(
             plan_batches(
@@ -669,9 +678,9 @@ mod tests {
                 FusionPolicy::REFERENCE,
             ),
             vec![
-                EvalBatch::Single(0),
                 EvalBatch::Single(1),
-                EvalBatch::Single(2)
+                EvalBatch::Single(2),
+                EvalBatch::Single(3)
             ]
         );
     }

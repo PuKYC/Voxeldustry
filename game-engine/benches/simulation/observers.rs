@@ -63,7 +63,7 @@ impl Scenario {
 
     fn eligible(self, index: usize) -> bool {
         match self {
-            Self::Sparse => index % SPARSE_MODULUS == 0,
+            Self::Sparse => index.is_multiple_of(SPARSE_MODULUS),
             Self::Full => true,
             Self::Transfer => false,
         }

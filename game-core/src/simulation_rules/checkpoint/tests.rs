@@ -148,11 +148,7 @@ fn component_i32(component: &ComponentSnapshot, field_id: FieldId) -> Option<i32
         })
 }
 
-fn component_mut<'a>(
-    snapshot: &'a mut GlobalSnapshot,
-    id: u64,
-    type_id: u32,
-) -> &'a mut ComponentSnapshot {
+fn component_mut(snapshot: &mut GlobalSnapshot, id: u64, type_id: u32) -> &mut ComponentSnapshot {
     snapshot
         .entities
         .iter_mut()

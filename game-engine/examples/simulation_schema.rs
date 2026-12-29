@@ -29,8 +29,7 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let mut directories = Vec::new();
-    let mut arguments = std::env::args().skip(1);
-    while let Some(argument) = arguments.next() {
+    for argument in std::env::args().skip(1) {
         if matches!(argument.as_str(), "-h" | "--help") {
             print_usage();
             return Ok(());

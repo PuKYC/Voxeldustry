@@ -318,7 +318,8 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
     let collected = if eligible.is_empty() {
         BTreeMap::new()
     } else {
-        let result: Result<BTreeMap<(BodyKey, ChunkKey), Option<Vec<u8>>>, String> = (|| {
+        type ChunkUpdates = BTreeMap<(BodyKey, ChunkKey), Option<Vec<u8>>>;
+        let result: Result<ChunkUpdates, String> = (|| {
             let Some(interner) = world.get_resource::<VoxelInterner>() else {
                 return Err("缺少 VoxelInterner".to_string());
             };

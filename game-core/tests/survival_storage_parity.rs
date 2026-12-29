@@ -18,7 +18,7 @@ use game_core::{
 };
 use game_engine::{
     actor::{spawn_actor, ActorEvent, ActorMessage, ActorRuntime},
-    identity::StableEntityId,
+    identity::{StableEntityId, StableIdAllocator},
     simulation::{self, state as sim_state, RuntimeFault},
 };
 
@@ -92,6 +92,11 @@ fn spawn_target(app: &mut App, mode: Mode, stable_id: u64, health: i32, hunger: 
     app.world_mut()
         .entity_mut(entity)
         .insert(StableEntityId(stable_id));
+    app.world_mut().init_resource::<StableIdAllocator>();
+    let mut allocator = app.world_mut().resource_mut::<StableIdAllocator>();
+    if allocator.next_id() <= stable_id {
+        allocator.restore(stable_id + 1);
+    }
     match mode {
         Mode::Native => {
             app.world_mut().entity_mut(entity).insert((health, hunger));

@@ -1886,7 +1886,8 @@ mod tests {
 
         let mut candidate = fresh_candidate(incubator_simulation(), Budget::default());
         let mut temporary: Vec<Entity> = Vec::new();
-        for _ in 0..desired.len() {
+        // 跨过 Bevy 0.19 的 128 槽本地释放缓存。
+        for _ in 0..256 {
             temporary.push(candidate.world_mut().spawn_empty().id());
         }
         let mut freed_indices: Vec<u32> =
@@ -1904,8 +1905,10 @@ mod tests {
             .iter()
             .map(|&id| subject_entity(restored.world(), id).index_u32())
             .collect();
-        assert_eq!(
-            restored_indices, freed_indices,
+        assert!(
+            restored_indices
+                .iter()
+                .all(|index| freed_indices.binary_search(index).is_ok()),
             "应复用候选中的空闲实体槽位"
         );
         assert_eq!(

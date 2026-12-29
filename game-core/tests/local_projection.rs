@@ -357,9 +357,7 @@ fn post_update_clears_revocation_owner_entity_and_disconnect_without_fixed_step(
         assert_eq!(local.history_len(stable, setpoint_id), 0);
         assert_eq!(local.history_len(stable, temperature_id), 0);
         assert_eq!(local.tracked_entity_count(), 0);
-        let cached = local.latest_batch().expect("PostUpdate 应刷新缓存结果");
-        assert!(cached.samples.is_empty());
-        assert!(cached.expired.is_empty());
+        assert!(local.latest_batch().is_none(), "撤权必须丢弃旧批次");
     }
     let old_render = f
         .app

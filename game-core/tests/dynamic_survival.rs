@@ -19,7 +19,7 @@ use game_core::simulation_rules::{
     HUNGER_MAX_ID, HUNGER_TYPE_ID, STARVATION_RULE_ID, SURVIVAL_SCHEMA_VERSION,
 };
 use game_core::static_data::prototype::{Prototype, PrototypeId};
-use game_engine::definition::{Access, Audience, ValueType};
+use game_engine::definition::{Access, Audience, ConditionPlan, ValueExpr, ValueType};
 use game_engine::dynamic::DynamicError;
 use game_engine::identity::StableEntityId;
 use game_engine::simulation::{self, state as sim_state};
@@ -71,7 +71,26 @@ fn dynamic_builtin_reuses_same_ids_fields_version_audience_and_rules() {
     // 动态组件不保留原生绑定，运行时只按动态字节布局访问。
     assert_eq!(dynamic.simulation().native_registry().specs().count(), 0);
     // 规则仍来自原始可信 core JSONC，逐条与原生宿主一致。
-    assert_eq!(dynamic.simulation().rules(), native.simulation().rules());
+    let native_rules = native.simulation().rules();
+    assert_eq!(dynamic.simulation().rules().len(), native_rules.len());
+    for rule in dynamic.simulation().rules().rules() {
+        let mut expected = native_rules.rule(&rule.id).unwrap().clone();
+        // 动态存储的字段地址携带写入权限与饥饿下限，原生只读地址无此元数据。
+        let [ConditionPlan::Lte {
+            left: ValueExpr::Field(field),
+            ..
+        }] = expected.when.as_mut_slice()
+        else {
+            panic!("生存规则应按当前值判断");
+        };
+        assert_eq!(field.access, Access::ReadOnly);
+        assert_eq!(field.min, None);
+        field.access = Access::ReadWrite;
+        if field.component == HUNGER_COMPONENT {
+            field.min = Some(0);
+        }
+        assert_eq!(rule, &expected);
+    }
     assert!(dynamic
         .simulation()
         .rules()
@@ -457,7 +476,7 @@ fn atomic_damage_preserves_negative_health_and_skips_missing_subjects() {
 }
 
 #[test]
-fn dynamic_rules_settle_damage_into_negative_health_and_emit_death_same_tick() {
+fn dynamic_rules_settle_lethal_damage_and_emit_death_same_tick() {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     let host = CompiledSurvivalHost::dynamic_builtin().unwrap();
@@ -502,8 +521,10 @@ fn dynamic_rules_settle_damage_into_negative_health_and_emit_death_same_tick() {
     let state = sim_state(app.world()).unwrap();
     assert_eq!(state.tick(), 61);
     assert!(state.fault().is_none(), "{:?}", state.fault());
-    let health = storage.read_health(app.world(), entity).unwrap().unwrap();
-    assert_eq!(health, ExactHealth { current: 0, max: 1 });
+    assert!(
+        app.world().get_entity(entity).is_err(),
+        "无 Actor 的死亡主体应在同一步清理"
+    );
     let output = simulation::requests(app.world()).unwrap();
     assert_eq!(output.simulate().len(), 1);
     assert_eq!(output.simulate()[0].rule_id, STARVATION_RULE_ID);

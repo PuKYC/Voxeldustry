@@ -11,7 +11,7 @@ use game_core::rules::Hunger;
 use game_core::simulation_rules::storage::DynamicSurvivalStorage;
 use game_core::simulation_rules::{CompiledSurvivalHost, DEATH_RULE_ID, STARVATION_RULE_ID};
 use game_engine::actor::{spawn_actor, ActorMessage, ActorRuntime, ActorSet};
-use game_engine::identity::StableEntityId;
+use game_engine::identity::{StableEntityId, StableIdAllocator};
 use game_engine::simulation::runtime::capture;
 use game_engine::simulation::{self, state as sim_state};
 
@@ -46,6 +46,10 @@ fn spawn_target(app: &mut App) -> Entity {
     app.world_mut()
         .entity_mut(entity)
         .insert(StableEntityId(STABLE));
+    app.world_mut().init_resource::<StableIdAllocator>();
+    app.world_mut()
+        .resource_mut::<StableIdAllocator>()
+        .restore(STABLE + 1);
     let storage = app.world().resource::<DynamicSurvivalStorage>().clone();
     storage
         .initialize(

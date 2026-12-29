@@ -224,6 +224,7 @@ fn two_clients_receive_isolated_authorized_projections_and_revocations() {
         .unwrap();
     assert!(empty.updates.is_empty());
     assert_eq!(empty.session, alice.session);
+    alice.apply(&empty);
     assert!(projection.subscribe(alice.observer, entity));
     assert!(projection.subscribe(bob.observer, entity));
     assert!(!projection.subscribe(bob.observer, entity));
@@ -284,17 +285,17 @@ fn two_clients_receive_isolated_authorized_projections_and_revocations() {
     assert_eq!(alice.state.entity(entity), Some(alice_initial));
     assert_eq!(bob.state.entity(entity), Some(bob_initial));
 
-    // 数值与权限均未变化时，观察者各自基线不重复发送。
-    assert!(projection
+    // 数值与权限均未变化时，观察者各自基线不重复发送（空帧仍推进会话序号）。
+    let alice_idle = projection
         .refresh_observer(&host.world, alice.observer)
-        .unwrap()
-        .updates
-        .is_empty());
-    assert!(projection
+        .unwrap();
+    assert!(alice_idle.updates.is_empty());
+    alice.apply(&alice_idle);
+    let bob_idle = projection
         .refresh_observer(&host.world, bob.observer)
-        .unwrap()
-        .updates
-        .is_empty());
+        .unwrap();
+    assert!(bob_idle.updates.is_empty());
+    bob.apply(&bob_idle);
 
     // 转移所有权但不改任何字段值：旧所有者立即失去 owner 字段并递增代次。
     let alice_old = alice_initial.clone();
@@ -390,11 +391,11 @@ fn two_clients_receive_isolated_authorized_projections_and_revocations() {
     bob.apply(&bob_component_gone);
     assert!(alice.state.entity(entity).unwrap().components.is_empty());
     assert!(bob.state.entity(entity).unwrap().components.is_empty());
-    assert!(projection
+    let alice_idle = projection
         .refresh_observer(&host.world, alice.observer)
-        .unwrap()
-        .updates
-        .is_empty());
+        .unwrap();
+    assert!(alice_idle.updates.is_empty());
+    alice.apply(&alice_idle);
 
     // 显式退订也立即撤销并递增代次，不影响仍订阅的 Bob。
     assert!(projection.unsubscribe(alice.observer, entity));
@@ -406,11 +407,11 @@ fn two_clients_receive_isolated_authorized_projections_and_revocations() {
     assert!(alice_unsubscribed.generation > alice_without.generation);
     alice.apply(&alice_unsubscribed_frame);
     assert!(alice.state.entity(entity).is_none());
-    assert!(projection
+    let bob_idle = projection
         .refresh_observer(&host.world, bob.observer)
-        .unwrap()
-        .updates
-        .is_empty());
+        .unwrap();
+    assert!(bob_idle.updates.is_empty());
+    bob.apply(&bob_idle);
 }
 
 #[test]
@@ -462,11 +463,11 @@ fn entity_removal_and_reconnect_invalidate_old_sessions_and_generations() {
     ));
 
     // Bob 的独立基线不受 Alice 断线影响。
-    assert!(projection
+    let bob_idle = projection
         .refresh_observer(&host.world, bob.observer)
-        .unwrap()
-        .updates
-        .is_empty());
+        .unwrap();
+    assert!(bob_idle.updates.is_empty());
+    bob.apply(&bob_idle);
 
     // 重连握手得到新会话；旧会话帧即便伪造更高序号/代次也被拒。
     let new_session = projection.connect(alice.observer).unwrap();
@@ -500,6 +501,7 @@ fn entity_removal_and_reconnect_invalidate_old_sessions_and_generations() {
         .unwrap();
     assert_eq!(reconnected_empty.session, new_session);
     assert!(reconnected_empty.updates.is_empty());
+    alice.apply(&reconnected_empty);
     assert!(!projection.set_owner(entity, Some(ObserverId::new(77))));
     assert!(projection.subscribe(alice.observer, entity));
     let reconnected_sub_frame = projection
@@ -586,16 +588,16 @@ fn entity_removal_and_reconnect_invalidate_old_sessions_and_generations() {
         }) if current == alice_removed.generation
             && incoming == owner_entity.generation
     ));
-    assert!(projection
+    let alice_idle = projection
         .refresh_observer(&host.world, alice.observer)
-        .unwrap()
-        .updates
-        .is_empty());
-    assert!(projection
+        .unwrap();
+    assert!(alice_idle.updates.is_empty());
+    alice.apply(&alice_idle);
+    let bob_idle = projection
         .refresh_observer(&host.world, bob.observer)
-        .unwrap()
-        .updates
-        .is_empty());
+        .unwrap();
+    assert!(bob_idle.updates.is_empty());
+    bob.apply(&bob_idle);
 }
 
 #[test]
@@ -1429,14 +1431,14 @@ fn wire_reconnect_clears_tombstones_and_refreshes_catalog() {
     let mut projection = host.projection();
     let alice = ObserverId::new(80);
     let session_one = projection.connect(alice).unwrap();
+    assert!(projection.subscribe(alice, entity));
+    assert!(projection.set_owner(entity, Some(alice)));
     let handshake_one = projection.encode_handshake(alice, MAX_WIRE_BYTES).unwrap();
     let mut rx = WireReceiver::new(alice, MAX_WIRE_BYTES);
     assert!(matches!(
         rx.receive(&handshake_one).unwrap(),
         WireReceive::Handshake { session, .. } if session == session_one
     ));
-    assert!(projection.subscribe(alice, entity));
-    assert!(projection.set_owner(entity, Some(alice)));
     let frame_one = projection.refresh_observer(&host.world, alice).unwrap();
     let bytes_one = projection
         .encode_frame_bytes(alice, &frame_one, MAX_WIRE_BYTES)
@@ -1535,11 +1537,11 @@ fn wire_bad_packets_budget_and_resync_recovery() {
     let mut projection = host.projection();
     let alice = ObserverId::new(90);
     let session = projection.connect(alice).unwrap();
+    assert!(projection.subscribe(alice, entity));
+    assert!(projection.set_owner(entity, Some(alice)));
     let handshake = projection.encode_handshake(alice, MAX_WIRE_BYTES).unwrap();
     let mut rx = WireReceiver::new(alice, MAX_WIRE_BYTES);
     rx.receive(&handshake).unwrap();
-    assert!(projection.subscribe(alice, entity));
-    assert!(projection.set_owner(entity, Some(alice)));
     let frame_one = projection.refresh_observer(&host.world, alice).unwrap();
     let bytes_one = projection
         .encode_frame_bytes(alice, &frame_one, MAX_WIRE_BYTES)
@@ -2137,6 +2139,14 @@ fn wire_chunked_over_128_entities_reassembles_out_of_order_incrementally() {
     for (_, stable) in &client.entities {
         assert!(client.projection.unsubscribe(client.observer, *stable));
     }
+    let handshake = client
+        .projection
+        .encode_handshake(client.observer, MAX_WIRE_BYTES)
+        .unwrap();
+    assert!(matches!(
+        client.rx.receive_chunked(&handshake).unwrap(),
+        WireChunkReceive::Handshake { catalog_version, .. } if catalog_version.get() == 2
+    ));
     let removal_frame = client
         .projection
         .refresh_observer(&client.host.world, client.observer)
@@ -2157,7 +2167,7 @@ fn wire_chunked_over_128_entities_reassembles_out_of_order_incrementally() {
         assert!(chunk.len() <= MAX_WIRE_BYTES);
     }
     let baseline = client.rx.state().clone();
-    for chunk in chunks.iter().rev().skip(1) {
+    for chunk in chunks[1..].iter().rev() {
         let result = client.rx.receive_chunked(chunk).unwrap();
         assert!(matches!(result, WireChunkReceive::ChunkPending { .. }));
         assert_eq!(client.rx.state(), &baseline);
@@ -2592,7 +2602,7 @@ fn wire_chunked_duplicate_mixed_and_corrupt_chunks_fail_cleanly() {
 
 #[test]
 fn wire_chunked_disconnect_and_revocation_catalog_clear_fragments() {
-    let mut client = ChunkedClient::new(4);
+    let mut client = ChunkedClient::new(16);
     let (_frame, chunks) = client.changed_frame_chunks(128);
     let baseline = client.rx.state().clone();
     assert!(matches!(

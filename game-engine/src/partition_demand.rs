@@ -380,10 +380,6 @@ where
 
         let mut keys = Vec::with_capacity(snapshot.len());
         for (key, level) in snapshot {
-            debug_assert!(
-                level != L::default(),
-                "分区请求集合里不应出现默认档位（无需求用移除表示）"
-            );
             if level == L::default() {
                 continue;
             }
@@ -540,14 +536,15 @@ mod tests {
             table.iter().map(|(&key, _)| key).collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
-        assert_eq!(table.target(&1), Level::High);
-        assert_eq!(table.target(&2), Level::Low);
-        assert_eq!(table.target(&3), Level::High);
+        assert_eq!(table.slot(&1).unwrap().desired(), Level::High);
+        assert_eq!(table.slot(&2).unwrap().desired(), Level::Low);
+        assert_eq!(table.slot(&3).unwrap().desired(), Level::High);
+        assert_eq!(table.target(&1), Level::None, "目标由提供者防抖后设置");
         assert_eq!(table.target(&9), Level::None);
 
         // 两个持有者请求同一分区：聚合最高级别，移除一个不影响另一个。
         table.apply_snapshot("a", snapshot(&[(3, Level::Low)]), 2);
-        assert_eq!(table.target(&3), Level::High);
+        assert_eq!(table.slot(&3).unwrap().desired(), Level::High);
         assert_eq!(
             table
                 .slot(&3)
@@ -559,7 +556,7 @@ mod tests {
             vec!["a", "b"]
         );
         table.apply_snapshot("b", snapshot(&[]), 3);
-        assert_eq!(table.target(&3), Level::Low);
+        assert_eq!(table.slot(&3).unwrap().desired(), Level::Low);
         assert_eq!(table.requests_of(&"b"), &[] as &[u32]);
         assert_eq!(table.take_dirty(), BTreeSet::from([1, 2, 3]));
         assert!(table.take_dirty().is_empty());
@@ -584,6 +581,7 @@ mod tests {
     #[test]
     fn clear_source_releases_hold_and_tracks_tick() {
         let mut table = table();
+        assert_eq!(table.begin_tick(), 1);
         table.apply_snapshot("a", snapshot(&[(1, Level::Low), (2, Level::High)]), 1);
         assert_eq!(table.begin_tick(), 2);
         table.clear_source(&"a");

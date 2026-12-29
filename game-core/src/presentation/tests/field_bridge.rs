@@ -417,10 +417,10 @@ fn real_temperature_bridge_catalog_error_and_unauthorized_state_fail_closed() {
     // 类别 2：目录被裁剪但状态仍带出目录外字段（模拟不匹配/越权投影）-> 采集异常清历史。
     let mut pruned = catalog.clone();
     pruned.fields.retain(|field| {
-        !field
+        field
             .presentation
             .as_ref()
-            .is_some_and(|presentation| presentation.alias == "setpoint_c")
+            .is_none_or(|presentation| presentation.alias != "setpoint_c")
     });
     assert!(bridge.apply_public_catalog(&pruned).unwrap());
     assert_eq!(bridge.catalog().len(), 1);

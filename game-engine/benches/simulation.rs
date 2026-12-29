@@ -121,7 +121,7 @@ const EXPECTED_AFTER_DUE: i32 = INITIAL_CURRENT + STEP_MC;
 const BENCH_MAX_COMMANDS: usize = 131_072;
 
 fn bench_budget() -> Budget {
-    assert!(BENCH_MAX_COMMANDS > DEFAULT_MAX_COMMANDS);
+    const { assert!(BENCH_MAX_COMMANDS > DEFAULT_MAX_COMMANDS) };
     Budget::new(
         DEFAULT_MAX_SUBJECTS,
         DEFAULT_MAX_EVALUATIONS,
@@ -170,7 +170,7 @@ impl TriggerCase {
     /// 确定性选择可触发主体；下标 0 在两种情形下都可触发。
     fn eligible(self, index: usize) -> bool {
         match self {
-            Self::Low1Pct => index % 100 == 0,
+            Self::Low1Pct => index.is_multiple_of(100),
             Self::Full100Pct => true,
         }
     }

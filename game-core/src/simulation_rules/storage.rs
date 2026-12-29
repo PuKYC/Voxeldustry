@@ -462,6 +462,7 @@ impl DynamicSurvivalStorage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // 同时传入组件、两个字段 ID 和对应值。
     fn write_raw_pair(
         &self,
         world: &mut World,
@@ -678,7 +679,7 @@ impl DynamicSurvivalStorage {
                 type_id: HUNGER_TYPE_ID,
             }),
         )?;
-        if let Err(error) = self.write_raw_pair(
+        self.write_raw_pair(
             world,
             entity,
             HEALTH_TYPE_ID,
@@ -686,9 +687,7 @@ impl DynamicSurvivalStorage {
             HEALTH_MAX_ID,
             health.current,
             health.max,
-        ) {
-            return Err(error);
-        }
+        )?;
         if let Err(error) = self.write_raw_pair(
             world,
             entity,

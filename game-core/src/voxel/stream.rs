@@ -564,6 +564,7 @@ pub fn intake_residency_changes(
 ///
 /// 存档命中且带整块内容的记录仍然一步到位（装块 → [finish_chunk] →
 /// `Determined`）：磁盘上的内容本来就是定稿，不必再走提案环。
+#[allow(clippy::too_many_arguments)] // Bevy 系统参数由调度器注入。
 pub fn advance_proposals(
     config: Res<VoxelStreamConfig>,
     save_store: Option<Res<SaveStore>>,

@@ -499,6 +499,12 @@ mod tests {
     const LAB_VIEWS: &str = include_str!("../../tests/fixtures/incubator/lab/views/thermal.jsonc");
 
     fn fixture() -> (FrozenDefinition, Api4Preflight, DeclarationFile) {
+        fixture_with_components(LAB_COMPONENTS)
+    }
+
+    fn fixture_with_components(
+        components: &str,
+    ) -> (FrozenDefinition, Api4Preflight, DeclarationFile) {
         let preflight = preflight_api4(&[
             ManifestInput::trusted_engine("engine/mod.json", ENGINE_MANIFEST),
             ManifestInput::new("lab/mod.json", LAB_MANIFEST),
@@ -508,7 +514,7 @@ mod tests {
             .compile_declarations(
                 &[
                     DeclarationFile::new("engine", "data/identity.jsonc", ENGINE_IDENTITY),
-                    DeclarationFile::new("lab", "data/components.jsonc", LAB_COMPONENTS),
+                    DeclarationFile::new("lab", "data/components.jsonc", components),
                     DeclarationFile::new("lab", "data/prototypes.jsonc", LAB_PROTOTYPES),
                 ],
                 &HostAuthorization::with_stable_entity_id(),
@@ -703,8 +709,8 @@ mod tests {
             ),
             (
                 r#"{"views":[{"component":"lab:heater","presentation":{"fields":[{"source":"enabled","as":"is_enabled","convert":{"op":"core:scale_f32","factor":0.001},"sample":{"method":"linear"}}]}}]}"#,
-                "views[0].presentation.fields[0].convert.op",
-                "i32",
+                "views[0].presentation.fields[0].source",
+                "server_only",
             ),
             (
                 r#"{"views":[{"component":"lab:thermal","presentation":{"fields":[{"source":"current_mc","as":"temperature_c","convert":{"op":"core:scale_f32","factor":1e308},"sample":{"method":"linear"}}]}}]}"#,
@@ -732,6 +738,23 @@ mod tests {
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn visible_bool_cannot_be_scaled_as_i32() {
+        let components = LAB_COMPONENTS.replace(
+            r#""type": "bool""#,
+            r#""type": "bool", "audience": "subscribers""#,
+        );
+        let (definition, preflight, _) = fixture_with_components(&components);
+        let file = DeclarationFile::new(
+            "lab",
+            "views/thermal.jsonc",
+            r#"{"views":[{"component":"lab:heater","presentation":{"fields":[{"source":"enabled","as":"is_enabled","convert":{"op":"core:scale_f32","factor":0.001},"sample":{"method":"linear"}}]}}]}"#,
+        );
+        let error = preflight.compile_views(&definition, &[file]).unwrap_err();
+        assert_eq!(error.field, "views[0].presentation.fields[0].convert.op");
+        assert!(error.message.contains("i32"));
     }
 
     #[test]

@@ -48,6 +48,7 @@ fn setup(first: AuthoritativeSnapshot) -> (App, Entity) {
             },
             presented,
             InputBuffer::default(),
+            crate::prediction::MotionHistory::default(),
             RenderHistory::<Snapshot>::predicted(8),
         ))
         .id();

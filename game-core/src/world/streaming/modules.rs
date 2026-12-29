@@ -471,7 +471,7 @@ mod tests {
             assert!(selection.contains(&STREAMING_VIEW_PHYSICS_MODULE));
         }
         let plan = plan_host_modules(
-            &COMPILED_STREAMING_MODULES,
+            COMPILED_STREAMING_MODULES,
             &selection,
             Some(ModuleRole::Authority),
         )

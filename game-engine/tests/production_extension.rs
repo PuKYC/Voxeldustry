@@ -58,7 +58,7 @@ fn trusted_engine() -> TrustedPackage {
 
 fn load_production_package_set() -> PackageSet {
     let directory = factory_fixture();
-    let set = PackageSet::load(&[directory.clone()], &[trusted_engine()])
+    let set = PackageSet::load(std::slice::from_ref(&directory), &[trusted_engine()])
         .expect("PackageSet 必须从真实目录加载生产进度夹具");
     assert_eq!(set.preflight().order(), ["engine", "factory"]);
     assert!(set.preflight().trusted_engine_present());
@@ -407,11 +407,11 @@ fn presentation<'a>(
         .find(|field| field.alias == alias)
 }
 
-fn sampled_field<'a>(
-    batch: &'a SampleBatch,
+fn sampled_field(
+    batch: &SampleBatch,
     entity: StableEntityId,
     field: FieldShortId,
-) -> Option<&'a SampledField> {
+) -> Option<&SampledField> {
     batch
         .samples
         .iter()

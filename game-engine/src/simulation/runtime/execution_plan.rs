@@ -1515,9 +1515,19 @@ mod tests {
         assert_eq!(reaction.evaluation_path, EvaluationPath::Reference);
         assert!(reaction.evaluation_path_note.contains("回退"));
 
-        // 融合与预编译只改变系统外壳/求值路径，不改变读写依赖与串行屏障。
+        // 融合与预编译只改变系统外壳/求值路径，不改变读写依赖与串行点；
+        // 融合后 simulate 求值系统由 3 个降为 2 个，屏障标注随真实系统数更新。
         assert_eq!(candidate.dependencies, default.dependencies);
-        assert_eq!(candidate.serial_barriers, default.serial_barriers);
+        let mut expected_barriers = default.serial_barriers.clone();
+        let simulate_eval_to_commit = expected_barriers
+            .iter_mut()
+            .find(|barrier| {
+                barrier.kind == SerialBarrierKind::EvaluateToCommit
+                    && barrier.phase == Some(RulePhase::EngineSimulate)
+            })
+            .expect("simulate evaluate-to-commit barrier");
+        simulate_eval_to_commit.before = "RuntimeSet::SimulateEvaluate（2 个求值系统）".to_string();
+        assert_eq!(candidate.serial_barriers, expected_barriers);
         let rendered = candidate.render();
         assert!(rendered.contains("candidate(候选，仅报告未切换默认)"));
         assert!(rendered.contains("FUSED"));

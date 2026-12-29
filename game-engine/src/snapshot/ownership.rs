@@ -1708,7 +1708,7 @@ mod tests {
 
         // 负载字节：两个分区接近单模块上限，再新增第三分区会突破模块总负载预算。
         let mut payload_snapshot = snapshot_with_entities(vec![
-            entity(1, 100, 1),
+            large_raw_entity(1),
             large_raw_entity(2),
             large_raw_entity(3),
         ]);
@@ -1818,9 +1818,12 @@ mod tests {
         const THERMAL: StableTypeId = StableTypeId::new(7001);
         let simulation = incubator_simulation();
         let (mut source, source_dynamic, stable) = thermal_host(&simulation);
-        source.world_mut().run_schedule(FixedUpdate);
+        // 第 1 步建立计时，5 步后首次到期。
+        for _ in 0..6 {
+            source.world_mut().run_schedule(FixedUpdate);
+        }
         let mut logical = capture(source.world()).unwrap();
-        assert_eq!(logical.tick, 1);
+        assert_eq!(logical.tick, 6);
         assert_eq!(
             source_dynamic.read_field(
                 source.world(),
@@ -1933,7 +1936,7 @@ mod tests {
             Ok(DynamicValue::I32(20_250))
         );
 
-        for _ in 0..4 {
+        for _ in 0..5 {
             source.world_mut().run_schedule(FixedUpdate);
             restored.world_mut().run_schedule(FixedUpdate);
             assert_eq!(
@@ -1943,7 +1946,7 @@ mod tests {
             );
         }
         let final_snapshot = capture(restored.world()).unwrap();
-        assert_eq!(final_snapshot.tick, 5);
+        assert_eq!(final_snapshot.tick, 11);
         assert_eq!(
             thermal_value(&final_snapshot, stable, THERMAL, FieldId::new(1)),
             Some(20_500)

@@ -989,8 +989,10 @@ fn core_dynamic_rule_catalog() -> (Api4Preflight, FrozenDefinition, HostAuthoriz
     let mut host = HostAuthorization::new();
     let spec = NativeComponentSpec::new("core:gauge", "core:gauge", StableTypeId::new(17), 1)
         .with_fields([
-            NativeFieldSpec::i32("current", FieldId::new(1)),
-            NativeFieldSpec::i32("max", FieldId::new(2)),
+            NativeFieldSpec::i32("current", FieldId::new(1))
+                .with_audience(crate::definition::Audience::Subscribers),
+            NativeFieldSpec::i32("max", FieldId::new(2))
+                .with_audience(crate::definition::Audience::Subscribers),
         ]);
     host.register_persistent_native_component::<RuleGauge>(
         spec,

@@ -10,6 +10,7 @@
 //! 两条同阶段（`engine:simulate`）的兼容规则：
 //! - `lab:heat_up`：`enabled && current_mc < target_mc`；
 //! - `lab:heat_down`：`enabled && target_mc < current_mc`。
+//!
 //! 二者查询、读取字段集合、周期（5 固定步）与动作相同，条件互斥，同一到期步
 //! 最多一条规则写入 `current_mc`，满足融合候选的兼容条件且不会产生重复写冲突。
 //! 基准把偶数下标主体的 `target_mc` 保持夹具默认高温（`lab:heat_up` 触发），奇数
@@ -857,8 +858,8 @@ fn compare_step(
 ) {
     if use_full_snapshot {
         let reference_snapshot = capture(harnesses[0].app.world()).expect("捕获参考逻辑快照");
-        for index in 1..harnesses.len() {
-            let snapshot = capture(harnesses[index].app.world()).expect("捕获候选逻辑快照");
+        for (index, harness) in harnesses.iter().enumerate().skip(1) {
+            let snapshot = capture(harness.app.world()).expect("捕获候选逻辑快照");
             assert_eq!(
                 snapshot,
                 reference_snapshot,

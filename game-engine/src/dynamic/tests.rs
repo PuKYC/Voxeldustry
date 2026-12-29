@@ -470,11 +470,12 @@ fn u64_max_stable_id_is_rejected_without_panic() {
     world.insert_resource(StableIdAllocator::default());
     world.resource_mut::<StableIdAllocator>().restore(u64::MAX);
     let binding = DynamicWorld::bind(&mut world, &definition).unwrap();
+    let before = world.iter_entities().count();
     assert_eq!(
         binding.spawn_from_prototype(&mut world, "lab:incubator"),
         Err(DynamicError::StableEntityIdExhausted)
     );
-    assert_eq!(world.iter_entities().count(), 0);
+    assert_eq!(world.iter_entities().count(), before);
 
     world
         .resource_mut::<StableIdAllocator>()

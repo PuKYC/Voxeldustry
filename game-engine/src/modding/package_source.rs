@@ -1230,7 +1230,7 @@ mod tests {
         let error = PackageSet::load(&[oversized.path()], &[]).unwrap_err();
         assert!(matches!(error, PackageSourceError::FileTooLarge { .. }));
 
-        let oversized_trusted = embedded_engine()
+        let oversized_trusted = TrustedPackage::engine("embedded/engine/mod.json", ENGINE_MANIFEST)
             .with_file("data/identity.jsonc", "x".repeat(MAX_SOURCE_FILE_BYTES + 1));
         let error = PackageSet::load(&[], &[oversized_trusted]).unwrap_err();
         assert!(matches!(error, PackageSourceError::FileTooLarge { .. }));

@@ -981,13 +981,12 @@ struct WireSurvivalComparison {
     revoked_components_empty: bool,
 }
 
-fn wire_hunger_snapshot(
-    receiver: &WireReceiver,
-    stable: StableEntityId,
-) -> (
+type WireHungerSnapshot = (
     Vec<(String, ProjectedValue)>,
     Vec<(String, f32, SampleMethod)>,
-) {
+);
+
+fn wire_hunger_snapshot(receiver: &WireReceiver, stable: StableEntityId) -> WireHungerSnapshot {
     let entity = receiver
         .state()
         .entity(stable)

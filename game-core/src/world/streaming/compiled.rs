@@ -912,8 +912,7 @@ mod tests {
         let error = create_with_plugins(&failed_create_root, config(), |_| {
             Err("host plugin failed".to_string())
         })
-        .err()
-        .expect("宿主插件失败必须透传");
+        .expect_err("宿主插件失败必须透传");
         assert_eq!(error.code(), "compiled_streaming.plugins");
         assert!(error.to_string().contains("host plugin failed"));
         assert!(
@@ -924,8 +923,7 @@ mod tests {
         let error = open_with_plugins(dir.path(), config(), |_| {
             Err("host plugin failed".to_string())
         })
-        .err()
-        .expect("打开时宿主插件失败必须透传");
+        .expect_err("打开时宿主插件失败必须透传");
         assert_eq!(error.code(), "compiled_streaming.plugins");
         assert!(error.to_string().contains("host plugin failed"));
         assert_eq!(
@@ -939,7 +937,7 @@ mod tests {
     fn open_rejects_missing_old_archive_and_identity_mismatch_without_fallback() {
         let dir = TempDir::new("reject");
         let missing = dir.path().join("missing");
-        let error = open(&missing, config()).err().expect("缺失槽位必须拒绝");
+        let error = open(&missing, config()).expect_err("缺失槽位必须拒绝");
         assert!(matches!(
             error,
             CompiledStreamingError::Slot(SurvivalSlotError::SlotMissing)
@@ -949,12 +947,10 @@ mod tests {
         let old = TempDir::new("old_archive");
         fs::write(old.path().join("world.meta"), b"legacy world meta").expect("写旧档");
         let old_before = save_tree(old.path());
-        let error = open(old.path(), config()).err().expect("旧档必须拒绝");
+        let error = open(old.path(), config()).expect_err("旧档必须拒绝");
         assert_eq!(error.code(), "compiled_streaming.legacy_archive");
         assert_eq!(save_tree(old.path()), old_before, "旧档必须保持原样");
-        let error = create(old.path(), config())
-            .err()
-            .expect("旧档目录不得被当作新槽");
+        let error = create(old.path(), config()).expect_err("旧档目录不得被当作新槽");
         assert_eq!(error.code(), "compiled_streaming.legacy_archive");
         assert_eq!(save_tree(old.path()), old_before, "旧档必须保持原样");
 
@@ -971,9 +967,7 @@ mod tests {
             CompiledStreamingConfig::new(SEED + 1, GENERATOR_VERSION),
             CompiledStreamingConfig::new(SEED, GENERATOR_VERSION + 1),
         ] {
-            let error = open(slot_dir.path(), wrong)
-                .err()
-                .expect("生成身份不符必须拒绝");
+            let error = open(slot_dir.path(), wrong).expect_err("生成身份不符必须拒绝");
             let identity_mismatch = matches!(
                 &error,
                 CompiledStreamingError::Slot(SurvivalSlotError::Checkpoint(
@@ -991,8 +985,7 @@ mod tests {
         let biome_wrong = CompiledStreamingConfig::new(SEED, GENERATOR_VERSION)
             .with_biome(BiomeId(config().biome.0.wrapping_add(1)));
         let error = open(slot_dir.path(), biome_wrong)
-            .err()
-            .expect("相同 seed/version 但 biome 不同必须拒绝");
+            .expect_err("相同 seed/version 但 biome 不同必须拒绝");
         assert!(
             matches!(
                 &error,
@@ -1012,9 +1005,7 @@ mod tests {
         let empty = TempDir::new("empty_slot");
         let _store = SnapshotSlotStore::open(empty.path()).expect("安装槽标记");
         let files_before = save_tree(empty.path());
-        let error = open(empty.path(), config())
-            .err()
-            .expect("空槽无存档必须拒绝");
+        let error = open(empty.path(), config()).expect_err("空槽无存档必须拒绝");
         assert!(matches!(
             error,
             CompiledStreamingError::Slot(SurvivalSlotError::NoSave)

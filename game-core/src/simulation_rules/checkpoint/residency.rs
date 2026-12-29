@@ -923,13 +923,13 @@ mod tests {
         let table = restored.world().resource::<ResidencyTable>();
         assert!(
             table
-                .requests_of(RequestSource::Observer(StableEntityId(8)))
+                .requests_of(RequestSource::Observer(body.stable_id()))
                 .contains(&(body, moved_chunk)),
             "恢复后驻留插件必须按恢复的锚点重建观察者请求"
         );
         assert!(
             table
-                .requests_of(RequestSource::Agent(StableEntityId(9)))
+                .requests_of(RequestSource::Agent(body.stable_id()))
                 .contains(&(body, ChunkKey::ZERO)),
             "恢复后驻留插件必须重建 Real 请求"
         );
