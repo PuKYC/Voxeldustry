@@ -590,6 +590,47 @@ fn direct_columns_match_filtered_rows_with_compact_layout_and_sparse_exclusion()
 }
 
 #[test]
+fn dense_factory_readers_preserve_slots_for_each_small_width() {
+    let mut world = World::new();
+    DynamicWorld::enable_compact_layout(&mut world).unwrap();
+    let binding = DynamicWorld::bind(&mut world, &fixture()).unwrap();
+    for prototype in ["lab:incubator", "lab:hot"] {
+        binding.spawn_from_prototype(&mut world, prototype).unwrap();
+    }
+    let fields = [
+        (HEATER, f(1)),
+        (THERMAL, f(2)),
+        (HEATER, f(2)),
+        (THERMAL, f(1)),
+    ];
+    for width in 0..=fields.len() {
+        let query = binding
+            .read_query([HEATER, THERMAL], fields[..width].iter().copied())
+            .unwrap();
+        let system = (query.direct_param_builder(),)
+            .build_state(&mut world)
+            .build_system(|param: DirectReadParam<'_, '_>| {
+                let expected = param.read_batch_bounded(2).unwrap();
+                let mut count = 0;
+                let ordered = param
+                    .visit_ordered(2, |id, entity, values| {
+                        let (expected_id, expected_entity, offset) = expected.subjects[count];
+                        assert_eq!((id, entity), (expected_id, expected_entity));
+                        assert_eq!(
+                            values,
+                            &expected.values[offset..offset + expected.keys.len()]
+                        );
+                        count += 1;
+                    })
+                    .unwrap();
+                assert!(ordered);
+                assert_eq!(count, 2);
+            });
+        world.run_system_once(system).unwrap();
+    }
+}
+
+#[test]
 fn batch_commit_preflights_every_field_before_marking_changes() {
     let mut world = World::new();
     let binding = DynamicWorld::bind(&mut world, &fixture()).unwrap();

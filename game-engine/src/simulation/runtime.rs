@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bevy::ecs::component::ComponentId;
-use bevy::ecs::system::{ParamBuilder, SystemParamBuilder};
 use bevy::prelude::*;
 use bevy::time::Fixed;
 
@@ -1058,40 +1057,8 @@ pub fn install(
             app.configure_sets(FixedUpdate, validate.before(ObservePhaseSet::Finish(phase)));
         }
     }
-    let max_evaluations = budget.max_evaluations;
-    for (index, rule_id, phase, query) in observe_specs {
-        let direct = direct::install(app, phase, index, &query);
-        let rule_id_for_system = rule_id;
-        let observe_system = (
-            query.param_builder(),
-            ParamBuilder::resource::<ObserveFrame>(),
-            ParamBuilder::resource::<RuleTrace>(),
-        )
-            .build_state(app.world_mut())
-            .build_system(
-                move |param: RuleReadParam<'_, '_>,
-                      frame: Res<ObserveFrame>,
-                      trace: Res<RuleTrace>| {
-                    observe_rule(
-                        index,
-                        &rule_id_for_system,
-                        max_evaluations,
-                        &param,
-                        &frame,
-                        direct && !trace.is_enabled(),
-                    );
-                },
-            );
-        let runtime_set = match phase {
-            RulePhase::EngineSimulate => RuntimeSet::SimulateObserve,
-            RulePhase::EngineReaction => RuntimeSet::ReactionObserve,
-        };
-        app.add_systems(
-            FixedUpdate,
-            observe_system
-                .in_set(runtime_set)
-                .in_set(RuleObserveSet(index)),
-        );
+    for system in direct::make_systems(app.world_mut(), observe_specs) {
+        app.add_systems(FixedUpdate, system);
     }
     fusion::install_phase(
         app,

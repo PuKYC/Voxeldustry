@@ -37,6 +37,7 @@ mod native {
 
 use super::super::ActionResult;
 use super::{EvalError, FieldAddress, RulePlan};
+use crate::dynamic::DynamicValue;
 use std::sync::Arc;
 
 /// 可信宿主后端。按输入槽位顺序编译，返回值按原计划中数值写动作的顺序排列。
@@ -59,11 +60,198 @@ pub trait RuleKernel: Send + Sync + 'static {
 #[derive(bevy::prelude::Resource, Clone)]
 pub struct RuleBackendProvider(pub Arc<dyn RuleBackend>);
 
+/// 安装期绑定的单规则算子：每个系统独占规则副本与暂存区。
+pub(in crate::simulation) trait BoundOperator: Send + Sync + 'static {
+    fn apply(
+        &mut self,
+        tick: u64,
+        active: Option<Active>,
+        values: &[DynamicValue],
+        result: &mut ActionResult,
+    ) -> Result<Option<Active>, EvalError>;
+}
+
+/// 安装期绑定结果；后端分派在绑定阶段完成，主体循环内不再选择后端。
+pub(in crate::simulation) enum BoundRule {
+    Interval(NativeOperator<false>),
+    OnEnter(NativeOperator<true>),
+    External(ExternalOperator),
+    #[cfg(any(test, feature = "validation"))]
+    Template(TemplateOperator),
+}
+
+struct BoundRuleData {
+    rule: PrecompiledRule,
+    slots: Vec<usize>,
+    scratch: EvalScratch,
+}
+
+impl BoundRuleData {
+    fn new(rule: &PrecompiledRule, slots: Vec<usize>) -> Self {
+        Self {
+            rule: rule.clone(),
+            slots,
+            scratch: rule.scratch(),
+        }
+    }
+}
+
+#[inline]
+fn bind_trigger(trigger: CompiledTrigger) -> Trigger {
+    match trigger {
+        CompiledTrigger::Interval(ticks) => Trigger::Interval { ticks },
+        CompiledTrigger::OnEnter => Trigger::OnEnter,
+    }
+}
+
+#[inline]
+fn bound_fields<'a>(
+    slots: &'a [usize],
+    values: &'a [DynamicValue],
+) -> impl Iterator<Item = Option<FieldValue>> + 'a {
+    slots
+        .iter()
+        .map(|&slot| values.get(slot).copied().and_then(bound_field_value))
+}
+
+#[inline]
+fn bound_field_value(value: DynamicValue) -> Option<FieldValue> {
+    match value {
+        DynamicValue::I32(v) => Some(FieldValue::I32(v)),
+        DynamicValue::Bool(v) => Some(FieldValue::Bool(v)),
+        DynamicValue::StableEntityId(_) => None,
+    }
+}
+
+/// 内置 Cranelift 代码的已绑定算子。
+pub(in crate::simulation) struct NativeOperator<const ENTER: bool> {
+    data: BoundRuleData,
+    code: Arc<native::Code>,
+    ticks: u32,
+}
+
+impl<const ENTER: bool> BoundOperator for NativeOperator<ENTER> {
+    #[inline]
+    fn apply(
+        &mut self,
+        tick: u64,
+        active: Option<Active>,
+        values: &[DynamicValue],
+        result: &mut ActionResult,
+    ) -> Result<Option<Active>, EvalError> {
+        let rule = &self.data.rule;
+        let trigger = if ENTER {
+            Trigger::OnEnter
+        } else {
+            Trigger::Interval { ticks: self.ticks }
+        };
+        let fields = bound_fields(&self.data.slots, values);
+        evaluate_with_invoke(
+            (rule, trigger),
+            tick,
+            active,
+            fields,
+            &mut self.data.scratch,
+            result,
+            |inputs, fire, outputs| invoke_native(rule, &self.code, inputs, fire, outputs),
+        )
+    }
+}
+
+/// 宿主后端代码的已绑定算子。
+pub(in crate::simulation) struct ExternalOperator {
+    data: BoundRuleData,
+    code: Arc<dyn RuleKernel>,
+}
+
+impl BoundOperator for ExternalOperator {
+    #[inline]
+    fn apply(
+        &mut self,
+        tick: u64,
+        active: Option<Active>,
+        values: &[DynamicValue],
+        result: &mut ActionResult,
+    ) -> Result<Option<Active>, EvalError> {
+        let rule = &self.data.rule;
+        let code = &self.code;
+        let fields = bound_fields(&self.data.slots, values);
+        evaluate_with_invoke(
+            (rule, bind_trigger(rule.trigger)),
+            tick,
+            active,
+            fields,
+            &mut self.data.scratch,
+            result,
+            |inputs, fire, outputs| code.evaluate(inputs, fire, outputs),
+        )
+    }
+}
+
+/// 对照路径使用的模板算子，仅在测试或验证特性中编译。
+#[cfg(any(test, feature = "validation"))]
+pub(in crate::simulation) struct TemplateOperator {
+    data: BoundRuleData,
+}
+
+#[cfg(any(test, feature = "validation"))]
+impl BoundOperator for TemplateOperator {
+    fn apply(
+        &mut self,
+        tick: u64,
+        active: Option<Active>,
+        values: &[DynamicValue],
+        result: &mut ActionResult,
+    ) -> Result<Option<Active>, EvalError> {
+        let rule = &self.data.rule;
+        let fields = bound_fields(&self.data.slots, values);
+        rule.evaluate_slots(None, tick, active, fields, &mut self.data.scratch, result)
+    }
+}
+
+impl PrecompiledRule {
+    /// 安装期绑定单条规则、后端和字段槽位；每个系统持有独立暂存区。
+    pub(in crate::simulation) fn bind_operator(
+        &self,
+        kernel: Option<&Kernel>,
+        slots: Vec<usize>,
+    ) -> BoundRule {
+        match kernel {
+            Some(Kernel(Implementation::Cranelift(code))) => {
+                let data = BoundRuleData::new(self, slots);
+                let code = Arc::clone(code);
+                match self.trigger {
+                    CompiledTrigger::Interval(ticks) => {
+                        BoundRule::Interval(NativeOperator { data, code, ticks })
+                    }
+                    CompiledTrigger::OnEnter => BoundRule::OnEnter(NativeOperator {
+                        data,
+                        code,
+                        ticks: 0,
+                    }),
+                }
+            }
+            Some(Kernel(Implementation::External(code))) => BoundRule::External(ExternalOperator {
+                data: BoundRuleData::new(self, slots),
+                code: Arc::clone(code),
+            }),
+            #[cfg(any(test, feature = "validation"))]
+            None => BoundRule::Template(TemplateOperator {
+                data: BoundRuleData::new(self, slots),
+            }),
+            #[cfg(not(any(test, feature = "validation")))]
+            None => {
+                unreachable!("compile_backend rejects missing kernels before system construction")
+            }
+        }
+    }
+}
+
 pub(in crate::simulation) struct Kernel(Implementation);
 
 enum Implementation {
-    Cranelift(Box<native::Code>),
-    External(Box<dyn RuleKernel>),
+    Cranelift(Arc<native::Code>),
+    External(Arc<dyn RuleKernel>),
 }
 
 impl Kernel {
@@ -80,9 +268,10 @@ impl Kernel {
             return provider
                 .0
                 .compile(plan, &rule.addresses().collect::<Vec<_>>())
-                .map(|code| Self(Implementation::External(code)));
+                .map(|code| Self(Implementation::External(Arc::from(code))));
         }
-        native::Code::compile(rule).map(|code| Self(Implementation::Cranelift(Box::new(code))))
+        native::Code::compile(rule)
+            .map(|code| Self(Implementation::Cranelift(Arc::new(code))))
             .ok_or_else(|| "Cranelift JIT unavailable or compilation failed; register a RuleBackendProvider before installation".into())
     }
 
@@ -96,81 +285,125 @@ impl Kernel {
         scratch: &mut EvalScratch,
         result: &mut ActionResult,
     ) -> Result<Option<Active>, EvalError> {
-        let trigger = match (rule.trigger, active) {
-            (CompiledTrigger::Interval(_), Some(Active::Entered))
-            | (CompiledTrigger::OnEnter, Some(Active::Due(_))) => {
-                return Err(EvalError::InvalidTriggerState)
-            }
-            (CompiledTrigger::Interval(_), Some(Active::Due(due))) if due < tick => {
-                return Err(EvalError::ExpiredDue { due, now: tick })
-            }
-            (CompiledTrigger::Interval(ticks), _) => Trigger::Interval { ticks },
-            (CompiledTrigger::OnEnter, _) => Trigger::OnEnter,
-        };
-        let fire = match trigger {
-            Trigger::Interval { .. } => active == Some(Active::Due(tick)),
-            Trigger::OnEnter => active.is_none(),
-        };
-        scratch.inputs.clear();
-        for (slot, value) in rule.slots.iter().zip(fields) {
-            let value = value.ok_or(EvalError::MissingField { field: slot.key })?;
-            if field_value_type(value) != slot.address.value_type {
-                return Err(EvalError::TypeMismatch {
-                    field: Some(slot.key),
-                    expected: slot.address.value_type,
-                    actual: field_value_type(value),
-                });
-            }
-            scratch.inputs.push(match value {
-                FieldValue::I32(v) => v,
-                FieldValue::Bool(v) => i32::from(v),
-            });
+        let trigger = bind_trigger(rule.trigger);
+        match &self.0 {
+            Implementation::External(code) => evaluate_with_invoke(
+                (rule, trigger),
+                tick,
+                active,
+                fields,
+                scratch,
+                result,
+                |inputs, fire, outputs| code.evaluate(inputs, fire, outputs),
+            ),
+            Implementation::Cranelift(code) => evaluate_with_invoke(
+                (rule, trigger),
+                tick,
+                active,
+                fields,
+                scratch,
+                result,
+                |inputs, fire, outputs| invoke_native(rule, code, inputs, fire, outputs),
+            ),
         }
-        scratch.outputs.resize(rule.actions.len(), 0);
-        if scratch.inputs.len() != rule.slots.len() {
-            return Err(EvalError::InvalidTriggerState);
-        }
-        let matched = match &self.0 {
-            Implementation::External(code) => {
-                code.evaluate(&scratch.inputs, fire, &mut scratch.outputs)
+    }
+}
+
+#[inline]
+fn invoke_native(
+    rule: &PrecompiledRule,
+    code: &native::Code,
+    inputs: &[i32],
+    fire: bool,
+    outputs: &mut [i32],
+) -> Result<bool, EvalError> {
+    match code.invoke(inputs, fire, outputs) {
+        0 => Ok(false),
+        1 => Ok(true),
+        status => Err(action_error(rule, status, outputs)),
+    }
+}
+
+#[inline]
+fn check_trigger(trigger: Trigger, tick: u64, active: Option<Active>) -> Result<bool, EvalError> {
+    match trigger {
+        Trigger::Interval { .. } => {
+            if matches!(active, Some(Active::Entered)) {
+                return Err(EvalError::InvalidTriggerState);
             }
-            Implementation::Cranelift(code) => {
-                match code.invoke(&scratch.inputs, fire, &mut scratch.outputs) {
-                    0 => Ok(false),
-                    1 => Ok(true),
-                    status => Err(action_error(rule, status, &scratch.outputs)),
+            if let Some(Active::Due(due)) = active {
+                if due < tick {
+                    return Err(EvalError::ExpiredDue { due, now: tick });
                 }
             }
-        };
-        if matches!(matched, Ok(false)) {
-            return Ok(None);
+            Ok(active == Some(Active::Due(tick)))
         }
-        let (next, fired) = advance(active, true, trigger, tick).map_err(|_| match trigger {
-            Trigger::Interval { ticks } => EvalError::TimerOverflow { now: tick, ticks },
-            Trigger::OnEnter => EvalError::InvalidTriggerState,
-        })?;
-        matched?;
-        if fired != fire {
-            return Err(EvalError::InvalidTriggerState);
+        Trigger::OnEnter => {
+            if matches!(active, Some(Active::Due(_))) {
+                return Err(EvalError::InvalidTriggerState);
+            }
+            Ok(active.is_none())
         }
-        if fired {
-            result.requests.extend_from_slice(&rule.requests);
-            result
-                .writes
-                .extend(
-                    rule.actions
-                        .iter()
-                        .zip(&scratch.outputs)
-                        .map(|(action, &value)| WriteIntent {
-                            component_id: action.component_id,
-                            field_id: action.field_id,
-                            action_index: action.action_index,
-                            value: FieldValue::I32(value),
-                        }),
-                );
-        }
-        Ok(next)
     }
+}
+
+#[inline]
+fn evaluate_with_invoke(
+    (rule, trigger): (&PrecompiledRule, Trigger),
+    tick: u64,
+    active: Option<Active>,
+    fields: impl Iterator<Item = Option<FieldValue>>,
+    scratch: &mut EvalScratch,
+    result: &mut ActionResult,
+    invoke: impl FnOnce(&[i32], bool, &mut [i32]) -> Result<bool, EvalError>,
+) -> Result<Option<Active>, EvalError> {
+    let fire = check_trigger(trigger, tick, active)?;
+    scratch.inputs.clear();
+    for (slot, value) in rule.slots.iter().zip(fields) {
+        let value = value.ok_or(EvalError::MissingField { field: slot.key })?;
+        if field_value_type(value) != slot.address.value_type {
+            return Err(EvalError::TypeMismatch {
+                field: Some(slot.key),
+                expected: slot.address.value_type,
+                actual: field_value_type(value),
+            });
+        }
+        scratch.inputs.push(match value {
+            FieldValue::I32(v) => v,
+            FieldValue::Bool(v) => i32::from(v),
+        });
+    }
+    scratch.outputs.resize(rule.actions.len(), 0);
+    if scratch.inputs.len() != rule.slots.len() {
+        return Err(EvalError::InvalidTriggerState);
+    }
+    let matched = invoke(&scratch.inputs, fire, &mut scratch.outputs);
+    if matches!(matched, Ok(false)) {
+        return Ok(None);
+    }
+    let (next, fired) = advance(active, true, trigger, tick).map_err(|_| match trigger {
+        Trigger::Interval { ticks } => EvalError::TimerOverflow { now: tick, ticks },
+        Trigger::OnEnter => EvalError::InvalidTriggerState,
+    })?;
+    matched?;
+    if fired != fire {
+        return Err(EvalError::InvalidTriggerState);
+    }
+    if fired {
+        result.requests.extend_from_slice(&rule.requests);
+        result.writes.extend(
+            rule.actions
+                .iter()
+                .zip(&scratch.outputs)
+                .map(|(action, &value)| WriteIntent {
+                    component_id: action.component_id,
+                    field_id: action.field_id,
+                    action_index: action.action_index,
+                    value: FieldValue::I32(value),
+                }),
+        );
+    }
+    Ok(next)
 }
 
 fn action_error(rule: &PrecompiledRule, status: i32, outputs: &[i32]) -> EvalError {

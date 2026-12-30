@@ -62,6 +62,123 @@ struct ReadPlan {
     required_only: Vec<RequiredComponentPlan>,
     identity_local: LocalComponent,
     identity_type: StableTypeId,
+    dense: Option<DensePlan>,
+}
+
+/// 在构造规则查询时固定列号、字段类型、偏移和输出位置。只保存布局，不保存 ECS 借用。
+#[derive(Default)]
+struct DensePlan {
+    columns: Vec<(LocalComponent, StableTypeId)>,
+    integers: Vec<DenseField>,
+    booleans: Vec<DenseField>,
+}
+
+struct DenseField {
+    column: usize,
+    offset: usize,
+    slot: usize,
+}
+
+impl DensePlan {
+    fn bind(schema: &Schema, components: &[ReadComponentPlan]) -> Option<Self> {
+        let mut plan = Self::default();
+        let mut slot = 0;
+        for component in components.iter().filter(|c| !c.fields.is_empty()) {
+            let StoragePlan::Dynamic(layout) = &schema.components.get(&component.type_id)?.storage
+            else {
+                return None;
+            };
+            let column = plan.columns.len();
+            plan.columns.push((component.local, component.type_id));
+            for id in &component.fields {
+                let (fields, offset) = match layout.fields.get(id)?.encoding {
+                    layout::FieldEncoding::I32 { offset } => (&mut plan.integers, offset),
+                    layout::FieldEncoding::Bool { offset } => (&mut plan.booleans, offset),
+                    _ => return None,
+                };
+                fields.push(DenseField {
+                    column,
+                    offset,
+                    slot,
+                });
+                slot += 1;
+            }
+        }
+        Some(plan)
+    }
+}
+
+struct FieldReader<'a> {
+    bytes: &'a [u8],
+    stride: usize,
+    slot: usize,
+}
+
+impl DenseField {
+    fn reader<'a>(&self, columns: &[(&'a [u8], usize)]) -> Result<FieldReader<'a>, DynamicError> {
+        let (bytes, stride) = columns[self.column];
+        let bytes = bytes
+            .get(self.offset..)
+            .ok_or(DynamicError::AdapterRejected)?;
+        Ok(FieldReader {
+            bytes,
+            stride,
+            slot: self.slot,
+        })
+    }
+}
+
+struct DenseRows<'a> {
+    entities: &'a [Entity],
+    ids: &'a [StableEntityId],
+    index: &'a mut usize,
+    previous: &'a mut u64,
+    limit: usize,
+}
+
+impl DenseRows<'_> {
+    // 常见字段数量按表分派。定长数组让编译器看见输出宽度，行内无组件查找或编码分派。
+    #[inline]
+    fn visit(
+        self,
+        integers: &[FieldReader<'_>],
+        booleans: &[FieldReader<'_>],
+        values: &mut [DynamicValue],
+        visit: &mut impl FnMut(StableEntityId, Entity, &[DynamicValue]),
+    ) -> Result<bool, DynamicError> {
+        for (row, (&entity, &id)) in self.entities.iter().zip(self.ids).enumerate() {
+            if *self.index >= self.limit {
+                return Err(DynamicError::QueryBudgetExceeded { limit: self.limit });
+            }
+            if id.0 <= *self.previous {
+                return Ok(false);
+            }
+            *self.previous = id.0;
+            for field in integers {
+                let raw = field
+                    .bytes
+                    .get(row * field.stride..)
+                    .and_then(|tail| tail.first_chunk::<4>())
+                    .ok_or(DynamicError::AdapterRejected)?;
+                values[field.slot] = DynamicValue::I32(i32::from_le_bytes(*raw));
+            }
+            for field in booleans {
+                let byte = *field
+                    .bytes
+                    .get(row * field.stride)
+                    .ok_or(DynamicError::AdapterRejected)?;
+                if byte > 1 {
+                    return Err(DynamicError::InvalidDefinition(
+                        "动态 bool 字节不是 0/1".into(),
+                    ));
+                }
+                values[field.slot] = DynamicValue::Bool(byte == 1);
+            }
+            visit(id, entity, values);
+            *self.index += 1;
+        }
+        Ok(true)
+    }
 }
 
 impl ReadPlan {
@@ -617,21 +734,16 @@ impl DirectReadParam<'_, '_> {
         mut visit: impl FnMut(StableEntityId, Entity, &[DynamicValue]),
     ) -> Result<bool, DynamicError> {
         let plan = self.fallback.checked_plan()?;
-        if plan
-            .read_components
-            .iter()
-            .any(|component| match component.kind {
-                ReadComponentKind::Native => true,
-                ReadComponentKind::NativeIdentity => !component.fields.is_empty(),
-                ReadComponentKind::Dynamic => false,
-            })
-        {
+        let Some(dense) = &plan.dense else {
             return self.fallback.visit_ordered(limit, visit);
-        }
+        };
         let Ok(chunks) = self.direct.contiguous_iter() else {
             return self.fallback.visit_ordered(limit, visit);
         };
-        let prepared = PreparedRead::prepare(plan)?;
+        let mut columns = Vec::with_capacity(dense.columns.len());
+        let mut integers = Vec::with_capacity(dense.integers.len());
+        let mut booleans = Vec::with_capacity(dense.booleans.len());
+        let width = dense.integers.len() + dense.booleans.len();
         let mut values = Vec::new();
         let mut index = 0usize;
         let mut previous = 0;
@@ -644,44 +756,63 @@ impl DirectReadParam<'_, '_> {
                     type_id: plan.identity_type,
                 });
             }
-            let mut columns = Vec::with_capacity(prepared.components.len());
-            for component in &prepared.components {
-                match component {
-                    PreparedKind::Dynamic {
-                        local,
-                        type_id,
-                        fields,
-                    } => {
-                        let (bytes, stride) = chunk
-                            .column(*local)
-                            .ok_or(DynamicError::MissingComponent { type_id: *type_id })?;
-                        let rows = bytes.chunks_exact(stride);
-                        if rows.len() != entities.len() || !rows.remainder().is_empty() {
-                            return Err(DynamicError::AdapterRejected);
-                        }
-                        columns.push((*type_id, fields, rows));
-                    }
-                    PreparedKind::Identity { .. } => {}
-                    PreparedKind::Native { .. } => unreachable!("原生读取已回退"),
+            columns.clear();
+            for &(local, type_id) in &dense.columns {
+                let (bytes, stride) = chunk
+                    .column(local)
+                    .ok_or(DynamicError::MissingComponent { type_id })?;
+                if stride.checked_mul(entities.len()) != Some(bytes.len()) {
+                    return Err(DynamicError::AdapterRejected);
                 }
+                columns.push((bytes, stride));
             }
-            for (&entity, &stable_id) in entities.iter().zip(ids) {
-                if index >= limit {
-                    return Err(DynamicError::QueryBudgetExceeded { limit });
+            integers.clear();
+            booleans.clear();
+            for field in &dense.integers {
+                integers.push(field.reader(&columns)?);
+            }
+            for field in &dense.booleans {
+                booleans.push(field.reader(&columns)?);
+            }
+            let rows = DenseRows {
+                entities,
+                ids,
+                index: &mut index,
+                previous: &mut previous,
+                limit,
+            };
+            let ordered = match width {
+                1 => rows.visit(
+                    &integers,
+                    &booleans,
+                    &mut [DynamicValue::I32(0); 1],
+                    &mut visit,
+                ),
+                2 => rows.visit(
+                    &integers,
+                    &booleans,
+                    &mut [DynamicValue::I32(0); 2],
+                    &mut visit,
+                ),
+                3 => rows.visit(
+                    &integers,
+                    &booleans,
+                    &mut [DynamicValue::I32(0); 3],
+                    &mut visit,
+                ),
+                4 => rows.visit(
+                    &integers,
+                    &booleans,
+                    &mut [DynamicValue::I32(0); 4],
+                    &mut visit,
+                ),
+                _ => {
+                    values.resize(width, DynamicValue::I32(0));
+                    rows.visit(&integers, &booleans, &mut values, &mut visit)
                 }
-                if stable_id.0 <= previous {
-                    return Ok(false);
-                }
-                previous = stable_id.0;
-                values.clear();
-                for (type_id, fields, rows) in &mut columns {
-                    let bytes = rows.next().ok_or(DynamicError::AdapterRejected)?;
-                    for &(field, field_id) in fields.iter() {
-                        values.push(layout::decode_field(field, *type_id, field_id, bytes)?);
-                    }
-                }
-                visit(stable_id, entity, &values);
-                index += 1;
+            }?;
+            if !ordered {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -828,6 +959,7 @@ impl DynamicWorld {
 
         Ok(RuleReadQuery {
             plan: Arc::new(ReadPlan {
+                dense: DensePlan::bind(&self.schema, &read_components),
                 schema: Arc::clone(&self.schema),
                 required_components,
                 read_components,

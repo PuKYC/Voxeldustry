@@ -24,7 +24,7 @@ use crate::dynamic::DynamicWorld;
 use crate::rules::{advance, Active, Trigger, MAX_TICKS};
 
 mod jit;
-pub(in crate::simulation) use jit::Kernel;
+pub(in crate::simulation) use jit::{BoundOperator, BoundRule, Kernel};
 pub use jit::{RuleBackend, RuleBackendProvider, RuleKernel};
 
 /// 安装时选择求值策略。对照路径仅供回归测试及基准使用。

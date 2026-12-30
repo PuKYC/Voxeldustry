@@ -501,6 +501,24 @@ mod tests {
     }
 
     #[test]
+    fn factory_emits_one_system_per_operator_in_each_phase() {
+        use bevy::ecs::schedule::{Schedules, SystemSet};
+        let simulation = two_phase_simulation();
+        let mut host = Host::new(simulation.clone(), Budget::default(), None);
+        let mut fused = Host::new(simulation, Budget::default(), Some(FusionPolicy::FUSED));
+        host.step();
+        fused.step();
+        for (instance, expected) in [(&host, 2), (&fused, 1)] {
+            let schedules = instance.app.world().resource::<Schedules>();
+            let graph = schedules.get(FixedUpdate).unwrap().graph();
+            for set in [RuntimeSet::SimulateEvaluate, RuntimeSet::ReactionEvaluate] {
+                assert_eq!(graph.systems_in_set(set.intern()).unwrap().len(), expected);
+            }
+        }
+        assert_eq!(host.trace(), fused.trace());
+    }
+
+    #[test]
     fn fused_pairs_match_reference_each_tick_with_pause_resume() {
         let simulation = two_phase_simulation();
         let mut reference = Host::new(simulation.clone(), Budget::default(), None);
