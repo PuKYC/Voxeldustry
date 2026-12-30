@@ -1157,11 +1157,7 @@ pub fn install(
 }
 
 fn build_rule_runtimes(simulation: &CompiledSimulation) -> Vec<RuleRuntime> {
-    simulation
-        .rules()
-        .rules()
-        .map(|plan| build_rule_runtime(plan))
-        .collect()
+    simulation.rules().rules().map(build_rule_runtime).collect()
 }
 
 fn phase_rule_indices(rules: &[RuleRuntime], phase: RulePhase) -> Vec<usize> {
