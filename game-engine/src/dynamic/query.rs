@@ -746,8 +746,7 @@ impl DirectReadParam<'_, '_> {
         if entities.len() != count
             || ids.len() != count
             || chunks.next().is_some()
-            || ids[0].0 == 0
-            || !ids.windows(2).all(|p| p[0].0 < p[1].0)
+            || !crate::identity::strictly_increasing(ids, 0)
         {
             return None;
         }

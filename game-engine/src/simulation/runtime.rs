@@ -272,7 +272,7 @@ impl std::error::Error for InstallError {}
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimulationState {
     tick: u64,
-    active: BTreeMap<String, Vec<(u64, Active)>>,
+    active: BTreeMap<String, Timers>,
     fault: Option<RuntimeFault>,
     paused: bool,
     in_step: bool,
@@ -281,6 +281,47 @@ pub struct SimulationState {
     simulate_done: bool,
     step_evaluations: usize,
     step_commands: usize,
+}
+
+/// 同期触发时仅存一次到期值。对外按稳定 ID 展开，表示方式不进入状态比较及快照。
+#[derive(Clone, Debug, Eq)]
+enum Timers {
+    Uniform { ids: Vec<u64>, next: Active },
+    Individual(Vec<(u64, Active)>),
+}
+
+impl PartialEq for Timers {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Timers {
+    fn iter(&self) -> impl Iterator<Item = (u64, Active)> + '_ {
+        let (individual, uniform, next): (&[_], &[_], _) = match self {
+            Self::Individual(items) => (items, &[], Active::Entered),
+            Self::Uniform { ids, next } => (&[], ids, *next),
+        };
+        individual
+            .iter()
+            .copied()
+            .chain(uniform.iter().map(move |&id| (id, next)))
+    }
+
+    fn remove(&mut self, stable: u64) {
+        match self {
+            Self::Individual(items) => {
+                if let Ok(index) = items.binary_search_by_key(&stable, |item| item.0) {
+                    items.remove(index);
+                }
+            }
+            Self::Uniform { ids, .. } => {
+                if let Ok(index) = ids.binary_search(&stable) {
+                    ids.remove(index);
+                }
+            }
+        }
+    }
 }
 
 impl SimulationState {
@@ -313,7 +354,7 @@ impl SimulationState {
             .flat_map(|(rule_id, entries)| {
                 entries
                     .iter()
-                    .filter_map(move |&(stable_id, active)| match active {
+                    .filter_map(move |(stable_id, active)| match active {
                         Active::Due(due) => Some((stable_id, rule_id.as_str(), due)),
                         Active::Entered => None,
                     })
@@ -323,17 +364,23 @@ impl SimulationState {
         dues.into_iter()
     }
 
-    /// 指定规则按稳定主体升序的激活切片；未跟踪该规则时为空。
-    fn active_slice(&self, rule_id: &str) -> &[(u64, Active)] {
-        self.active.get(rule_id).map_or(&[], Vec::as_slice)
+    fn timers(&self, rule_id: &str) -> impl Iterator<Item = (u64, Active)> + '_ {
+        self.active.get(rule_id).into_iter().flat_map(Timers::iter)
+    }
+
+    #[cfg(test)]
+    fn active_slice(&self, rule_id: &str) -> Vec<(u64, Active)> {
+        self.timers(rule_id).collect()
     }
 
     fn active_for(&self, stable_id: u64, rule_id: &str) -> Option<Active> {
-        let entries = self.active_slice(rule_id);
-        entries
-            .binary_search_by_key(&stable_id, |&(id, _)| id)
-            .ok()
-            .map(|index| entries[index].1)
+        match self.active.get(rule_id)? {
+            Timers::Uniform { ids, next } => ids.binary_search(&stable_id).ok().map(|_| *next),
+            Timers::Individual(entries) => entries
+                .binary_search_by_key(&stable_id, |&(id, _)| id)
+                .ok()
+                .map(|index| entries[index].1),
+        }
     }
 
     /// 首个故障；`None` 表示健康。
@@ -400,9 +447,7 @@ impl SimulationState {
     /// 主体真正离开 World 后清理其全部规则激活状态。
     pub fn forget_subject(&mut self, stable_id: u64) {
         for entries in self.active.values_mut() {
-            if let Ok(index) = entries.binary_search_by_key(&stable_id, |&(id, _)| id) {
-                entries.remove(index);
-            }
+            entries.remove(stable_id);
         }
     }
 
@@ -428,11 +473,18 @@ impl SimulationState {
                 let entries = match self.active.get_mut(rule_id) {
                     Some(entries) => entries,
                     None => {
-                        self.active.insert(rule_id.to_string(), Vec::new());
+                        self.active
+                            .insert(rule_id.to_string(), Timers::Individual(Vec::new()));
                         self.active
                             .get_mut(rule_id)
                             .expect("inserted rule active buffer")
                     }
+                };
+                if matches!(entries, Timers::Uniform { .. }) {
+                    *entries = Timers::Individual(entries.iter().collect());
+                }
+                let Timers::Individual(entries) = entries else {
+                    unreachable!()
                 };
                 match entries.binary_search_by_key(&stable_id, |&(id, _)| id) {
                     Ok(index) => entries[index].1 = active,
@@ -441,16 +493,14 @@ impl SimulationState {
             }
             None => {
                 if let Some(entries) = self.active.get_mut(rule_id) {
-                    if let Ok(index) = entries.binary_search_by_key(&stable_id, |&(id, _)| id) {
-                        entries.remove(index);
-                    }
+                    entries.remove(stable_id);
                 }
             }
         }
     }
 
     fn replace_active(&mut self, rule_id: &str, subjects: &[SubjectOutcome]) {
-        if let Some(entries) = self.active.get_mut(rule_id) {
+        if let Some(Timers::Individual(entries)) = self.active.get_mut(rule_id) {
             entries.clear();
             entries.extend(subjects.iter().filter_map(|subject| {
                 subject
@@ -467,8 +517,9 @@ impl SimulationState {
                     .map(|active| (subject.stable_id, active))
             })
             .collect();
-        if !entries.is_empty() {
-            self.active.insert(rule_id.to_string(), entries);
+        if !entries.is_empty() || self.active.contains_key(rule_id) {
+            self.active
+                .insert(rule_id.to_string(), Timers::Individual(entries));
         }
     }
 }
@@ -1329,7 +1380,21 @@ fn validate_identity_census(
         return;
     }
     let limit = data.budget.max_subjects;
-    // 常见的单调 ID 流只需一次扫描。首次乱序时补录前缀，保持原先的首错次序。
+    // 常见的单调 ID 流按表归约。异常和超限仍按原始查询顺序定位首错。
+    if ids.iter().len() <= limit {
+        if let Ok(mut chunks) = ids.contiguous_iter() {
+            let mut last = 0;
+            if chunks.all(|chunk| {
+                let valid = crate::identity::strictly_increasing(chunk, last);
+                if let Some(id) = chunk.last() {
+                    last = id.0;
+                }
+                valid
+            }) {
+                return;
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     let mut previous = 0;
     let mut count = 0usize;
@@ -1506,7 +1571,7 @@ fn evaluate_batch(
     let mut subjects = Vec::with_capacity(observed.subjects.len());
     let mut actions = ActionResult::default();
     let mut scratch = rule.precompiled.as_ref().map(PrecompiledRule::scratch);
-    let mut timers = state.active_slice(&rule.id).iter().copied().peekable();
+    let mut timers = state.timers(&rule.id).peekable();
     for &(StableEntityId(stable_id), entity, offset) in &observed.subjects {
         // 两路均按稳定 ID 升序，跳过已移除主体，避免每主体查树。
         while timers.peek().is_some_and(|(id, _)| *id < stable_id) {
@@ -1839,24 +1904,25 @@ impl ColumnPublication {
                 })?;
         }
         let mut state = world.resource_mut::<SimulationState>();
-        if self.selected.is_empty() {
-            if let Some(entries) = state.active.get_mut(rule) {
-                entries.clear();
+        if let Some(Timers::Uniform { ids, next }) = state.active.get_mut(rule) {
+            if self.old.is_some() && ids.len() == self.selected.len() {
+                *next = self.next;
+                return Ok(());
             }
-            return Ok(());
         }
-        let entries = state.active.entry(rule.to_owned()).or_default();
-        if self.old.is_none() || entries.len() != self.selected.len() {
-            entries.clear();
-            entries.extend(
-                self.selected
-                    .iter()
-                    .map(|&row| (self.ids[row as usize].0, self.next)),
+        if !self.selected.is_empty() || state.active.contains_key(rule) {
+            let ids = self
+                .selected
+                .iter()
+                .map(|&row| self.ids[row as usize].0)
+                .collect();
+            state.active.insert(
+                rule.to_owned(),
+                Timers::Uniform {
+                    ids,
+                    next: self.next,
+                },
             );
-        } else if self.old != Some(self.next) {
-            for (_, timer) in entries {
-                *timer = self.next;
-            }
         }
         Ok(())
     }

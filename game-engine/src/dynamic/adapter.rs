@@ -72,7 +72,13 @@ impl super::DynamicWorld {
         let Some(table) = world.storages().tables.get(location.table_id) else {
             return false;
         };
-        if table.entities() != entities {
+        if table.entities().len() != entities.len()
+            || !table
+                .entities()
+                .iter()
+                .zip(entities)
+                .fold(true, |ok, (a, b)| ok & (a == b))
+        {
             return false;
         }
         let Some(identity) = world.component_id::<StableEntityId>() else {
@@ -84,11 +90,9 @@ impl super::DynamicWorld {
             return false;
         };
         // SAFETY: 未持有其他可变借用，身份列与动态写入列不同。
-        if !current
-            .iter()
-            .zip(ids)
-            .all(|(cell, expected)| unsafe { *cell.get() == *expected })
-        {
+        if !current.iter().zip(ids).fold(true, |ok, (cell, expected)| {
+            ok & unsafe { *cell.get() == *expected }
+        }) {
             return false;
         }
         if outputs.is_empty() {
@@ -111,7 +115,11 @@ impl super::DynamicWorld {
         if binding.local.world_id != world.id()
             || offset.checked_add(4).is_none_or(|end| end > size)
             || selected.len() != outputs.len()
-            || !selected.iter().all(|&row| (row as usize) < entities.len())
+            || selected
+                .iter()
+                .copied()
+                .max()
+                .is_some_and(|row| row as usize >= entities.len())
             || plan.min.is_some_and(|min| outputs.iter().any(|&v| v < min))
             || plan.max.is_some_and(|max| outputs.iter().any(|&v| v > max))
         {

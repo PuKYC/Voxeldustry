@@ -13,6 +13,15 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Component, Serialize, Deserialize)]
 pub struct StableEntityId(pub u64);
 
+/// 整列归约避免逐行提前退出，便于编译器将相邻 ID 比较向量化。
+#[inline]
+pub(crate) fn strictly_increasing(ids: &[StableEntityId], previous: u64) -> bool {
+    ids.first().is_none_or(|first| first.0 > previous)
+        && ids
+            .windows(2)
+            .fold(true, |ok, pair| ok & (pair[0].0 < pair[1].0))
+}
+
 /// 全局稳定 ID 发号器。
 ///
 /// 设计原则：

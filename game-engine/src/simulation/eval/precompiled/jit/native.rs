@@ -143,7 +143,7 @@ impl Code {
         if rows > u32::MAX as usize || self.outputs != 1 {
             return None;
         }
-        if selected.len() < rows || outputs.len() < rows.checked_mul(self.outputs)? {
+        if selected.len() < rows || (fire && outputs.len() < rows.checked_mul(self.outputs)?) {
             return None;
         }
 
@@ -174,7 +174,8 @@ impl Code {
         //   只索引 < self.inputs 的槽位；字段切片对覆盖的末行元素长度为 checked 校验，
         //   行步长不小于字段宽度，因此每次 bases[slot]+stride[slot]*row 均落在 bytes 内；
         // - bool 字段由机器码校验 u8 仍为 0/1，i32 按小端非对齐读取；任一异常立即返回 -1；
-        // - selected 至少有 rows 个 u32，outputs 至少有 rows*actions 个 i32，生成代码按命中
+        // - selected 至少有 rows 个 u32，fire 为假时生成代码不访问 outputs，
+        //   否则 outputs 至少有 rows*actions 个 i32，生成代码按命中
         //   序号写入且在越界前返回 -1；两可变切片与只读 fields 不重叠；
         // - 只借出经授权的只读列地址，不提供 World、可写 ECS 指针或回调。
         let result = unsafe {

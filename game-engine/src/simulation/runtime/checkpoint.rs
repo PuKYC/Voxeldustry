@@ -212,7 +212,7 @@ pub fn capture(world: &World) -> Result<GlobalSnapshot, CheckpointError> {
 
     let mut active_entries: Vec<(u64, &String, Active)> = Vec::new();
     for (rule_id, entries) in &state.active {
-        for &(stable_id, active) in entries {
+        for (stable_id, active) in entries.iter() {
             active_entries.push((stable_id, rule_id, active));
         }
     }
@@ -521,7 +521,10 @@ fn state_is_pristine(state: &SimulationState) -> bool {
         && !state.simulate_done
         && state.step_evaluations == 0
         && state.step_commands == 0
-        && state.active.values().all(Vec::is_empty)
+        && state
+            .active
+            .values()
+            .all(|timers| timers.iter().next().is_none())
         && !state.is_paused()
 }
 
@@ -1755,6 +1758,37 @@ mod tests {
         direct.forget_subject(1);
         assert_eq!(direct.active_slice("lab:a"), &[(2, Active::Due(9))]);
         assert_eq!(direct.active_slice("lab:b"), &[(2, Active::Due(7))]);
+    }
+
+    #[test]
+    fn uniform_timers_restore_and_resume_across_deadline() {
+        let (mut original, dynamic, first) =
+            host_with_dynamic(incubator_simulation(), Budget::default());
+        for _ in 1..64 {
+            dynamic
+                .spawn_from_prototype(original.world_mut(), "lab:incubator")
+                .unwrap();
+        }
+        step(&mut original);
+        assert_eq!(crate::simulation::column_commits(original.world()), 1);
+        let saved = capture(original.world()).unwrap();
+        assert_eq!(saved.rule_timers.len(), 64);
+        let (mut restored, _) = restore(&saved, incubator_simulation(), Budget::default()).unwrap();
+        let mut a = state(original.world()).unwrap().clone();
+        let mut b = state(restored.world()).unwrap().clone();
+        assert_eq!(a.active, b.active);
+        a.forget_subject(first.0);
+        b.forget_subject(first.0);
+        assert_eq!(a.active, b.active);
+        assert_eq!(a.dues().count(), 63);
+        for _ in 0..11 {
+            step(&mut original);
+            step(&mut restored);
+            assert_eq!(
+                capture(original.world()).unwrap(),
+                capture(restored.world()).unwrap()
+            );
+        }
     }
 
     #[test]

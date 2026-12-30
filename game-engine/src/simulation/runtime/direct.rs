@@ -175,8 +175,10 @@ impl SystemSpec {
         state: &SimulationState,
     ) -> Option<RulePublication> {
         let (ticks, ty, field) = operator.interval_column()?;
-        let active = state.active_slice(&self.id);
-        let old = active.first().map(|entry| entry.1);
+        let active = state.active.get(&self.id);
+        let old = active
+            .and_then(|entries| entries.iter().next())
+            .map(|entry| entry.1);
         let (next, fire) =
             crate::rules::advance(old, true, crate::rules::Trigger::Interval { ticks }, tick)
                 .ok()?;
@@ -201,17 +203,36 @@ impl SystemSpec {
             let selected = &mut batch.selected;
             let outputs = &mut batch.outputs;
             selected.resize(count, 0);
-            outputs.resize(count, 0);
+            if fire {
+                outputs.resize(count, 0);
+            } else {
+                outputs.clear();
+            }
             let matches = operator.batch(fields, count, fire, selected, outputs)?;
             selected.truncate(matches);
-            if !active.is_empty()
-                && (active.len() != matches
-                    || !active
+            if old.is_some()
+                && !match active? {
+                    Timers::Uniform { ids: previous, .. } if previous.len() == matches => {
+                        if matches == count {
+                            // 生成循环按行递增，每行至多输出一次；全命中时无需间接寻址。
+                            ids.iter()
+                                .zip(previous)
+                                .fold(true, |ok, (id, prior)| ok & (id.0 == *prior))
+                        } else {
+                            previous
+                                .iter()
+                                .zip(selected.iter())
+                                .all(|(&id, &row)| ids[row as usize].0 == id)
+                        }
+                    }
+                    Timers::Individual(items) if items.len() == matches => items
                         .iter()
                         .zip(selected.iter())
                         .all(|(&(id, timer), &row)| {
                             Some(timer) == old && ids[row as usize].0 == id
-                        }))
+                        }),
+                    _ => false,
+                }
             {
                 return None;
             }
@@ -251,7 +272,7 @@ impl SystemSpec {
                 }
             }
         }
-        let mut timers = state.active_slice(&self.id).iter().copied().peekable();
+        let mut timers = state.timers(&self.id).peekable();
         let mut actions = ActionResult::default();
         let mut subjects = Vec::with_capacity(count);
         let mut error = None;
