@@ -916,13 +916,13 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
         simulation.clone(),
         Budget::default(),
         Some(EvalPolicy::REFERENCE),
-        4,
+        128,
     );
     let (mut candidate, candidate_dynamic, candidate_entities) = build_world(
         simulation.clone(),
         Budget::default(),
         Some(EvalPolicy::AUTO),
-        4,
+        128,
     );
     assert_eq!(crate::simulation::jit_rule_count(candidate.world()), 1);
     let mut trajectory = Vec::new();
@@ -967,6 +967,7 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
         );
     }
     let reference_trace = capture_trace(reference.world(), &reference_dynamic, &reference_entities);
+    assert_eq!(crate::simulation::column_commits(candidate.world()), 11);
     assert_eq!(reference_trace.tick, 12);
     assert_eq!(reference_trace.fault, None);
     assert!(reference_trace
@@ -1072,6 +1073,45 @@ fn direct_query_matches_reference_across_markers_and_exclusion() {
         .values
         .iter()
         .any(|(stable, current, ..)| *stable == 1 && *current == 20_500));
+}
+
+#[test]
+fn column_interval_preserves_mixed_deadlines_and_budget_faults() {
+    let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
+    for limit in [31, 64] {
+        let budget = Budget::new(64, 64, limit);
+        let mut reference =
+            build_world(simulation.clone(), budget, Some(EvalPolicy::REFERENCE), 64);
+        let mut candidate = build_world(simulation.clone(), budget, Some(EvalPolicy::AUTO), 64);
+        for tick in 1..=8 {
+            for (app, dynamic, entities) in [&mut reference, &mut candidate] {
+                if limit == 64 && tick == 3 {
+                    dynamic
+                        .write_field(
+                            app.world_mut(),
+                            entities[1],
+                            StableTypeId::new(HEATER),
+                            FieldId::new(1),
+                            FieldValue::Bool(true),
+                        )
+                        .unwrap();
+                }
+                app.world_mut().run_schedule(FixedUpdate);
+            }
+            assert_eq!(
+                capture_trace(reference.0.world(), &reference.1, &reference.2),
+                capture_trace(candidate.0.world(), &candidate.1, &candidate.2)
+            );
+        }
+        assert_eq!(
+            crate::simulation::column_commits(candidate.0.world()),
+            if limit == 31 { 5 } else { 2 }
+        );
+        assert_eq!(
+            state(candidate.0.world()).unwrap().fault().is_some(),
+            limit == 31
+        );
+    }
 }
 
 #[test]

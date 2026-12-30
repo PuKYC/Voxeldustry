@@ -31,6 +31,8 @@ pub(super) fn make_systems(
     let reaction = eligible(&runtime.reaction_rules, &runtime.rules, fusion);
     let rules = Arc::clone(&runtime.rules);
     let budget = runtime.budget;
+    let simulate_count = runtime.simulate_rules.len();
+    let reaction_count = runtime.reaction_rules.len();
     let mut systems = Vec::with_capacity(specs.len() * 2);
     for (index, id, phase, query) in specs {
         let (direct, observe, evaluate) = match phase {
@@ -53,6 +55,11 @@ pub(super) fn make_systems(
                 .bind_slots(&query.read_fields().collect::<Vec<_>>())
                 .expect("all compiled operands belong to the rule query");
             let spec = SystemSpec {
+                scratch: None,
+                sole_rule: match phase {
+                    RulePhase::EngineSimulate => simulate_count == 1,
+                    RulePhase::EngineReaction => reaction_count == 1,
+                },
                 index,
                 id: id.clone(),
                 budget,
@@ -97,7 +104,7 @@ fn make_system<O: BoundOperator>(
     world: &mut World,
     phase: RulePhase,
     query: &RuleReadQuery,
-    spec: SystemSpec,
+    mut spec: SystemSpec,
     mut operator: O,
 ) -> ScheduleSystem {
     let index = spec.index;
@@ -151,14 +158,83 @@ enum Source<'a, 'w, 's> {
 }
 
 struct SystemSpec {
+    scratch: Option<Arc<ColumnPublication>>,
+    sole_rule: bool,
     index: usize,
     id: String,
     budget: Budget,
 }
 
 impl SystemSpec {
+    fn column(
+        &mut self,
+        operator: &impl BoundOperator,
+        query: &DirectReadParam<'_, '_>,
+        count: usize,
+        tick: u64,
+        state: &SimulationState,
+    ) -> Option<RulePublication> {
+        let (ticks, ty, field) = operator.interval_column()?;
+        let active = state.active_slice(&self.id);
+        let old = active.first().map(|entry| entry.1);
+        let (next, fire) =
+            crate::rules::advance(old, true, crate::rules::Trigger::Interval { ticks }, tick)
+                .ok()?;
+        let next = next?;
+        // 不按主体拆分到期批次。混合到期、增删匹配或算术错误交回逐主体路径精确处理。
+        query.single_table(count, |entities, ids, fields| {
+            let buffer = self.scratch.get_or_insert_with(|| {
+                Arc::new(ColumnPublication {
+                    entities: Vec::new(),
+                    ids: Vec::new(),
+                    selected: Vec::new(),
+                    outputs: Vec::new(),
+                    ty,
+                    field,
+                    next,
+                    old,
+                })
+            });
+            let batch = Arc::get_mut(buffer)?;
+            batch.old = old;
+            batch.next = next;
+            let selected = &mut batch.selected;
+            let outputs = &mut batch.outputs;
+            selected.resize(count, 0);
+            outputs.resize(count, 0);
+            let matches = operator.batch(fields, count, fire, selected, outputs)?;
+            selected.truncate(matches);
+            if !active.is_empty()
+                && (active.len() != matches
+                    || !active
+                        .iter()
+                        .zip(selected.iter())
+                        .all(|(&(id, timer), &row)| {
+                            Some(timer) == old && ids[row as usize].0 == id
+                        }))
+            {
+                return None;
+            }
+            if fire && matches > self.budget.max_commands.saturating_sub(state.step_commands) {
+                return None;
+            }
+            outputs.truncate(if fire { matches } else { 0 });
+            batch.entities.clear();
+            batch.entities.extend_from_slice(entities);
+            batch.ids.clear();
+            batch.ids.extend_from_slice(ids);
+            Some(RulePublication {
+                rule_index: self.index,
+                tick,
+                subjects: Vec::new(),
+                actions: ActionResult::default(),
+                column: Some(Arc::clone(buffer)),
+            })
+        })
+    }
+
     fn run(
-        &self,
+        &mut self,
         operator: &mut impl BoundOperator,
         source: Source<'_, '_, '_>,
         tick: u64,
@@ -168,6 +244,13 @@ impl SystemSpec {
             Source::Query(_, count) => count,
             Source::Batch(batch) => batch.subjects.len(),
         };
+        if self.sole_rule && count >= 64 {
+            if let Source::Query(query, _) = source {
+                if let Some(result) = self.column(operator, query, count, tick, state) {
+                    return Ok(result);
+                }
+            }
+        }
         let mut timers = state.active_slice(&self.id).iter().copied().peekable();
         let mut actions = ActionResult::default();
         let mut subjects = Vec::with_capacity(count);
@@ -246,6 +329,7 @@ impl SystemSpec {
             ));
         }
         Ok(RulePublication {
+            column: None,
             rule_index: self.index,
             tick,
             subjects,

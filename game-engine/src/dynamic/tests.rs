@@ -631,6 +631,48 @@ fn dense_factory_readers_preserve_slots_for_each_small_width() {
 }
 
 #[test]
+fn column_commit_checks_identity_and_all_ranges_before_marking_changes() {
+    let mut world = World::new();
+    let binding = DynamicWorld::bind(&mut world, &fixture()).unwrap();
+    let (a, first) = binding
+        .spawn_from_prototype(&mut world, "lab:incubator")
+        .unwrap();
+    let (b, second) = binding
+        .spawn_from_prototype(&mut world, "lab:incubator")
+        .unwrap();
+    let ticks = |world: &World, entity: Entity| {
+        let subject = world.entity(entity);
+        subject
+            .archetype()
+            .components()
+            .iter()
+            .map(|&id| subject.get_change_ticks_by_id(id).unwrap().changed)
+            .collect::<Vec<_>>()
+    };
+    let before = ticks(&world, a);
+    let other = ticks(&world, b);
+    world.increment_change_tick();
+    let commit = |world: &mut World, ids: &[StableEntityId], rows: &[u32], values: &[i32]| {
+        binding.try_column_commit(world, &[a, b], ids, (HEATER, f(2)), rows, values)
+    };
+    assert!(!commit(&mut world, &[second, first], &[0], &[500]));
+    assert!(!commit(&mut world, &[first, second], &[0, 1], &[500, 1001]));
+    assert!(!commit(&mut world, &[first, second], &[0, 2], &[500, 500]));
+    assert_eq!(ticks(&world, a), before);
+    assert_eq!(
+        binding.read_field(&world, a, HEATER, f(2)),
+        Ok(DynamicValue::I32(250))
+    );
+    assert!(commit(&mut world, &[first, second], &[0], &[500]));
+    assert_ne!(ticks(&world, a), before);
+    assert_eq!(ticks(&world, b), other);
+    assert_eq!(
+        binding.read_field(&world, a, HEATER, f(2)),
+        Ok(DynamicValue::I32(500))
+    );
+}
+
+#[test]
 fn batch_commit_preflights_every_field_before_marking_changes() {
     let mut world = World::new();
     let binding = DynamicWorld::bind(&mut world, &fixture()).unwrap();

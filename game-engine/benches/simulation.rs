@@ -630,6 +630,10 @@ fn bench_rule_settlement(c: &mut Criterion) {
                     "runtime_jit 必须至少编译一条 JIT 规则"
                 );
                 harness.run_ticks(WARMUP_TICKS);
+                assert_eq!(
+                    game_engine::simulation::column_commits(harness.app.world()),
+                    WARMUP_TICKS
+                );
                 harness.assert_warmed();
                 harness
             };

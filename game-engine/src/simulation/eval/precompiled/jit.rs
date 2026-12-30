@@ -1,4 +1,4 @@
-//! JIT 只接收已验证的整数槽位。计时、预算、规则排序和 ECS 写入由 Rust 统一处理。
+//! JIT 读取已验证的整数槽位或只读字段列。计时、预算、规则排序和 ECS 写入由 Rust 统一处理。
 use super::{
     advance, field_value_type, Active, CompiledTrigger, EvalScratch, FieldValue, PrecompiledRule,
     Trigger, WriteIntent,
@@ -26,6 +26,16 @@ mod native;
 mod native {
     pub(super) enum Code {}
     impl Code {
+        pub(super) fn batch(
+            &self,
+            _: &[crate::dynamic::ColumnField<'_>],
+            _: usize,
+            _: bool,
+            _: &mut [u32],
+            _: &mut [i32],
+        ) -> Option<usize> {
+            match *self {}
+        }
         pub(super) fn compile(_: &super::PrecompiledRule) -> Option<Self> {
             None
         }
@@ -62,6 +72,25 @@ pub struct RuleBackendProvider(pub Arc<dyn RuleBackend>);
 
 /// 安装期绑定的单规则算子：每个系统独占规则副本与暂存区。
 pub(in crate::simulation) trait BoundOperator: Send + Sync + 'static {
+    fn interval_column(
+        &self,
+    ) -> Option<(
+        u32,
+        crate::definition::StableTypeId,
+        crate::definition::FieldId,
+    )> {
+        None
+    }
+    fn batch(
+        &self,
+        _: &[crate::dynamic::ColumnField<'_>],
+        _: usize,
+        _: bool,
+        _: &mut [u32],
+        _: &mut [i32],
+    ) -> Option<usize> {
+        None
+    }
     fn apply(
         &mut self,
         tick: u64,
@@ -131,6 +160,42 @@ pub(in crate::simulation) struct NativeOperator<const ENTER: bool> {
 }
 
 impl<const ENTER: bool> BoundOperator for NativeOperator<ENTER> {
+    fn interval_column(
+        &self,
+    ) -> Option<(
+        u32,
+        crate::definition::StableTypeId,
+        crate::definition::FieldId,
+    )> {
+        let [action] = self.data.rule.actions.as_slice() else {
+            return None;
+        };
+        (!ENTER && self.data.rule.requests.is_empty() && self.data.slots.len() <= 16).then_some((
+            self.ticks,
+            action.component_id,
+            action.field_id,
+        ))
+    }
+
+    fn batch(
+        &self,
+        fields: &[crate::dynamic::ColumnField<'_>],
+        rows: usize,
+        fire: bool,
+        selected: &mut [u32],
+        outputs: &mut [i32],
+    ) -> Option<usize> {
+        let mut ordered = [*fields.first()?; 16];
+        let slots = ordered.get_mut(..self.data.slots.len())?;
+        for (dst, &src) in slots.iter_mut().zip(&self.data.slots) {
+            *dst = *fields.get(src)?;
+            if dst.stride < if dst.boolean { 1 } else { 4 } || dst.bytes.is_empty() {
+                return None;
+            }
+        }
+        self.code.batch(slots, rows, fire, selected, outputs)
+    }
+
     #[inline]
     fn apply(
         &mut self,

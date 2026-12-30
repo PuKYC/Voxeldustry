@@ -608,10 +608,32 @@ fn field_value(value: DynamicValue) -> Option<FieldValue> {
 }
 
 struct RulePublication {
+    column: Option<Arc<ColumnPublication>>,
     rule_index: usize,
     tick: u64,
     subjects: Vec<SubjectOutcome>,
     actions: ActionResult,
+}
+
+struct ColumnPublication {
+    entities: Vec<Entity>,
+    ids: Vec<StableEntityId>,
+    selected: Vec<u32>,
+    outputs: Vec<i32>,
+    ty: StableTypeId,
+    field: FieldId,
+    next: Active,
+    old: Option<Active>,
+}
+
+#[cfg(any(test, feature = "validation"))]
+#[derive(Resource, Default)]
+struct ColumnCommits(usize);
+
+/// 验证用：成功通过密集列事务提交的批次数，不计入规范模拟状态。
+#[cfg(any(test, feature = "validation"))]
+pub fn column_commits(world: &World) -> usize {
+    world.get_resource::<ColumnCommits>().map_or(0, |c| c.0)
 }
 
 struct SubjectOutcome {
@@ -1540,6 +1562,7 @@ fn evaluate_batch(
         });
     }
     Ok(RulePublication {
+        column: None,
         rule_index,
         tick,
         subjects,
@@ -1658,6 +1681,31 @@ fn run_commit(world: &mut World, phase: RulePhase) -> Result<(), RuntimeFault> {
             });
         }
     }
+    if let [publication] = publications.as_slice() {
+        if let Some(column) = &publication.column {
+            let rule = &rules[publication.rule_index].id;
+            let commands = base_commands.saturating_add(column.outputs.len());
+            if commands > budget.max_commands {
+                return Err(RuntimeFault::BudgetExceeded {
+                    stage: RuntimeStage::Commit,
+                    resource: "commands",
+                    limit: budget.max_commands,
+                    actual: commands,
+                });
+            }
+            column.commit(world, &dynamic, rule)?;
+            finish_phase(
+                &mut world.resource_mut::<SimulationState>(),
+                phase,
+                snapshot.tick,
+                commands,
+            );
+            world
+                .resource_mut::<HostRequestOutput>()
+                .set(phase, Vec::new());
+            return Ok(());
+        }
+    }
     let counts = count_commands(&publications, base_commands, budget.max_commands)?;
     // 每条规则唯一，主体在观察时已经排序。只排列规则批次，无需重排每个主体。
     publications.sort_unstable_by_key(|publication| {
@@ -1711,21 +1759,107 @@ fn run_commit(world: &mut World, phase: RulePhase) -> Result<(), RuntimeFault> {
             let rule_id = &rules[publication.rule_index].id;
             state.replace_active(rule_id, &publication.subjects);
         }
-        state.step_commands = base_commands.saturating_add(counts.total);
-        match phase {
-            RulePhase::EngineSimulate => state.simulate_done = true,
-            RulePhase::EngineReaction => {
-                state.tick = snapshot.tick;
-                state.in_step = false;
-                state.simulate_done = false;
-                state.step_tick = None;
-            }
-        }
+        finish_phase(
+            &mut state,
+            phase,
+            snapshot.tick,
+            base_commands.saturating_add(counts.total),
+        );
     }
     world
         .resource_mut::<HostRequestOutput>()
         .set(phase, records);
     Ok(())
+}
+
+fn finish_phase(state: &mut SimulationState, phase: RulePhase, tick: u64, commands: usize) {
+    state.step_commands = commands;
+    match phase {
+        RulePhase::EngineSimulate => state.simulate_done = true,
+        RulePhase::EngineReaction => {
+            state.tick = tick;
+            state.in_step = false;
+            state.simulate_done = false;
+            state.step_tick = None;
+        }
+    }
+}
+
+impl ColumnPublication {
+    fn commit(
+        &self,
+        world: &mut World,
+        dynamic: &DynamicWorld,
+        rule: &str,
+    ) -> Result<(), RuntimeFault> {
+        let committed = dynamic.try_column_commit(
+            world,
+            &self.entities,
+            &self.ids,
+            (self.ty, self.field),
+            &self.selected,
+            &self.outputs,
+        );
+        #[cfg(any(test, feature = "validation"))]
+        if committed {
+            world.get_resource_or_init::<ColumnCommits>().0 += 1;
+        }
+        if !committed {
+            // 表在阶段之间迁移时仍按原实体逐一验证，保留首错与回滚语义。
+            for (&entity, &id) in self.entities.iter().zip(&self.ids) {
+                if world.get::<StableEntityId>(entity) != Some(&id) {
+                    return Err(RuntimeFault::StaleSubject { stable_id: id.0 });
+                }
+            }
+            dynamic
+                .commit_fields(
+                    world,
+                    self.outputs.iter().enumerate().map(|(i, &v)| {
+                        (
+                            self.entities[self.selected[i] as usize],
+                            self.ty,
+                            self.field,
+                            FieldValue::I32(v),
+                        )
+                    }),
+                )
+                .map_err(|(i, error)| {
+                    dynamic_fault(
+                        RuntimeStage::Commit,
+                        self.selected
+                            .get(i)
+                            .filter(|_| !self.outputs.is_empty())
+                            .map(|_| rule),
+                        self.selected
+                            .get(i)
+                            .filter(|_| !self.outputs.is_empty())
+                            .map(|&row| self.ids[row as usize].0),
+                        error,
+                    )
+                })?;
+        }
+        let mut state = world.resource_mut::<SimulationState>();
+        if self.selected.is_empty() {
+            if let Some(entries) = state.active.get_mut(rule) {
+                entries.clear();
+            }
+            return Ok(());
+        }
+        let entries = state.active.entry(rule.to_owned()).or_default();
+        if self.old.is_none() || entries.len() != self.selected.len() {
+            entries.clear();
+            entries.extend(
+                self.selected
+                    .iter()
+                    .map(|&row| (self.ids[row as usize].0, self.next)),
+            );
+        } else if self.old != Some(self.next) {
+            for (_, timer) in entries {
+                *timer = self.next;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct CommandCounts {

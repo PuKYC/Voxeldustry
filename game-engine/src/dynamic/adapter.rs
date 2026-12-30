@@ -52,6 +52,115 @@ mod query;
 pub(crate) use query::{DirectReadParam, RuleReadBatch};
 pub use query::{RuleReadParam, RuleReadQuery, RuleReadRow};
 
+impl super::DynamicWorld {
+    /// 独占阶段单列事务。返回 false 时还没有写过字节或变更标记。
+    pub(crate) fn try_column_commit(
+        &self,
+        world: &mut World,
+        entities: &[Entity],
+        ids: &[StableEntityId],
+        target: (StableTypeId, crate::definition::FieldId),
+        selected: &[u32],
+        outputs: &[i32],
+    ) -> bool {
+        if self.check_world(world).is_err() || entities.is_empty() || entities.len() != ids.len() {
+            return false;
+        }
+        let Ok(location) = world.entities().get_spawned(entities[0]) else {
+            return false;
+        };
+        let Some(table) = world.storages().tables.get(location.table_id) else {
+            return false;
+        };
+        if table.entities() != entities {
+            return false;
+        }
+        let Some(identity) = world.component_id::<StableEntityId>() else {
+            return false;
+        };
+        // SAFETY: 组件 ID 来自本 World 的类型注册，独占 World 下只读已初始化的整列。
+        let Some(current) = (unsafe { table.get_data_slice_for::<StableEntityId>(identity) })
+        else {
+            return false;
+        };
+        // SAFETY: 未持有其他可变借用，身份列与动态写入列不同。
+        if !current
+            .iter()
+            .zip(ids)
+            .all(|(cell, expected)| unsafe { *cell.get() == *expected })
+        {
+            return false;
+        }
+        if outputs.is_empty() {
+            return true;
+        }
+        let Ok((binding, plan)) = self.write_plan(target.0, target.1) else {
+            return false;
+        };
+        let LocalKind::Dynamic {
+            id,
+            size,
+            mutable: true,
+        } = binding.local.kind
+        else {
+            return false;
+        };
+        let super::layout::FieldEncoding::I32 { offset } = plan.encoding else {
+            return false;
+        };
+        if binding.local.world_id != world.id()
+            || offset.checked_add(4).is_none_or(|end| end > size)
+            || selected.len() != outputs.len()
+            || !selected.iter().all(|&row| (row as usize) < entities.len())
+            || plan.min.is_some_and(|min| outputs.iter().any(|&v| v < min))
+            || plan.max.is_some_and(|max| outputs.iter().any(|&v| v > max))
+        {
+            return false;
+        }
+        let Some(changes) = table.get_changed_ticks_slice_for(id) else {
+            return false;
+        };
+        let callers = table.get_changed_by_slice_for(id).into_option().flatten();
+        let tick = world.read_change_tick();
+        // SAFETY: 注册的动态组件恰是 size 个对齐 1 的已初始化字节，无析构。
+        // 各分支数组布局精确匹配；独占 World，数据、tick、调用点位于不同的 UnsafeCell 列。
+        // 所有行号和字段边界已预检，下面无可失败的字段转换或 ECS 结构变更。
+        macro_rules! column {
+            ($n:literal) => {{
+                let Some(data) = (unsafe { table.get_data_slice_for::<[u8; $n]>(id) }) else {
+                    return false;
+                };
+                std::cell::UnsafeCell::raw_get(data.as_ptr()).cast::<u8>()
+            }};
+        }
+        let base = match size {
+            4 => column!(4),
+            5 => column!(5),
+            8 => column!(8),
+            9 => column!(9),
+            12 => column!(12),
+            16 => column!(16),
+            24 => column!(24),
+            32 => column!(32),
+            _ => return false,
+        };
+        for (&row, &value) in selected.iter().zip(outputs) {
+            let row = row as usize;
+            // SAFETY: 以上独占借用和整列预检保证目标行有效，字节写入无需对齐。
+            unsafe {
+                base.add(row * size + offset)
+                    .cast::<[u8; 4]>()
+                    .write(value.to_le_bytes());
+                *changes[row].get() = tick;
+                if let Some(callers) = callers {
+                    *callers[row].get() = std::panic::Location::caller();
+                }
+            }
+        }
+        true
+    }
+}
+
 #[test]
 fn dense_chunks_only_expose_declared_columns_in_the_original_world() {
     use columns::DynamicColumns;

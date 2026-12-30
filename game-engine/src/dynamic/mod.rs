@@ -17,6 +17,12 @@ mod persist;
 mod tests;
 
 pub(crate) use adapter::{DirectReadParam, RuleReadBatch};
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnField<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) stride: usize,
+    pub(crate) boolean: bool,
+}
 pub use adapter::{RuleReadParam, RuleReadQuery, RuleReadRow};
 pub use persist::PersistError;
 

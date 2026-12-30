@@ -726,6 +726,57 @@ impl RuleReadParam<'_, '_> {
 }
 
 impl DirectReadParam<'_, '_> {
+    /// 仅在整个查询恰好覆盖一张非空密集表时借出列。槽位顺序与标量路径一致。
+    pub(crate) fn single_table<R>(
+        &self,
+        count: usize,
+        visit: impl FnOnce(
+            &[Entity],
+            &[StableEntityId],
+            &[crate::dynamic::ColumnField<'_>],
+        ) -> Option<R>,
+    ) -> Option<R> {
+        let dense = self.fallback.checked_plan().ok()?.dense.as_ref()?;
+        let mut chunks = self
+            .direct
+            .contiguous_iter()
+            .ok()?
+            .filter(|(e, _, _)| !e.is_empty());
+        let (entities, ids, chunk) = chunks.next()?;
+        if entities.len() != count
+            || ids.len() != count
+            || chunks.next().is_some()
+            || ids[0].0 == 0
+            || !ids.windows(2).all(|p| p[0].0 < p[1].0)
+        {
+            return None;
+        }
+        let mut fields = vec![
+            crate::dynamic::ColumnField {
+                bytes: &[],
+                stride: 0,
+                boolean: false
+            };
+            dense.integers.len() + dense.booleans.len()
+        ];
+        for (boolean, group) in [(false, &dense.integers), (true, &dense.booleans)] {
+            for field in group {
+                let (bytes, stride) = chunk.column(dense.columns[field.column].0)?;
+                if stride.checked_mul(count)? != bytes.len()
+                    || field.offset.checked_add(if boolean { 1 } else { 4 })? > stride
+                {
+                    return None;
+                }
+                fields[field.slot] = crate::dynamic::ColumnField {
+                    bytes: bytes.get(field.offset..)?,
+                    stride,
+                    boolean,
+                };
+            }
+        }
+        visit(entities, ids, &fields)
+    }
+
     /// 直接系统顺序遍历：纯动态且密集查询按表一次取得列并逐行解码，
     /// 其余情况回退到通用读取语义。
     pub(crate) fn visit_ordered(
