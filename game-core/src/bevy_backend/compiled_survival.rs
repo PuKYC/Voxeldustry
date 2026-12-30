@@ -26,6 +26,7 @@ use game_engine::identity::{
 };
 use game_engine::projection::ObserverId;
 use game_engine::rollback::RenderHistory;
+pub use game_engine::save_modules::{SaveModule, SaveModules};
 use game_engine::spatial::Size;
 
 use crate::actor::{LookDelta, MoveDirection};
@@ -91,6 +92,20 @@ struct CompiledSurvivalModule {
     field_slot: FieldFrameSlot,
     outputs: Option<CompiledSessionOutputs>,
     save: Option<Vec<u8>>,
+    install: InstallPlugins,
+}
+
+type InstallPlugins = Box<dyn Fn(&mut App) -> Result<(), String> + Send + Sync>;
+
+/// 在编译生存装配回调中注册可信 Rust 模块。`core:` 留给宿主检查点。
+pub fn register_save_module<M: SaveModule>(app: &mut App) -> Result<(), String> {
+    if M::ID.starts_with("core:") {
+        return Err(format!("reserved save module ID {}", M::ID));
+    }
+    app.init_resource::<SaveModules>()
+        .world_mut()
+        .resource_mut::<SaveModules>()
+        .register::<M>()
 }
 
 impl GameModule<CoreSpec> for CompiledSurvivalModule {
@@ -129,6 +144,10 @@ impl CompiledSurvivalModule {
             .simulation()
             .clone();
         local_world::install(app)?;
+        (self.install)(app).map_err(|message| ModuleBuildFailure {
+            code: "compiled_survival.plugin".into(),
+            message,
+        })?;
         let (dynamic, player_id) = if let Some(save) = &self.save {
             let packet = packet::Packet::decode(save).map_err(|error| ModuleBuildFailure {
                 code: "compiled_survival.save_decode".to_owned(),
@@ -273,7 +292,7 @@ fn bind_local_player(world: &mut World) -> Result<StableEntityId, String> {
 
 /// 独立启动编译生存后台 App。
 ///
-/// 固定 60 Hz、无体素、离线权威、仅内存；不读旧存档、不安装旧执行器，
+/// 固定 60 Hz、流式地形、离线权威、仅内存；不读旧存档、不安装旧执行器，
 /// 也不改变默认 [`run_bevy_backend`](super::run_bevy_backend) 入口。
 pub fn run_bevy_backend_compiled_survival(
     ctrl_rx: Receiver<BevyControlMsg>,
@@ -281,7 +300,31 @@ pub fn run_bevy_backend_compiled_survival(
     session: u64,
     bridge: ClientBridge,
 ) -> ExitCode {
-    run_compiled_survival(ctrl_rx, life_tx, session, bridge, None, None)
+    run_bevy_backend_compiled_survival_with_plugins(ctrl_rx, life_tx, session, bridge, None, |_| {
+        Ok(())
+    })
+}
+
+/// 在后台线程装配可信插件。`install` 在内置插件之后、新建或恢复世界之前执行。
+/// 用 `app.init_resource` 设置新世界默认值，调用 [`register_save_module`] 注册编解码器。
+/// 读档时须安装相同模块；注册失败会阻止 Started。保存使用 [`BevyControlMsg::CaptureSave`]。
+pub fn run_bevy_backend_compiled_survival_with_plugins(
+    ctrl_rx: Receiver<BevyControlMsg>,
+    life_tx: Sender<FromBevy>,
+    session: u64,
+    bridge: ClientBridge,
+    save: Option<Vec<u8>>,
+    install: impl Fn(&mut App) -> Result<(), String> + Send + Sync + 'static,
+) -> ExitCode {
+    run_compiled_survival(
+        ctrl_rx,
+        life_tx,
+        session,
+        bridge,
+        None,
+        save,
+        Box::new(install),
+    )
 }
 
 /// 与 [`run_bevy_backend_compiled_survival`] 相同，并在 `Started` 前回传真实会话表
@@ -309,6 +352,7 @@ pub fn run_bevy_backend_compiled_survival_with_tables(
             objects_tx,
         }),
         save,
+        Box::new(|_| Ok(())),
     )
 }
 
@@ -319,6 +363,7 @@ fn run_compiled_survival(
     bridge: ClientBridge,
     outputs: Option<CompiledSessionOutputs>,
     save: Option<Vec<u8>>,
+    install: InstallPlugins,
 ) -> ExitCode {
     let field_slot = bridge.field_frame_slot();
     backend::run_headless::<CoreSpec, _>(
@@ -330,6 +375,7 @@ fn run_compiled_survival(
             field_slot,
             outputs,
             save,
+            install,
         },
         bridge,
         ctrl_rx,
@@ -562,6 +608,7 @@ mod tests {
             field_slot: bridge.field_frame_slot(),
             outputs: None,
             save,
+            install: Box::new(|_| Ok(())),
         }
         .build(&mut app);
         (app, bridge)

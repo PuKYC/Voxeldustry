@@ -26,7 +26,9 @@ use crate::world::{default_plugin_selection, intern_plugin_selection};
 
 pub mod compiled_survival;
 pub use compiled_survival::{
-    run_bevy_backend_compiled_survival, run_bevy_backend_compiled_survival_with_tables,
+    register_save_module, run_bevy_backend_compiled_survival,
+    run_bevy_backend_compiled_survival_with_plugins,
+    run_bevy_backend_compiled_survival_with_tables, SaveModule, SaveModules,
 };
 
 // 消息类型由引擎定义，重导出保持 godot 侧路径不变。
