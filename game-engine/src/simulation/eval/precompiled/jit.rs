@@ -404,8 +404,15 @@ fn evaluate_with_invoke(
 ) -> Result<Option<Active>, EvalError> {
     let fire = check_trigger(trigger, tick, active)?;
     scratch.inputs.clear();
-    for (slot, value) in rule.slots.iter().zip(fields) {
-        let value = value.ok_or(EvalError::MissingField { field: slot.key })?;
+    scratch.missing.clear();
+    let mut fields = fields;
+    for slot in &rule.slots {
+        let value = fields.next().flatten();
+        scratch.missing.push(value.is_none());
+        let Some(value) = value else {
+            scratch.inputs.push(0);
+            continue;
+        };
         if field_value_type(value) != slot.address.value_type {
             return Err(EvalError::TypeMismatch {
                 field: Some(slot.key),
@@ -418,23 +425,39 @@ fn evaluate_with_invoke(
             FieldValue::Bool(v) => i32::from(v),
         });
     }
-    scratch.outputs.resize(rule.actions.len(), 0);
-    if scratch.inputs.len() != rule.slots.len() {
+    if fields.next().is_some() {
         return Err(EvalError::InvalidTriggerState);
     }
+    if rule
+        .conditions
+        .iter()
+        .any(|condition| condition_slots(condition).any(|slot| scratch.missing[slot]))
+    {
+        let (next, _) = advance_matched(active, false, trigger, tick)?;
+        return Ok(next);
+    }
+    scratch.outputs.resize(rule.actions.len(), 0);
+    let missing_action = fire
+        .then(|| first_missing_action(rule, &scratch.missing))
+        .flatten();
     let matched = invoke(&scratch.inputs, fire, &mut scratch.outputs);
     if matches!(matched, Ok(false)) {
         return Ok(None);
     }
-    let (next, fired) = advance(active, true, trigger, tick).map_err(|_| match trigger {
-        Trigger::Interval { ticks } => EvalError::TimerOverflow { now: tick, ticks },
-        Trigger::OnEnter => EvalError::InvalidTriggerState,
-    })?;
+    let (next, fired) = advance_matched(active, true, trigger, tick)?;
+    if let (Err(error), Some((action, missing))) = (&matched, &missing_action) {
+        if action_error_index(error).is_none_or(|failed| *action <= failed) {
+            return Err(missing.clone());
+        }
+    }
     matched?;
     if fired != fire {
         return Err(EvalError::InvalidTriggerState);
     }
     if fired {
+        if let Some((_, error)) = missing_action {
+            return Err(error);
+        }
         result.requests.extend_from_slice(&rule.requests);
         result.writes.extend(
             rule.actions
@@ -449,6 +472,72 @@ fn evaluate_with_invoke(
         );
     }
     Ok(next)
+}
+
+#[inline]
+fn condition_slots(condition: &super::CompiledCondition) -> impl Iterator<Item = usize> {
+    use super::{CompiledCondition, Operand};
+    let operands = match condition {
+        CompiledCondition::Eq { left, right }
+        | CompiledCondition::Lt { left, right }
+        | CompiledCondition::Lte { left, right } => [*left, *right],
+    };
+    operands.into_iter().filter_map(|operand| match operand {
+        Operand::Slot(slot) => Some(slot),
+        Operand::Const(_) => None,
+    })
+}
+
+#[inline]
+fn first_missing_action(rule: &PrecompiledRule, missing: &[bool]) -> Option<(usize, EvalError)> {
+    use super::Operand;
+    for action in &rule.actions {
+        if missing[action.write_slot] {
+            return Some((
+                action.action_index,
+                EvalError::MissingField {
+                    field: rule.slots[action.write_slot].key,
+                },
+            ));
+        }
+        for operand in [action.target, action.step] {
+            match operand {
+                Operand::Slot(slot) if missing[slot] => {
+                    return Some((
+                        action.action_index,
+                        EvalError::MissingField {
+                            field: rule.slots[slot].key,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn action_error_index(error: &EvalError) -> Option<usize> {
+    match error {
+        EvalError::NonPositiveStep { action, .. }
+        | EvalError::TargetOutOfRange { action, .. }
+        | EvalError::ResultOutOfRange { action, .. } => Some(*action),
+        _ => None,
+    }
+}
+
+#[inline]
+fn advance_matched(
+    active: Option<Active>,
+    matched: bool,
+    trigger: Trigger,
+    tick: u64,
+) -> Result<(Option<Active>, bool), EvalError> {
+    advance(active, matched, trigger, tick).map_err(|_| match trigger {
+        Trigger::Interval { ticks } => EvalError::TimerOverflow { now: tick, ticks },
+        Trigger::OnEnter => EvalError::InvalidTriggerState,
+    })
 }
 
 fn action_error(rule: &PrecompiledRule, status: i32, outputs: &[i32]) -> EvalError {

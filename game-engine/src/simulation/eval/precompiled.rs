@@ -167,6 +167,7 @@ impl Compiler {
 pub struct EvalScratch {
     inputs: Vec<i32>,
     outputs: Vec<i32>,
+    missing: Vec<bool>,
 }
 
 impl PrecompiledRule {
@@ -255,6 +256,7 @@ impl PrecompiledRule {
         EvalScratch {
             inputs: Vec::with_capacity(self.slots.len()),
             outputs: Vec::with_capacity(self.actions.len()),
+            missing: Vec::with_capacity(self.slots.len()),
         }
     }
 }
