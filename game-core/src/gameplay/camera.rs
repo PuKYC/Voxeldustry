@@ -90,6 +90,50 @@ fn wrap_pi(angle: f32) -> f32 {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CameraFlag;
 
+/// 只记录本地相机的稳定身份。位姿由参与者检查点保存，视角与表现组件在读档时重绑。
+impl game_engine::save_modules::SaveModule for CameraFlag {
+    const ID: &'static str = "core:local_view";
+    const VERSION: u32 = 1;
+
+    fn capture(world: &World) -> Result<Vec<u8>, String> {
+        let mut cameras = world.iter_entities().filter(|e| e.contains::<Self>());
+        let id = cameras
+            .next()
+            .and_then(|e| e.get::<StableEntityId>().copied())
+            .ok_or("本地相机缺少稳定身份")?;
+        if cameras.next().is_some() {
+            return Err("本地世界存在多个相机".into());
+        }
+        Ok(id.0.to_le_bytes().to_vec())
+    }
+
+    fn restore(world: &mut World, payload: &[u8]) -> Result<(), String> {
+        let id = StableEntityId(u64::from_le_bytes(
+            payload.try_into().map_err(|_| "相机身份长度错误")?,
+        ));
+        let camera = world
+            .resource::<game_engine::identity::StableEntityIndex>()
+            .entity(id)
+            .ok_or("本地相机实体缺失")?;
+        if world.get::<Transform>(camera).is_none()
+            || world.get::<LocalPlayer>(camera).is_some()
+            || world.get::<game_engine::voxel::VoxVolume>(camera).is_some()
+            || world
+                .get::<game_engine::actor::ActorInstance>(camera)
+                .is_some()
+        {
+            return Err("本地相机身份无效".into());
+        }
+        world.entity_mut(camera).insert((
+            CameraFlag,
+            CameraView::default(),
+            game_engine::spatial::Size(None),
+            PresentedTransform::default(),
+        ));
+        Ok(())
+    }
+}
+
 /// 相机当前视角（要同步给客户端的那份）。
 ///
 /// 与 `Facing` 同形但是**独立组件**：同步表只认它，于是「哪些朝向会下发」

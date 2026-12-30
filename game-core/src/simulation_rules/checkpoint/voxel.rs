@@ -31,6 +31,10 @@ use crate::voxel::stream::VoxelStreamConfig;
 use crate::voxel::terrain::TerrainConfig;
 use crate::world::WorldSeed;
 
+mod partitioned;
+
+pub(super) use partitioned::{decode_partitioned_module, reject_unexpected_chunks};
+
 const MAGIC: &[u8; 8] = b"VXCKVOX1";
 const FORMAT_VERSION: u8 = 2;
 const MAX_VOXEL_BODIES: usize = 4096;
@@ -116,6 +120,21 @@ impl CaptureBudget {
         self.edits = next_edits;
         self.bytes = next_bytes;
         Ok(())
+    }
+}
+
+trait VoxelEditBudget: Sized {
+    fn new(body_count: usize) -> Result<Self, CheckpointError>;
+    fn add_edit(&mut self, content_len: usize) -> Result<(), CheckpointError>;
+}
+
+impl VoxelEditBudget for CaptureBudget {
+    fn new(body_count: usize) -> Result<Self, CheckpointError> {
+        Self::for_bodies(body_count)
+    }
+
+    fn add_edit(&mut self, content_len: usize) -> Result<(), CheckpointError> {
+        Self::add_edit(self, content_len)
     }
 }
 
@@ -333,6 +352,44 @@ pub(super) fn capture_module(
     world: &World,
     subjects: &BTreeSet<u64>,
 ) -> Result<Option<ModuleSnapshot>, CheckpointError> {
+    let Some(checkpoint) = collect_checkpoint::<CaptureBudget>(world, subjects)? else {
+        return Ok(None);
+    };
+    let payload = checkpoint.encode()?;
+    Ok(Some(ModuleSnapshot {
+        id: VOXEL_MODULE_ID.to_owned(),
+        version: VOXEL_MODULE_VERSION,
+        payload,
+    }))
+}
+
+/// 捕获分块体素模块：全局模块只保存地形身份与分块根哈希，块内容放入独立分块列表。
+type PartitionedModule = (ModuleSnapshot, Vec<Vec<u8>>);
+
+pub(super) fn capture_partitioned_module(
+    world: &World,
+    subjects: &BTreeSet<u64>,
+) -> Result<Option<PartitionedModule>, CheckpointError> {
+    let Some(checkpoint) =
+        collect_checkpoint::<partitioned::PartitionCaptureBudget>(world, subjects)?
+    else {
+        return Ok(None);
+    };
+    let (payload, chunks) = partitioned::encode_partitioned(&checkpoint)?;
+    Ok(Some((
+        ModuleSnapshot {
+            id: VOXEL_MODULE_ID.to_owned(),
+            version: VOXEL_MODULE_VERSION,
+            payload,
+        },
+        chunks,
+    )))
+}
+
+fn collect_checkpoint<B: VoxelEditBudget>(
+    world: &World,
+    subjects: &BTreeSet<u64>,
+) -> Result<Option<VoxelCheckpoint>, CheckpointError> {
     let Some(&config) = world.get_resource::<VoxelCheckpointConfig>() else {
         if world_present(world) {
             return Err(CheckpointError::VoxelConfigMissing);
@@ -355,7 +412,7 @@ pub(super) fn capture_module(
             body_entities.len(),
         ));
     }
-    let mut capture_budget = CaptureBudget::for_bodies(body_entities.len())?;
+    let mut capture_budget = B::new(body_entities.len())?;
     let mut bodies: BTreeMap<BodyKey, BodyRecord> = body_entities
         .iter()
         .map(|(&body, &(_, voxel_size_bits))| {
@@ -464,17 +521,11 @@ pub(super) fn capture_module(
             .insert(key, bytes);
     }
 
-    let checkpoint = VoxelCheckpoint {
+    Ok(Some(VoxelCheckpoint {
         seed: config.seed,
         generator_version: config.generator_version,
         biome: config.biome,
         bodies,
-    };
-    let payload = checkpoint.encode()?;
-    Ok(Some(ModuleSnapshot {
-        id: VOXEL_MODULE_ID.to_owned(),
-        version: VOXEL_MODULE_VERSION,
-        payload,
     }))
 }
 
@@ -765,12 +816,16 @@ struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self, CheckpointError> {
-        if bytes.len() > MAX_MODULE_PAYLOAD_BYTES {
-            return Err(budget(
-                "module payload",
-                MAX_MODULE_PAYLOAD_BYTES,
-                bytes.len(),
-            ));
+        Self::bounded(bytes, MAX_MODULE_PAYLOAD_BYTES, "module payload")
+    }
+
+    fn bounded(
+        bytes: &'a [u8],
+        limit: usize,
+        resource: &'static str,
+    ) -> Result<Self, CheckpointError> {
+        if bytes.len() > limit {
+            return Err(budget(resource, limit, bytes.len()));
         }
         Ok(Self { bytes, pos: 0 })
     }
@@ -883,7 +938,7 @@ mod tests {
     const GENERATOR_VERSION: u32 = 7;
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    fn candidate_host(configured: bool) -> App {
+    pub(super) fn candidate_host(configured: bool) -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(CompiledSurvivalHost::builtin().expect("生存宿主应可编译"));
@@ -897,7 +952,7 @@ mod tests {
         app
     }
 
-    fn live_host(configured: bool) -> App {
+    pub(super) fn live_host(configured: bool) -> App {
         let mut app = candidate_host(configured);
         app.finish();
         app.cleanup();
@@ -908,7 +963,7 @@ mod tests {
         app
     }
 
-    fn module<'a>(
+    pub(super) fn module<'a>(
         snapshot: &'a GlobalSnapshot,
         id: &str,
     ) -> &'a game_engine::snapshot::ModuleSnapshot {
@@ -926,7 +981,7 @@ mod tests {
         }
     }
 
-    fn spawn_body(app: &mut App, id: u64) -> Entity {
+    pub(super) fn spawn_body(app: &mut App, id: u64) -> Entity {
         app.world_mut()
             .spawn((StableEntityId(id), VoxVolume::new(FixedPoint::from_num(1))))
             .id()
@@ -942,7 +997,7 @@ mod tests {
         tree
     }
 
-    fn install_edit(app: &mut App, entity: Entity, key: ChunkKey, material: u8) {
+    pub(super) fn install_edit(app: &mut App, entity: Entity, key: ChunkKey, material: u8) {
         let tree = build_tree(app, material);
         app.world_mut()
             .entity_mut(entity)
@@ -951,7 +1006,7 @@ mod tests {
             .insert_chunk(key, tree);
     }
 
-    fn exported_chunk(key: ChunkKey, material: u8) -> Vec<u8> {
+    pub(super) fn exported_chunk(key: ChunkKey, material: u8) -> Vec<u8> {
         let mut interner = VoxInterner::<u8>::with_memory_budget(64 * 1024);
         let mut volume = VoxVolume::new(FixedPoint::from_num(1));
         let mut tree = VoxTree::<u8>::new(MaxDepth::new(CHUNK_DEPTH));
@@ -971,7 +1026,7 @@ mod tests {
             .expect("体素主体")
     }
 
-    fn voxel_material(world: &mut World, entity: Entity, key: ChunkKey) -> Option<u8> {
+    pub(super) fn voxel_material(world: &mut World, entity: Entity, key: ChunkKey) -> Option<u8> {
         let volume = world.get::<VoxVolume>(entity)?;
         let tree = volume.get_chunk(&key)?;
         let interner = world.resource::<VoxelInterner>();

@@ -73,7 +73,7 @@ pub enum BevyControlMsg {
     Custom(String),
 }
 
-/// 由支持单文件导出的游戏模块注册。runner 只传递字节，不访问文件系统。
+/// 由支持快照导出的游戏模块注册。runner 只传递字节，不访问文件系统。
 #[derive(Resource)]
 pub struct SaveEncoder(pub fn(&mut World) -> Result<Vec<u8>, String>);
 

@@ -1,16 +1,17 @@
 extends SceneTree
 ## 编译生存 GDExtension headless 冒烟（真实 BevyAppManager）。
 ##
-## 验证 start_bevy_compiled_survival() 能真实启动固定 60 Hz 编译生存会话，
-## 发布真实会话表与 owner 授权字段帧，并在 request_stop 后以退出码 0 正常停机。
-## 所有等待都有有限超时，任一检查失败以非零退出。
+## 验证 start_bevy_compiled_survival() 能真实启动固定 60 Hz 编译生存会话
+## （含编译流式体素地形，不假设非体素），发布真实会话表与 owner 授权字段帧，
+## 并在 request_stop 后以退出码 0 正常停机。所有等待都有有限超时。
 ##
 ## 运行（需 godot-project/bin/debug 下已构建 GDExtension）：
 ##   godot --headless --path godot-project --script res://test/compiled_survival_smoke.gd
 
 const START_TIMEOUT_MS := 90000
-const FIELD_TIMEOUT_MS := 15000
-const STOP_TIMEOUT_MS := 30000
+## 流式体素世界首帧可能晚于纯逻辑会话；与后端编译生存集成测试的 45 秒预算一致。
+const FIELD_TIMEOUT_MS := 45000
+const STOP_TIMEOUT_MS := 45000
 const LOCAL_OBSERVER := 1
 const HUNGER_ALIASES := ["hunger_current", "hunger_max"]
 

@@ -1,9 +1,16 @@
 //! 显式新版流式持久化适配器。
 //!
 //! 旧 `SaveStore` / 旧卸载消息路径在新版模拟宿主下按原有约定 fail closed。
-//! 本模块提供显式开关 [`install_compiled_stream_slot`]：调用方已经创建或打开并
-//! 绑定了一个 [`SurvivalSlot`]，安装后由 `Last` 的独占系统在完整步边界处理
-//! [`PendingUnloads`] 以及正常退出自动保存：
+//! 本模块提供两个显式开关：
+//!
+//! - [`install_compiled_stream_slot`]：调用方已经创建或打开并绑定了一个
+//!   [`SurvivalSlot`]，卸载批次成功写入槽位后才转存编辑；
+//! - [`install_memory_stream`]：不绑定 `SurvivalSlot`，卸载成功仅把编辑保留在
+//!   [`UnloadedVoxelEdits`] 中，由宿主主动导出快照；内存模式不受单批
+//!   `MAX_MODULE_PAYLOAD_BYTES` 总字节上限约束。
+//!
+//! 两者安装后共用同一个 `CompiledStreamSlot` 卸载/重载流程，由 `Last` 的独占
+//! 系统在完整步边界处理 [`PendingUnloads`] 以及正常退出自动保存：
 //!
 //! 1. 筛掉重新请求（`StreamWanted` / `ResidencyTable`）与驻留锁定（`resident_chunks`）
 //!    的区块，保留它们的 pending；
@@ -43,10 +50,17 @@ use super::{body_entity, PendingUnloads, StreamStats, StreamWanted};
 
 /// 已显式安装的新版流式持久化句柄资源。
 ///
-/// 存在即代表已安装适配器；`SurvivalSlot` 由本适配器独占持有与推进代次。
+/// 存在即代表已安装适配器；槽位模式由本适配器独占持有 `SurvivalSlot` 并推进
+/// 代次，内存模式不持有槽位、只保留 [`UnloadedVoxelEdits`]。
 #[derive(Resource)]
 pub struct CompiledStreamSlot {
-    slot: SurvivalSlot,
+    slot: Option<SurvivalSlot>,
+}
+
+impl CompiledStreamSlot {
+    fn is_memory(&self) -> bool {
+        self.slot.is_none()
+    }
 }
 
 /// 新版流式持久化保存状态（可见失败/成功记录）。
@@ -65,6 +79,23 @@ pub struct CompiledStreamSaveStatus {
 /// `slot` 必须已经通过 `SurvivalSlot::create` / `open` 绑定到 `app` 的 World。
 /// 索引 [`UnloadedVoxelEdits`] 只在这里初始化；运行期缺失不会重建空索引。
 pub fn install_compiled_stream_slot(app: &mut App, slot: SurvivalSlot) -> Result<(), String> {
+    install_compiled_stream(app, Some(slot))
+}
+
+/// 显式安装纯内存编译流式适配器（供 Godot 编译生存世界使用）。
+///
+/// 复用 [`CompiledStreamSlot`] 的卸载/重载流程，但不持有 `SurvivalSlot`：卸载
+/// 编辑块无需落盘，成功后编辑字节保留在 [`UnloadedVoxelEdits`] 中，由宿主主动
+/// 导出快照。内存模式不受单批 `MAX_MODULE_PAYLOAD_BYTES` 上限约束，确保编辑总量
+/// 超过 256 KiB 时仍可卸载；预采集、缺索引/配置、故障、只读/副本等异常仍保留
+/// pending 与活区块，不丢编辑。已安装适配器时保持原状（不影响原有槽）。
+pub(crate) fn install_memory_stream(app: &mut App) {
+    if let Err(error) = install_compiled_stream(app, None) {
+        warn!("stream: {error}，忽略内存流式安装");
+    }
+}
+
+fn install_compiled_stream(app: &mut App, slot: Option<SurvivalSlot>) -> Result<(), String> {
     if app.world().contains_resource::<CompiledStreamSlot>() {
         return Err("新版流式持久化适配器已经安装".to_string());
     }
@@ -137,9 +168,38 @@ fn fail_missing_index(world: &mut World, action: &str) -> String {
     message
 }
 
+fn commit_memory_unloads(world: &mut World) -> Result<(), String> {
+    if let Some(fault) = world
+        .get_resource::<SimulationState>()
+        .and_then(|state| state.fault())
+        .cloned()
+    {
+        let message = format!("模拟运行时已故障，禁止内存卸载：{fault}");
+        record_save_failure(world, message.clone());
+        return Err(message);
+    }
+    if let Err(reason) = crate::world::save::check_write_role(world) {
+        let message = format!("当前世界角色禁止内存卸载：{reason}");
+        record_save_failure(world, message.clone());
+        return Err(message);
+    }
+    if let Some(mut status) = world.get_resource_mut::<CompiledStreamSaveStatus>() {
+        status.last_error = None;
+    }
+    Ok(())
+}
+
 fn save_compiled_slot(world: &mut World) -> Result<u64, String> {
     if !world.contains_resource::<CompiledStreamSlot>() {
         let message = "新版流式持久化适配器未安装".to_string();
+        record_save_failure(world, message.clone());
+        return Err(message);
+    }
+    if world
+        .get_resource::<CompiledStreamSlot>()
+        .is_some_and(CompiledStreamSlot::is_memory)
+    {
+        let message = "内存流式世界没有 SurvivalSlot，快照由宿主主动导出".to_string();
         record_save_failure(world, message.clone());
         return Err(message);
     }
@@ -159,6 +219,8 @@ fn save_compiled_slot(world: &mut World) -> Result<u64, String> {
     let result = world.resource_scope::<CompiledStreamSlot, _>(|world, mut compiled| {
         compiled
             .slot
+            .as_mut()
+            .expect("内存流式模式已在保存前拒绝")
             .save(world)
             .map(|info| info.generation)
             .map_err(|error| error.to_string())
@@ -260,6 +322,9 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
         return;
     }
 
+    let memory_stream = world
+        .get_resource::<CompiledStreamSlot>()
+        .is_some_and(CompiledStreamSlot::is_memory);
     // 索引只在安装时初始化；运行期缺失不得重建空索引，直接阻止并显式故障。
     if !world.contains_resource::<UnloadedVoxelEdits>() {
         let action = if has_pending {
@@ -345,7 +410,9 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
                     edited_total = edited_total
                         .checked_add(bytes.len())
                         .ok_or_else(|| "待卸载编辑字节总量溢出".to_string())?;
-                    if edited_total > MAX_MODULE_PAYLOAD_BYTES {
+                    // 槽位模式受单个快照模块负载上限约束；内存模式由宿主分段导出，
+                    // 卸载批次不受该上限约束，避免超过 256 KiB 的编辑永远无法卸载。
+                    if !memory_stream && edited_total > MAX_MODULE_PAYLOAD_BYTES {
                         return Err(format!(
                             "待卸载编辑字节总量 {edited_total} 超过上限 {MAX_MODULE_PAYLOAD_BYTES}"
                         ));
@@ -374,17 +441,28 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
         }
     };
 
-    // 整批（卸载 + 同帧退出自动保存）只保存一次；失败/故障/副本/未绑定都保留现场。
-    match save_compiled_slot(world) {
-        Ok(generation) => {
-            debug!("stream: 新版流式末步已保存槽位第 {} 代", generation);
-        }
-        Err(_) => {
+    // 槽位模式整批（卸载 + 同帧退出自动保存）只保存一次；内存模式不落盘，只校验
+    // 异常并保留卸载编辑。失败/故障/副本/只读都保留现场。
+    if memory_stream {
+        if commit_memory_unloads(world).is_err() {
             if exit_save {
                 escalate_exit_failure(world);
             }
             update_pending_stat(world);
             return;
+        }
+    } else {
+        match save_compiled_slot(world) {
+            Ok(generation) => {
+                debug!("stream: 新版流式末步已保存槽位第 {} 代", generation);
+            }
+            Err(_) => {
+                if exit_save {
+                    escalate_exit_failure(world);
+                }
+                update_pending_stat(world);
+                return;
+            }
         }
     }
 
@@ -632,7 +710,11 @@ mod tests {
     fn expected_generation(app: &mut App) -> u64 {
         app.world_mut()
             .resource_scope::<CompiledStreamSlot, _>(|_, compiled| {
-                compiled.slot.expected_generation()
+                compiled
+                    .slot
+                    .as_ref()
+                    .expect("槽位模式必须持有 SurvivalSlot")
+                    .expected_generation()
             })
     }
 
@@ -1450,6 +1532,295 @@ mod tests {
                 "退出保存失败不得报告成功"
             );
             assert_eq!(disk_generation(&root), None);
+        }
+    }
+
+    fn memory_app() -> App {
+        let mut app = stream_app();
+        install_memory_stream(&mut app);
+        app
+    }
+
+    fn install_dense_edit(app: &mut App, entity: Entity, body: BodyKey, key: ChunkKey, salt: u32) {
+        let mut tree = VoxTree::<u8>::new(MaxDepth::new(CHUNK_DEPTH));
+        {
+            let mut interner = app.world_mut().resource_mut::<VoxelInterner>();
+            tree.fill(interner.inner_mut(), salt as u8);
+            for x in 0..32u32 {
+                for y in 0..32u32 {
+                    for z in 0..32u32 {
+                        let hash = x.wrapping_mul(0x9E37_79B1)
+                            ^ y.wrapping_mul(0x85EB_CA6B)
+                            ^ z.wrapping_mul(0xC2B2_AE35)
+                            ^ salt.wrapping_mul(0x27D4_EB2D);
+                        let _ = tree.set(
+                            interner.inner_mut(),
+                            IVec3::new(x as i32, y as i32, z as i32),
+                            (hash >> 24) as u8,
+                        );
+                    }
+                }
+            }
+        }
+        app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<VoxVolume>()
+            .expect("body 必须带 VoxVolume")
+            .insert_chunk(key, tree);
+        app.world_mut()
+            .resource_mut::<VoxelDirtySet>()
+            .mark_edited_for(Some(body), key, VoxelBox::FULL);
+    }
+
+    fn pending_memory_app() -> (App, Entity, BodyKey, ChunkKey) {
+        let mut app = memory_app();
+        let key = ChunkKey::new(6, 0, 0);
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, key, 3);
+        demote(&mut app, body, key);
+        (app, entity, body, key)
+    }
+
+    fn assert_memory_retained(app: &mut App, entity: Entity, body: BodyKey, key: ChunkKey) {
+        assert!(app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body, key)));
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(will_unloads(app).is_empty(), "失败不得发旧卸载消息");
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 0);
+        assert_eq!(app.world().resource::<StreamStats>().pending_unloads, 1);
+        assert!(app
+            .world()
+            .get_resource::<UnloadedVoxelEdits>()
+            .is_none_or(UnloadedVoxelEdits::is_empty));
+        let status = app.world().resource::<CompiledStreamSaveStatus>();
+        assert_eq!(status.saves, 0);
+        assert_eq!(status.last_generation, None);
+        assert!(status.last_error.is_some(), "失败必须有可见错误");
+    }
+
+    #[test]
+    fn memory_stream_unloads_and_reloads_using_unloaded_edits_only() {
+        let key = ChunkKey::new(7, 0, 0);
+        let mut app = memory_app();
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, key, 5);
+        let expected = volume_export(&app, entity, key);
+
+        demote(&mut app, body, key);
+        assert!(app
+            .world()
+            .resource::<PendingUnloads>()
+            .0
+            .contains_key(&(body, key)));
+        assert!(app.world().resource::<UnloadedVoxelEdits>().is_empty());
+        last(&mut app);
+        assert_eq!(
+            app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+            Some(expected.as_slice()),
+            "内存模式卸载必须保留编辑字节"
+        );
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 1);
+        assert_eq!(app.world().resource::<StreamStats>().pending_unloads, 0);
+        assert!(will_unloads(&mut app).is_empty());
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 0, "内存模式不写槽位");
+            assert_eq!(status.last_generation, None);
+            assert!(status.last_error.is_none());
+        }
+
+        // 重载复用既有 UnloadedVoxelEdits 安装路径。
+        upgrade(&mut app, body, key);
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert_eq!(volume_export(&app, entity, key), expected);
+        assert!(app.world().resource::<UnloadedVoxelEdits>().is_empty());
+        assert_eq!(app.world().resource::<StreamStats>().generated, 0);
+        assert_eq!(app.world().resource::<StreamStats>().loaded_from_store, 1);
+
+        // 内存模式显式槽位保存必须拒绝；随后正常退出卸载仍只保留在内存。
+        let error = save_compiled_stream(app.world_mut()).expect_err("内存模式不得写槽位");
+        assert!(error.contains("SurvivalSlot") || error.contains("宿主主动导出"));
+        assert!(app
+            .world()
+            .resource::<CompiledStreamSaveStatus>()
+            .last_error
+            .is_some());
+        demote(&mut app, body, key);
+        app.world_mut().insert_resource(BackendShutdown);
+        last(&mut app);
+        assert!(!app.world().contains_resource::<BackendShutdown>());
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert_eq!(
+            app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+            Some(expected.as_slice())
+        );
+        assert!(app
+            .world()
+            .resource::<CompiledStreamSaveStatus>()
+            .last_error
+            .is_none());
+    }
+
+    #[test]
+    fn memory_stream_unloads_edits_over_payload_limit_and_reloads() {
+        let keys = [
+            ChunkKey::new(10, 0, 0),
+            ChunkKey::new(11, 0, 0),
+            ChunkKey::new(12, 0, 0),
+            ChunkKey::new(13, 0, 0),
+        ];
+        let mut app = memory_app();
+        let (entity, body) = spawn_body(&mut app);
+        let mut expected = Vec::new();
+        let mut total_bytes = 0usize;
+        for (index, &key) in keys.iter().enumerate() {
+            install_dense_edit(&mut app, entity, body, key, index as u32 + 1);
+            let bytes = volume_export(&app, entity, key);
+            total_bytes += bytes.len();
+            expected.push(bytes);
+        }
+        assert!(
+            total_bytes > MAX_MODULE_PAYLOAD_BYTES,
+            "测试编辑总量必须超过 256 KiB，实际 {total_bytes}"
+        );
+
+        for &key in &keys {
+            demote(&mut app, body, key);
+        }
+        last(&mut app);
+        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert_eq!(
+            app.world().resource::<StreamStats>().unloaded,
+            keys.len() as u64
+        );
+        {
+            let edits = app.world().resource::<UnloadedVoxelEdits>();
+            let volume = app.world().get::<VoxVolume>(entity).expect("body volume");
+            for (&key, bytes) in keys.iter().zip(&expected) {
+                assert!(!volume.contains_chunk(&key));
+                assert_eq!(edits.get(body, key), Some(bytes.as_slice()));
+            }
+        }
+        assert!(app
+            .world()
+            .resource::<CompiledStreamSaveStatus>()
+            .last_error
+            .is_none());
+
+        for &key in &keys {
+            upgrade(&mut app, body, key);
+        }
+        assert!(app.world().resource::<UnloadedVoxelEdits>().is_empty());
+        let volume = app.world().get::<VoxVolume>(entity).expect("body volume");
+        for (&key, bytes) in keys.iter().zip(&expected) {
+            assert!(volume.contains_chunk(&key));
+            assert_eq!(&volume_export(&app, entity, key), bytes);
+        }
+        assert_eq!(app.world().resource::<StreamStats>().generated, 0);
+    }
+
+    #[test]
+    fn memory_stream_failures_keep_pending_and_live_chunks_without_losing_edits() {
+        // 缺少检查点配置：保留现场；恢复配置后可重试成功且不丢编辑。
+        {
+            let (mut app, entity, body, key) = pending_memory_app();
+            let expected = volume_export(&app, entity, key);
+            let config = app
+                .world_mut()
+                .remove_resource::<VoxelCheckpointConfig>()
+                .expect("测试装配应有 VoxelCheckpointConfig");
+            last(&mut app);
+            assert_memory_retained(&mut app, entity, body, key);
+            app.world_mut().insert_resource(config);
+            last(&mut app);
+            assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+            assert!(!app
+                .world()
+                .get::<VoxVolume>(entity)
+                .expect("body volume")
+                .contains_chunk(&key));
+            assert_eq!(
+                app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+                Some(expected.as_slice())
+            );
+            assert!(app
+                .world()
+                .resource::<CompiledStreamSaveStatus>()
+                .last_error
+                .is_none());
+        }
+        // 缺少卸载编辑索引：不得重建空索引，阻止卸载并显式故障。
+        {
+            let (mut app, entity, body, key) = pending_memory_app();
+            let _ = app.world_mut().remove_resource::<UnloadedVoxelEdits>();
+            last(&mut app);
+            assert_memory_retained(&mut app, entity, body, key);
+            assert!(!app.world().contains_resource::<UnloadedVoxelEdits>());
+            assert!(
+                game_engine::simulation::state(app.world())
+                    .expect("SimulationState")
+                    .fault()
+                    .is_some(),
+                "缺索引必须显式故障"
+            );
+        }
+        // 运行时故障。
+        {
+            let (mut app, entity, body, key) = pending_memory_app();
+            app.world_mut()
+                .resource_mut::<game_engine::simulation::SimulationState>()
+                .fail_host("memory unload fault");
+            last(&mut app);
+            assert_memory_retained(&mut app, entity, body, key);
+        }
+        // 副本角色。
+        {
+            let (mut app, entity, body, key) = pending_memory_app();
+            app.world_mut()
+                .insert_resource(SimulationRole::ClientReplica);
+            last(&mut app);
+            assert_memory_retained(&mut app, entity, body, key);
+            assert_eq!(app.world().resource::<StreamStats>().unloaded, 0);
+        }
+        // 预采集失败（缺少 VoxelInterner）：保留 pending 与活区块。
+        {
+            let (mut app, entity, body, key) = pending_memory_app();
+            let interner = app
+                .world_mut()
+                .remove_resource::<VoxelInterner>()
+                .expect("测试装配应有 VoxelInterner");
+            last(&mut app);
+            assert_memory_retained(&mut app, entity, body, key);
+            app.world_mut().insert_resource(interner);
+            let expected = volume_export(&app, entity, key);
+            last(&mut app);
+            assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+            assert_eq!(
+                app.world().resource::<UnloadedVoxelEdits>().get(body, key),
+                Some(expected.as_slice())
+            );
         }
     }
 }

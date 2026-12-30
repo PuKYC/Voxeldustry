@@ -5,7 +5,7 @@ extends SceneTree
 const LAUNCHER := preload("res://ui/world/world_launcher.gd")
 const WORLD_GAME := preload("res://ui/world/world_game.gd")
 const MENU := preload("res://ui/world/world_launcher_menu.tscn")
-const MAX_SAVE_BYTES := 1048576
+const WORLD_SAVE := preload("res://bevy_client/world_save.gd")
 
 var failures := PackedStringArray()
 
@@ -69,17 +69,22 @@ func _initialize() -> void:
 func _run() -> void:
 	var base := "user://launcher-check-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
 	var save_root := base.path_join("worlds")
-	if not _write_file(save_root.path_join("Existing.save"), PackedByteArray([10, 20, 30])) \
-			or not _write_file(save_root.path_join("Empty.save"), PackedByteArray()) \
-			or not _write_file(save_root.path_join("ignored.tmp"), PackedByteArray([1])) \
-			or not _write_file(save_root.path_join("Old/world.meta"), PackedByteArray()):
+	var existing_package := _write_save(save_root.path_join("Existing.save"),
+		_snapshot_bytes(7), [PackedByteArray([10, 20, 30]), PackedByteArray([40, 50])])
+	var fixture_ok := not existing_package.is_empty() \
+		and _write_file(save_root.path_join("Empty.save"), PackedByteArray()) \
+		and _write_file(save_root.path_join("ignored.tmp"), PackedByteArray([1])) \
+		and _write_file(save_root.path_join("Old/world.meta"), PackedByteArray())
+	if not fixture_ok:
 		push_error("cannot create isolated test fixture")
 		quit(1)
 		return
 	_check_main_entry()
-	_check_list_and_load(save_root)
+	_check_list_and_load(save_root, existing_package)
 	_check_create(base)
 	_check_limits(base)
+	_check_corruption(base)
+	_check_world_save(base)
 	await _check_world_game(base)
 	await _check_mobile(base)
 	_remove_dir(base)
@@ -99,6 +104,48 @@ func _write_file(path: String, data: PackedByteArray) -> bool:
 		file.store_buffer(data)
 	file.close()
 	return true
+
+
+func _snapshot_bytes(tick: int, version: int = 3) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.resize(18)
+	var magic := "VXSNAP01".to_ascii_buffer()
+	for index in 8:
+		bytes[index] = magic[index]
+	bytes[8] = version & 0xFF
+	bytes[9] = (version >> 8) & 0xFF
+	for index in 8:
+		bytes[10 + index] = (tick >> (index * 8)) & 0xFF
+	return bytes
+
+
+func _append_u32_le(bytes: PackedByteArray, value: int) -> void:
+	bytes.append(value & 0xFF)
+	bytes.append((value >> 8) & 0xFF)
+	bytes.append((value >> 16) & 0xFF)
+	bytes.append((value >> 24) & 0xFF)
+
+
+func _package_bytes(global_snapshot: PackedByteArray, chunks: Array) -> PackedByteArray:
+	var out := PackedByteArray()
+	out.append_array("VXWORLD1".to_ascii_buffer())
+	_append_u32_le(out, global_snapshot.size())
+	out.append_array(global_snapshot)
+	_append_u32_le(out, chunks.size())
+	for raw_chunk in chunks:
+		var chunk: PackedByteArray = raw_chunk
+		_append_u32_le(out, chunk.size())
+		out.append_array(chunk)
+	return out
+
+
+func _write_save(path: String, global_snapshot: PackedByteArray, chunks: Array) -> PackedByteArray:
+	var package := _package_bytes(global_snapshot, chunks)
+	var result: Dictionary = WORLD_SAVE.write_package(path, package)
+	if not bool(result.get("ok", false)):
+		push_error("cannot write save fixture %s: %s" % [path, result.get("error", "?")])
+		return PackedByteArray()
+	return package
 
 
 func _make_launcher(save_root: String, client: FakeClient, accepted: Array):
@@ -130,13 +177,13 @@ func _check_main_entry() -> void:
 	check(not ("world_copy_config.gd" in files), "unused world_copy_config dependency is removed")
 
 
-func _check_list_and_load(save_root: String) -> void:
+func _check_list_and_load(save_root: String, existing_package: PackedByteArray) -> void:
 	var client := FakeClient.new()
 	var accepted: Array = []
 	var ui = _make_launcher(save_root, client, accepted)
 	check(ui._slots.item_count() == 2 and ui._slot_paths == PackedStringArray([
 		save_root.path_join("Empty.save"), save_root.path_join("Existing.save")]),
-		"lists only direct *.save files, ignoring old directories and temp files")
+		"lists only direct *.save files, ignoring chunk directories and temp files")
 	check(not ui._load.disabled and ui._slots.selected == 0,
 		"existing saves enable load and select the first entry")
 	check(not ui.has_method("_begin_copy") and not ui.has_method("_add_slots"),
@@ -147,9 +194,9 @@ func _check_list_and_load(save_root: String) -> void:
 	check(not ui._busy, "empty save failure leaves launcher usable")
 	ui._slots.select(1)
 	ui._load.pressed.emit()
-	check(client.started == [PackedByteArray([10, 20, 30])]
+	check(client.started == [existing_package]
 		and accepted == [save_root.path_join("Existing.save")],
-		"load passes save bytes to start_world and reports its path")
+		"load reconstructs complete package from manifest and chunks")
 	check(ui._busy, "accepted load is single shot")
 	ui._load.pressed.emit()
 	check(client.started.size() == 1 and accepted.size() == 1,
@@ -179,7 +226,10 @@ func _check_list_and_load(save_root: String) -> void:
 
 func _check_create(base: String) -> void:
 	var save_root := base.path_join("fixture-worlds")
-	_write_file(save_root.path_join("Existing.save"), PackedByteArray([1, 2, 3]))
+	var existing_path := save_root.path_join("Existing.save")
+	var existing_bytes := _write_save(existing_path, _snapshot_bytes(1), [PackedByteArray([1, 2, 3])])
+	if existing_bytes.is_empty():
+		check(false, "create fixture save writes")
 	var client := FakeClient.new()
 	var accepted: Array = []
 	var ui = _make_launcher(save_root, client, accepted)
@@ -189,7 +239,7 @@ func _check_create(base: String) -> void:
 		ui._name_input.text = invalid
 		ui._confirm.pressed.emit()
 		check(client.started.is_empty(), "invalid or existing name is rejected: %s" % invalid)
-	check(FileAccess.get_file_as_bytes(save_root.path_join("Existing.save")) == PackedByteArray([1, 2, 3]),
+	check(WORLD_SAVE.read_package(existing_path).get("data") == existing_bytes,
 		"rejected names never overwrite an existing save")
 	ui._name_input.text = "Canceled"
 	ui._cancel_button.pressed.emit()
@@ -238,7 +288,7 @@ func _check_limits(base: String) -> void:
 	var root := base.path_join("limits-worlds")
 	_write_file(root.path_join("Empty.save"), PackedByteArray())
 	var oversized := PackedByteArray()
-	oversized.resize(MAX_SAVE_BYTES + 1)
+	oversized.resize(WORLD_SAVE.MAX_MANIFEST_BYTES + 1)
 	_write_file(root.path_join("TooBig.save"), oversized)
 	var client := FakeClient.new()
 	var accepted: Array = []
@@ -247,10 +297,154 @@ func _check_limits(base: String) -> void:
 	ui._slots.select(ui._slot_paths.find(root.path_join("TooBig.save")))
 	ui._load.pressed.emit()
 	check(client.started.is_empty() and ui._error.visible and ui._error.text.contains("上限"),
-		"save larger than 1 MiB is rejected before start_world")
+		"manifest larger than 8 MiB is rejected before start_world")
 	check(not ui._busy, "oversized save failure leaves launcher usable")
 	ui.free()
 	client.free()
+
+
+func _check_corruption(base: String) -> void:
+	var root := base.path_join("corrupt-worlds")
+	_write_file(root.path_join("BadJson.save"), "not json".to_utf8_buffer())
+	var missing_path := root.path_join("MissingChunk.save")
+	var missing_global := _snapshot_bytes(2)
+	var missing_chunk := PackedByteArray([7, 7, 7])
+	_write_save(missing_path, missing_global, [missing_chunk])
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(
+		WORLD_SAVE.chunk_directory(missing_path).path_join(
+			WORLD_SAVE.sha256_hex(missing_chunk))))
+	var bad_path := root.path_join("BadChunk.save")
+	var bad_global := _snapshot_bytes(3)
+	var bad_chunk := PackedByteArray([8, 8, 8])
+	_write_save(bad_path, bad_global, [bad_chunk])
+	_write_file(WORLD_SAVE.chunk_directory(bad_path).path_join(
+		WORLD_SAVE.sha256_hex(bad_chunk)), PackedByteArray([9, 9, 9]))
+	var client := FakeClient.new()
+	var accepted: Array = []
+	var ui = _make_launcher(root, client, accepted)
+	check(ui._slot_paths.size() == 3, "corrupt save fixtures are listed")
+	for path in [root.path_join("BadJson.save"), missing_path, bad_path]:
+		ui._slots.select(ui._slot_paths.find(path))
+		ui._load.pressed.emit()
+		check(client.started.is_empty() and ui._error.visible and not ui._busy
+			and not ui._error.text.is_empty(),
+			"corrupt save is rejected before start_world: %s" % path.get_file())
+	ui.free()
+	client.free()
+
+
+func _check_world_save(base: String) -> void:
+	var root := base.path_join("world-save-check")
+	var path := root.path_join("World.save")
+	var global_one := _snapshot_bytes(42)
+	var chunk_a := PackedByteArray([1, 2, 3, 4])
+	var chunk_b := PackedByteArray([5, 6, 7, 8])
+	var chunk_c := PackedByteArray([9, 10, 11, 12])
+	var hash_a := WORLD_SAVE.sha256_hex(chunk_a)
+	var hash_b := WORLD_SAVE.sha256_hex(chunk_b)
+	var hash_c := WORLD_SAVE.sha256_hex(chunk_c)
+	var package_one := _package_bytes(global_one, [chunk_a, chunk_b, chunk_a])
+	var built: Dictionary = WORLD_SAVE.build_package(global_one, [chunk_a, chunk_b, chunk_a])
+	check(bool(built.get("ok", false)) and built.get("data", PackedByteArray()) == package_one,
+		"package encoder matches the documented VXWORLD1 layout")
+	var written: Dictionary = WORLD_SAVE.write_package(path, package_one)
+	check(bool(written.get("ok", false)),
+		"world_save writes manifest and content-addressed chunks")
+	var chunks_dir := WORLD_SAVE.chunk_directory(path)
+	var chunk_files := DirAccess.get_files_at(chunks_dir)
+	chunk_files.sort()
+	var initial_files := PackedStringArray([hash_a, hash_b])
+	initial_files.sort()
+	check(chunk_files == initial_files,
+		"duplicate chunks are stored once and indexed by SHA256")
+	var loaded: Dictionary = WORLD_SAVE.read_package(path)
+	check(bool(loaded.get("ok", false)) and loaded.get("data", PackedByteArray()) == package_one,
+		"world_save reconstructs the complete package from manifest and chunks")
+	var manifest_text := FileAccess.get_file_as_string(path)
+	var manifest_value: Variant = JSON.parse_string(manifest_text)
+	var manifest_ok := manifest_value is Dictionary \
+		and int((manifest_value as Dictionary).get("format", 0)) == 1 \
+		and (manifest_value as Dictionary).get("global_sha256", "") == WORLD_SAVE.sha256_hex(global_one) \
+		and (manifest_value as Dictionary).get("chunks", []) == [hash_a, hash_b, hash_a]
+	check(manifest_ok, "manifest stores global snapshot and ordered chunk hashes")
+
+	var manifest_before := FileAccess.get_file_as_bytes(path)
+	var orphan_hash := WORLD_SAVE.sha256_hex(PackedByteArray([250, 251]))
+	_write_file(chunks_dir.path_join(orphan_hash), PackedByteArray([250, 251]))
+	_write_file(chunks_dir.path_join("keep.txt"), PackedByteArray([1]))
+	var global_two := _snapshot_bytes(43)
+	var package_two := _package_bytes(global_two, [chunk_a, chunk_c])
+	var updated: Dictionary = WORLD_SAVE.write_package(path, package_two)
+	check(bool(updated.get("ok", false)), "incremental save replaces manifest")
+	chunk_files = DirAccess.get_files_at(chunks_dir)
+	chunk_files.sort()
+	var expected_files := [hash_a, hash_c, "keep.txt"]
+	expected_files.sort()
+	check(chunk_files == PackedStringArray(expected_files),
+		"only new chunks are added and stale chunk files are cleaned")
+	check(not FileAccess.file_exists(chunks_dir.path_join(hash_b))
+		and not FileAccess.file_exists(chunks_dir.path_join(orphan_hash)),
+		"unreferenced chunk content is removed after commit")
+	check(FileAccess.file_exists(chunks_dir.path_join("keep.txt")),
+		"cleanup only deletes content-addressed chunk files")
+	loaded = WORLD_SAVE.read_package(path)
+	check(bool(loaded.get("ok", false)) and loaded.get("data", PackedByteArray()) == package_two,
+		"incremental save reads back as the new complete package")
+	check(FileAccess.get_file_as_bytes(path) != manifest_before,
+		"manifest is atomically replaced with the new generation")
+
+	_write_file(chunks_dir.path_join(hash_a), PackedByteArray([0, 0, 0, 0]))
+	updated = WORLD_SAVE.write_package(path, package_two)
+	check(bool(updated.get("ok", false)) and FileAccess.get_file_as_bytes(
+		chunks_dir.path_join(hash_a)) == chunk_a,
+		"unchanged content-addressed chunk is repaired and not duplicated")
+	loaded = WORLD_SAVE.read_package(path)
+	check(bool(loaded.get("ok", false)) and loaded.get("data", PackedByteArray()) == package_two,
+		"repaired chunk restores valid package")
+
+	var good_manifest := FileAccess.get_file_as_bytes(path)
+	var failed: Dictionary = WORLD_SAVE.write_package(path, PackedByteArray([1, 2, 3]))
+	check(not bool(failed.get("ok", false))
+		and FileAccess.get_file_as_bytes(path) == good_manifest
+		and bool(WORLD_SAVE.read_package(path).get("ok", false)),
+		"failed save keeps the previous manifest and chunks intact")
+
+	_write_file(chunks_dir.path_join(hash_a), PackedByteArray([1, 1, 1, 1]))
+	check(not bool(WORLD_SAVE.read_package(path).get("ok", false)),
+		"corrupted chunk is rejected on read")
+	_write_file(chunks_dir.path_join(hash_a), chunk_a)
+	check(bool(WORLD_SAVE.read_package(path).get("ok", false)),
+		"read succeeds after chunk repair")
+
+	check(not bool(WORLD_SAVE.parse_package(PackedByteArray()).get("ok", false)),
+		"empty package is rejected")
+	var bad_magic := package_two.duplicate()
+	bad_magic[0] = 0
+	check(not bool(WORLD_SAVE.parse_package(bad_magic).get("ok", false)),
+		"bad package magic is rejected")
+	var trailing := package_two.duplicate()
+	trailing.append(0)
+	check(not bool(WORLD_SAVE.parse_package(trailing).get("ok", false)),
+		"trailing package bytes are rejected")
+	var truncated := package_two.slice(0, package_two.size() - 1)
+	check(not bool(WORLD_SAVE.parse_package(truncated).get("ok", false)),
+		"truncated package is rejected")
+	check(not bool(WORLD_SAVE.parse_package(
+		_package_bytes(_snapshot_bytes(1, 2), [chunk_a])).get("ok", false)),
+		"non-v3 global snapshot is rejected")
+	var oversized_chunk := PackedByteArray()
+	oversized_chunk.resize(WORLD_SAVE.MAX_CHUNK_BYTES + 1)
+	check(not bool(WORLD_SAVE.build_package(global_one, [oversized_chunk]).get("ok", false)),
+		"chunk over 1 MiB is rejected")
+	check(not bool(WORLD_SAVE.build_package(global_one, [PackedByteArray()]).get("ok", false)),
+		"empty chunk is rejected")
+	var oversized_global := PackedByteArray()
+	oversized_global.resize(WORLD_SAVE.MAX_GLOBAL_BYTES + 1)
+	check(not bool(WORLD_SAVE.build_package(oversized_global, []).get("ok", false)),
+		"global snapshot over 1 MiB is rejected")
+	check(not bool(WORLD_SAVE.write_package("res://bad.save", package_two).get("ok", false))
+		and not bool(WORLD_SAVE.read_package("user://../bad.save").get("ok", false)),
+		"world_save rejects paths outside user://")
 
 
 func _check_world_game(base: String) -> void:
@@ -347,7 +541,10 @@ func _check_world_game(base: String) -> void:
 func _check_mobile(base: String) -> void:
 	check(not Input.emulate_mouse_from_touch, "touch test runs without mouse emulation")
 	var save_root := base.path_join("mobile-worlds")
-	_write_file(save_root.path_join("Existing.save"), PackedByteArray([4, 5, 6]))
+	var existing_package := _write_save(save_root.path_join("Existing.save"),
+		_snapshot_bytes(5), [PackedByteArray([4, 5, 6])])
+	if existing_package.is_empty():
+		check(false, "mobile fixture save writes")
 	for index in 12:
 		_write_file(save_root.path_join("Save%02d.save" % index), PackedByteArray([index]))
 	var portrait_size := Vector2i(1080, 1920)
@@ -383,8 +580,8 @@ func _check_mobile(base: String) -> void:
 	client.start_ok = false
 	_tap(viewport, ui._load)
 	await process_frame
-	check(client.started == [PackedByteArray([4, 5, 6])] and ui._error.visible,
-		"touch load passes selected save bytes and shows rejected start")
+	check(client.started == [existing_package] and ui._error.visible,
+		"touch load passes reconstructed package bytes and shows rejected start")
 	client.start_ok = true
 	_tap(viewport, ui._new)
 	await process_frame

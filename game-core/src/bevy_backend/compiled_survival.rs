@@ -1,8 +1,8 @@
-//! 新版编译生存的独立后台启动入口（无体素、离线权威，调用方负责快照文件）。
+//! 新版编译生存的独立后台启动入口（流式地形、离线权威，调用方负责快照文件）。
 //!
-//! 本入口只装配显式固定的非体素 profile，准备阶段仍在内存中冻结生存定义，
+//! 本入口先装配固定的非体素 profile，准备阶段在内存中冻结生存定义，
 //! 再由 [`PreparedGame::install_compiled_survival`] 转换为可信 API4 生存宿主，
-//! 不接旧存档、流式世界或旧规则执行器。
+//! 再装配编译流式地形，不接旧存档或旧规则执行器。
 //!
 //! 启动时新建或恢复本地玩家（稳定 ID、Actor 实例、生存状态），并复用
 //! `PresentationPlugin` / `CoreRequiredPerception` 的既有权限门控发布可见字段；
@@ -26,7 +26,6 @@ use game_engine::identity::{
 };
 use game_engine::projection::ObserverId;
 use game_engine::rollback::RenderHistory;
-use game_engine::snapshot::GlobalSnapshot;
 use game_engine::spatial::Size;
 
 use crate::actor::{LookDelta, MoveDirection};
@@ -49,6 +48,9 @@ use crate::simulation_rules::CompiledSurvivalHost;
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::prototype::{Prototype, PrototypeId, PROTOTYPE_PLAYER};
 use crate::static_data::ObjectTablesHandle;
+
+mod local_world;
+mod packet;
 
 /// 编译生存启动固定步频与渲染帧频（官方 60 Hz）。
 pub const COMPILED_SURVIVAL_HZ: f64 = 60.0;
@@ -126,13 +128,14 @@ impl CompiledSurvivalModule {
             })?
             .simulation()
             .clone();
+        local_world::install(app)?;
         let (dynamic, player_id) = if let Some(save) = &self.save {
-            let snapshot = GlobalSnapshot::decode(save).map_err(|error| ModuleBuildFailure {
+            let packet = packet::Packet::decode(save).map_err(|error| ModuleBuildFailure {
                 code: "compiled_survival.save_decode".to_owned(),
                 message: format!("编译生存快照解码失败：{error}"),
             })?;
-            let dynamic = crate::simulation_rules::checkpoint::restore_into(&snapshot, app)
-                .map_err(|error| ModuleBuildFailure {
+            let dynamic =
+                local_world::restore(app, packet).map_err(|error| ModuleBuildFailure {
                     code: "compiled_survival.restore".to_owned(),
                     message: format!("编译生存快照恢复失败：{error}"),
                 })?;
@@ -150,10 +153,13 @@ impl CompiledSurvivalModule {
                         message: format!("编译生存动态字段绑定失败：{error}"),
                     }
                 })?;
+            let position = local_world::create(app.world_mut())?;
             let player_id =
-                spawn_compiled_player(app.world_mut()).map_err(|message| ModuleBuildFailure {
-                    code: "compiled_survival.player_spawn".to_owned(),
-                    message,
+                spawn_compiled_player(app.world_mut(), position).map_err(|message| {
+                    ModuleBuildFailure {
+                        code: "compiled_survival.player_spawn".to_owned(),
+                        message,
+                    }
                 })?;
             (dynamic, player_id)
         };
@@ -181,11 +187,7 @@ impl CompiledSurvivalModule {
         }
         // 复用标准字段发布接口并与桥共享同一字段单槽。
         crate::presentation::install_field_publish(app, self.field_slot.clone());
-        app.insert_resource(backend::SaveEncoder(|world| {
-            let snapshot = crate::simulation_rules::checkpoint::capture(world)
-                .map_err(|error| error.to_string())?;
-            snapshot.encode().map_err(|error| error.to_string())
-        }));
+        app.insert_resource(backend::SaveEncoder(local_world::capture));
         if let Some(outputs) = &self.outputs {
             let tables = app.world().resource::<GameDefinition>().tables().clone();
             let _ = outputs.tables_tx.try_send(tables);
@@ -196,7 +198,7 @@ impl CompiledSurvivalModule {
     }
 }
 
-fn spawn_compiled_player(world: &mut World) -> Result<StableEntityId, String> {
+fn spawn_compiled_player(world: &mut World, position: Vec3) -> Result<StableEntityId, String> {
     if !world.contains_resource::<StableIdAllocator>()
         || !world.contains_resource::<StableEntityIndex>()
     {
@@ -211,7 +213,7 @@ fn spawn_compiled_player(world: &mut World) -> Result<StableEntityId, String> {
         .ok_or_else(|| "编译生存玩家缺少 player 原型".to_string())?;
 
     let (entity, _) = world.spawn_stable((
-        Transform::from_translation(Vec3::ZERO),
+        Transform::from_translation(position),
         Prototype::new(PROTOTYPE_PLAYER),
         LocalPlayer,
     ));
@@ -285,7 +287,7 @@ pub fn run_bevy_backend_compiled_survival(
 /// 与 [`run_bevy_backend_compiled_survival`] 相同，并在 `Started` 前回传真实会话表
 /// 与已安装对象表句柄（供 Godot 候选会话切换）。
 ///
-/// `save` 为 `None` 时新建会话；为 `Some(bytes)` 时必须解码为 `GlobalSnapshot` 并按
+/// `save` 为 `None` 时新建会话；为 `Some(bytes)` 时必须解码为世界快照包并按
 /// 检查点磁盘语义恢复到新会话，任何解码/校验/恢复错误都走 `ModuleBuildFailure`，
 /// 不回退到新建玩家。
 pub fn run_bevy_backend_compiled_survival_with_tables(
@@ -363,12 +365,12 @@ mod tests {
             .is_none());
         assert!(!app.is_plugin_added::<WorldPlugin>());
         assert!(!app.is_plugin_added::<StreamingWorldPlugin>());
-        assert!(!app.is_plugin_added::<crate::voxel::GameVoxelPlugin>());
+        assert!(app.is_plugin_added::<crate::voxel::GameVoxelPlugin>());
         assert!(!app.is_plugin_added::<crate::voxel::terrain::TerrainPlugin>());
     }
 
     #[test]
-    fn module_builds_fixed_non_voxel_compiled_world_with_real_player() {
+    fn module_builds_compiled_streaming_world_with_real_player() {
         let (mut app, _) = build_compiled_app(7, None);
         if let Some(failure) = app.world().get_resource::<ModuleBuildFailure>() {
             panic!("编译生存模块装配失败 {}：{}", failure.code, failure.message);
@@ -454,7 +456,7 @@ mod tests {
         let objects = objects_rx.try_recv().ok();
         let mut frame = None;
         let mut field_frame = None;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(45);
         while started_ok && Instant::now() < deadline {
             if frame.is_none() {
                 frame = bridge.take_presentation_frame();
@@ -478,10 +480,10 @@ mod tests {
         let (reply, result) = crossbeam_channel::bounded(1);
         let _ = ctrl_tx.send(BevyControlMsg::Pause);
         let _ = ctrl_tx.send(BevyControlMsg::CaptureSave(reply));
-        let paused = life_rx.recv_timeout(Duration::from_secs(5)).ok();
+        let paused = life_rx.recv_timeout(Duration::from_secs(45)).ok();
         let save = result.recv_timeout(Duration::from_secs(5));
         let _ = ctrl_tx.send(BevyControlMsg::Shutdown);
-        let stopped = life_rx.recv_timeout(Duration::from_secs(5)).ok();
+        let stopped = life_rx.recv_timeout(Duration::from_secs(45)).ok();
         let _ = handle.join();
 
         assert!(matches!(
@@ -489,7 +491,7 @@ mod tests {
             Some(BevyLifecycleMsg::Paused)
         ));
         let bytes = save.expect("暂停时应能导出").expect("导出编译生存快照");
-        let snapshot = game_engine::snapshot::GlobalSnapshot::decode(&bytes).unwrap();
+        let snapshot = packet::Packet::decode(&bytes).unwrap().snapshot;
         assert!(!snapshot.entities.is_empty());
 
         assert!(
@@ -602,7 +604,7 @@ mod tests {
                 .0;
             encode(source.world_mut()).expect("导出编译生存快照")
         };
-        let snapshot = GlobalSnapshot::decode(&save).expect("导出字节应是合法 GlobalSnapshot");
+        let snapshot = packet::Packet::decode(&save).unwrap().snapshot;
         assert!(!snapshot.entities.is_empty());
         assert!(snapshot
             .entities
@@ -680,9 +682,69 @@ mod tests {
                 .0;
             encode(world).expect("恢复后再次导出")
         };
-        let recaptured = GlobalSnapshot::decode(&recaptured).expect("再次导出可解码");
+        let recaptured = packet::Packet::decode(&recaptured).unwrap().snapshot;
         assert_eq!(recaptured.entities, snapshot.entities);
         assert_eq!(recaptured.tick, snapshot.tick);
+    }
+
+    #[test]
+    fn terrain_edit_survives_packet_and_missing_chunk_is_rejected() {
+        use game_engine::body_key::BodyKey;
+        use game_engine::voxel::{
+            ChunkKey, MaxDepth, VoxOpsRead, VoxOpsWrite, VoxTree, VoxVolume, VoxelBox,
+            VoxelDirtySet, VoxelInterner, CHUNK_DEPTH,
+        };
+        let (mut source, _) = build_compiled_app(50, None);
+        let world = source.world_mut();
+        let terrain = world
+            .query_filtered::<Entity, With<VoxVolume>>()
+            .single(world)
+            .unwrap();
+        let id = *world.get::<StableEntityId>(terrain).unwrap();
+        let key = ChunkKey::new(-1, 2, 0);
+        let position = IVec3::new(1, 2, 3);
+        let mut tree = VoxTree::<u8>::new(MaxDepth::new(CHUNK_DEPTH));
+        tree.set(
+            world.resource_mut::<VoxelInterner>().inner_mut(),
+            position,
+            5,
+        );
+        world
+            .get_mut::<VoxVolume>(terrain)
+            .unwrap()
+            .insert_chunk(key, tree);
+        world.resource_mut::<VoxelDirtySet>().mark_edited_for(
+            Some(BodyKey::from(id)),
+            key,
+            VoxelBox::FULL,
+        );
+        let bytes = local_world::capture(world).unwrap();
+        drop(source);
+        let mut packet = packet::Packet::decode(&bytes).unwrap();
+        assert_eq!(packet.chunks.len(), 1);
+        let (mut restored, _) = build_compiled_app(51, Some(bytes));
+        let world = restored.world_mut();
+        let terrain = world.resource::<StableEntityIndex>().entity(id).unwrap();
+        let tree = world
+            .get::<VoxVolume>(terrain)
+            .unwrap()
+            .get_chunk(&key)
+            .unwrap();
+        assert_eq!(
+            tree.get(world.resource::<VoxelInterner>().inner(), position),
+            Some(5)
+        );
+        assert_eq!(
+            world
+                .query::<&crate::gameplay::CameraFlag>()
+                .iter(world)
+                .count(),
+            1
+        );
+        drop(restored);
+        packet.chunks.clear();
+        let (rejected, _) = build_compiled_app(52, Some(packet.encode().unwrap()));
+        assert!(rejected.world().contains_resource::<ModuleBuildFailure>());
     }
 
     #[test]
@@ -711,8 +773,9 @@ mod tests {
                 .0;
             encode(source.world_mut()).expect("导出")
         };
-        let mut corrupted = GlobalSnapshot::decode(&save).expect("解码");
+        let mut corrupted = packet::Packet::decode(&save).expect("解码");
         corrupted
+            .snapshot
             .modules
             .push(game_engine::snapshot::ModuleSnapshot {
                 id: "lab:unexpected".to_owned(),

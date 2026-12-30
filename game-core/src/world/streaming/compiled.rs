@@ -264,7 +264,13 @@ where
             message: error.to_string(),
         })?;
 
-    // 显式补装世界语义资源，不安装旧 WorldPlugin/WorldSavePlugin。
+    install_terrain_stream(&mut app, config);
+    install_plugins(&mut app).map_err(CompiledStreamingError::Plugins)?;
+    Ok(app)
+}
+
+/// 只负责流式地形装配。宿主单独选择持久化方式及表现插件。
+pub(crate) fn install_terrain_stream(app: &mut App, config: CompiledStreamingConfig) {
     app.init_resource::<IslandRegistry>()
         .insert_resource(WorldSeed(config.seed))
         .insert_resource(WorldRng::from_seed(config.seed))
@@ -279,12 +285,10 @@ where
     );
     app.init_resource::<UnloadedVoxelEdits>();
 
-    super::modules::install_compiled_streaming_plan(&mut app);
-    install_plugins(&mut app).map_err(CompiledStreamingError::Plugins)?;
-    Ok(app)
+    super::modules::install_compiled_streaming_plan(app);
 }
 
-fn spawn_terrain_body(
+pub(crate) fn spawn_terrain_body(
     world: &mut World,
     config: CompiledStreamingConfig,
 ) -> Result<(), CompiledStreamingError> {
@@ -324,7 +328,7 @@ fn spawn_terrain_body(
     Ok(())
 }
 
-fn reattach_terrain_body(
+pub(crate) fn reattach_terrain_body(
     world: &mut World,
     config: CompiledStreamingConfig,
 ) -> Result<(), CompiledStreamingError> {

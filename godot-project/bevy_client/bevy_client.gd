@@ -76,6 +76,7 @@ enum Mode {
 
 ## 路径 B：默认体素材质库（VoxelMaterialLibrary 资源）。
 const DEFAULT_MATERIAL_LIBRARY_PATH := "res://bevy_client/voxel_material/voxel_material_library.tres"
+const WORLD_SAVE := preload("res://bevy_client/world_save.gd")
 
 signal entity_added(entity: EntityData)
 signal entity_state_changed(entity: EntityData)
@@ -298,28 +299,21 @@ func capture_save() -> PackedByteArray:
 	return PackedByteArray()
 
 
-## 仅写入 Godot 用户目录。临时文件与目标同目录，写入失败时保留原档。
+## 仅写入 Godot 用户目录。完整包拆成全局快照清单与同目录内容寻址区块，
+## 只新增变化区块；清单原子替换，写入失败时保留原档，提交后清理无用区块。
 func save_world(path: String = "user://survival.save") -> Error:
-	if not path.begins_with("user://") or path.get_file().is_empty() or ".." in path or "\\" in path:
+	if not WORLD_SAVE.is_safe_save_path(path):
 		return ERR_INVALID_PARAMETER
 	var bytes := await capture_save()
 	if bytes.is_empty():
 		return ERR_CANT_CREATE
-	var temp := "%s.%s.tmp" % [path, Time.get_ticks_usec()]
-	var file := FileAccess.open(temp, FileAccess.WRITE)
-	if file == null:
-		return FileAccess.get_open_error()
-	var written := file.store_buffer(bytes)
-	file.flush()
-	var status := file.get_error()
-	file.close()
-	if not written or status != OK:
-		DirAccess.remove_absolute(temp)
+	var result: Dictionary = WORLD_SAVE.write_package(path, bytes)
+	if not bool(result.get("ok", false)):
+		push_warning("[BevyClient] 保存世界失败：%s" % result.get("error", "未知错误"))
+		if int(result.get("error_code", ERR_FILE_CANT_WRITE)) == ERR_CANT_CREATE:
+			return ERR_CANT_CREATE
 		return ERR_FILE_CANT_WRITE
-	status = DirAccess.rename_absolute(temp, path)
-	if status != OK:
-		DirAccess.remove_absolute(temp)
-	return status
+	return OK
 
 
 ## 既有入口：实体演示 / 生产装配（start_bevy_with_config）。

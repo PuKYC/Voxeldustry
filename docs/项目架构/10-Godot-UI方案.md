@@ -59,7 +59,8 @@ source: "godot-project/ui、godot-project/bevy_client 和 tools/ui_check.sh"
 | `godot-project/ui/screens/pause_menu.gd` / `.tscn` | 暂停菜单：安全区内可滚动内容和固定继续 / 返回，不修改世界配置 | 已实现 |
 | `godot-project/ui/mod/` | `ModUiCatalog` 校验声明，`ModUiHost` 管理当前世界，`ModUiBadge` / `ModUiDrawer` 生成紧凑 HUD 与滚动面板 | 已实现 |
 | `godot-project/ui/widgets/touch_scroll_container.gd` | 暂停与 Mod 面板共用触摸滚动；竖向拖动取消子按钮点按 | 已实现 |
-| `godot-project/ui/world/` | 编译生存世界列表、新建和恢复单文件快照、保存后退出 | 已实现 |\n| `godot-project/ui/screens/param_panel.gd` | 通用 mod 参数面板（纯代码构建）：按 group 分节，Bool / Int / Fixed / Enum 控件，`visible_if` 联动，World 参数「建档后不可改」标记；`load_schema` / `collect_values` / `reset_defaults` / `set_value` / `close_requested`；`apply_button()` 由建档面板改文案后复用 | 本轮新增 |
+| `godot-project/ui/world/` | 编译生存世界列表、新建和恢复分块存档、保存后退出 | 已实现 |
+| `godot-project/ui/screens/param_panel.gd` | 通用 mod 参数面板（纯代码构建）：按 group 分节，Bool / Int / Fixed / Enum 控件，`visible_if` 联动，World 参数「建档后不可改」标记；`load_schema` / `collect_values` / `reset_defaults` / `set_value` / `close_requested`；`apply_button()` 由建档面板改文案后复用 | 本轮新增 |
 | `godot-project/bevy_client/camera/camera_rig.gd` | 相机：`camera_rig` 组、`set_ui_blocked()`、触屏 / 菜单不捕获鼠标 | 已实现 |
 | `godot-project/test/ui_smoke_test.gd` | UI headless 冒烟（`extends SceneTree`），按 P0-P6 分阶段覆盖 | 已实现 |
 | `godot-project/test/gen_class_cache.gd` | 无编辑器时生成 `class_name` 缓存 | 已实现 |
@@ -643,7 +644,7 @@ Esc / 手柄 `ui_cancel` / Android 系统返回共用 `UiRoot._handle_menu_back(
 | `test/ui_settings_test.gd` | 六项设置恢复、窄屏最大缩放下 Back 可达、触摸滚动不误触、焦点导航、浮动摇杆触点与底座分离 |
 | `test/virtual_gameplay_input_test.gd` | 键鼠与虚拟来源独立、短按边沿、长按释放、按下后转场的清理、开关的一次触发 |
 | [mod_ui_test.gd](../../godot-project/test/mod_ui_test.gd) | Mod 声明 / 状态、输入、窄屏与安全区；经 Godot 视口同时触发摇杆、视角拖动和固定的 Mod Hold，逐指取消不串扰；按住时卸载 Mod 只释放一次，迟到的抬手不重放 |
-| `test/world_launcher_check.gd` | 单文件快照列表、建档和读档校验（不启动后端） |
+| `test/world_launcher_check.gd` | 世界清单列表、建档和读档校验（不启动后端） |
 | [ui_gameplay_probe.gd](../../godot-project/test/ui_gameplay_probe.gd)（`--gameplay`） | 启动真实玩法场景，等待 Bevy 下发动作能力；触摸 Pause / Resume 与键盘 Esc 都等待 Bevy 确认。验证暂停时清空按住的摇杆、恢复后只有新触点生效，以及触屏与键鼠的相机捕获策略 |
 
 在仓库根目录运行（Godot 4.7.2 不在 PATH 时，用 `GODOT_BIN` 指向可执行文件）：

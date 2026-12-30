@@ -1,17 +1,17 @@
 extends VBoxContainer
-## 世界列表与命名新建。列表只扫描 user:// 下独立 *.save 文件；
-## 启动交给 BevyClient.start_world：空数组新建，非空恢复。
+## 世界列表与命名新建。列表只扫描 user:// 下独立 *.save 清单文件；
+## 读取经 world_save 校验并重组完整包，启动交给 BevyClient.start_world：
+## 空数组新建，非空恢复。
 
 signal launch_accepted(save_path: String)
 signal page_changed
 
 const INLINE_CHOICE := preload("res://ui/widgets/inline_choice.gd")
 const TOUCH_LINE_EDIT := preload("res://ui/widgets/touch_line_edit.gd")
+const WORLD_SAVE := preload("res://bevy_client/world_save.gd")
 const ROW_HEIGHT := 52.0
 const SAVE_ROOT := "user://worlds"
 const SAVE_EXT := ".save"
-## 与 game-engine::snapshot::MAX_ENCODED_BYTES 一致（1 MiB）。
-const MAX_SAVE_BYTES := 1048576
 
 var client
 var save_root := SAVE_ROOT
@@ -219,23 +219,13 @@ func _load_selected() -> void:
 			or _slots.selected >= _slot_paths.size() or not _require_client(&"start_world"):
 		return
 	var path := _slot_paths[_slots.selected]
-	var file := FileAccess.open(path, FileAccess.READ)
-	if file == null:
-		_set_error("无法打开存档文件。")
+	var loaded: Dictionary = WORLD_SAVE.read_package(path)
+	if not bool(loaded.get("ok", false)):
+		_set_error(String(loaded.get("error", "无法读取存档。")))
 		_refresh_saves()
 		return
-	var length := file.get_length()
-	if length <= 0:
-		file.close()
-		_set_error("存档文件为空，无法读取。")
-		return
-	if length > MAX_SAVE_BYTES:
-		file.close()
-		_set_error("存档文件超过大小上限（%d 字节）。" % MAX_SAVE_BYTES)
-		return
-	var data := file.get_buffer(int(length))
-	file.close()
-	if data.size() != int(length) or data.is_empty() or data.size() > MAX_SAVE_BYTES:
+	var data: PackedByteArray = loaded.get("data", PackedByteArray())
+	if data.is_empty():
 		_set_error("存档文件读取不完整。")
 		return
 	_busy = true

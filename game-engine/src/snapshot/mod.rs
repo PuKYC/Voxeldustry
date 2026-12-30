@@ -622,7 +622,7 @@ impl GlobalSnapshot {
     }
 }
 
-fn validate_module_id(id: &str) -> Result<(), SnapshotError> {
+pub(crate) fn validate_module_id(id: &str) -> Result<(), SnapshotError> {
     if id.is_empty() {
         return Err(SnapshotError::Invalid("模块 ID 不能为空".into()));
     }

@@ -438,8 +438,29 @@ fn validate_module_set(snapshot: &GlobalSnapshot) -> Result<(), CheckpointError>
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum VoxelCaptureMode {
+    Inline,
+    Partitioned,
+}
+
 /// 在健康固定步边界捕获完整 GlobalSnapshot（引擎实体/时钟 + 宿主模块）。
 pub fn capture(world: &mut World) -> Result<GlobalSnapshot, CheckpointError> {
+    capture_internal(world, VoxelCaptureMode::Inline).map(|(snapshot, _)| snapshot)
+}
+
+/// 捕获分块快照：`GlobalSnapshot` 的 `core:voxel` 只含地形身份与分块根哈希，
+/// 每个编辑块作为独立自含记录放入返回的分块列表，顺序确定。
+pub(crate) fn capture_partitioned(
+    world: &mut World,
+) -> Result<(GlobalSnapshot, Vec<Vec<u8>>), CheckpointError> {
+    capture_internal(world, VoxelCaptureMode::Partitioned)
+}
+
+fn capture_internal(
+    world: &mut World,
+    voxel_mode: VoxelCaptureMode,
+) -> Result<(GlobalSnapshot, Vec<Vec<u8>>), CheckpointError> {
     if world.contains_resource::<SaveStore>() {
         return Err(CheckpointError::LegacySaveStoreMix);
     }
@@ -526,15 +547,28 @@ pub fn capture(world: &mut World) -> Result<GlobalSnapshot, CheckpointError> {
             payload: participant_payload,
         },
     ];
-    if let Some(voxel_module) = voxel::capture_module(world, &subjects)? {
-        modules.push(voxel_module);
+    let mut chunks = Vec::new();
+    match voxel_mode {
+        VoxelCaptureMode::Inline => {
+            if let Some(voxel_module) = voxel::capture_module(world, &subjects)? {
+                modules.push(voxel_module);
+            }
+        }
+        VoxelCaptureMode::Partitioned => {
+            if let Some((voxel_module, voxel_chunks)) =
+                voxel::capture_partitioned_module(world, &subjects)?
+            {
+                modules.push(voxel_module);
+                chunks = voxel_chunks;
+            }
+        }
     }
     if let Some(residency_module) = residency::capture_module(world, &subjects)? {
         modules.push(residency_module);
     }
     snapshot.modules = modules;
     snapshot.validate()?;
-    Ok(snapshot)
+    Ok((snapshot, chunks))
 }
 
 fn extract_and_validate(
@@ -611,11 +645,34 @@ pub fn restore_in_memory(
 ///
 /// 供插件 `build` 阶段不能 `finish`/`cleanup` 或丢弃当前 `App` 的宿主复用；不调用
 /// `finish`/`cleanup`，不修改时钟步频，也不保留瞬时 `PlayerInput`。
+#[cfg(test)]
 pub(crate) fn restore_into(
     snapshot: &GlobalSnapshot,
     app: &mut App,
 ) -> Result<DynamicWorld, CheckpointError> {
-    restore_validated(snapshot, app, true, false)
+    restore_validated(snapshot, app, true, false, VoxelRestoreMode::Inline)
+}
+
+/// 在现有候选 `App` 中恢复分块快照：全局快照只提供地形身份与块根哈希，
+/// 块内容由调用方传入的 `chunks` 逐项严格核对并安装。
+pub(crate) fn restore_partitioned(
+    snapshot: &GlobalSnapshot,
+    chunks: &[Vec<u8>],
+    app: &mut App,
+) -> Result<DynamicWorld, CheckpointError> {
+    restore_validated(
+        snapshot,
+        app,
+        true,
+        false,
+        VoxelRestoreMode::Partitioned(chunks),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum VoxelRestoreMode<'a> {
+    Inline,
+    Partitioned(&'a [Vec<u8>]),
 }
 
 fn restore_with_mode(
@@ -623,7 +680,7 @@ fn restore_with_mode(
     mut app: App,
     disk: bool,
 ) -> Result<(App, DynamicWorld), CheckpointError> {
-    let dynamic = restore_validated(snapshot, &mut app, disk, true)?;
+    let dynamic = restore_validated(snapshot, &mut app, disk, true, VoxelRestoreMode::Inline)?;
     Ok((app, dynamic))
 }
 
@@ -632,6 +689,7 @@ fn restore_validated(
     app: &mut App,
     disk: bool,
     prepare: bool,
+    voxel_mode: VoxelRestoreMode<'_>,
 ) -> Result<DynamicWorld, CheckpointError> {
     if app.world().contains_resource::<SaveStore>() {
         return Err(CheckpointError::LegacySaveStoreMix);
@@ -663,10 +721,18 @@ fn restore_validated(
     let subjects: BTreeSet<u64> = snapshot.entities.iter().map(|entity| entity.id.0).collect();
     let voxel_checkpoint = if ids.contains(VOXEL_MODULE_ID) {
         let module = extract_module(snapshot, &ids, VOXEL_MODULE_ID, VOXEL_MODULE_VERSION)?;
-        let checkpoint = voxel::decode_module(&module.payload)?;
+        let checkpoint = match voxel_mode {
+            VoxelRestoreMode::Inline => voxel::decode_module(&module.payload)?,
+            VoxelRestoreMode::Partitioned(chunks) => {
+                voxel::decode_partitioned_module(&module.payload, chunks)?
+            }
+        };
         checkpoint.validate_subjects(&subjects)?;
         Some(checkpoint)
     } else {
+        if let VoxelRestoreMode::Partitioned(chunks) = voxel_mode {
+            voxel::reject_unexpected_chunks(chunks)?;
+        }
         None
     };
     let residency_checkpoint = if ids.contains(RESIDENCY_MODULE_ID) {

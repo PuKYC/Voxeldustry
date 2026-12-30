@@ -400,26 +400,6 @@ pub(crate) fn validate_diagnostics_section(payload: &[u8]) -> Result<(), String>
 }
 
 impl PreparedRules {
-    /// 提取建档表单能够表达的最终值。无法表达的形状必须显式拒绝。
-    pub(crate) fn creation_options(&self) -> Result<super::source::Options, String> {
-        let rule = self
-            .program
-            .rules()
-            .iter()
-            .find(|r| r.id == "core:starvation")
-            .ok_or("缺少 core:starvation")?;
-        let (super::Trigger::Interval { ticks }, [super::Action::Damage { amount }]) =
-            (rule.trigger, rule.actions.as_slice())
-        else {
-            return Err("当前建档表单无法表达原档的饥饿规则".into());
-        };
-        Ok(super::source::Options {
-            survival: Some(rule.enabled),
-            interval_ticks: Some(ticks),
-            damage_amount: Some(*amount),
-        })
-    }
-
     /// 输出规则子系统的两个只读段，完整世界还需要配置和运行状态。
     pub fn frozen_sections(&self) -> [FrozenSection; 2] {
         [

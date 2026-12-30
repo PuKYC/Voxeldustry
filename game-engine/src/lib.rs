@@ -45,6 +45,7 @@ pub mod rollback;
 pub mod rules;
 #[cfg(feature = "voxel")]
 pub mod save;
+pub mod save_modules;
 pub mod sim;
 pub mod simulation;
 pub mod snapshot;

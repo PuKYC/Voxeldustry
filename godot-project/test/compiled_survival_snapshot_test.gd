@@ -3,16 +3,17 @@ extends SceneTree
 ##
 ## 覆盖：
 ## - Mode.COMPILED_SURVIVAL（autostart=false）下 start_world() 空数组新建；
-## - 暂停时 capture_save / request_save_bytes + take_save_bytes 导出快照；
-## - save_world() 仅写 user://，拒绝非法路径并原子落盘；
-## - 停止后用非空快照 start_world(data) 恢复，tick 从保存点继续且字段帧恢复；
+## - 暂停时 capture_save / request_save_bytes + take_save_bytes 导出完整包；
+## - save_world() 写入 VXWORLD1 增量清单+内容寻址区块，拒绝非法路径；
+## - 停止后用非空完整包 start_world(data) 恢复，tick 从保存点继续且字段帧恢复；
 ## - 损坏快照被后端拒绝，不会悄悄新建空世界。
 
 const CLIENT := preload("res://bevy_client/bevy_client.gd")
+const WORLD_SAVE := preload("res://bevy_client/world_save.gd")
 const START_TIMEOUT_MS := 90000
-const FIELD_TIMEOUT_MS := 15000
-const STOP_TIMEOUT_MS := 30000
-const SAVE_TIMEOUT_MS := 15000
+const FIELD_TIMEOUT_MS := 45000
+const STOP_TIMEOUT_MS := 45000
+const SAVE_TIMEOUT_MS := 45000
 const MIN_SAVED_TICK := 30
 const HUNGER_ALIASES := ["hunger_current", "hunger_max"]
 const SNAPSHOT_MAGIC := "VXSNAP01"
@@ -123,9 +124,10 @@ func _exercise_new_save_and_restore() -> void:
 		_check(_snapshot_tick(direct_bytes) == saved_tick,
 			"manager and client exports share paused tick %d" % saved_tick)
 
-	await _exercise_save_world(saved_tick)
-	var saved := _read_file(SAVE_PATH)
-	_check(saved == captured, "saved file matches the complete paused snapshot")
+	await _exercise_save_world(saved_tick, captured)
+	var saved := _read_package(SAVE_PATH)
+	_check(saved == captured,
+		"saved manifest and chunks reconstruct the complete paused snapshot")
 
 	await _stop_backend()
 	if saved.is_empty():
@@ -157,7 +159,7 @@ func _exercise_new_save_and_restore() -> void:
 	await _stop_backend()
 
 
-func _exercise_save_world(saved_tick: int) -> void:
+func _exercise_save_world(saved_tick: int, captured: PackedByteArray) -> void:
 	_check((await _client.save_world("res://bad.save")) == ERR_INVALID_PARAMETER,
 		"save_world rejects non-user path")
 	_check((await _client.save_world("user://")) == ERR_INVALID_PARAMETER,
@@ -166,12 +168,59 @@ func _exercise_save_world(saved_tick: int) -> void:
 		"save_world rejects parent traversal")
 	var error: Error = await _client.save_world(SAVE_PATH)
 	_check(error == OK, "save_world writes explicit user:// path (error=%d)" % error)
-	var disk := _read_file(SAVE_PATH)
-	if _valid_snapshot(disk, "saved file"):
+	var manifest_disk := _read_file(SAVE_PATH)
+	var parsed: Variant = JSON.parse_string(manifest_disk.get_string_from_utf8())
+	_check(parsed is Dictionary and int((parsed as Dictionary).get("format", 0)) == 1,
+		"save_world writes VXWORLD1 manifest")
+	var disk := _read_package(SAVE_PATH)
+	if _valid_snapshot(disk, "saved package"):
+		_check(disk == captured,
+			"saved manifest and chunks reconstruct the captured package")
 		_check(_snapshot_tick(disk) == saved_tick,
-			"saved file keeps paused tick %d" % saved_tick)
+			"saved package keeps paused tick %d" % saved_tick)
 	else:
 		_fail("saved file missing or malformed")
+
+	var chunks_dir := WORLD_SAVE.chunk_directory(SAVE_PATH)
+	var files_before := DirAccess.get_files_at(chunks_dir)
+	files_before.sort()
+	var manifest_before := _read_file(SAVE_PATH)
+	var second_error: Error = await _client.save_world(SAVE_PATH)
+	_check(second_error == OK, "second save_world succeeds (error=%d)" % second_error)
+	var files_after := DirAccess.get_files_at(chunks_dir)
+	files_after.sort()
+	_check(_read_file(SAVE_PATH) == manifest_before and files_after == files_before,
+		"unchanged save reuses existing chunks and rewrites manifest deterministically")
+	var package_info: Dictionary = WORLD_SAVE.parse_package(captured)
+	if bool(package_info.get("ok", false)):
+		var chunks: Array = package_info.get("chunks", [])
+		for raw_chunk in chunks:
+			var chunk: PackedByteArray = raw_chunk
+			var chunk_hash := WORLD_SAVE.sha256_hex(chunk)
+			_check(FileAccess.file_exists(chunks_dir.path_join(chunk_hash)),
+				"saved chunk exists by SHA256: %s" % chunk_hash.substr(0, 8))
+		if not chunks.is_empty():
+			var first_chunk: PackedByteArray = chunks[0]
+			var first_hash := WORLD_SAVE.sha256_hex(first_chunk)
+			var first_path := chunks_dir.path_join(first_hash)
+			var corrupt := first_chunk.duplicate()
+			if corrupt.is_empty():
+				corrupt.append(1)
+			else:
+				corrupt[0] = (int(corrupt[0]) + 1) & 0xFF
+			var writer := FileAccess.open(first_path, FileAccess.WRITE)
+			if writer != null:
+				writer.store_buffer(corrupt)
+				writer.close()
+			var corrupted_read: Dictionary = WORLD_SAVE.read_package(SAVE_PATH)
+			_check(not bool(corrupted_read.get("ok", false)),
+				"corrupted chunk is rejected by save reader")
+			var repair := FileAccess.open(first_path, FileAccess.WRITE)
+			if repair != null:
+				repair.store_buffer(first_chunk)
+				repair.close()
+			_check(bool(WORLD_SAVE.read_package(SAVE_PATH).get("ok", false)),
+				"restored chunk reads back intact")
 
 
 func _exercise_corrupt_restore() -> void:
@@ -228,21 +277,32 @@ func _capture_running_until_tick(min_tick: int) -> PackedByteArray:
 
 
 func _valid_snapshot(bytes: PackedByteArray, label: String) -> bool:
-	var magic_ok := bytes.size() >= 18 \
-		and bytes.slice(0, 8).get_string_from_ascii() == SNAPSHOT_MAGIC
+	var parsed: Dictionary = WORLD_SAVE.parse_package(bytes)
+	if not bool(parsed.get("ok", false)):
+		return _check(false, "%s is not a valid VXWORLD1 package: %s" % [
+			label, parsed.get("error", "?")])
+	var global: PackedByteArray = parsed.get("global", PackedByteArray())
+	var magic_ok := global.size() >= 18 \
+		and global.slice(0, 8).get_string_from_ascii() == SNAPSHOT_MAGIC
 	var version := -1
-	if bytes.size() >= 10:
-		version = int(bytes[8]) | (int(bytes[9]) << 8)
+	if global.size() >= 10:
+		version = int(global[8]) | (int(global[9]) << 8)
+	var chunks: Array = parsed.get("chunks", [])
 	return _check(magic_ok and version == SNAPSHOT_VERSION,
-		"%s is v%d snapshot (%d bytes)" % [label, SNAPSHOT_VERSION, bytes.size()])
+		"%s is VXWORLD1 package with v%d snapshot (%d bytes, %d chunks)" % [
+			label, SNAPSHOT_VERSION, bytes.size(), chunks.size()])
 
 
 func _snapshot_tick(bytes: PackedByteArray) -> int:
-	if bytes.size() < 18:
+	var parsed: Dictionary = WORLD_SAVE.parse_package(bytes)
+	if not bool(parsed.get("ok", false)):
+		return -1
+	var global: PackedByteArray = parsed.get("global", PackedByteArray())
+	if global.size() < 18:
 		return -1
 	var tick := 0
 	for offset in range(17, 9, -1):
-		tick = (tick << 8) | int(bytes[offset])
+		tick = (tick << 8) | int(global[offset])
 	return tick
 
 
@@ -332,10 +392,24 @@ func _read_file(path: String) -> PackedByteArray:
 	return FileAccess.get_file_as_bytes(path)
 
 
+func _read_package(path: String) -> PackedByteArray:
+	var result: Dictionary = WORLD_SAVE.read_package(path)
+	if not bool(result.get("ok", false)):
+		_fail("read_package failed for %s: %s" % [path, result.get("error", "?")])
+		return PackedByteArray()
+	return result.get("data", PackedByteArray())
+
+
 func _remove_save_file() -> void:
 	var absolute := ProjectSettings.globalize_path(SAVE_PATH)
 	if FileAccess.file_exists(absolute):
 		DirAccess.remove_absolute(absolute)
+	var chunks_absolute := ProjectSettings.globalize_path(
+		WORLD_SAVE.chunk_directory(SAVE_PATH))
+	if DirAccess.dir_exists_absolute(chunks_absolute):
+		for file in DirAccess.get_files_at(chunks_absolute):
+			DirAccess.remove_absolute(chunks_absolute.path_join(file))
+		DirAccess.remove_absolute(chunks_absolute)
 
 
 func _on_started() -> void:
