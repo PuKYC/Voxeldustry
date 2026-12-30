@@ -3,11 +3,15 @@
 pub mod eval;
 pub mod runtime;
 
-pub use eval::precompiled::{install_with_eval_policy, EvalPolicy, PrecompiledRule};
+pub use eval::precompiled::{
+    install_with_eval_policy, EvalPolicy, PrecompiledRule, RuleBackend, RuleBackendProvider,
+    RuleKernel,
+};
 pub use runtime::{
-    install, pause, requests, resume, state, Budget, HostRequestOutput, HostRequestRecord,
-    InstallError, RuleTrace, RuleTraceAction, RuleTraceCommand, RuleTraceConflict, RuleTraceRecord,
-    RuntimeFault, RuntimeSet, RuntimeStage, SimulationState, SimulationTrace, TraceAction,
-    TraceCommand, TraceConflict, TraceRecord, DEFAULT_MAX_COMMANDS, DEFAULT_MAX_EVALUATIONS,
-    DEFAULT_MAX_SUBJECTS, DEFAULT_TRACE_CAPACITY, MAX_TRACE_RECORDS,
+    install, jit_rule_count, pause, prepare_backend, requests, resume, state, Budget,
+    HostRequestOutput, HostRequestRecord, InstallError, RuleTrace, RuleTraceAction,
+    RuleTraceCommand, RuleTraceConflict, RuleTraceRecord, RuntimeFault, RuntimeSet, RuntimeStage,
+    SimulationState, SimulationTrace, TraceAction, TraceCommand, TraceConflict, TraceRecord,
+    DEFAULT_MAX_COMMANDS, DEFAULT_MAX_EVALUATIONS, DEFAULT_MAX_SUBJECTS, DEFAULT_TRACE_CAPACITY,
+    MAX_TRACE_RECORDS,
 };

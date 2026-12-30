@@ -84,6 +84,8 @@ const REQUIRED_PLUGINS: &[&str] = &["gameplay", "death", "stable_id"];
 /// 所有错误都发生在目标 `App` 被修改之前。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompiledSurvivalInstallError {
+    /// 本地没有可用规则后端，或后端拒绝编译。
+    Backend(String),
     /// `PreparedGame` 本身不是权威角色（只读或副本）。
     RoleRejected(ModuleRole),
     /// 目标 `App` 已处于只读会话。
@@ -148,6 +150,7 @@ impl CompiledSurvivalInstallError {
             Self::ProfileConflict { .. } => "compiled_survival.profile_conflict",
             Self::MissingFrozenRules => "compiled_survival.missing_rules",
             Self::MissingActorRuntime => "compiled_survival.missing_actor",
+            Self::Backend(_) => "compiled_survival.backend",
             Self::Rules(_) => "compiled_survival.unsupported_rules",
             Self::Packages(_) => "compiled_survival.packages",
         }
@@ -203,6 +206,7 @@ impl std::fmt::Display for CompiledSurvivalInstallError {
             Self::MissingAppDependency(what) => {
                 write!(f, "目标 App 缺少编译生存运行依赖：{what}")
             }
+            Self::Backend(error) => write!(f, "本地模拟后端不可用：{error}"),
             Self::Rules(error) => write!(f, "冻结规则无法转换为可信编译生存规则：{error}"),
             Self::Packages(error) => {
                 write!(f, "可信生存与普通 API4 包无法编译为编译生存宿主：{error}")
@@ -252,7 +256,7 @@ impl PreparedGame {
             .ok_or(CompiledSurvivalInstallError::MissingFrozenRules)?;
         let host = CompiledSurvivalHost::from_prepared(rules, budget)?;
         let survival = rules.survival();
-        Ok(self.commit_compiled_survival(app, host, survival))
+        self.commit_compiled_survival(app, host, survival)
     }
 
     /// 显式选择编译生存宿主，并同时装载可信生存包与普通 API4 包目录。
@@ -272,7 +276,7 @@ impl PreparedGame {
             .ok_or(CompiledSurvivalInstallError::MissingFrozenRules)?;
         let host = CompiledSurvivalHost::from_packages_with_prepared(rules, directories, budget)?;
         let survival = rules.survival();
-        Ok(self.commit_compiled_survival(app, host, survival))
+        self.commit_compiled_survival(app, host, survival)
     }
 
     /// 预检与宿主编译全部成功后的一次性提交；失败路径不会走到这里。
@@ -281,14 +285,16 @@ impl PreparedGame {
         app: &mut App,
         host: CompiledSurvivalHost,
         survival: bool,
-    ) -> u64 {
+    ) -> Result<u64, CompiledSurvivalInstallError> {
+        game_engine::simulation::prepare_backend(app, host.simulation())
+            .map_err(|error| CompiledSurvivalInstallError::Backend(error.to_string()))?;
         // 先插入宿主资源，确保随后安装的 DeathPlugin 捕获新版宿主并跳过旧
         // rules::install；再复用 PreparedGame.install 安装其余资源/插件。
         app.insert_resource(host);
         if survival {
             app.init_resource::<SurvivalDefaults>();
         }
-        self.install(app)
+        Ok(self.install(app))
     }
 
     fn preflight_compiled_survival(&self, app: &App) -> Result<(), CompiledSurvivalInstallError> {

@@ -118,12 +118,14 @@ impl DirectSystem<'_> {
                     .next_if(|(key, _)| *key == id)
                     .map(|(_, active)| active);
                 let start = actions.writes.len();
+                let request_start = actions.requests.len();
                 let next_active = match compiled.evaluate_slots(
+                    self.rule.kernel.as_ref(),
                     tick,
                     active,
                     self.slots.iter().map(|&slot| field_value(values[slot])),
                     &mut scratch,
-                    &mut actions.writes,
+                    &mut actions,
                 ) {
                     Ok(next) => next,
                     Err(cause) => {
@@ -135,7 +137,10 @@ impl DirectSystem<'_> {
                         return;
                     }
                 };
-                let actual = state.step_commands.saturating_add(actions.writes.len());
+                let actual = state
+                    .step_commands
+                    .saturating_add(actions.writes.len())
+                    .saturating_add(actions.requests.len());
                 if actual > self.budget.max_commands {
                     error = Some(RuntimeFault::BudgetExceeded {
                         stage: RuntimeStage::Evaluate,
@@ -150,7 +155,7 @@ impl DirectSystem<'_> {
                     entity,
                     next_active,
                     writes: start..actions.writes.len(),
-                    requests: 0..0,
+                    requests: request_start..actions.requests.len(),
                 });
             })
             .map_err(dynamic_error)?;

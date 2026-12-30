@@ -20,7 +20,12 @@ SCHEMA_VERSION = 1
 
 RULE_SIZES = (1000, 10000, 100000)
 RULE_CASES = ("low_1pct", "full_100pct")
-RULE_FUNCTIONS = ("runtime_generic", "runtime_precompiled", "handwritten_native")
+RULE_FUNCTIONS = (
+    "runtime_generic",
+    "runtime_precompiled",
+    "runtime_jit",
+    "handwritten_native",
+)
 
 VARIANT_SIZES = (1000, 10000)
 VARIANT_FUNCTIONS = (
@@ -44,7 +49,7 @@ OBSERVER_FUNCTION = "publish_frame"
 OBSERVER_ENTITIES = 128
 
 CATEGORY_TITLES = (
-    ("rule_settlement", "规则结算（手写 / 通用 / 特化）"),
+    ("rule_settlement", "规则结算（手写 / 通用 / 预编译 / JIT）"),
     ("layout_fusion", "布局 × 融合"),
     ("snapshot", "逻辑快照采集与编码"),
     ("observer_projection", "观察者投影与表现采样"),
@@ -76,6 +81,7 @@ def build_expected():
             roles = {
                 "runtime_generic": "通用运行时参考",
                 "runtime_precompiled": "特化预编译候选",
+                "runtime_jit": "JIT 自动策略候选",
                 "handwritten_native": "独立手写对照",
             }
             for function_id in RULE_FUNCTIONS:
@@ -708,15 +714,17 @@ def _write_fixture_benchmark(root, spec, median, iters, times):
 
 def run_self_test():
     expected = build_expected()
-    assert len(expected) == 51, f"expected 51 real benchmark ids, got {len(expected)}"
+    assert len(expected) == 57, f"expected 57 real benchmark ids, got {len(expected)}"
     expected_by_id = {item["full_id"]: item for item in expected}
     assert "rule_settlement/n1000/low_1pct/runtime_generic" in expected_by_id
+    assert "rule_settlement/n1000/low_1pct/runtime_jit" in expected_by_id
     assert "variants/n1000/aligned_compact_fused" in expected_by_id
     assert "snapshot/n4096/capture_entities_archetype_cached" in expected_by_id
     assert "observer_projection/observers32/transfer/publish_frame" in expected_by_id
 
     special_id = "rule_settlement/n1000/low_1pct/runtime_generic"
     precompiled_id = "rule_settlement/n1000/low_1pct/runtime_precompiled"
+    jit_id = "rule_settlement/n1000/low_1pct/runtime_jit"
     handwritten_id = "rule_settlement/n1000/low_1pct/handwritten_native"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -733,6 +741,8 @@ def run_self_test():
                 times = [100.0, 400.0, 900.0, 150.0]
             elif spec["full_id"] == precompiled_id:
                 median = 350.0
+            elif spec["full_id"] == jit_id:
+                median = 105.0
             elif spec["full_id"] == handwritten_id:
                 median = 87.5
             paths[spec["full_id"]] = _write_fixture_benchmark(
@@ -742,7 +752,7 @@ def run_self_test():
         report = build_report(root)
         assert not report["missing_expected"], report["missing_expected"]
         assert not report["invalid"], report["invalid"]
-        assert report["measured_count"] == 51
+        assert report["measured_count"] == 57
         by_id = {entry["full_id"]: entry for entry in report["benchmarks"]}
         special = by_id[special_id]
         assert math.isclose(special["median_ns"], 175.0)
@@ -753,6 +763,7 @@ def run_self_test():
         assert math.isclose(
             by_id[precompiled_id]["reference_ratio_median"], 2.0
         )
+        assert math.isclose(by_id[jit_id]["reference_ratio_median"], 0.6)
         assert math.isclose(
             by_id[handwritten_id]["reference_ratio_median"], 0.5
         )

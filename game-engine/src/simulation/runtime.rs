@@ -14,10 +14,8 @@ use bevy::ecs::system::{ParamBuilder, SystemParamBuilder};
 use bevy::prelude::*;
 use bevy::time::Fixed;
 
-use super::eval::precompiled::{EvalPolicy, PrecompiledRule};
-use super::eval::{
-    evaluate_into, ActionResult, EvalError, FieldKey, HostRequestIntent, WriteIntent,
-};
+use super::eval::precompiled::{EvalPolicy, Kernel, PrecompiledRule};
+use super::eval::{ActionResult, EvalError, FieldKey, HostRequestIntent, WriteIntent};
 use crate::definition::rules::HostRequestArgument;
 use crate::definition::{
     CompiledSimulation, FieldId, FieldValue, RulePhase, RulePlan, StableTypeId,
@@ -252,6 +250,7 @@ impl std::error::Error for RuntimeFault {}
 /// 运行时安装失败。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallError {
+    Backend { rule: String, reason: String },
     AlreadyInstalled,
     Bind(DynamicError),
     Query(DynamicError),
@@ -260,6 +259,7 @@ pub enum InstallError {
 impl fmt::Display for InstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Backend { rule, reason } => write!(f, "cannot compile rule {rule}: {reason}"),
             Self::AlreadyInstalled => write!(f, "simulation runtime already installed"),
             Self::Bind(error) => write!(f, "failed to bind dynamic world: {error}"),
             Self::Query(error) => write!(f, "failed to build rule read query: {error}"),
@@ -556,6 +556,17 @@ struct RuleRuntime {
     phase: RulePhase,
     query: Vec<StableTypeId>,
     precompiled: Option<PrecompiledRule>,
+    kernel: Option<Kernel>,
+}
+
+/// 当前 World 实际持有可执行机器码的规则数。静态执行计划不触发代码生成。
+pub fn jit_rule_count(world: &World) -> usize {
+    world.get_resource::<RuntimeData>().map_or(0, |data| {
+        data.rules
+            .iter()
+            .filter(|rule| rule.kernel.as_ref().is_some_and(Kernel::is_jit))
+            .count()
+    })
 }
 
 #[derive(Resource)]
@@ -820,10 +831,66 @@ enum ObservePhaseSet {
     Finish(RulePhase),
 }
 
+#[derive(Resource)]
+struct PreparedBackend {
+    identity: Vec<u8>,
+    rules: Vec<RuleRuntime>,
+}
+
+/// 在注册插件之前编译全部规则。成功后冻结本 World 的后端，下一次 install 消费结果。
+/// 编译失败不会插入资源、注册组件或安装系统。
+pub fn prepare_backend(app: &mut App, simulation: &CompiledSimulation) -> Result<(), InstallError> {
+    if app.world().contains_resource::<RuntimeData>()
+        || app.world().contains_resource::<PreparedBackend>()
+    {
+        return Err(InstallError::AlreadyInstalled);
+    }
+    let rules = compile_backend(app, simulation)?;
+    app.insert_resource(PreparedBackend {
+        rules,
+        identity: simulation.simulation_identity_bytes(),
+    });
+    Ok(())
+}
+
+fn compile_backend(
+    app: &App,
+    simulation: &CompiledSimulation,
+) -> Result<Vec<RuleRuntime>, InstallError> {
+    let policy = app
+        .world()
+        .get_resource::<EvalPolicy>()
+        .copied()
+        .unwrap_or_default();
+    if !cfg!(any(test, feature = "validation")) && !policy.automatic() {
+        return Err(InstallError::Backend {
+            rule: "<policy>".into(),
+            reason: "comparison evaluators require the validation feature".into(),
+        });
+    }
+    let mut rules = build_rule_runtimes(simulation, policy);
+    if policy.automatic() {
+        let provider = app.world().get_resource::<super::RuleBackendProvider>();
+        for rule in &mut rules {
+            let ir = rule
+                .precompiled
+                .as_ref()
+                .ok_or_else(|| InstallError::Backend {
+                    rule: rule.id.clone(),
+                    reason: "unsupported rule IR".into(),
+                })?;
+            rule.kernel = Some(Kernel::compile(ir, &rule.plan, provider).map_err(|reason| {
+                InstallError::Backend {
+                    rule: rule.id.clone(),
+                    reason,
+                }
+            })?);
+        }
+    }
+    Ok(rules)
+}
+
 /// 安装规则运行时，绑定冻结定义并返回宿主动态世界凭据。
-///
-/// 重复安装在写入任何资源、插件或系统之前拒绝。宿主使用返回的 [`DynamicWorld`]
-/// 调用 `spawn_from_prototype` 创建主体。
 pub fn install(
     app: &mut App,
     simulation: CompiledSimulation,
@@ -833,12 +900,17 @@ pub fn install(
         return Err(InstallError::AlreadyInstalled);
     }
     let identity = simulation.simulation_identity_bytes();
-    let policy = app
-        .world()
-        .get_resource::<EvalPolicy>()
-        .copied()
-        .unwrap_or_default();
-    let rules = build_rule_runtimes(&simulation, policy);
+    let rules = if let Some(prepared) = app.world().get_resource::<PreparedBackend>() {
+        if prepared.identity != identity {
+            return Err(InstallError::Bind(DynamicError::DefinitionMismatch));
+        }
+        app.world_mut()
+            .remove_resource::<PreparedBackend>()
+            .expect("checked above")
+            .rules
+    } else {
+        compile_backend(app, &simulation)?
+    };
     let simulate_rules = phase_rule_indices(&rules, RulePhase::EngineSimulate);
     let reaction_rules = phase_rule_indices(&rules, RulePhase::EngineReaction);
     let dynamic =
@@ -1060,6 +1132,7 @@ fn build_rule_runtime(plan: &RulePlan, policy: EvalPolicy) -> RuleRuntime {
         query: plan.query.all.iter().map(|item| item.type_id).collect(),
         plan: plan.clone(),
         precompiled: policy.compile(plan),
+        kernel: None,
     }
 }
 
@@ -1463,10 +1536,18 @@ fn evaluate_batch(
             field_value(observed.values[offset + slot])
         };
         let next_active = match (rule.precompiled.as_ref(), scratch.as_mut()) {
-            (Some(compiled), Some(scratch)) => {
-                compiled.evaluate_into(tick, active, read, scratch, &mut actions.writes)
-            }
-            _ => evaluate_into(&rule.plan, tick, active, read, &mut actions),
+            (Some(compiled), Some(scratch)) => compiled.evaluate_slots(
+                rule.kernel.as_ref(),
+                tick,
+                active,
+                compiled.addresses().map(read),
+                scratch,
+                &mut actions,
+            ),
+            #[cfg(any(test, feature = "validation"))]
+            _ => super::eval::evaluate_into(&rule.plan, tick, active, read, &mut actions),
+            #[cfg(not(any(test, feature = "validation")))]
+            _ => Err(EvalError::InvalidTriggerState),
         }
         .map_err(|error| RuntimeFault::Evaluation {
             rule: rule.id.clone(),

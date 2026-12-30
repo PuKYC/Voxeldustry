@@ -22,8 +22,17 @@ avian3d = { workspace = true, optional = true }
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { workspace = true, features = ["android-game-activity"] }
 
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(target_os = "linux", target_os = "windows", target_os = "macos")))'.dependencies]
+cranelift-codegen = { version = "=0.130.2", optional = true, default-features = false, features = ["std", "host-arch"] }
+cranelift-frontend = { version = "=0.130.2", optional = true }
+cranelift-jit = { version = "=0.130.2", optional = true }
+cranelift-module = { version = "=0.130.2", optional = true }
+
 [features]
-default = []
+default = ["jit"]
+# 仅在对照基准中允许安装旧参考与模板求值器。
+validation = []
+jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module"]
 # Actor 状态机（上游要求 Rust 1.98）。
 actor = ["dep:actor_runtime"]
 # 网络适配（replicon）：默认关闭，保持 engine 依赖树干净。
@@ -66,6 +75,7 @@ required-features = ["voxel", "physics"]
 [[bench]]
 name = "simulation"
 harness = false
+required-features = ["jit", "validation"]
 
 [lints]
 workspace = true

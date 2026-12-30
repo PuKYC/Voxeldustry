@@ -29,9 +29,9 @@ pub struct ExecutionPlanPolicy {
 }
 
 impl ExecutionPlanPolicy {
-    /// 安装默认策略（参考求值器、每规则独立系统，两个候选均关闭）。
+    /// 安装默认策略（宿主后端或 Cranelift、每规则独立系统）。
     pub const DEFAULT: Self = Self {
-        eval: EvalPolicy::REFERENCE,
+        eval: EvalPolicy::AUTO,
         fusion: FusionPolicy::REFERENCE,
     };
     /// 显式候选策略（预编译求值 + 融合二元组，仅用于报告或显式安装）。
@@ -43,7 +43,7 @@ impl ExecutionPlanPolicy {
     /// 该策略是否为安装默认参考路径。
     #[must_use]
     pub const fn is_default(self) -> bool {
-        !self.eval.enabled() && !self.fusion.enabled()
+        self.eval.automatic() && !self.fusion.enabled()
     }
 
     /// 默认与候选的明确标签。
@@ -75,7 +75,7 @@ impl ExecutionPlanVariant {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Default => "default(默认参考路径)",
+            Self::Default => "default(宿主后端或 Cranelift JIT)",
             Self::Candidate => "candidate(候选，仅报告未切换默认)",
         }
     }
@@ -248,6 +248,7 @@ pub struct RuleExecutionPlan {
 /// 求值器路径：参考解释求值或预编译模板候选。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvaluationPath {
+    Backend,
     Reference,
     PrecompiledCandidate,
 }
@@ -256,6 +257,7 @@ impl EvaluationPath {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Backend => "backend(安装时编译，无隐式回退)",
             Self::Reference => "reference(参考求值器 evaluate_active)",
             Self::PrecompiledCandidate => "candidate(预编译固定槽位 + step_toward_i32 模板)",
         }
@@ -631,7 +633,13 @@ fn build_phase_plan(
                         None,
                     )
                 });
-            let (evaluation_path, evaluation_path_note) = if rule.precompiled.is_some() {
+            let (evaluation_path, evaluation_path_note) = if policy.eval.automatic() {
+                (
+                    EvaluationPath::Backend,
+                    "默认 Cranelift JIT；宿主可显式注册 RuleBackendProvider，缺少后端时拒绝安装"
+                        .into(),
+                )
+            } else if rule.precompiled.is_some() {
                 (
                     EvaluationPath::PrecompiledCandidate,
                     "候选：预编译固定字段槽位 + 通用 step_toward_i32 模板（安装期冻结）"
@@ -1004,7 +1012,9 @@ pub fn render_execution_plan_report(report: &ExecutionPlanReport) -> String {
     let _ = writeln!(
         out,
         "安装期策略: eval={} fusion={}（仅报告；不安装 World/不推进固定步；候选不切换默认）",
-        if report.policy.eval.enabled() {
+        if report.policy.eval.automatic() {
+            "AUTO"
+        } else if report.policy.eval.enabled() {
             "PRECOMPILED_STEP_TOWARD"
         } else {
             "REFERENCE"
@@ -1315,7 +1325,7 @@ mod tests {
             build_execution_plan_report(&simulation, ExecutionPlanPolicy::DEFAULT)
         );
         assert_eq!(report.variant, ExecutionPlanVariant::Default);
-        assert!(!report.policy.eval.enabled());
+        assert_eq!(report.policy.eval, EvalPolicy::AUTO);
         assert!(!report.policy.fusion.enabled());
 
         let simulate = report.phase(RulePhase::EngineSimulate).unwrap();
@@ -1367,7 +1377,7 @@ mod tests {
                 "lab:thermal.target_mc",
             ]
         );
-        assert_eq!(sim_a.evaluation_path, EvaluationPath::Reference);
+        assert_eq!(sim_a.evaluation_path, EvaluationPath::Backend);
         assert_eq!(sim_a.evaluation_kind, EvaluationKind::Independent);
         assert_eq!(sim_a.fused_partner, None);
 
@@ -1478,7 +1488,7 @@ mod tests {
         assert_eq!(report.layout_relation.identity_bytes, report.identity_bytes);
         let rendered = report.render();
         assert!(rendered.contains("执行计划报告 schema=1"));
-        assert!(rendered.contains("default(默认参考路径)"));
+        assert!(rendered.contains("default(宿主后端或 Cranelift JIT)"));
         assert!(rendered.contains("reads=[lab:heater.enabled, lab:heater.step_mc, lab:thermal.current_mc, lab:thermal.target_mc]"));
         assert!(rendered.contains("host_request #0 op=lab:react version=1"));
         assert!(rendered.contains("与参考布局分析的关系"));

@@ -45,4 +45,4 @@ if [ "$DEPS_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-cargo test --locked -p game-engine --no-default-features --test spatial_free_host --test incubator
+cargo test --locked -p game-engine --no-default-features --features jit --test spatial_free_host --test incubator

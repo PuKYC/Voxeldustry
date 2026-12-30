@@ -1,23 +1,20 @@
-//! M8 求值候选：预编译固定字段槽位与通用 `step_toward_i32` 模板特化。
+//! 规则编译：将字段绑定为固定槽位，将纯数值动作和宿主请求分开。
 //!
-//! 候选显式可选且默认关闭；策略在 World 安装时读取一次并编译进 `RuleRuntime`，
-//! 安装后修改策略资源不会改变已冻结的执行路径。编译只接受通用规则形态：
-//! 所有条件为 `eq`/`lt`/`lte`，所有动作为 `core:step_toward_i32`，且字段/类型/
-//! 写入权限静态一致。其余规则返回 `None`，运行时回退到原有
-//! [`super::evaluate_active`]；本模块不按规则或玩法名字做任何特判。
-//!
-//! 预编译将规则引用的每个字段固定到槽位，并按槽位惰性缓存当前主体快照读取，
-//! 模板执行直接使用槽位索引、常量操作数与预计算的写入地址/范围执行
-//! `step_toward_i32`。触发计时、激活状态、错误优先级、错误值与写入意图和参考
-//! 求值器保持一致；求值错误仍不产生部分写入。
+//! 默认使用 Cranelift 或宿主显式提供的后端，无法编译时拒绝安装。策略在 World 安装时读取一次，
+//! 安装后修改策略资源不会改变已冻结的执行路径。后端处理 `eq`/`lt`/`lte`
+//! 与 `step_toward_i32`；引擎保留计时、宿主请求和统一提交。
+//! 旧模板与通用求值器只在单元测试或显式 `validation` 特性中编译。
 
 use std::collections::BTreeMap;
 
 use bevy::prelude::{App, Resource};
 
 use super::super::runtime::{install, Budget, InstallError};
+use super::{field_value_type, EvalError, FieldKey, WriteIntent};
+#[cfg(any(test, feature = "validation"))]
 use super::{
-    field_value_type, in_range, step_toward, ActiveEvaluation, EvalError, FieldKey, WriteIntent,
+    reference::{in_range, step_toward},
+    ActiveEvaluation,
 };
 use crate::definition::{
     Access, ActionPlan, CompiledSimulation, ConditionPlan, ConstValue, FieldAddress, FieldId,
@@ -26,27 +23,46 @@ use crate::definition::{
 use crate::dynamic::DynamicWorld;
 use crate::rules::{advance, Active, Trigger, MAX_TICKS};
 
-/// 求值路径策略；只作为安装期配置资源读取，默认使用原有参考路径。
+mod jit;
+pub(in crate::simulation) use jit::Kernel;
+pub use jit::{RuleBackend, RuleBackendProvider, RuleKernel};
+
+/// 安装时选择求值策略。对照路径仅供回归测试及基准使用。
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvalPolicy {
-    /// 是否启用预编译固定字段槽位与通用 `step_toward_i32` 模板候选。
-    pub precompiled_step_toward: bool,
+    backend: Backend,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Backend {
+    #[default]
+    Auto,
+    Template,
+    Reference,
 }
 
 impl EvalPolicy {
-    /// 默认参考路径（候选关闭）。
+    /// 使用显式注册的宿主后端，否则使用 Cranelift。
+    pub const AUTO: Self = Self {
+        backend: Backend::Auto,
+    };
+    /// 强制使用参考求值器。
     pub const REFERENCE: Self = Self {
-        precompiled_step_toward: false,
+        backend: Backend::Reference,
     };
     /// 显式启用预编译固定槽位与 `step_toward_i32` 模板候选。
     pub const PRECOMPILED_STEP_TOWARD: Self = Self {
-        precompiled_step_toward: true,
+        backend: Backend::Template,
     };
 
     /// 候选是否启用。
     #[must_use]
     pub const fn enabled(self) -> bool {
-        self.precompiled_step_toward
+        !matches!(self.backend, Backend::Reference)
+    }
+
+    pub(in crate::simulation) const fn automatic(self) -> bool {
+        matches!(self.backend, Backend::Auto)
     }
 
     /// 按安装期策略编译规则；策略关闭或形态不支持时返回 `None`。
@@ -55,7 +71,7 @@ impl EvalPolicy {
         if !self.enabled() {
             return None;
         }
-        PrecompiledRule::compile(plan)
+        PrecompiledRule::compile_inner(plan, self.automatic())
     }
 }
 
@@ -118,6 +134,7 @@ enum CompiledTrigger {
 /// 单条规则的预编译候选：固定字段槽位 + 通用 `step_toward_i32` 模板。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrecompiledRule {
+    requests: Vec<super::HostRequestIntent>,
     slots: Vec<FieldSlot>,
     conditions: Vec<CompiledCondition>,
     actions: Vec<CompiledStepToward>,
@@ -226,10 +243,15 @@ impl Compiler {
 /// 可复用的单规则求值暂存区，保存固定槽位在当前主体上的惰性读取缓存。
 #[derive(Clone, Debug)]
 pub struct EvalScratch {
+    #[cfg(any(test, feature = "validation"))]
     epoch: u64,
+    #[cfg(any(test, feature = "validation"))]
     states: Vec<SlotState>,
+    inputs: Vec<i32>,
+    outputs: Vec<i32>,
 }
 
+#[cfg(any(test, feature = "validation"))]
 #[derive(Clone, Copy, Debug)]
 struct SlotState {
     epoch: u64,
@@ -239,7 +261,11 @@ struct SlotState {
 impl EvalScratch {
     fn new(slot_count: usize) -> Self {
         Self {
+            #[cfg(any(test, feature = "validation"))]
             epoch: 0,
+            inputs: Vec::with_capacity(slot_count),
+            outputs: Vec::new(),
+            #[cfg(any(test, feature = "validation"))]
             states: vec![
                 SlotState {
                     epoch: 0,
@@ -250,6 +276,7 @@ impl EvalScratch {
         }
     }
 
+    #[cfg(any(test, feature = "validation"))]
     fn begin_subject(&mut self, slot_count: usize) {
         if self.states.len() < slot_count {
             self.states.resize(
@@ -269,6 +296,7 @@ impl EvalScratch {
         }
     }
 
+    #[cfg(any(test, feature = "validation"))]
     fn load(
         &mut self,
         index: usize,
@@ -286,6 +314,10 @@ impl EvalScratch {
 }
 
 impl PrecompiledRule {
+    pub(in crate::simulation) fn addresses(&self) -> impl Iterator<Item = &FieldAddress> + Clone {
+        self.slots.iter().map(|slot| &slot.address)
+    }
+
     /// 安装时把预编译槽位映射到 Bevy 查询的字段序，不在主体循环内查字段 ID。
     pub(in crate::simulation) fn bind_slots(
         &self,
@@ -302,23 +334,38 @@ impl PrecompiledRule {
 
     pub(in crate::simulation) fn evaluate_slots(
         &self,
+        kernel: Option<&Kernel>,
         tick: u64,
         active: Option<Active>,
         fields: impl Iterator<Item = Option<FieldValue>>,
         scratch: &mut EvalScratch,
-        writes: &mut Vec<WriteIntent>,
+        result: &mut super::ActionResult,
     ) -> Result<Option<Active>, EvalError> {
-        scratch.begin_subject(self.slots.len());
-        for (slot, value) in scratch.states.iter_mut().zip(fields) {
-            slot.epoch = scratch.epoch;
-            slot.value = value;
+        if let Some(kernel) = kernel {
+            return kernel.evaluate(self, tick, active, fields, scratch, result);
         }
-        self.evaluate_prepared(tick, active, |_| None, scratch, writes)
+        #[cfg(not(any(test, feature = "validation")))]
+        {
+            Err(EvalError::InvalidTriggerState)
+        }
+        #[cfg(any(test, feature = "validation"))]
+        {
+            scratch.begin_subject(self.slots.len());
+            for (slot, value) in scratch.states.iter_mut().zip(fields) {
+                slot.epoch = scratch.epoch;
+                slot.value = value;
+            }
+            self.evaluate_prepared(tick, active, |_| None, scratch, &mut result.writes)
+        }
     }
 
     /// 预编译一条规则；不支持的形态或静态不一致计划返回 `None` 以回退参考路径。
     #[must_use]
     pub fn compile(plan: &RulePlan) -> Option<Self> {
+        Self::compile_inner(plan, false)
+    }
+
+    fn compile_inner(plan: &RulePlan, host_requests: bool) -> Option<Self> {
         let trigger = match plan.trigger {
             TriggerPlan::Interval { ticks } if ticks > 0 && ticks <= MAX_TICKS => {
                 CompiledTrigger::Interval(ticks)
@@ -332,7 +379,29 @@ impl PrecompiledRule {
             conditions.push(compiler.condition(condition)?);
         }
         let mut actions = Vec::with_capacity(plan.actions.len());
+        let mut requests = Vec::new();
         for (index, action) in plan.actions.iter().enumerate() {
+            if let ActionPlan::HostRequest {
+                op,
+                version,
+                rule_id,
+                phase,
+                argument,
+            } = action
+            {
+                if !host_requests {
+                    return None;
+                }
+                requests.push(super::HostRequestIntent {
+                    action_index: index,
+                    op: op.clone(),
+                    version: *version,
+                    rule_id: rule_id.clone(),
+                    phase: *phase,
+                    argument: *argument,
+                });
+                continue;
+            }
             let ActionPlan::StepTowardI32 {
                 write,
                 target,
@@ -344,6 +413,7 @@ impl PrecompiledRule {
             actions.push(compiler.step_toward(index, write, target, step)?);
         }
         Some(Self {
+            requests,
             slots: compiler.slots,
             conditions,
             actions,
@@ -362,7 +432,10 @@ impl PrecompiledRule {
     pub fn scratch(&self) -> EvalScratch {
         EvalScratch::new(self.slots.len())
     }
+}
 
+#[cfg(any(test, feature = "validation"))]
+impl PrecompiledRule {
     /// 对单个主体求值，语义与 [`super::evaluate_active`] 等价。
     pub fn evaluate_active(
         &self,
@@ -711,6 +784,7 @@ impl PrecompiledRule {
     }
 }
 
+#[cfg(any(test, feature = "validation"))]
 #[derive(Clone, Copy)]
 enum Order {
     Lt,

@@ -151,6 +151,121 @@ fn assert_equiv(
 }
 
 #[test]
+fn backend_contract_external_and_rejected_backends() {
+    use std::sync::Arc;
+    struct Provider(bool);
+    struct NeverMatches;
+    impl RuleBackend for Provider {
+        fn compile(
+            &self,
+            plan: &RulePlan,
+            slots: &[&FieldAddress],
+        ) -> Result<Box<dyn RuleKernel>, String> {
+            assert_eq!(plan.id, HEAT_RULE);
+            assert_eq!(slots.len(), 4);
+            if self.0 {
+                Ok(Box::new(NeverMatches))
+            } else {
+                Err("rejected".into())
+            }
+        }
+    }
+    impl RuleKernel for NeverMatches {
+        fn evaluate(
+            &self,
+            inputs: &[i32],
+            _: bool,
+            outputs: &mut [i32],
+        ) -> Result<bool, EvalError> {
+            assert_eq!((inputs.len(), outputs.len()), (4, 1));
+            Ok(false)
+        }
+    }
+    let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins);
+    if !cfg!(all(
+        feature = "jit",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos"
+        )
+    )) {
+        assert!(matches!(
+            install(&mut app, simulation.clone(), Budget::default()),
+            Err(InstallError::Backend { .. })
+        ));
+    }
+    app.insert_resource(RuleBackendProvider(Arc::new(Provider(false))));
+    assert!(
+        matches!(install(&mut app, simulation.clone(), Budget::default()),
+        Err(InstallError::Backend { reason, .. }) if reason == "rejected")
+    );
+    assert!(state(app.world()).is_none());
+    app.insert_resource(RuleBackendProvider(Arc::new(Provider(true))));
+    crate::simulation::prepare_backend(&mut app, &simulation).unwrap();
+    app.world_mut().remove_resource::<RuleBackendProvider>();
+    let binding = install(&mut app, simulation, Budget::default()).unwrap();
+    app.finish();
+    app.cleanup();
+    let (_, id) = binding
+        .spawn_from_prototype(app.world_mut(), "lab:incubator")
+        .unwrap();
+    app.world_mut().run_schedule(FixedUpdate);
+    assert_eq!(crate::simulation::jit_rule_count(app.world()), 0);
+    assert_eq!(state(app.world()).unwrap().tick(), 1);
+    assert_eq!(state(app.world()).unwrap().due(id.0, HEAT_RULE), None);
+}
+
+#[cfg(all(
+    feature = "jit",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+#[test]
+fn backend_contract_jit_matches_reference_including_action_errors() {
+    let mut plan = fixture_plan();
+    plan.when.truncate(1);
+    plan.actions.push(plan.actions[0].clone());
+    let ir = EvalPolicy::AUTO.compile(&plan).unwrap();
+    let kernel = Kernel::compile(&ir, &plan, None).unwrap();
+    assert!(kernel.is_jit());
+    let mut scratch = ir.scratch();
+    for (from, target, step, enabled) in [
+        (i32::MIN, i32::MAX, i32::MAX, true),
+        (i32::MAX, i32::MIN, i32::MAX, true),
+        (5, 4, 10, true),
+        (5, 4, 0, true),
+        (5, 4, -1, false),
+    ] {
+        let fields = fixture_map(from, target, step, enabled);
+        for (tick, active) in [(1, None), (6, Some(Active::Due(6))), (u64::MAX, None)] {
+            let mut result = super::super::ActionResult::default();
+            let actual = ir
+                .evaluate_slots(
+                    Some(&kernel),
+                    tick,
+                    active,
+                    ir.addresses().map(read_map(&fields)),
+                    &mut scratch,
+                    &mut result,
+                )
+                .map(|next| ActiveEvaluation {
+                    next,
+                    writes: result.writes,
+                    requests: result.requests,
+                });
+            assert_eq!(
+                actual,
+                evaluate_active(&plan, tick, active, read_map(&fields))
+            );
+        }
+    }
+}
+
+#[test]
 fn interval_and_on_enter_timing_directions_match_reference() {
     let plan = fixture_plan();
     let compiled = PrecompiledRule::compile(&plan).expect("heat 模板应可预编译");
@@ -797,14 +912,20 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
     assert_eq!(compiled_rule.slot_count(), 4);
     assert_eq!(simulation.simulation_identity_bytes(), identity);
 
-    let (mut reference, reference_dynamic, reference_entities) =
-        build_world(simulation.clone(), Budget::default(), None, 4);
+    let (mut reference, reference_dynamic, reference_entities) = build_world(
+        simulation.clone(),
+        Budget::default(),
+        Some(EvalPolicy::REFERENCE),
+        4,
+    );
     let (mut candidate, candidate_dynamic, candidate_entities) = build_world(
         simulation.clone(),
         Budget::default(),
-        Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
+        Some(EvalPolicy::AUTO),
         4,
     );
+    assert_eq!(crate::simulation::jit_rule_count(candidate.world()), 1);
+    let mut trajectory = Vec::new();
     assert_eq!(simulation.simulation_identity_bytes(), identity);
     assert!(candidate.world().get_resource::<EvalPolicy>().is_none());
 
@@ -825,6 +946,20 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
         candidate.world_mut().run_schedule(FixedUpdate);
         // 安装后改变策略资源不能切换已冻结的执行路径。
         candidate.world_mut().insert_resource(EvalPolicy::REFERENCE);
+        let snapshot = |app: &App| {
+            crate::simulation::runtime::capture(app.world())
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+        let bytes = snapshot(&candidate);
+        assert_eq!(
+            bytes,
+            snapshot(&reference),
+            "canonical snapshot at tick {tick}"
+        );
+        trajectory.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        trajectory.extend_from_slice(&bytes);
         assert_eq!(
             capture_trace(reference.world(), &reference_dynamic, &reference_entities),
             capture_trace(candidate.world(), &candidate_dynamic, &candidate_entities),
@@ -840,6 +975,9 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
         .any(|(stable, current, ..)| { *stable == 1 && *current == 20_500 }));
     let candidate_trace = capture_trace(candidate.world(), &candidate_dynamic, &candidate_entities);
     assert_eq!(candidate_trace, reference_trace);
+    if let Some(path) = std::env::var_os("VOXELDUSTRY_JIT_TRAJECTORY") {
+        std::fs::write(path, trajectory).unwrap();
+    }
 }
 
 #[test]
@@ -1002,9 +1140,10 @@ fn budget_fault_and_unsupported_host_request_fallback_match_reference() {
     let (mut app, _dynamic, _entities) = build_world(
         request_simulation,
         Budget::default(),
-        Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
+        Some(EvalPolicy::AUTO),
         1,
     );
+    assert_eq!(crate::simulation::jit_rule_count(app.world()), 1);
     app.world_mut().run_schedule(FixedUpdate);
     let simulation_state = state(app.world()).unwrap();
     assert_eq!(simulation_state.tick(), 1);

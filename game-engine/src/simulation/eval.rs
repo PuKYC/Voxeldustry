@@ -3,10 +3,12 @@
 //! 本模块不访问 Bevy `World`，也不提交写入；所有动作共享同一份回调输入。
 
 use crate::definition::rules::HostRequestArgument;
+#[cfg(any(test, feature = "validation"))]
 use crate::definition::{
-    Access, ActionPlan, ConditionPlan, ConstValue, FieldAddress, FieldId, FieldValue, RulePhase,
-    RulePlan, StableTypeId, TriggerPlan, ValueExpr, ValueType,
+    Access, ActionPlan, ConditionPlan, ConstValue, RulePlan, TriggerPlan, ValueExpr,
 };
+use crate::definition::{FieldAddress, FieldId, FieldValue, RulePhase, StableTypeId, ValueType};
+#[cfg(any(test, feature = "validation"))]
 use crate::rules::{advance, Active, Trigger, MAX_TICKS};
 
 pub mod precompiled;
@@ -90,254 +92,6 @@ pub struct HostRequestIntent {
     pub argument: HostRequestArgument,
 }
 
-/// 一次求值输出的下次到期、有序写入与宿主请求意图。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Evaluation {
-    pub next_due: Option<u64>,
-    pub writes: Vec<WriteIntent>,
-    pub requests: Vec<HostRequestIntent>,
-}
-
-/// 类型化触发求值结果，区分 `Active::Entered` 与 `Active::Due`。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveEvaluation {
-    pub next: Option<Active>,
-    pub writes: Vec<WriteIntent>,
-    pub requests: Vec<HostRequestIntent>,
-}
-
-/// 对单个主体求值一条 interval 规则（保留既有 `due` 接口）。
-///
-/// 非 interval 规则会明确返回 [`EvalError::InvalidTriggerState`]；需要 `on_enter`
-/// 时使用 [`evaluate_active`]。`read` 是只读阶段快照访问器；不存在字段返回
-/// `None`。条件缺字段视为不匹配并取消计时；动作缺字段返回结构化错误且不输出
-/// 任何写入。
-pub fn evaluate(
-    plan: &RulePlan,
-    tick: u64,
-    due: Option<u64>,
-    read: impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<Evaluation, EvalError> {
-    if !matches!(plan.trigger, TriggerPlan::Interval { .. }) {
-        return Err(EvalError::InvalidTriggerState);
-    }
-    let result = evaluate_active(plan, tick, due.map(Active::Due), read)?;
-    let next_due = match result.next {
-        Some(Active::Due(next)) => Some(next),
-        _ => None,
-    };
-    Ok(Evaluation {
-        next_due,
-        writes: result.writes,
-        requests: result.requests,
-    })
-}
-
-/// 对单个主体求值一条规则，允许传入完整的类型化触发状态。
-pub fn evaluate_active(
-    plan: &RulePlan,
-    tick: u64,
-    active: Option<Active>,
-    read: impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<ActiveEvaluation, EvalError> {
-    let mut output = ActionResult::default();
-    let next = evaluate_into(plan, tick, active, read, &mut output)?;
-    Ok(ActiveEvaluation {
-        next,
-        writes: output.writes,
-        requests: output.requests,
-    })
-}
-
-/// 只追加到当前规则的私有缓冲；任一主体失败时调用者丢弃整个批次。
-pub(super) fn evaluate_into(
-    plan: &RulePlan,
-    tick: u64,
-    active: Option<Active>,
-    read: impl Fn(&FieldAddress) -> Option<FieldValue>,
-    output: &mut ActionResult,
-) -> Result<Option<Active>, EvalError> {
-    let (next, fire) = match &plan.trigger {
-        TriggerPlan::Interval { ticks } => evaluate_interval(plan, tick, active, *ticks, &read),
-        TriggerPlan::OnEnter => evaluate_on_enter(plan, tick, active, &read),
-    }?;
-    if fire {
-        evaluate_actions(plan, &read, output)?;
-    }
-    Ok(next)
-}
-
-fn evaluate_interval(
-    plan: &RulePlan,
-    tick: u64,
-    active: Option<Active>,
-    ticks: u32,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<(Option<Active>, bool), EvalError> {
-    if ticks == 0 || ticks > MAX_TICKS {
-        return Err(EvalError::InvalidInterval { ticks });
-    }
-    if let Some(Active::Due(due)) = active {
-        if due < tick {
-            return Err(EvalError::ExpiredDue { due, now: tick });
-        }
-    }
-    if matches!(active, Some(Active::Entered)) {
-        return Err(EvalError::InvalidTriggerState);
-    }
-    let matches = conditions_match(plan, read)?;
-    advance(active, matches, Trigger::Interval { ticks }, tick)
-        .map_err(|_| EvalError::TimerOverflow { now: tick, ticks })
-}
-
-fn evaluate_on_enter(
-    plan: &RulePlan,
-    tick: u64,
-    active: Option<Active>,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<(Option<Active>, bool), EvalError> {
-    if matches!(active, Some(Active::Due(_))) {
-        return Err(EvalError::InvalidTriggerState);
-    }
-    let matches = conditions_match(plan, read)?;
-    advance(active, matches, Trigger::OnEnter, tick).map_err(|_| EvalError::InvalidTriggerState)
-}
-
-fn conditions_match(
-    plan: &RulePlan,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<bool, EvalError> {
-    for condition in &plan.when {
-        if !condition_matches(condition, read)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn condition_matches(
-    condition: &ConditionPlan,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<bool, EvalError> {
-    match condition {
-        ConditionPlan::Eq { left, right } => eq_condition(left, right, read),
-        ConditionPlan::Lt { left, right } => lt_condition(left, right, read),
-        ConditionPlan::Lte { left, right } => lte_condition(left, right, read),
-    }
-}
-
-fn eq_condition(
-    left: &ValueExpr,
-    right: &ValueExpr,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<bool, EvalError> {
-    let left_type = left.value_type();
-    let right_type = right.value_type();
-    if left_type != right_type {
-        return Err(EvalError::TypeMismatch {
-            field: field_key_of(right),
-            expected: left_type,
-            actual: right_type,
-        });
-    }
-    if !matches!(left_type, ValueType::I32 | ValueType::Bool) {
-        return Err(EvalError::TypeMismatch {
-            field: field_key_of(left),
-            expected: ValueType::I32,
-            actual: left_type,
-        });
-    }
-    let Some(left_value) = read_expression(left, read)? else {
-        return Ok(false);
-    };
-    let Some(right_value) = read_expression(right, read)? else {
-        return Ok(false);
-    };
-    Ok(left_value == right_value)
-}
-
-fn lt_condition(
-    left: &ValueExpr,
-    right: &ValueExpr,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<bool, EvalError> {
-    let Some(left_value) = read_condition_i32(left, read)? else {
-        return Ok(false);
-    };
-    let Some(right_value) = read_condition_i32(right, read)? else {
-        return Ok(false);
-    };
-    Ok(left_value < right_value)
-}
-
-fn lte_condition(
-    left: &ValueExpr,
-    right: &ValueExpr,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<bool, EvalError> {
-    let Some(left_value) = read_condition_i32(left, read)? else {
-        return Ok(false);
-    };
-    let Some(right_value) = read_condition_i32(right, read)? else {
-        return Ok(false);
-    };
-    Ok(left_value <= right_value)
-}
-
-fn read_expression(
-    expression: &ValueExpr,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<Option<FieldValue>, EvalError> {
-    match expression {
-        ValueExpr::Const(ConstValue::I32(value)) => Ok(Some(FieldValue::I32(*value))),
-        ValueExpr::Const(ConstValue::Bool(value)) => Ok(Some(FieldValue::Bool(*value))),
-        ValueExpr::Field(address) => {
-            let Some(value) = read(address) else {
-                return Ok(None);
-            };
-            let expected = address.value_type;
-            let actual = field_value_type(value);
-            if actual != expected {
-                return Err(EvalError::TypeMismatch {
-                    field: Some(FieldKey::from_address(address)),
-                    expected,
-                    actual,
-                });
-            }
-            Ok(Some(value))
-        }
-    }
-}
-
-fn read_condition_i32(
-    expression: &ValueExpr,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<Option<i32>, EvalError> {
-    if expression.value_type() != ValueType::I32 {
-        return Err(EvalError::TypeMismatch {
-            field: field_key_of(expression),
-            expected: ValueType::I32,
-            actual: expression.value_type(),
-        });
-    }
-    match read_expression(expression, read)? {
-        Some(FieldValue::I32(value)) => Ok(Some(value)),
-        Some(other) => Err(EvalError::TypeMismatch {
-            field: field_key_of(expression),
-            expected: ValueType::I32,
-            actual: field_value_type(other),
-        }),
-        None => Ok(None),
-    }
-}
-
-fn field_key_of(expression: &ValueExpr) -> Option<FieldKey> {
-    match expression {
-        ValueExpr::Field(address) => Some(FieldKey::from_address(address)),
-        ValueExpr::Const(_) => None,
-    }
-}
-
 fn field_value_type(value: FieldValue) -> ValueType {
     match value {
         FieldValue::I32(_) => ValueType::I32,
@@ -351,168 +105,425 @@ pub(super) struct ActionResult {
     pub(super) requests: Vec<HostRequestIntent>,
 }
 
-fn evaluate_actions(
-    plan: &RulePlan,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-    result: &mut ActionResult,
-) -> Result<(), EvalError> {
-    for (action_index, action) in plan.actions.iter().enumerate() {
-        match action {
-            ActionPlan::StepTowardI32 { .. } => {
-                result
-                    .writes
-                    .push(evaluate_action(action_index, action, read)?);
+#[cfg(any(test, feature = "validation"))]
+pub(super) use reference::evaluate_into;
+#[cfg(any(test, feature = "validation"))]
+pub use reference::{evaluate, evaluate_active, ActiveEvaluation, Evaluation};
+
+#[cfg(any(test, feature = "validation"))]
+mod reference {
+    use super::*;
+    /// 一次求值输出的下次到期、有序写入与宿主请求意图。
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Evaluation {
+        pub next_due: Option<u64>,
+        pub writes: Vec<WriteIntent>,
+        pub requests: Vec<HostRequestIntent>,
+    }
+
+    /// 类型化触发求值结果，区分 `Active::Entered` 与 `Active::Due`。
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ActiveEvaluation {
+        pub next: Option<Active>,
+        pub writes: Vec<WriteIntent>,
+        pub requests: Vec<HostRequestIntent>,
+    }
+
+    /// 对单个主体求值一条 interval 规则（保留既有 `due` 接口）。
+    ///
+    /// 非 interval 规则会明确返回 [`EvalError::InvalidTriggerState`]；需要 `on_enter`
+    /// 时使用 [`evaluate_active`]。`read` 是只读阶段快照访问器；不存在字段返回
+    /// `None`。条件缺字段视为不匹配并取消计时；动作缺字段返回结构化错误且不输出
+    /// 任何写入。
+    pub fn evaluate(
+        plan: &RulePlan,
+        tick: u64,
+        due: Option<u64>,
+        read: impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<Evaluation, EvalError> {
+        if !matches!(plan.trigger, TriggerPlan::Interval { .. }) {
+            return Err(EvalError::InvalidTriggerState);
+        }
+        let result = evaluate_active(plan, tick, due.map(Active::Due), read)?;
+        let next_due = match result.next {
+            Some(Active::Due(next)) => Some(next),
+            _ => None,
+        };
+        Ok(Evaluation {
+            next_due,
+            writes: result.writes,
+            requests: result.requests,
+        })
+    }
+
+    /// 对单个主体求值一条规则，允许传入完整的类型化触发状态。
+    pub fn evaluate_active(
+        plan: &RulePlan,
+        tick: u64,
+        active: Option<Active>,
+        read: impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<ActiveEvaluation, EvalError> {
+        let mut output = ActionResult::default();
+        let next = evaluate_into(plan, tick, active, read, &mut output)?;
+        Ok(ActiveEvaluation {
+            next,
+            writes: output.writes,
+            requests: output.requests,
+        })
+    }
+
+    /// 只追加到当前规则的私有缓冲；任一主体失败时调用者丢弃整个批次。
+    pub(in crate::simulation) fn evaluate_into(
+        plan: &RulePlan,
+        tick: u64,
+        active: Option<Active>,
+        read: impl Fn(&FieldAddress) -> Option<FieldValue>,
+        output: &mut ActionResult,
+    ) -> Result<Option<Active>, EvalError> {
+        let (next, fire) = match &plan.trigger {
+            TriggerPlan::Interval { ticks } => evaluate_interval(plan, tick, active, *ticks, &read),
+            TriggerPlan::OnEnter => evaluate_on_enter(plan, tick, active, &read),
+        }?;
+        if fire {
+            evaluate_actions(plan, &read, output)?;
+        }
+        Ok(next)
+    }
+
+    fn evaluate_interval(
+        plan: &RulePlan,
+        tick: u64,
+        active: Option<Active>,
+        ticks: u32,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<(Option<Active>, bool), EvalError> {
+        if ticks == 0 || ticks > MAX_TICKS {
+            return Err(EvalError::InvalidInterval { ticks });
+        }
+        if let Some(Active::Due(due)) = active {
+            if due < tick {
+                return Err(EvalError::ExpiredDue { due, now: tick });
             }
-            ActionPlan::HostRequest {
-                op,
-                version,
-                rule_id,
-                phase,
-                argument,
-            } => {
-                result.requests.push(HostRequestIntent {
-                    action_index,
-                    op: op.clone(),
-                    version: *version,
-                    rule_id: rule_id.clone(),
-                    phase: *phase,
-                    argument: *argument,
-                });
+        }
+        if matches!(active, Some(Active::Entered)) {
+            return Err(EvalError::InvalidTriggerState);
+        }
+        let matches = conditions_match(plan, read)?;
+        advance(active, matches, Trigger::Interval { ticks }, tick)
+            .map_err(|_| EvalError::TimerOverflow { now: tick, ticks })
+    }
+
+    fn evaluate_on_enter(
+        plan: &RulePlan,
+        tick: u64,
+        active: Option<Active>,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<(Option<Active>, bool), EvalError> {
+        if matches!(active, Some(Active::Due(_))) {
+            return Err(EvalError::InvalidTriggerState);
+        }
+        let matches = conditions_match(plan, read)?;
+        advance(active, matches, Trigger::OnEnter, tick).map_err(|_| EvalError::InvalidTriggerState)
+    }
+
+    fn conditions_match(
+        plan: &RulePlan,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<bool, EvalError> {
+        for condition in &plan.when {
+            if !condition_matches(condition, read)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn condition_matches(
+        condition: &ConditionPlan,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<bool, EvalError> {
+        match condition {
+            ConditionPlan::Eq { left, right } => eq_condition(left, right, read),
+            ConditionPlan::Lt { left, right } => lt_condition(left, right, read),
+            ConditionPlan::Lte { left, right } => lte_condition(left, right, read),
+        }
+    }
+
+    fn eq_condition(
+        left: &ValueExpr,
+        right: &ValueExpr,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<bool, EvalError> {
+        let left_type = left.value_type();
+        let right_type = right.value_type();
+        if left_type != right_type {
+            return Err(EvalError::TypeMismatch {
+                field: field_key_of(right),
+                expected: left_type,
+                actual: right_type,
+            });
+        }
+        if !matches!(left_type, ValueType::I32 | ValueType::Bool) {
+            return Err(EvalError::TypeMismatch {
+                field: field_key_of(left),
+                expected: ValueType::I32,
+                actual: left_type,
+            });
+        }
+        let Some(left_value) = read_expression(left, read)? else {
+            return Ok(false);
+        };
+        let Some(right_value) = read_expression(right, read)? else {
+            return Ok(false);
+        };
+        Ok(left_value == right_value)
+    }
+
+    fn lt_condition(
+        left: &ValueExpr,
+        right: &ValueExpr,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<bool, EvalError> {
+        let Some(left_value) = read_condition_i32(left, read)? else {
+            return Ok(false);
+        };
+        let Some(right_value) = read_condition_i32(right, read)? else {
+            return Ok(false);
+        };
+        Ok(left_value < right_value)
+    }
+
+    fn lte_condition(
+        left: &ValueExpr,
+        right: &ValueExpr,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<bool, EvalError> {
+        let Some(left_value) = read_condition_i32(left, read)? else {
+            return Ok(false);
+        };
+        let Some(right_value) = read_condition_i32(right, read)? else {
+            return Ok(false);
+        };
+        Ok(left_value <= right_value)
+    }
+
+    fn read_expression(
+        expression: &ValueExpr,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<Option<FieldValue>, EvalError> {
+        match expression {
+            ValueExpr::Const(ConstValue::I32(value)) => Ok(Some(FieldValue::I32(*value))),
+            ValueExpr::Const(ConstValue::Bool(value)) => Ok(Some(FieldValue::Bool(*value))),
+            ValueExpr::Field(address) => {
+                let Some(value) = read(address) else {
+                    return Ok(None);
+                };
+                let expected = address.value_type;
+                let actual = field_value_type(value);
+                if actual != expected {
+                    return Err(EvalError::TypeMismatch {
+                        field: Some(FieldKey::from_address(address)),
+                        expected,
+                        actual,
+                    });
+                }
+                Ok(Some(value))
             }
         }
     }
-    Ok(())
-}
 
-fn evaluate_action(
-    action_index: usize,
-    action: &ActionPlan,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<WriteIntent, EvalError> {
-    let ActionPlan::StepTowardI32 {
-        write,
-        target,
-        step,
-    } = action
-    else {
-        return Err(EvalError::InvalidTriggerState);
-    };
-    let key = FieldKey::from_address(write);
-    if write.value_type != ValueType::I32 {
-        return Err(EvalError::TypeMismatch {
-            field: Some(key),
-            expected: ValueType::I32,
-            actual: write.value_type,
-        });
+    fn read_condition_i32(
+        expression: &ValueExpr,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<Option<i32>, EvalError> {
+        if expression.value_type() != ValueType::I32 {
+            return Err(EvalError::TypeMismatch {
+                field: field_key_of(expression),
+                expected: ValueType::I32,
+                actual: expression.value_type(),
+            });
+        }
+        match read_expression(expression, read)? {
+            Some(FieldValue::I32(value)) => Ok(Some(value)),
+            Some(other) => Err(EvalError::TypeMismatch {
+                field: field_key_of(expression),
+                expected: ValueType::I32,
+                actual: field_value_type(other),
+            }),
+            None => Ok(None),
+        }
     }
-    if write.access != Access::ReadWrite {
-        return Err(EvalError::ReadOnlyField { field: key });
+
+    fn field_key_of(expression: &ValueExpr) -> Option<FieldKey> {
+        match expression {
+            ValueExpr::Field(address) => Some(FieldKey::from_address(address)),
+            ValueExpr::Const(_) => None,
+        }
     }
-    let Some(current_value) = read(write) else {
-        return Err(EvalError::MissingField { field: key });
-    };
-    let current = match current_value {
-        FieldValue::I32(value) => value,
-        other => {
+
+    fn evaluate_actions(
+        plan: &RulePlan,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+        result: &mut ActionResult,
+    ) -> Result<(), EvalError> {
+        for (action_index, action) in plan.actions.iter().enumerate() {
+            match action {
+                ActionPlan::StepTowardI32 { .. } => {
+                    result
+                        .writes
+                        .push(evaluate_action(action_index, action, read)?);
+                }
+                ActionPlan::HostRequest {
+                    op,
+                    version,
+                    rule_id,
+                    phase,
+                    argument,
+                } => {
+                    result.requests.push(HostRequestIntent {
+                        action_index,
+                        op: op.clone(),
+                        version: *version,
+                        rule_id: rule_id.clone(),
+                        phase: *phase,
+                        argument: *argument,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate_action(
+        action_index: usize,
+        action: &ActionPlan,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<WriteIntent, EvalError> {
+        let ActionPlan::StepTowardI32 {
+            write,
+            target,
+            step,
+        } = action
+        else {
+            return Err(EvalError::InvalidTriggerState);
+        };
+        let key = FieldKey::from_address(write);
+        if write.value_type != ValueType::I32 {
             return Err(EvalError::TypeMismatch {
                 field: Some(key),
                 expected: ValueType::I32,
-                actual: field_value_type(other),
+                actual: write.value_type,
             });
         }
-    };
-    let target_value = read_action_i32(target, read)?;
-    let step_value = read_action_i32(step, read)?;
-    if step_value <= 0 {
-        return Err(EvalError::NonPositiveStep {
-            action: action_index,
-            value: step_value,
-        });
-    }
-    let target_out = !in_range(target_value, write.min, write.max);
-    if target_out {
-        return Err(EvalError::TargetOutOfRange {
-            action: action_index,
-            field: key,
-            value: target_value,
-            min: write.min,
-            max: write.max,
-        });
-    }
-    let next_i64 = step_toward(current, target_value, step_value);
-    let next = i32::try_from(next_i64).map_err(|_| EvalError::ResultOutOfRange {
-        action: action_index,
-        field: key,
-        value: next_i64,
-        min: write.min,
-        max: write.max,
-    })?;
-    if !in_range(next, write.min, write.max) {
-        return Err(EvalError::ResultOutOfRange {
+        if write.access != Access::ReadWrite {
+            return Err(EvalError::ReadOnlyField { field: key });
+        }
+        let Some(current_value) = read(write) else {
+            return Err(EvalError::MissingField { field: key });
+        };
+        let current = match current_value {
+            FieldValue::I32(value) => value,
+            other => {
+                return Err(EvalError::TypeMismatch {
+                    field: Some(key),
+                    expected: ValueType::I32,
+                    actual: field_value_type(other),
+                });
+            }
+        };
+        let target_value = read_action_i32(target, read)?;
+        let step_value = read_action_i32(step, read)?;
+        if step_value <= 0 {
+            return Err(EvalError::NonPositiveStep {
+                action: action_index,
+                value: step_value,
+            });
+        }
+        let target_out = !in_range(target_value, write.min, write.max);
+        if target_out {
+            return Err(EvalError::TargetOutOfRange {
+                action: action_index,
+                field: key,
+                value: target_value,
+                min: write.min,
+                max: write.max,
+            });
+        }
+        let next_i64 = step_toward(current, target_value, step_value);
+        let next = i32::try_from(next_i64).map_err(|_| EvalError::ResultOutOfRange {
             action: action_index,
             field: key,
             value: next_i64,
             min: write.min,
             max: write.max,
-        });
+        })?;
+        if !in_range(next, write.min, write.max) {
+            return Err(EvalError::ResultOutOfRange {
+                action: action_index,
+                field: key,
+                value: next_i64,
+                min: write.min,
+                max: write.max,
+            });
+        }
+        Ok(WriteIntent {
+            component_id: write.component_id,
+            field_id: write.field_id,
+            action_index,
+            value: FieldValue::I32(next),
+        })
     }
-    Ok(WriteIntent {
-        component_id: write.component_id,
-        field_id: write.field_id,
-        action_index,
-        value: FieldValue::I32(next),
-    })
-}
 
-fn read_action_i32(
-    expression: &ValueExpr,
-    read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
-) -> Result<i32, EvalError> {
-    match expression {
-        ValueExpr::Const(ConstValue::I32(value)) => Ok(*value),
-        ValueExpr::Const(ConstValue::Bool(_)) => Err(EvalError::TypeMismatch {
-            field: None,
-            expected: ValueType::I32,
-            actual: ValueType::Bool,
-        }),
-        ValueExpr::Field(address) => {
-            let key = FieldKey::from_address(address);
-            if address.value_type != ValueType::I32 {
-                return Err(EvalError::TypeMismatch {
-                    field: Some(key),
-                    expected: ValueType::I32,
-                    actual: address.value_type,
-                });
-            }
-            let Some(value) = read(address) else {
-                return Err(EvalError::MissingField { field: key });
-            };
-            match value {
-                FieldValue::I32(value) => Ok(value),
-                other => Err(EvalError::TypeMismatch {
-                    field: Some(key),
-                    expected: ValueType::I32,
-                    actual: field_value_type(other),
-                }),
+    fn read_action_i32(
+        expression: &ValueExpr,
+        read: &impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<i32, EvalError> {
+        match expression {
+            ValueExpr::Const(ConstValue::I32(value)) => Ok(*value),
+            ValueExpr::Const(ConstValue::Bool(_)) => Err(EvalError::TypeMismatch {
+                field: None,
+                expected: ValueType::I32,
+                actual: ValueType::Bool,
+            }),
+            ValueExpr::Field(address) => {
+                let key = FieldKey::from_address(address);
+                if address.value_type != ValueType::I32 {
+                    return Err(EvalError::TypeMismatch {
+                        field: Some(key),
+                        expected: ValueType::I32,
+                        actual: address.value_type,
+                    });
+                }
+                let Some(value) = read(address) else {
+                    return Err(EvalError::MissingField { field: key });
+                };
+                match value {
+                    FieldValue::I32(value) => Ok(value),
+                    other => Err(EvalError::TypeMismatch {
+                        field: Some(key),
+                        expected: ValueType::I32,
+                        actual: field_value_type(other),
+                    }),
+                }
             }
         }
     }
-}
 
-fn in_range(value: i32, min: Option<i32>, max: Option<i32>) -> bool {
-    min.is_none_or(|bound| value >= bound) && max.is_none_or(|bound| value <= bound)
-}
+    pub(super) fn in_range(value: i32, min: Option<i32>, max: Option<i32>) -> bool {
+        min.is_none_or(|bound| value >= bound) && max.is_none_or(|bound| value <= bound)
+    }
 
-fn step_toward(current: i32, target: i32, step: i32) -> i64 {
-    let current = i64::from(current);
-    let target = i64::from(target);
-    let step = i64::from(step);
-    if current < target {
-        (current + step).min(target)
-    } else if current > target {
-        (current - step).max(target)
-    } else {
-        current
+    pub(super) fn step_toward(current: i32, target: i32, step: i32) -> i64 {
+        let current = i64::from(current);
+        let target = i64::from(target);
+        let step = i64::from(step);
+        if current < target {
+            (current + step).min(target)
+        } else if current > target {
+            (current - step).max(target)
+        } else {
+            current
+        }
     }
 }
 
