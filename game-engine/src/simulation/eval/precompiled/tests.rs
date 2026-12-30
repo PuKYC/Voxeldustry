@@ -1076,6 +1076,51 @@ fn direct_query_matches_reference_across_markers_and_exclusion() {
 }
 
 #[test]
+fn cached_columns_detect_same_count_membership_changes_and_reentry() {
+    let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
+    let mut reference = build_world(
+        simulation.clone(),
+        Budget::default(),
+        Some(EvalPolicy::REFERENCE),
+        128,
+    );
+    let mut candidate = build_world(simulation, Budget::default(), Some(EvalPolicy::AUTO), 128);
+    for tick in 1..=15 {
+        for (app, dynamic, entities) in [&mut reference, &mut candidate] {
+            if matches!(tick, 3 | 5) {
+                for (i, enabled) in [(0, tick == 5), (1, tick == 3)] {
+                    dynamic
+                        .write_field(
+                            app.world_mut(),
+                            entities[i],
+                            StableTypeId::new(HEATER),
+                            FieldId::new(1),
+                            FieldValue::Bool(enabled),
+                        )
+                        .unwrap();
+                }
+            }
+            if tick == 4 {
+                dynamic
+                    .write_field(
+                        app.world_mut(),
+                        entities[126],
+                        StableTypeId::new(THERMAL),
+                        FieldId::new(2),
+                        FieldValue::I32(19_999),
+                    )
+                    .unwrap();
+            }
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        assert_eq!(
+            capture_trace(reference.0.world(), &reference.1, &reference.2),
+            capture_trace(candidate.0.world(), &candidate.1, &candidate.2)
+        );
+    }
+}
+
+#[test]
 fn column_interval_preserves_mixed_deadlines_and_budget_faults() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
     for limit in [31, 64] {

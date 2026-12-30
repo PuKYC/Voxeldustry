@@ -59,6 +59,7 @@ pub(super) fn make_systems(
                 .bind_slots(&query.read_fields().collect::<Vec<_>>())
                 .expect("all compiled operands belong to the rule query");
             let spec = SystemSpec {
+                inputs: Vec::new(),
                 scratch: None,
                 sole_rule,
                 index,
@@ -210,6 +211,7 @@ enum Source<'a, 'w, 's> {
 }
 
 struct SystemSpec {
+    inputs: Vec<Vec<u8>>,
     scratch: Option<Arc<ColumnPublication>>,
     sole_rule: bool,
     index: usize,
@@ -236,7 +238,7 @@ impl SystemSpec {
                 .ok()?;
         let next = next?;
         // 不按主体拆分到期批次。混合到期、增删匹配或算术错误交回逐主体路径精确处理。
-        query.single_table(count, |entities, ids, fields| {
+        query.single_table(count, |entities, ids, fields, columns| {
             let buffer = self.scratch.get_or_insert_with(|| {
                 Arc::new(ColumnPublication {
                     matches: 0,
@@ -252,6 +254,10 @@ impl SystemSpec {
                 })
             });
             let batch = Arc::get_mut(buffer)?;
+            let same_ids = crate::identity::id_words(ids) == crate::identity::id_words(&batch.ids);
+            if !same_ids && !crate::identity::strictly_increasing(ids, 0) {
+                return None;
+            }
             batch.old = old;
             batch.next = next;
             let selected = &mut batch.selected;
@@ -263,7 +269,38 @@ impl SystemSpec {
             if fire && outputs.len() < count {
                 outputs.resize(count, 0);
             }
-            let matches = operator.batch(fields, count, fire, selected, outputs)?;
+            // 缓存只保存上次纯条件结果。逐字节相同才可复用；到期总是重新执行机器码。
+            // 即使表发生迁移，行号也只对应这次借出的列，仍需重新核对稳定 ID 与计时状态。
+            let hit = !fire
+                && !self.inputs.is_empty()
+                && self.inputs.len() == columns.len()
+                && self
+                    .inputs
+                    .iter()
+                    .zip(columns)
+                    .all(|(prior, current)| prior.as_slice() == *current);
+            let matches = if hit {
+                batch.matches
+            } else {
+                // 先失效，再允许机器码覆盖 selected；错误路径不得复用部分结果。
+                if let Some(first) = self.inputs.first_mut() {
+                    first.clear();
+                }
+                let matched = operator.batch(fields, count, fire, selected, outputs)?;
+                if !fire
+                    && columns
+                        .iter()
+                        .try_fold(0usize, |n, col| n.checked_add(col.len()))?
+                        <= 8 * 1024 * 1024
+                {
+                    self.inputs.resize_with(columns.len(), Vec::new);
+                    for (dst, src) in self.inputs.iter_mut().zip(columns) {
+                        dst.clear();
+                        dst.extend_from_slice(src);
+                    }
+                }
+                matched
+            };
             batch.matches = matches;
             batch.writes = if fire { matches } else { 0 };
             let selected = &selected[..matches];
@@ -272,9 +309,7 @@ impl SystemSpec {
                     Timers::Uniform { ids: previous, .. } if previous.len() == matches => {
                         if matches == count {
                             // 生成循环按行递增，每行至多输出一次；全命中时无需间接寻址。
-                            ids.iter()
-                                .zip(previous)
-                                .fold(true, |ok, (id, prior)| ok & (id.0 == *prior))
+                            crate::identity::id_words(ids) == previous
                         } else {
                             previous
                                 .iter()
@@ -296,23 +331,13 @@ impl SystemSpec {
             if fire && matches > self.budget.max_commands.saturating_sub(state.step_commands) {
                 return None;
             }
-            if batch.entities.len() != entities.len()
-                || !batch
-                    .entities
-                    .iter()
-                    .zip(entities)
-                    .fold(true, |ok, (a, b)| ok & (a == b))
+            if crate::dynamic::entity_words(&batch.entities)
+                != crate::dynamic::entity_words(entities)
             {
                 batch.entities.clear();
                 batch.entities.extend_from_slice(entities);
             }
-            if batch.ids.len() != ids.len()
-                || !batch
-                    .ids
-                    .iter()
-                    .zip(ids)
-                    .fold(true, |ok, (a, b)| ok & (a == b))
-            {
+            if !same_ids {
                 batch.ids.clear();
                 batch.ids.extend_from_slice(ids);
             }

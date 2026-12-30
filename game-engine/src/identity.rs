@@ -11,7 +11,15 @@ use std::collections::HashMap;
 /// 派生 `serde` 是因为它是**跨边界**的实体标识（表现通道、存档、局域网
 /// 复制都用它），必须可序列化。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Component, Serialize, Deserialize)]
+#[repr(transparent)]
 pub struct StableEntityId(pub u64);
+
+/// 只读整数视图，允许整列精确比较，不依赖哈希或变更标记。
+#[inline]
+pub(crate) fn id_words(ids: &[StableEntityId]) -> &[u64] {
+    // SAFETY: StableEntityId 是 u64 的透明包装，长度与借用期不变。
+    unsafe { std::slice::from_raw_parts(ids.as_ptr().cast(), ids.len()) }
+}
 
 /// 整列归约避免逐行提前退出，便于编译器将相邻 ID 比较向量化。
 #[inline]

@@ -734,6 +734,7 @@ impl DirectReadParam<'_, '_> {
             &[Entity],
             &[StableEntityId],
             &[crate::dynamic::ColumnField<'_>],
+            &[&[u8]],
         ) -> Option<R>,
     ) -> Option<R> {
         let dense = self.fallback.checked_plan().ok()?.dense.as_ref()?;
@@ -743,13 +744,14 @@ impl DirectReadParam<'_, '_> {
             .ok()?
             .filter(|(e, _, _)| !e.is_empty());
         let (entities, ids, chunk) = chunks.next()?;
-        if entities.len() != count
-            || ids.len() != count
-            || chunks.next().is_some()
-            || !crate::identity::strictly_increasing(ids, 0)
-        {
+        if entities.len() != count || ids.len() != count || chunks.next().is_some() {
             return None;
         }
+        let columns = dense
+            .columns
+            .iter()
+            .map(|&(local, _)| chunk.column(local).map(|(bytes, _)| bytes))
+            .collect::<Option<Vec<_>>>()?;
         let mut fields = vec![
             crate::dynamic::ColumnField {
                 bytes: &[],
@@ -773,7 +775,7 @@ impl DirectReadParam<'_, '_> {
                 };
             }
         }
-        visit(entities, ids, &fields)
+        visit(entities, ids, &fields, &columns)
     }
 
     /// 直接系统顺序遍历：纯动态且密集查询按表一次取得列并逐行解码，

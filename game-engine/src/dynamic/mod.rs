@@ -16,7 +16,7 @@ mod persist;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use adapter::{DirectReadParam, RuleReadBatch};
+pub(crate) use adapter::{entity_words, DirectReadParam, RuleReadBatch};
 #[derive(Clone, Copy)]
 pub(crate) struct ColumnField<'a> {
     pub(crate) bytes: &'a [u8],

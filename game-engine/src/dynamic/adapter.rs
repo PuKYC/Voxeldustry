@@ -52,6 +52,18 @@ mod query;
 pub(crate) use query::{DirectReadParam, RuleReadBatch};
 pub use query::{RuleReadParam, RuleReadQuery, RuleReadRow};
 
+/// Bevy 0.19 的 Entity 为 repr(C, align(8)) 的两个 32 位字段，无填充。
+/// 仅用于本机相等性判断，不解释字段位序或持久化。
+#[inline]
+pub(crate) fn entity_words(entities: &[Entity]) -> &[u64] {
+    const {
+        assert!(std::mem::size_of::<Entity>() == 8);
+        assert!(std::mem::align_of::<Entity>() >= std::mem::align_of::<u64>());
+    }
+    // SAFETY: 上述布局的所有字节都已初始化；只读借用与源切片同寿命。
+    unsafe { std::slice::from_raw_parts(entities.as_ptr().cast(), entities.len()) }
+}
+
 impl super::DynamicWorld {
     /// 独占阶段单列事务。返回 false 时还没有写过字节或变更标记。
     pub(crate) fn try_column_commit(
@@ -72,13 +84,7 @@ impl super::DynamicWorld {
         let Some(table) = world.storages().tables.get(location.table_id) else {
             return false;
         };
-        if table.entities().len() != entities.len()
-            || !table
-                .entities()
-                .iter()
-                .zip(entities)
-                .fold(true, |ok, (a, b)| ok & (a == b))
-        {
+        if entity_words(table.entities()) != entity_words(entities) {
             return false;
         }
         let Some(identity) = world.component_id::<StableEntityId>() else {
@@ -90,9 +96,9 @@ impl super::DynamicWorld {
             return false;
         };
         // SAFETY: 未持有其他可变借用，身份列与动态写入列不同。
-        if !current.iter().zip(ids).fold(true, |ok, (cell, expected)| {
-            ok & unsafe { *cell.get() == *expected }
-        }) {
+        let current =
+            unsafe { std::slice::from_raw_parts(current.as_ptr().cast::<u64>(), current.len()) };
+        if current != crate::identity::id_words(ids) {
             return false;
         }
         if outputs.is_empty() {
