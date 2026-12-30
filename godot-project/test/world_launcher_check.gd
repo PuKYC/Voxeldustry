@@ -362,7 +362,7 @@ func _check_world_save(base: String) -> void:
 		"world_save reconstructs the complete package from manifest and chunks")
 	var manifest_text := FileAccess.get_file_as_string(path)
 	var manifest_value: Variant = JSON.parse_string(manifest_text)
-	var manifest_ok := manifest_value is Dictionary \
+	var manifest_ok: bool = manifest_value is Dictionary \
 		and int((manifest_value as Dictionary).get("format", 0)) == 1 \
 		and (manifest_value as Dictionary).get("global_sha256", "") == WORLD_SAVE.sha256_hex(global_one) \
 		and (manifest_value as Dictionary).get("chunks", []) == [hash_a, hash_b, hash_a]

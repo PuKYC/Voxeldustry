@@ -229,10 +229,10 @@ impl BackendSession {
             return false;
         }
         let (tx, rx) = bounded(1);
-        if !self
+        if self
             .to_bevy
             .as_ref()
-            .is_some_and(|control| control.send(BevyControlMsg::CaptureSave(tx)).is_ok())
+            .is_none_or(|control| control.send(BevyControlMsg::CaptureSave(tx)).is_err())
         {
             return false;
         }
