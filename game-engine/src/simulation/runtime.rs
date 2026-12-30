@@ -34,7 +34,8 @@ mod factory_tests;
 pub mod trace;
 pub use checkpoint::{
     capture, restore, restore_candidate, restore_candidate_ordered,
-    restore_candidate_ordered_with_host, restore_candidate_with_host, CheckpointError,
+    restore_candidate_ordered_with_host, restore_candidate_ordered_with_host_into,
+    restore_candidate_with_host, CheckpointError,
 };
 pub use execution_plan::{
     build_default_execution_plan_report, build_execution_plan_report, collect_rule_access_set,

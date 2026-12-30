@@ -9,7 +9,7 @@ tags:
   - UI
   - 输入
   - 移动端
-source: "代码阅读 @ 本次 UI 适配；参数面板 ParamPanel 契约 @ 2026-11-12；只读差异面板 ReadOnlyDiffPanel @ 2026-11-12"
+source: "godot-project/ui、godot-project/bevy_client 和 tools/ui_check.sh"
 ---
 
 # Godot UI 方案
@@ -59,8 +59,7 @@ source: "代码阅读 @ 本次 UI 适配；参数面板 ParamPanel 契约 @ 2026
 | `godot-project/ui/screens/pause_menu.gd` / `.tscn` | 暂停菜单：安全区内可滚动内容和固定继续 / 返回，不修改世界配置 | 已实现 |
 | `godot-project/ui/mod/` | `ModUiCatalog` 校验声明，`ModUiHost` 管理当前世界，`ModUiBadge` / `ModUiDrawer` 生成紧凑 HUD 与滚动面板 | 已实现 |
 | `godot-project/ui/widgets/touch_scroll_container.gd` | 暂停与 Mod 面板共用触摸滚动；竖向拖动取消子按钮点按 | 已实现 |
-| `godot-project/ui/screens/readonly_diff_panel.gd` | 只读差异面板（纯代码构建）：mod / 插件 / 动作 / 参数四区，空差异显示「装配完全一致」；`continue_requested` / `close_requested` | 本轮新增 |
-| `godot-project/ui/screens/param_panel.gd` | 通用 mod 参数面板（纯代码构建）：按 group 分节，Bool / Int / Fixed / Enum 控件，`visible_if` 联动，World 参数「建档后不可改」标记；`load_schema` / `collect_values` / `reset_defaults` / `set_value` / `close_requested`；`apply_button()` 由建档面板改文案后复用 | 本轮新增 |
+| `godot-project/ui/world/` | 编译生存世界列表、新建和恢复单文件快照、保存后退出 | 已实现 |\n| `godot-project/ui/screens/param_panel.gd` | 通用 mod 参数面板（纯代码构建）：按 group 分节，Bool / Int / Fixed / Enum 控件，`visible_if` 联动，World 参数「建档后不可改」标记；`load_schema` / `collect_values` / `reset_defaults` / `set_value` / `close_requested`；`apply_button()` 由建档面板改文案后复用 | 本轮新增 |
 | `godot-project/bevy_client/camera/camera_rig.gd` | 相机：`camera_rig` 组、`set_ui_blocked()`、触屏 / 菜单不捕获鼠标 | 已实现 |
 | `godot-project/test/ui_smoke_test.gd` | UI headless 冒烟（`extends SceneTree`），按 P0-P6 分阶段覆盖 | 已实现 |
 | `godot-project/test/gen_class_cache.gd` | 无编辑器时生成 `class_name` 缓存 | 已实现 |
@@ -68,12 +67,7 @@ source: "代码阅读 @ 本次 UI 适配；参数面板 ParamPanel 契约 @ 2026
 
 `UiRoot` 的场景文件只挂脚本，整棵布局树在 `_build_layout()` 里用代码构建，避免场景文件与适配逻辑两头维护。
 
-参数面板只用于新建存档。宽屏建档页左侧勾选玩法插件，右侧调整所选组合的 World 参数；安全区内的可用宽度不足时，参数区排在插件列表下方，整个表单共用一个竖向触摸滚动区。确认和取消都在两区之后。修改留在本次建档草稿，切换布局不清空，取消即丢弃。创建时一次性提交选择和参数。普通加载不显示配置表，暂停菜单也不提供编辑入口。
-
-
-只读差异面板同样由 `UiRoot` 在 `_instantiate_optional()` 里实例化。`bevy_client.gd` 在只读启动后轮询 `streaming_diagnostics()`，读到 `world` 快照才取一次 `get_world_load_diff()` 并发 `world_load_diff_ready(diff)`；`UiRoot` 接住后打开面板。面板的 Continue 收起菜单回到只读世界，Back 回到暂停面板。
-
-
+主场景使用固定的编译生存配置。世界列表由 Godot 读写 `.save` 文件；菜单返回与退出均须等待写入结果。`ParamPanel` 可单独展示参数 schema。\n
 可选子场景按“存在才加载”处理（`ResourceLoader.exists`）：触屏控件、暂停菜单、内置 HUD 场景缺失时 UiRoot 照常启动，只是少对应部件。这让 UI 骨架与具体控件可以分开落地。`ActionButtonHost` 不是场景：`enable_touch_controls` 为真时由 UiRoot 在代码里创建，它再创建 `ActionCluster`（触屏）与 `ActionHints`（键鼠 / 手柄）；无 client 时按钮数为 0。
 
 ## 布局树
@@ -82,7 +76,7 @@ source: "代码阅读 @ 本次 UI 适配；参数面板 ParamPanel 契约 @ 2026
 UiRoot (CanvasLayer, layer=10, PROCESS_MODE_ALWAYS)
 └ UiTree (Control, 全屏, MOUSE_FILTER_IGNORE, 内置 Theme)
   ├ ViewportCenter (HudSlot, CENTER)   ← 准星跟随完整视口，不跟安全区移动
-  ├ TouchControls / PauseMenu / ReadOnlyDiffPanel / ModDrawer / 调试层
+  ├ TouchControls / PauseMenu / ModDrawer / 调试层
   └ SafeArea (MarginContainer)          ← HUD 安全区 + 基础边距
     ├ TopBegin (HudSlot, TOP/BEGIN)     ┐
     ├ TopCenter (HudSlot, TOP/CENTER)   │ 9 个区域层全部铺满 SafeArea，
@@ -542,7 +536,7 @@ Rust 只认语义动作与能力，不知道键位；绑定解析在提交前完
 
 ## 暂停与输入互斥
 
-Esc / 手柄 `ui_cancel` / Android 系统返回共用 `UiRoot._handle_menu_back()`：先关 Mod 面板或只读差异，再从 Settings / Debug 回暂停主页，最后恢复游戏。触屏可点 `PauseButton` 进入，也保留 `open_pause_menu()` / `close_pause_menu()`。
+Esc / 手柄 `ui_cancel` / Android 系统返回共用 `UiRoot._handle_menu_back()`：先关 Mod 面板，再从 Settings / Debug 回暂停主页，最后恢复游戏。触屏可点 `PauseButton` 进入，也保留 `open_pause_menu()` / `close_pause_menu()`。
 
 暂停面板是一层遮罩和一块受视口安全区约束的面板（`PROCESS_MODE_ALWAYS`，最大宽 544 设计单位）。内容可用触屏、鼠标滚轮或随键盘 / 手柄焦点滚动；**继续或返回固定在滚动区外**。竖向拖过按钮会取消点按，滑条上的滚轮只滚动内容、不顺便改倍率。Settings / Debug 打开时焦点落在 Back，返回后回到相应入口。
 
@@ -649,8 +643,7 @@ Esc / 手柄 `ui_cancel` / Android 系统返回共用 `UiRoot._handle_menu_back(
 | `test/ui_settings_test.gd` | 六项设置恢复、窄屏最大缩放下 Back 可达、触摸滚动不误触、焦点导航、浮动摇杆触点与底座分离 |
 | `test/virtual_gameplay_input_test.gd` | 键鼠与虚拟来源独立、短按边沿、长按释放、按下后转场的清理、开关的一次触发 |
 | [mod_ui_test.gd](../../godot-project/test/mod_ui_test.gd) | Mod 声明 / 状态、输入、窄屏与安全区；经 Godot 视口同时触发摇杆、视角拖动和固定的 Mod Hold，逐指取消不串扰；按住时卸载 Mod 只释放一次，迟到的抬手不重放 |
-| `test/world_launcher_check.gd` | 建档 / 读档入口、参数 schema、列表及错误处理（不启动后端） |
-| `test/mod_ui_world_probe.gd`（`--mod-ui`） | 真实 Bevy 本机建档 / 读档与 BevyClient → UiRoot：仅选中包的声明显示，停止清空，坏 UI 不拦读档 |
+| `test/world_launcher_check.gd` | 单文件快照列表、建档和读档校验（不启动后端） |
 | [ui_gameplay_probe.gd](../../godot-project/test/ui_gameplay_probe.gd)（`--gameplay`） | 启动真实玩法场景，等待 Bevy 下发动作能力；触摸 Pause / Resume 与键盘 Esc 都等待 Bevy 确认。验证暂停时清空按住的摇杆、恢复后只有新触点生效，以及触屏与键鼠的相机捕获策略 |
 
 在仓库根目录运行（Godot 4.7.2 不在 PATH 时，用 `GODOT_BIN` 指向可执行文件）：
@@ -658,7 +651,6 @@ Esc / 手柄 `ui_cancel` / Android 系统返回共用 `UiRoot._handle_menu_back(
 ```bash
 bash ./build.sh                   # 首次运行或扩展变更后构建 GDExtension
 bash tools/ui_check.sh --gameplay # 默认 UI 回归 + 真实玩法场景
-bash tools/ui_check.sh --mod-ui   # 默认 UI 回归 + 真实存档 Mod UI 生命周期
 ```
 
 桌面手测：在 Godot 编辑器打开 [gameplay_test.tscn](../../godot-project/test/gameplay_test.tscn)，按 F6。先用 WASD 和鼠标确认移动 / 视角，再用 Esc 暂停；可在 Debug → Force TOUCH 切换到触屏 HUD，点 Resume 预览布局。桌面不是多指输入验收环境。

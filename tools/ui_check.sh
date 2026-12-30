@@ -2,11 +2,10 @@
 # UI 静态检查 / headless 冒烟（无需编辑器）。
 #
 # 用法:
-#   tools/ui_check.sh               # 静态 UI 检查（秒级）
+#   tools/ui_check.sh               # 静态 UI / Mod 功能检查（秒级）
 #   tools/ui_check.sh --gameplay    # 追加场景游玩探针（需已构建扩展）
-#   tools/ui_check.sh --mod-ui      # 追加真实世界 Mod UI 生命周期探针（需已构建扩展）
-#   tools/ui_check.sh --streaming   # 追加流式世界 / 存档探针（需优化版扩展）
-#   tools/ui_check.sh --world       # 追加建档 / 读档探针（需已构建扩展，约 10 分钟）
+#   tools/ui_check.sh --streaming   # 追加纯内存流式 / 驻留 / 压力探针（需优化版扩展）
+#   tools/ui_check.sh --snapshot    # 追加规则跟踪 / 编译生存快照集成探针（需已构建扩展）
 #   GODOT_BIN=/path/to/godot tools/ui_check.sh
 #
 # 做的事情：
@@ -66,15 +65,11 @@ run_test presentation_access_test.gd
 run_test payload_codec_test.gd
 run_test voxel_group_test.gd
 run_test param_panel_check.gd
-run_test readonly_diff_panel_check.gd
 run_test world_launcher_check.gd
 
 # 可选：真实场景集成探针（需要 godot-project/bin/debug 下已构建 GDExtension，会启动 Bevy 后端）。
 if [ "${1:-}" = "--gameplay" ]; then
     run_test ui_gameplay_probe.gd
-fi
-if [ "${1:-}" = "--mod-ui" ]; then
-    run_test mod_ui_world_probe.gd
 fi
 
 # 流式探针的时限需要优化版扩展；编辑器可执行文件仍从 debug 槽位加载。
@@ -83,8 +78,8 @@ if [ "${1:-}" = "--streaming" ]; then
     "$GODOT_BIN" --headless --path "$PROJECT_DIR" res://test/streaming_check.tscn
 fi
 
-# 可选：按存档建档 / 读档探针（同上需要已构建扩展；每次后端启动 40-60s，约 10 分钟）。
-if [ "${1:-}" = "--world" ]; then
+# 可选：真实扩展运行时探针（规则跟踪 + 编译生存快照保存 / 恢复，需已构建扩展）。
+if [ "${1:-}" = "--snapshot" ]; then
     run_test rule_trace_check.gd
-    run_test world_slot_integration.gd
+    run_test compiled_survival_snapshot_test.gd
 fi

@@ -1,0 +1,393 @@
+extends SceneTree
+## 编译生存快照集成测试（真实 BevyAppManager + BevyClient，COMPILED_SURVIVAL）。
+##
+## 覆盖：
+## - Mode.COMPILED_SURVIVAL（autostart=false）下 start_world() 空数组新建；
+## - 暂停时 capture_save / request_save_bytes + take_save_bytes 导出快照；
+## - save_world() 仅写 user://，拒绝非法路径并原子落盘；
+## - 停止后用非空快照 start_world(data) 恢复，tick 从保存点继续且字段帧恢复；
+## - 损坏快照被后端拒绝，不会悄悄新建空世界。
+
+const CLIENT := preload("res://bevy_client/bevy_client.gd")
+const START_TIMEOUT_MS := 90000
+const FIELD_TIMEOUT_MS := 15000
+const STOP_TIMEOUT_MS := 30000
+const SAVE_TIMEOUT_MS := 15000
+const MIN_SAVED_TICK := 30
+const HUNGER_ALIASES := ["hunger_current", "hunger_max"]
+const SNAPSHOT_MAGIC := "VXSNAP01"
+const SNAPSHOT_VERSION := 3
+const SAVE_PATH := "user://compiled_survival_snapshot_test.save"
+
+var _manager: Node
+var _client
+var _checks := 0
+var _failures: Array[String] = []
+var _started_count := 0
+var _paused_count := 0
+var _stopped_codes: Array[int] = []
+var _error_code := ""
+var _error_message := ""
+
+
+func _initialize() -> void:
+	call_deferred("run")
+
+
+func run() -> void:
+	if not ClassDB.class_exists("BevyAppManager"):
+		_fail("missing native class BevyAppManager")
+		_finish()
+		return
+	_manager = ClassDB.instantiate("BevyAppManager")
+	if _manager == null:
+		_fail("cannot instantiate BevyAppManager")
+		_finish()
+		return
+	root.add_child(_manager)
+	_manager.connect("bev_started", _on_started)
+	_manager.connect("bev_paused", _on_paused)
+	_manager.connect("bev_stopped", _on_stopped)
+	_manager.connect("bev_error", _on_error)
+	for method in [
+		"start_bevy_compiled_survival", "restore_bevy_compiled_survival",
+		"request_save_bytes", "take_save_bytes", "take_field_frame",
+		"pause_bevy", "request_stop", "stop_bevy", "is_bevy_running",
+	]:
+		_check(_manager.has_method(method), "native node exposes %s()" % method)
+	if not _failures.is_empty():
+		_finish()
+		return
+
+	_client = CLIENT.new()
+	_client.manager_path = _manager.get_path()
+	_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
+	_client.autostart = false
+	_client.enable_input = false
+	_client.channel = BevyEnums.Channel.PACKED_STREAMS
+	root.add_child(_client)
+	# 由探针主动从 manager 取字段帧并控制节奏，不让 _process 抢先消费。
+	_client.set_process(false)
+	_check(int(CLIENT.Mode.STREAMING) == 4 and int(CLIENT.Mode.COMPILED_SURVIVAL) == 5,
+		"enum values stay stable (STREAMING=4, COMPILED_SURVIVAL=5)")
+	_check(_client.has_method("start_world") and _client.has_method("capture_save")
+		and _client.has_method("save_world"),
+		"client exposes start_world/capture_save/save_world")
+	_remove_save_file()
+
+	await _exercise_new_save_and_restore()
+	await _exercise_corrupt_restore()
+	_finish()
+
+
+func _exercise_new_save_and_restore() -> void:
+	_error_code = ""
+	_error_message = ""
+	var started_before := _started_count
+	_check(_client.start_world() == true, "start_world() with empty data is accepted")
+	if not await _wait_started(started_before):
+		_fail("new world did not start within %d ms (error=%s: %s)" % [
+			START_TIMEOUT_MS, _error_code, _error_message])
+		return
+	if not await _wait_client_started():
+		_fail("BevyClient did not observe bev_started")
+		return
+	_check(_manager.is_bevy_running(), "new world backend is running")
+	var initial_frame := await _wait_field_frame()
+	_validate_hunger_frame(initial_frame, "new world")
+
+	var running_bytes := await _capture_running_until_tick(MIN_SAVED_TICK)
+	if running_bytes.is_empty():
+		await _stop_backend()
+		return
+	var before_pause_tick := _snapshot_tick(running_bytes)
+	_check(before_pause_tick >= MIN_SAVED_TICK,
+		"running snapshot advanced to tick %d" % before_pause_tick)
+
+	if not await _pause():
+		await _stop_backend()
+		return
+	var direct_bytes := await _request_manager_save()
+	_check(_valid_snapshot(direct_bytes, "manager snapshot"),
+		"request_save_bytes/take_save_bytes exports while paused")
+	var captured: PackedByteArray = await _client.capture_save()
+	_check(_valid_snapshot(captured, "captured snapshot"),
+		"capture_save exports while paused")
+	if captured.is_empty():
+		await _stop_backend()
+		return
+	var saved_tick := _snapshot_tick(captured)
+	_check(saved_tick >= MIN_SAVED_TICK,
+		"paused snapshot tick=%d >= %d" % [saved_tick, MIN_SAVED_TICK])
+	if not direct_bytes.is_empty():
+		_check(_snapshot_tick(direct_bytes) == saved_tick,
+			"manager and client exports share paused tick %d" % saved_tick)
+
+	await _exercise_save_world(saved_tick)
+	var saved := _read_file(SAVE_PATH)
+	_check(saved == captured, "saved file matches the complete paused snapshot")
+
+	await _stop_backend()
+	if saved.is_empty():
+		return
+
+	# 恢复非空快照：tick 从保存点继续，不是新建空世界。
+	_error_code = ""
+	_error_message = ""
+	var restore_before := _started_count
+	_check(_client.start_world(saved) == true,
+		"start_world() with non-empty snapshot is accepted")
+	if not await _wait_started(restore_before):
+		_fail("restored world did not start within %d ms (error=%s: %s)" % [
+			START_TIMEOUT_MS, _error_code, _error_message])
+		return
+	if not await _wait_client_started():
+		_fail("BevyClient did not observe restored bev_started")
+		return
+	_check(_manager.is_bevy_running(), "restored world backend is running")
+	var restored_frame := await _wait_field_frame()
+	_validate_hunger_frame(restored_frame, "restored world")
+	var paused_restored := await _pause()
+	if paused_restored:
+		var restored_bytes: PackedByteArray = await _client.capture_save()
+		if _valid_snapshot(restored_bytes, "restored snapshot"):
+			var restored_tick := _snapshot_tick(restored_bytes)
+			_check(restored_tick >= saved_tick,
+				"restore continues from saved tick %d (got %d)" % [saved_tick, restored_tick])
+	await _stop_backend()
+
+
+func _exercise_save_world(saved_tick: int) -> void:
+	_check((await _client.save_world("res://bad.save")) == ERR_INVALID_PARAMETER,
+		"save_world rejects non-user path")
+	_check((await _client.save_world("user://")) == ERR_INVALID_PARAMETER,
+		"save_world rejects empty file name")
+	_check((await _client.save_world("user://../escape.save")) == ERR_INVALID_PARAMETER,
+		"save_world rejects parent traversal")
+	var error: Error = await _client.save_world(SAVE_PATH)
+	_check(error == OK, "save_world writes explicit user:// path (error=%d)" % error)
+	var disk := _read_file(SAVE_PATH)
+	if _valid_snapshot(disk, "saved file"):
+		_check(_snapshot_tick(disk) == saved_tick,
+			"saved file keeps paused tick %d" % saved_tick)
+	else:
+		_fail("saved file missing or malformed")
+
+
+func _exercise_corrupt_restore() -> void:
+	_error_code = ""
+	_error_message = ""
+	var started_before := _started_count
+	var accepted: bool = _client.start_world(PackedByteArray([1, 2, 3, 4]))
+	if not accepted:
+		_check(true, "corrupt snapshot rejected before starting backend")
+		return
+	_check(true, "corrupt snapshot submitted for backend validation")
+	var deadline := Time.get_ticks_msec() + START_TIMEOUT_MS
+	while _error_code.is_empty() and Time.get_ticks_msec() < deadline:
+		await process_frame
+	_check(not _error_code.is_empty(), "corrupt snapshot emits bev_error")
+	_check(_started_count == started_before, "corrupt snapshot never emits bev_started")
+	_manager.stop_bevy()
+	_check(not _manager.is_bevy_running(), "corrupt restore cleanup releases backend")
+
+
+func _request_manager_save() -> PackedByteArray:
+	if not _manager.request_save_bytes():
+		_fail("request_save_bytes was rejected while paused")
+		return PackedByteArray()
+	var deadline := Time.get_ticks_msec() + SAVE_TIMEOUT_MS
+	while Time.get_ticks_msec() < deadline:
+		var result: Dictionary = _manager.take_save_bytes()
+		if result.has("error"):
+			_fail("take_save_bytes returned error: %s" % result.error)
+			return PackedByteArray()
+		if result.has("data"):
+			var data: Variant = result.data
+			return data if data is PackedByteArray else PackedByteArray()
+		await process_frame
+	_fail("take_save_bytes timed out")
+	return PackedByteArray()
+
+
+func _capture_running_until_tick(min_tick: int) -> PackedByteArray:
+	var deadline := Time.get_ticks_msec() + SAVE_TIMEOUT_MS
+	var last_tick := -1
+	while Time.get_ticks_msec() < deadline:
+		var bytes: PackedByteArray = await _client.capture_save()
+		if bytes.is_empty():
+			_fail("capture_save returned empty while running")
+			return PackedByteArray()
+		last_tick = _snapshot_tick(bytes)
+		if last_tick >= min_tick:
+			return bytes
+		await create_timer(0.05).timeout
+	_fail("snapshot tick did not reach %d within %d ms (last=%d)" % [
+		min_tick, SAVE_TIMEOUT_MS, last_tick])
+	return PackedByteArray()
+
+
+func _valid_snapshot(bytes: PackedByteArray, label: String) -> bool:
+	var magic_ok := bytes.size() >= 18 \
+		and bytes.slice(0, 8).get_string_from_ascii() == SNAPSHOT_MAGIC
+	var version := -1
+	if bytes.size() >= 10:
+		version = int(bytes[8]) | (int(bytes[9]) << 8)
+	return _check(magic_ok and version == SNAPSHOT_VERSION,
+		"%s is v%d snapshot (%d bytes)" % [label, SNAPSHOT_VERSION, bytes.size()])
+
+
+func _snapshot_tick(bytes: PackedByteArray) -> int:
+	if bytes.size() < 18:
+		return -1
+	var tick := 0
+	for offset in range(17, 9, -1):
+		tick = (tick << 8) | int(bytes[offset])
+	return tick
+
+
+func _pause() -> bool:
+	var before := _paused_count
+	_manager.pause_bevy()
+	var deadline := Time.get_ticks_msec() + SAVE_TIMEOUT_MS
+	while _paused_count == before and _error_code.is_empty() \
+			and Time.get_ticks_msec() < deadline:
+		await process_frame
+	return _check(_paused_count > before, "backend acknowledged pause")
+
+
+func _stop_backend() -> void:
+	var stopped_before := _stopped_codes.size()
+	_manager.request_stop()
+	var deadline := Time.get_ticks_msec() + STOP_TIMEOUT_MS
+	while _stopped_codes.size() == stopped_before and Time.get_ticks_msec() < deadline:
+		await process_frame
+	if _check(_stopped_codes.size() > stopped_before, "backend emits bev_stopped"):
+		_check(_stopped_codes.back() == 0,
+			"normal shutdown reports exit code 0 (got %d)" % _stopped_codes.back())
+	await process_frame
+	_check(not _manager.is_bevy_running(), "backend reclaimed after bev_stopped")
+
+
+func _wait_started(before: int) -> bool:
+	var deadline := Time.get_ticks_msec() + START_TIMEOUT_MS
+	while _started_count == before and _error_code.is_empty() \
+			and Time.get_ticks_msec() < deadline:
+		await process_frame
+	return _started_count > before
+
+
+func _wait_client_started() -> bool:
+	var deadline := Time.get_ticks_msec() + FIELD_TIMEOUT_MS
+	while not bool(_client.get("_backend_started")) and _error_code.is_empty() \
+			and Time.get_ticks_msec() < deadline:
+		await process_frame
+	return bool(_client.get("_backend_started"))
+
+
+func _wait_field_frame() -> Dictionary:
+	var deadline := Time.get_ticks_msec() + FIELD_TIMEOUT_MS
+	while Time.get_ticks_msec() < deadline:
+		await process_frame
+		if not _error_code.is_empty():
+			return {}
+		var frame: Dictionary = _manager.take_field_frame()
+		if frame.is_empty():
+			continue
+		var batch: Dictionary = frame.get("batch", {})
+		if not batch.get("samples", []).is_empty():
+			return frame
+	return {}
+
+
+func _validate_hunger_frame(frame: Dictionary, stage: String) -> void:
+	if not _check(not frame.is_empty(), "%s: received authorized field frame" % stage):
+		return
+	var catalog_raw: Variant = frame.get("catalog")
+	var batch_raw: Variant = frame.get("batch")
+	if not _check(catalog_raw is Dictionary and batch_raw is Dictionary,
+			"%s: field frame carries catalog and batch" % stage):
+		return
+	var catalog := catalog_raw as Dictionary
+	var batch := batch_raw as Dictionary
+	var aliases := {}
+	var has_hunger := false
+	for raw in catalog.get("fields", []):
+		if not (raw is Dictionary):
+			continue
+		var entry := raw as Dictionary
+		if String(entry.get("component", "")) == "core:hunger":
+			has_hunger = true
+			aliases[String(entry.get("alias", ""))] = true
+	_check(has_hunger, "%s: catalog contains core:hunger" % stage)
+	for alias_name in HUNGER_ALIASES:
+		_check(aliases.has(alias_name), "%s: catalog exposes %s" % [stage, alias_name])
+	_check(int(batch.get("observer", -1)) == 1, "%s: frame targets local observer" % stage)
+	_check(int(batch.get("session", -1)) > 0, "%s: frame carries live session id" % stage)
+
+
+func _read_file(path: String) -> PackedByteArray:
+	if not FileAccess.file_exists(path):
+		return PackedByteArray()
+	return FileAccess.get_file_as_bytes(path)
+
+
+func _remove_save_file() -> void:
+	var absolute := ProjectSettings.globalize_path(SAVE_PATH)
+	if FileAccess.file_exists(absolute):
+		DirAccess.remove_absolute(absolute)
+
+
+func _on_started() -> void:
+	_started_count += 1
+
+
+func _on_paused() -> void:
+	_paused_count += 1
+
+
+func _on_stopped(exit_code: int) -> void:
+	_stopped_codes.append(exit_code)
+
+
+func _on_error(code: String, message: String) -> void:
+	_error_code = code
+	_error_message = message
+
+
+func _finish() -> void:
+	if _client != null:
+		if _client.get_parent() == root:
+			root.remove_child(_client)
+		_client.free()
+		_client = null
+	if _manager != null:
+		if _manager.has_method("stop_bevy"):
+			_manager.stop_bevy()
+		if _manager.get_parent() == root:
+			root.remove_child(_manager)
+		_manager.free()
+		_manager = null
+	_remove_save_file()
+	if _failures.is_empty():
+		print("[compiled_survival_snapshot_test] %d checks passed" % _checks)
+		quit(0)
+	else:
+		for failure in _failures:
+			printerr("[compiled_survival_snapshot_test] FAIL: " + failure)
+		printerr("[compiled_survival_snapshot_test] %d/%d checks failed" % [
+			_failures.size(), _checks])
+		quit(1)
+
+
+func _check(condition: bool, message: String) -> bool:
+	_checks += 1
+	if condition:
+		print("[compiled_survival_snapshot_test] ok   " + message)
+	else:
+		_failures.append(message)
+	return condition
+
+
+func _fail(message: String) -> void:
+	_check(false, message)

@@ -11,10 +11,9 @@ script = ExtResource("1")
 
 [node name="BevyClient" parent="." instance=ExtResource("2")]
 autostart = false
-source_id = 4
 manager_path = NodePath("../BevyAppManager")
 entity_parent = NodePath("..")
-mode = 4
+mode = 5
 enable_demo = false
 process_mode = 4
 

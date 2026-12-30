@@ -18,7 +18,6 @@ use godot::builtin::{
 #[cfg(debug_assertions)]
 use godot::classes::FileAccess;
 use godot::prelude::*;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +25,7 @@ use game_core::bevy_backend::*;
 use game_core::mods::default_core_mods;
 use game_core::package::{load_package, scan_package_root, LoadedPackage};
 use game_core::param_schema::{
-    collect_param_schema, param_error_code, validate_param_overrides, ParamKind, ParamSchemaEntry,
+    collect_param_schema, param_error_code, ParamKind, ParamSchemaEntry,
 };
 use game_core::presentation::semantics::SemanticRegistry;
 use game_core::rules::source::{self, Options as RuleOptions};
@@ -44,7 +43,6 @@ use game_core::voxel::terrain::{
     nearest_block_distance_m, TerrainConfig, TerrainMode, VoxelLodRuntime,
 };
 use game_core::voxel::VoxelLodConfig;
-use game_core::world::WorldLoadRejectionHandle;
 
 use crate::presentation_bridge;
 
@@ -78,12 +76,6 @@ pub struct BevyAppManager {
     /// Some(Some(p)) = 覆盖为 p%。测试用它制造 / 解除内存压力。
     memory_soft_limit: MemoryLimitHandle,
 
-    /// 读档拒绝句柄：后台 Bevy 线程写，本节点（Godot 主线程）读。
-    ///
-    /// 与 voxel_lod / object_tables 同一模式；后台线程停掉之后值仍在，
-    /// 因此 `bev_stopped` 之后仍能读出来展示差异。
-    world_load_rejection: WorldLoadRejectionHandle,
-
     /// 已扫描通过的目录式 mod 包（见 [game_core::package]）。
     ///
     /// 扫描发生在 Godot 主线程，装配发生在每次 `start_backend`：包一旦扫描成功
@@ -94,12 +86,6 @@ pub struct BevyAppManager {
     ///
     /// 只服务默认 VerifyOptions；UI 若允许改 ticks / seed，应另行清空缓存。
     verification_cache: VerificationCache,
-
-    /// 后台线程回传的最后一次错误 (code, message)。
-    ///
-    /// 句柄里没有拒绝信息时，`world_load_rejection()` 用它兜底：`save.*` 的
-    /// Error 一定先于 Stopped 到达（同一通道、同顺序），所以 stop 之后可读。
-    last_error: Option<(String, String)>,
 }
 
 #[godot_api]
@@ -114,10 +100,8 @@ impl INode for BevyAppManager {
             last_timestep_ms: 0.0,
             voxel_lod: Arc::new(Mutex::new(VoxelLodRuntime::default())),
             memory_soft_limit: Arc::new(Mutex::new(None)),
-            world_load_rejection: WorldLoadRejectionHandle::default(),
             packages: Vec::new(),
             verification_cache: VerificationCache::new(),
-            last_error: None,
         }
     }
 
@@ -140,9 +124,6 @@ impl INode for BevyAppManager {
                 BevyLifecycleMsg::Paused => self.emit_paused(),
                 BevyLifecycleMsg::Resumed => self.emit_resumed(),
                 BevyLifecycleMsg::Error { code, message } => {
-                    // 先留档再发信号：GDScript 可能在信号回调里立刻 stop_bevy()，
-                    // 那时这条错误已经必须能被 world_load_rejection() 读到。
-                    self.last_error = Some((code.clone(), message.clone()));
                     self.emit_error(code, message);
                 }
                 BevyLifecycleMsg::Custom(message) => self.emit_custom(message),
@@ -202,18 +183,40 @@ impl BevyAppManager {
         });
     }
 
-    /// 显式启动新版编译生存后端：仅内存、离线权威、固定 60 Hz、无体素。
+    /// 新建编译生存世界：离线权威、固定 60 Hz、无体素。
     ///
     /// 不读取已扫描 mod 包、参数覆盖、旧规则选项或存档目录，也不复用旧 mod UI；
     /// 仍复用节点的生命周期信号、会话隔离与暂停 / 停止 / 自定义控制通道。
     /// 默认入口（[`start_bevy`](Self::start_bevy) 等）保持不变。
     #[func]
     fn start_bevy_compiled_survival(&mut self) {
-        // 新会话从零开始：上一次的读档拒绝与错误不能冒充这一次的。
-        self.world_load_rejection.clear();
-        self.last_error = None;
         self.session
-            .launch_compiled_survival(self.semantics.clone());
+            .launch_compiled_survival(self.semantics.clone(), None);
+    }
+
+    /// 恢复由 Godot 读取的快照。无效数据由候选后端拒绝，不会新建空世界。
+    #[func]
+    fn restore_bevy_compiled_survival(&mut self, data: PackedByteArray) {
+        self.session
+            .launch_compiled_survival(self.semantics.clone(), Some(data.as_slice().to_vec()));
+    }
+
+    /// 每个会话最多一个未取走的快照，后台在帧间处理。
+    #[func]
+    fn request_save_bytes(&mut self) -> bool {
+        self.session.request_save()
+    }
+
+    /// 空字典表示尚未完成；完成时返回 data 或 error。
+    #[func]
+    fn take_save_bytes(&mut self) -> VarDictionary {
+        let mut out = VarDictionary::new();
+        match self.session.take_save() {
+            Some(Ok(bytes)) => out.set("data", &PackedByteArray::from(bytes.as_slice())),
+            Some(Err(error)) => out.set("error", error.as_str()),
+            None => {}
+        }
+        out
     }
 
     /// 启动性能测试场景：生成 `entity_count` 个每 tick 移动的实体（取代 demo）。
@@ -255,22 +258,9 @@ impl BevyAppManager {
         });
     }
 
-    /// 流式体素场景：地形只建空容器，玩家作为观察者按需加载区块，并启用世界存档。
-    ///
-    /// 与 start_bevy_voxel_demo 的区别：
-    /// - 地形走 `TerrainMode::Streaming`，Startup 不生成任何块，块由驻留 / 流式管线
-    ///   按玩家位置请求，所以进场景是秒开而不是等全量生成；
-    /// - `save_dir` 非空时接上存档层（启动读档、SaveNow / 退场落盘）；
-    /// - 仍然挂 voxel_viewer，给一个带相机 / 玩家的可玩场景 —— 流式管线要靠本地
-    ///   玩家当观察者锚点，没有它永远不会有区块请求。
-    ///
-    /// 约定：`save_dir` 传空字符串表示「不落盘」。GDScript 侧没有 `Option`，
-    /// 传 `""` 比让调用方再造一套重载简单。
+    /// 流式体素演示仅使用内存。
     #[func]
-    fn start_bevy_streaming(&mut self, fixed_hz: f64, runner_hz: f64, save_dir: GString) {
-        // 空字符串 = 纯内存跑流式（不读档、不写盘）：空路径不是合法存档根，
-        // 与其让 SavePaths 去拼相对当前工作目录的怪路径，不如明确当成 None。
-        let save_dir = save_dir.to_string();
+    fn start_bevy_streaming(&mut self, fixed_hz: f64, runner_hz: f64) {
         self.start_backend(BevyBackendConfig {
             fixed_hz,
             runner_hz,
@@ -278,64 +268,6 @@ impl BevyAppManager {
             terrain: Some(TerrainConfig::default()),
             voxel_viewer: true,
             terrain_mode: TerrainMode::Streaming,
-            save_dir: godot_save_dir(&save_dir),
-            ..BevyBackendConfig::default()
-        });
-    }
-
-    /// 只读打开一个已有存档：读档、跑表现，但不推进玩法、不写盘。
-    ///
-    /// 与 start_bevy_streaming 的差别全在装配参数：
-    /// - `read_only: true` → 后台插入 `ReadOnlySession`，输入链与 tick 冻结，
-    ///   插件 profile 走 `readonly_plugin_selection()`（不装玩法 / 移动 / 相机），
-    ///   存档路径用 `SavePaths::read_only`，任何写盘请求都直接拒绝；
-    /// - `save_dir` 必须非空：只读打开没有存档就无从看起，空路径只警告不启动。
-    ///
-    /// 读档身份校验（mod / 动作表 / 插件序列）在只读下放宽，坏档仍然拒绝：
-    /// 只读不等于可以打开一个结构损坏的世界。
-    #[func]
-    fn start_bevy_streaming_readonly(&mut self, fixed_hz: f64, runner_hz: f64, save_dir: GString) {
-        let save_dir = save_dir.to_string();
-        if save_dir.is_empty() {
-            godot_warn!("[BevyAppManager] 只读打开需要 save_dir；忽略本次启动");
-            return;
-        }
-        self.start_backend(BevyBackendConfig {
-            fixed_hz,
-            runner_hz,
-            enable_demo: false,
-            terrain: Some(TerrainConfig::default()),
-            voxel_viewer: true,
-            terrain_mode: TerrainMode::Streaming,
-            save_dir: godot_save_dir(&save_dir),
-            read_only: true,
-            ..BevyBackendConfig::default()
-        });
-    }
-
-    /// 流式体素场景 + 显式插件选择（其余参数与 start_bevy_streaming 完全一致）。
-    ///
-    /// `plugins` 原样交给后台装配：空数组表示一个可选插件都不装（不是默认
-    /// profile）；未知 id 不会 panic，会以 bev_error(code="profile.unknown_plugin",
-    /// message) 结构化回传并以失败退出。
-    #[func]
-    fn start_bevy_streaming_with_plugins(
-        &mut self,
-        fixed_hz: f64,
-        runner_hz: f64,
-        save_dir: GString,
-        plugins: PackedStringArray,
-    ) {
-        let save_dir = save_dir.to_string();
-        self.start_backend(BevyBackendConfig {
-            fixed_hz,
-            runner_hz,
-            enable_demo: false,
-            terrain: Some(TerrainConfig::default()),
-            voxel_viewer: true,
-            terrain_mode: TerrainMode::Streaming,
-            save_dir: godot_save_dir(&save_dir),
-            plugins: Some(presentation_bridge::packed_strings_to_vec(&plugins)),
             ..BevyBackendConfig::default()
         });
     }
@@ -498,32 +430,10 @@ impl BevyAppManager {
     ///
     /// 失败时 ok=false、schema 为空数组，errors 是 [{ code, message }]，code 形如
     /// param.duplicate_key / param.invalid_spec / param.invalid_default。
-    /// 本方法只读；建档请使用随包选择过滤的 get_world_param_schema。
+    /// 本方法只读，不修改运行中的配置。
     #[func]
     fn get_param_schema(&self) -> VarDictionary {
         schema_result(param_entries(&self.packages, false))
-    }
-
-    /// 创建面板只列出已安装的玩法包（package:<id>），不暴露底层 profile。
-    #[func]
-    fn get_world_plugin_options(&self) -> Array<VarDictionary> {
-        let mut options = Array::new();
-        for package in &self.packages {
-            let mut item = VarDictionary::new();
-            item.set("id", format!("package:{}", package.id()));
-            item.set("label", package.id());
-            item.set("kind", "package");
-            let deps: Vec<_> = package
-                .manifest
-                .load_after
-                .iter()
-                .map(|id| format!("package:{id}"))
-                .collect();
-            let deps: Vec<_> = deps.iter().map(String::as_str).collect();
-            item.set("requires", &strings_to_packed(&deps));
-            options.push(&item);
-        }
-        options
     }
 
     #[func]
@@ -533,52 +443,6 @@ impl BevyAppManager {
             selected_world_packages(&ids, &self.packages)
                 .and_then(|packages| param_entries(&packages, true)),
         )
-    }
-
-    /// 只给前端建档字段，避免在脚本中维护第二套存档解码器。
-    #[func]
-    fn get_world_creation_config(&self, save_dir: GString) -> VarDictionary {
-        let mut result = VarDictionary::new();
-        let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
-            result.set("error", "请选择原存档目录");
-            return result;
-        };
-        let (meta, options) = match read_creation_config(&dir) {
-            Ok(config) => config,
-            Err(error) => {
-                result.set("error", error.message.as_str());
-                return result;
-            }
-        };
-        let mut packages = PackedStringArray::new();
-        for item in meta.mods {
-            packages.push(&GString::from(format!("package:{}", item.id).as_str()));
-        }
-        let mut params = VarDictionary::new();
-        for param in meta.params {
-            let Some(&kind) = ["bool", "int", "fixed", "enum"].get(usize::from(param.ty)) else {
-                result.set("error", "未知世界参数类型");
-                return result;
-            };
-            let mut field = VarDictionary::new();
-            field.set("kind", kind);
-            field.set("scale", i64::from(param.scale));
-            field.set("value", param.value);
-            params.set(param.key.as_str(), &field);
-        }
-        let mut rules = VarDictionary::new();
-        if let Some(options) = options {
-            rules.set("enabled", options.survival.unwrap_or_default());
-            rules.set(
-                "interval_ticks",
-                i64::from(options.interval_ticks.unwrap_or_default()),
-            );
-            rules.set("damage_amount", options.damage_amount.unwrap_or_default());
-        }
-        result.set("packages", &packages);
-        result.set("params", &params);
-        result.set("rules", &rules);
-        result
     }
 
     /// 仅编译规则与系统图，不安装插件，也不创建存档目录。
@@ -669,121 +533,6 @@ impl BevyAppManager {
         response.set("fields", &fields);
         response.set("diagnostics", &diagnostics);
         response
-    }
-
-    /// ok 表示请求已提交；后台装配 / I/O 的最终结果沿用 bev_* 信号。
-    #[func]
-    fn create_bevy_world(
-        &mut self,
-        fixed_hz: f64,
-        runner_hz: f64,
-        save_dir: GString,
-        selection: PackedStringArray,
-        params: VarDictionary,
-    ) -> VarDictionary {
-        self.create_world_request(fixed_hz, runner_hz, save_dir, selection, params, None)
-    }
-
-    /// 显式选择 v3 生存世界；已有档统一走 load_bevy_world。
-    #[func]
-    fn create_bevy_survival_world(
-        &mut self,
-        fixed_hz: f64,
-        runner_hz: f64,
-        save_dir: GString,
-        selection: PackedStringArray,
-        params: VarDictionary,
-    ) -> VarDictionary {
-        self.create_world_request(
-            fixed_hz,
-            runner_hz,
-            save_dir,
-            selection,
-            params,
-            Some(RuleOptions::survival(true)),
-        )
-    }
-
-    #[func]
-    fn create_bevy_survival_world_with_options(
-        &mut self,
-        fixed_hz: f64,
-        runner_hz: f64,
-        save_dir: GString,
-        selection: PackedStringArray,
-        params: VarDictionary,
-        options: VarDictionary,
-    ) -> VarDictionary {
-        match parse_rule_options(&options) {
-            Ok(options) => self.create_world_request(
-                fixed_hz,
-                runner_hz,
-                save_dir,
-                selection,
-                params,
-                Some(options),
-            ),
-            Err(message) => failed_request(("world.rules", message)),
-        }
-    }
-
-    fn create_world_request(
-        &mut self,
-        fixed_hz: f64,
-        runner_hz: f64,
-        save_dir: GString,
-        selection: PackedStringArray,
-        params: VarDictionary,
-        survival: Option<RuleOptions>,
-    ) -> VarDictionary {
-        let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
-            return failed_request(("save.invalid_path", "建档目录不能为空".into()));
-        };
-        let ids = presentation_bridge::packed_strings_to_vec(&selection);
-        let packages = match selected_world_packages(&ids, &self.packages) {
-            Ok(v) => v,
-            Err(e) => return failed_request(e),
-        };
-        let entries = match param_entries(&packages, true) {
-            Ok(v) => v,
-            Err(e) => return failed_request(e),
-        };
-        let overrides = match parse_overrides(params) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        if let Err(e) = validate_param_overrides(&entries, &overrides) {
-            return failed_request((param_error_code(&e), e.to_string()));
-        }
-        // 新世界沿用游戏的默认 profile；玩家只决定启用哪些玩法包。
-        // 正式新建可写世界即使不启用生存也冻结规则与系统图，且默认关闭饥饿。
-        let rule_options = survival.unwrap_or_else(|| RuleOptions::survival(false));
-        if let Err(errors) = source::with_options_detailed(&packages, rule_options) {
-            return failed_request(("world.rules", errors.to_string()));
-        }
-        self.launch_backend(
-            BevyBackendConfig {
-                packages,
-                param_overrides: overrides,
-                ..slot_config(fixed_hz, runner_hz, dir, WorldSlotMode::Create)
-            },
-            Some(rule_options),
-        );
-        request_result(true, Array::new())
-    }
-
-    #[func]
-    fn load_bevy_world(
-        &mut self,
-        fixed_hz: f64,
-        runner_hz: f64,
-        save_dir: GString,
-    ) -> VarDictionary {
-        let Some(dir) = godot_save_dir(&save_dir.to_string()) else {
-            return failed_request(("save.invalid_path", "读档目录不能为空".into()));
-        };
-        self.start_backend(slot_config(fixed_hz, runner_hz, dir, WorldSlotMode::Open));
-        request_result(true, Array::new())
     }
 
     /// 启动体素性能场景：给定半径 / max_lod 的地形 + 每 tick 移动的观察者。
@@ -1372,20 +1121,6 @@ impl BevyAppManager {
         presentation_bridge::streaming_diagnostics_to_dictionary(&bridge.diagnostics())
     }
 
-    /// 只读打开时的装配差异快照。
-    ///
-    /// 返回 { mods: [...], plugins: {...}, actions: [...], params: [...] }；
-    /// 不是只读会话、或装配完全一致时返回空字典。
-    /// 只读读档成功后才会有值，轮询方应在 streaming_diagnostics().world 出现后取一次。
-    #[func]
-    fn get_world_load_diff(&self) -> VarDictionary {
-        let Some(bridge) = self.session.bridge() else {
-            return VarDictionary::new();
-        };
-        let diagnostics = bridge.diagnostics();
-        presentation_bridge::world_load_diff_to_dictionary(diagnostics.diff.as_ref())
-    }
-
     /// 运行期覆盖内存软上限（百分比，0..=100）；传负数撤销覆盖。
     ///
     /// 撤销后立刻回到 ResidencyConfig::memory_soft_limit 的配置值
@@ -1419,40 +1154,6 @@ impl BevyAppManager {
                 out.set("percent", i64::from(percent));
             }
         }
-        out
-    }
-
-    /// 最近一次读档拒绝：`{ code, path, message }`；**空字典 = 没有拒绝过**。
-    ///
-    /// 值来自后台 Bevy 线程写入的共享句柄（`WorldLoadRejectionHandle`），
-    /// 所以 `bev_stopped` / stop 之后仍能读：GDScript 可以「先收 bev_error
-    /// 弹窗，玩家点返回 → stop，再按需读详情」。句柄为空但最后一次错误码以
-    /// `save.` 开头时退化成 `{ code, path: "", message }`（headless / 旧版
-    /// game-core 没有句柄时的兜底），保证原因不丢。
-    #[func]
-    fn world_load_rejection(&self) -> VarDictionary {
-        let mut out = VarDictionary::new();
-        if let Some(rejection) = self.world_load_rejection.get() {
-            let code = Variant::from(GString::from(rejection.code.as_str()));
-            let path = Variant::from(GString::from(rejection.path.as_str()));
-            let message = Variant::from(GString::from(rejection.message.as_str()));
-            out.set("code", &code);
-            out.set("path", &path);
-            out.set("message", &message);
-            return out;
-        }
-        let Some((code, message)) = self.last_error.clone() else {
-            return out;
-        };
-        if !code.starts_with("save.") {
-            return out;
-        }
-        let code = Variant::from(GString::from(code.as_str()));
-        let path = Variant::from(GString::from(""));
-        let message = Variant::from(GString::from(message.as_str()));
-        out.set("code", &code);
-        out.set("path", &path);
-        out.set("message", &message);
         out
     }
 
@@ -1564,31 +1265,6 @@ fn selected_world_packages(
     })
 }
 
-fn slot_config(
-    fixed_hz: f64,
-    runner_hz: f64,
-    dir: PathBuf,
-    slot_mode: WorldSlotMode,
-) -> BevyBackendConfig {
-    BevyBackendConfig {
-        fixed_hz,
-        runner_hz,
-        enable_demo: false,
-        terrain: Some(TerrainConfig::default()),
-        voxel_viewer: true,
-        terrain_mode: TerrainMode::Streaming,
-        save_dir: Some(dir),
-        slot_mode,
-        ..Default::default()
-    }
-}
-
-fn failed_request((code, message): RequestError) -> VarDictionary {
-    let mut errors = Array::new();
-    push_param_error(&mut errors, code, &message);
-    request_result(false, errors)
-}
-
 fn param_entries(
     packages: &[LoadedPackage],
     world_only: bool,
@@ -1599,57 +1275,6 @@ fn param_entries(
         entries.retain(|e| e.scope_code() == "world");
     }
     Ok(entries)
-}
-
-fn parse_overrides(params: VarDictionary) -> Result<BTreeMap<String, i64>, VarDictionary> {
-    let mut errors: Array<VarDictionary> = Array::new();
-    let mut parsed: BTreeMap<String, i64> = BTreeMap::new();
-
-    for (key, value) in &params {
-        if key.get_type() != VariantType::STRING {
-            push_param_error(
-                &mut errors,
-                "param.invalid_override",
-                "参数覆盖的 key 必须是 String",
-            );
-            continue;
-        }
-        let key = match key.try_to::<GString>() {
-            Ok(key) => key.to_string(),
-            Err(_) => {
-                push_param_error(
-                    &mut errors,
-                    "param.invalid_override",
-                    "参数覆盖的 key 无法转换为 String",
-                );
-                continue;
-            }
-        };
-        if value.get_type() != VariantType::INT {
-            push_param_error(
-                &mut errors,
-                "param.invalid_override",
-                &format!("参数覆盖 {key} 的值必须是整数"),
-            );
-            continue;
-        }
-        match value.try_to::<i64>() {
-            Ok(value) => {
-                parsed.insert(key, value);
-            }
-            Err(_) => push_param_error(
-                &mut errors,
-                "param.invalid_override",
-                &format!("参数覆盖 {key} 的值超出 i64 范围"),
-            ),
-        }
-    }
-
-    if !errors.is_empty() {
-        return Err(request_result(false, errors));
-    }
-
-    Ok(parsed)
 }
 
 fn schema_result(entries: Result<Vec<ParamSchemaEntry>, RequestError>) -> VarDictionary {
@@ -1828,30 +1453,10 @@ fn push_param_error(errors: &mut Array<VarDictionary>, code: &str, message: &str
     errors.push(&error);
 }
 
-/// 建档、读档同步受理结果。后续 I/O 错误由生命周期信号报告。
-fn request_result(ok: bool, errors: Array<VarDictionary>) -> VarDictionary {
-    let mut out = VarDictionary::new();
-    out.set("ok", ok);
-    out.set("errors", &errors);
-    out
-}
-
 /// 借用字符串切片 -> Godot 字符串数组（FFI 返回值的说明性字段用）。
 fn strings_to_packed(items: &[&str]) -> PackedStringArray {
     let owned: Vec<GString> = items.iter().map(|item| GString::from(*item)).collect();
     PackedStringArray::from(owned)
-}
-
-/// Godot 传来的存档目录 -> `Option<PathBuf>`：空字符串 = 不落盘。
-///
-/// 抽成自由函数是为了能被单测直接调用（`start_backend` 一调就起后台线程，
-/// 单测里不能碰）。
-fn godot_save_dir(dir: &str) -> Option<PathBuf> {
-    if dir.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(dir))
-    }
 }
 
 /// 读 `user://tables/<name>`；文件不存在返回 None（该表沿用嵌入版本）。
@@ -1875,23 +1480,9 @@ impl BevyAppManager {
     /// 各启动入口都不持有 LOD 运行时句柄。
     fn start_backend(&mut self, mut config: BevyBackendConfig) {
         config.packages = self.packages.clone();
-        self.start_configured_backend(config);
-    }
-
-    fn start_configured_backend(&mut self, config: BevyBackendConfig) {
-        self.launch_backend(config, None);
-    }
-
-    fn launch_backend(&mut self, mut config: BevyBackendConfig, survival: Option<RuleOptions>) {
         config.voxel_lod = Some(self.voxel_lod.clone());
         config.memory_soft_limit = Some(self.memory_soft_limit.clone());
-        // 新会话从零开始：上一次的拒绝不能冒充这一次的。
-        self.world_load_rejection.clear();
-        self.last_error = None;
-        config.world_load_rejection = Some(self.world_load_rejection.clone());
-
-        self.session
-            .launch(config, self.semantics.clone(), survival);
+        self.session.launch(config, self.semantics.clone());
     }
 
     /// 读取当前生效的 LOD 配置（未设置则默认 32/64/128），已 sanitized。
@@ -2015,17 +1606,6 @@ mod tests {
                 .unwrap_err()
                 .0,
             "profile.duplicate_plugin"
-        );
-    }
-
-    /// GDScript 没有 Option：空字符串是「不要存档」的唯一表示，
-    /// 非空则原样当路径（包括相对路径，交给引擎侧解析）。
-    #[test]
-    fn empty_save_dir_means_no_persistence() {
-        assert_eq!(godot_save_dir(""), None);
-        assert_eq!(
-            godot_save_dir("/tmp/ecs_game_save"),
-            Some(PathBuf::from("/tmp/ecs_game_save"))
         );
     }
 }

@@ -41,9 +41,10 @@ func run() -> void:
 	root.add_child(_manager)
 
 	for method in [
-		"start_bevy_compiled_survival", "take_field_frame", "get_action_table",
-		"get_mod_payload_table", "get_active_mod_ui", "request_stop", "stop_bevy",
-		"is_bevy_running",
+		"start_bevy_compiled_survival", "restore_bevy_compiled_survival",
+		"request_save_bytes", "take_save_bytes", "take_field_frame",
+		"get_action_table", "get_mod_payload_table", "get_active_mod_ui",
+		"request_stop", "stop_bevy", "is_bevy_running",
 	]:
 		_check(_manager.has_method(method), "native node exposes %s()" % method)
 	for signal_name in ["bev_started", "bev_stopped", "bev_error"]:

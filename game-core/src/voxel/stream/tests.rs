@@ -20,12 +20,12 @@ use game_engine::voxel::{
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::bevy_backend::WorldSlotMode;
 use crate::static_data::voxel::{
     AIR_BLOCK, DEFAULT_VOXEL_SIZE, DIRT_BLOCK, GRASS_BLOCK, STONE_BLOCK,
 };
 use crate::voxel::terrain::{TerrainMode, TerrainPlugin};
 use crate::voxel::{ChunkSink, ProposalSpec, WorldFeature};
+use crate::world::save::WorldSlotMode;
 use crate::world::streaming::WorldLoadReport;
 use crate::world::{IslandRegistry, SaveRoot, StreamingWorldPlugin, WorldPlugin, WorldSaveConfig};
 

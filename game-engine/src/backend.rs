@@ -67,9 +67,15 @@ pub enum BevyControlMsg {
     Resume,
     /// 请求退出；runner 补跑最后一帧（插入 [`BackendShutdown`]）后停止。
     Shutdown,
+    /// 在两帧之间导出当前世界，暂停时也可用。调用方提供容量为 1 的回传通道。
+    CaptureSave(Sender<Result<Vec<u8>, String>>),
     /// 透传给具体游戏的自定义指令；runner 原样回送为 `Custom` 生命周期消息。
     Custom(String),
 }
+
+/// 由支持单文件导出的游戏模块注册。runner 只传递字节，不访问文件系统。
+#[derive(Resource)]
+pub struct SaveEncoder(pub fn(&mut World) -> Result<Vec<u8>, String>);
 
 /// 游戏模块装配失败的载荷。
 ///
@@ -320,6 +326,7 @@ fn run_app_loop<S: GameSpec>(
 
     loop {
         drain_control_messages(
+            app.world_mut(),
             &channels,
             bridge,
             &mut paused,
@@ -379,6 +386,7 @@ fn run_app_loop<S: GameSpec>(
 ///
 /// 恢复模拟时会重置 `last_update`，避免把暂停时长算进下一帧的步长。
 fn drain_control_messages<S: GameSpec>(
+    world: &mut World,
     channels: &BackendChannels<S>,
     bridge: &ClientBridge<S>,
     paused: &mut bool,
@@ -388,6 +396,13 @@ fn drain_control_messages<S: GameSpec>(
     while let Ok(msg) = channels.ctrl_rx.try_recv() {
         match msg {
             BevyControlMsg::Shutdown => *exit_requested = true,
+            BevyControlMsg::CaptureSave(reply) => {
+                let result = match world.get_resource::<SaveEncoder>().map(|encoder| encoder.0) {
+                    Some(encode) if !*exit_requested => encode(world),
+                    _ => Err("当前会话不支持导出快照或正在退出".into()),
+                };
+                let _ = reply.try_send(result);
+            }
             BevyControlMsg::Pause => {
                 *paused = true;
                 bridge.set_input_suspended(true);

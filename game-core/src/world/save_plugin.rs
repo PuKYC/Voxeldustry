@@ -76,7 +76,9 @@ use game_engine::save::{SaveConfig, SaveError, SaveErrorKind, SavePaths, SaveSet
 
 use crate::input::ReadOnlySession;
 use crate::voxel::stream::VoxelStreamConfig;
-use crate::world::save::{capture_world, write_capture, SaveBlocked, SlotRevision, WorldCapture};
+use crate::world::save::{
+    capture_world, write_capture, SaveBlocked, SlotRevision, WorldCapture, WorldSlotMode,
+};
 
 /// SaveNow 前落盘屏障的超时：正常 flush 是亚毫秒级，5s 已经意味着磁盘或后台
 /// 线程异常；宁可本次存档失败并报错，也不要把主线程无限卡在存档上。
@@ -465,8 +467,7 @@ fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
     let (capture, revision) = prepared;
     let written = {
         let paths = world.resource::<WorldSavePaths>();
-        if world.get_resource::<crate::bevy_backend::WorldSlotMode>()
-            == Some(&crate::bevy_backend::WorldSlotMode::Create)
+        if world.get_resource::<WorldSlotMode>() == Some(&WorldSlotMode::Create)
             && world.resource::<WorldSaveStatus>().saves == 0
         {
             publish_initial_slot(paths, &capture, expected_step, |stage| {
@@ -813,7 +814,6 @@ mod tests {
 
     #[test]
     fn initial_v3_failure_discards_stage_and_retry_preserves_frozen_sections() {
-        use crate::bevy_backend::WorldSlotMode;
         use crate::rules::RuleSaveSession;
         use game_engine::save::read_world_meta_with_frozen;
 
@@ -914,7 +914,6 @@ mod tests {
 
     #[test]
     fn initial_stage_corruption_rejects_publish() {
-        use crate::bevy_backend::WorldSlotMode;
         use crate::rules::RuleSaveSession;
 
         for corruption in ["truncate_meta", "truncate_region", "flip_meta_digest"] {
@@ -1001,7 +1000,6 @@ mod tests {
 
     #[test]
     fn no_rules_create_publishes_through_stage_and_reads_back() {
-        use crate::bevy_backend::WorldSlotMode;
         use game_engine::save::read_world_meta_with_frozen;
 
         let parent = TempDir::new("no_rules_create");
@@ -1035,8 +1033,6 @@ mod tests {
 
     #[test]
     fn no_rules_create_write_failure_leaves_no_slot_or_stage() {
-        use crate::bevy_backend::WorldSlotMode;
-
         let parent = TempDir::new("no_rules_write_fail");
         let root = parent.path().join("slot");
         let paths = SavePaths::new(&root);
@@ -1060,8 +1056,6 @@ mod tests {
 
     #[test]
     fn no_rules_create_failure_cleans_placeholder_and_blocks_start() {
-        use crate::bevy_backend::WorldSlotMode;
-
         let parent = TempDir::new("no_rules_placeholder");
         let root = parent.path().join("slot");
         let mut app = build_app(&root, None, None);
@@ -1099,7 +1093,6 @@ mod tests {
 
     #[test]
     fn create_failure_does_not_touch_existing_slot() {
-        use crate::bevy_backend::WorldSlotMode;
         use crate::rules::RuleSaveSession;
 
         let parent = TempDir::new("create_existing_slot");

@@ -12,7 +12,7 @@ enum Mode {
 	VOXEL_PERF,    ## 路径 B 体素性能场景：start_bevy_voxel_perf
 	GAMEPLAY_TEST, ## 游戏内容测试场景：start_bevy_gameplay_test
 	STREAMING,     ## 世界 + 体素流式：start_bevy_streaming
-	COMPILED_SURVIVAL, ## 新版编译生存：仅内存离线 60Hz，start_bevy_compiled_survival
+	COMPILED_SURVIVAL, ## 编译生存：离线 60Hz，Godot 管理快照
 }
 
 @export var manager_path: NodePath = ^"/root/BevyAppManager"
@@ -25,7 +25,7 @@ enum Mode {
 @export_group("Mode")
 ## 启动模式：demo=实体演示；voxel_demo=路径 B 体素演示；voxel_perf=体素性能场景。
 ## 新入口带 has_method 前向兼容：扩展里没有该方法时回退到实体演示。
-## compiled_survival 仅内存离线 60Hz，缺扩展方法时报错且绝不回退。
+## compiled_survival 离线 60Hz，缺扩展方法时报错且绝不回退。
 @export_enum("demo", "voxel_demo", "voxel_perf", "gameplay_test", "streaming", "compiled_survival") var mode: int = Mode.DEMO
 ## voxel_perf：水平方向 mesh 块半径（块），传给 start_bevy_voxel_perf。
 @export_range(0, 16, 1) var voxel_radius_blocks: int = 2
@@ -33,12 +33,6 @@ enum Mode {
 @export_range(0, 3, 1) var voxel_max_lod: int = 0
 ## voxel_perf：LOD 距离阈值（米，x/y/z = 三档），运行期可调。
 @export var voxel_lod_thresholds: Vector3 = Vector3(32.0, 64.0, 128.0)
-## streaming：世界存档目录（绝对路径）。空串 = 不落盘（每次全生成）。
-## 传了目录时，后端启动会先尝试载入存档，命中则复用，不再重新生成地形。
-@export var save_dir: String = ""
-## streaming：true 时以只读方式打开 save_dir——可看、不可玩、不写盘。
-## 读档身份校验放宽，但结构损坏的存档仍然拒绝；插件只装表现与地形，不装玩法。
-@export var read_only: bool = false
 ## mod 包根目录（绝对路径）：每个子目录一个 `mod.json` + `data/*.jsonc`。
 ## 空串 = 不装 mod。启动前自动扫描；任一包解析失败则本次启动取消（不装半套）。
 @export var mod_dir: String = ""
@@ -86,15 +80,11 @@ const DEFAULT_MATERIAL_LIBRARY_PATH := "res://bevy_client/voxel_material/voxel_m
 signal entity_added(entity: EntityData)
 signal entity_state_changed(entity: EntityData)
 signal entity_removed(entity: EntityData, reason: int)
+signal bevy_started
 signal bevy_error(code: String, message: String)
 signal bevy_stopped(exit_code: int)
 ## 只发布当前已启动世界的 Mod UI 数据和对应的注册表。
 signal mod_ui_changed(snapshot: Dictionary)
-## 读档被拒绝（code 以 "save." 开头）：世界身份与存档不一致，原档保留未覆盖。
-## 与 bevy_error 同时发出，区别是它只表达「世界打不开」这一类可展示的拒绝。
-signal world_load_failed(code: String, message: String)
-## 只读打开完成：diff 为装配差异字典（空 = 完全一致）。由 _process 轮询后端诊断后发出。
-signal world_load_diff_ready(diff: Dictionary)
 ## 本地控制对象切换（来源：INPUTCAPS 载荷的 local / 实体变化）。
 signal controlled_entity_changed(entity: EntityData)
 ## 输入能力位变化（present = 能力组件并集，available = 当前可用位）。
@@ -124,10 +114,8 @@ var _container: Node = null
 var _tick: int = 0
 ## 最近一次采样的渲染插值 alpha（供 CameraRig 等需要与实体同步采样的外部节点读取）。
 var render_alpha: float = 1.0
-## 最近一次后端错误（{code, message}）；后端停掉后仍保留，供差异面板读取。
+## 最近一次后端错误（{code, message}）；后端停掉后仍保留。
 var last_error: Dictionary = {}
-## 只读打开后等待「world 已加载」再取一次差异；取到或后端停止即清零。
-var _world_load_diff_pending: bool = false
 var _backend_started := false
 var _input_configured := false
 var _mod_ui_snapshot: Dictionary = {}
@@ -233,9 +221,8 @@ func _ensure_mod_packages() -> bool:
 ## 演示，而不是让场景直接起不来（前向兼容）。
 func _start_backend() -> void:
 	if mode == Mode.COMPILED_SURVIVAL:
-		_start_compiled_survival_backend()
+		start_world()
 		return
-	_world_load_diff_pending = false
 	_reset_field_state()
 	if not _ensure_mod_packages():
 		return
@@ -260,16 +247,8 @@ func _start_backend() -> void:
 				push_warning("[BevyClient] 扩展缺少 start_bevy_gameplay_test()，回退到实体演示")
 				_start_entity_backend()
 		Mode.STREAMING:
-			if read_only:
-				# 只读意图下绝不回退到可写入口：宁可不起，也不能让「查看」变成可改。
-				if _mgr.has_method("start_bevy_streaming_readonly"):
-					# 读档完成后从诊断里取一次装配差异；后端停止 / 读档拒绝时清零。
-					_world_load_diff_pending = true
-					_mgr.start_bevy_streaming_readonly(fixed_hz, runner_hz, save_dir)
-				else:
-					push_error("[BevyClient] 扩展缺少 start_bevy_streaming_readonly()，拒绝以可写方式打开")
-			elif _mgr.has_method("start_bevy_streaming"):
-				_mgr.start_bevy_streaming(fixed_hz, runner_hz, save_dir)
+			if _mgr.has_method("start_bevy_streaming"):
+				_mgr.start_bevy_streaming(fixed_hz, runner_hz)
 			else:
 				push_warning("[BevyClient] 扩展缺少 start_bevy_streaming()，回退到实体演示")
 				_start_entity_backend()
@@ -277,40 +256,70 @@ func _start_backend() -> void:
 			_start_entity_backend()
 
 
-## 显式编译生存模式：仅内存离线 60 Hz，绕过旧 mod 包准备，绝不回退旧入口。
-func _start_compiled_survival_backend() -> void:
-	_world_load_diff_pending = false
-	_reset_field_state()
-	if read_only:
-		push_error("[BevyClient] COMPILED_SURVIVAL 仅支持可写内存离线后端，拒绝 read_only")
-		return
-	if not save_dir.is_empty():
-		push_error("[BevyClient] COMPILED_SURVIVAL 仅内存离线，拒绝旧存档 save_dir")
-		return
+## 空数组新建，非空恢复。返回 true 表示已提交；后台校验失败发出 bevy_error。
+func start_world(data: PackedByteArray = PackedByteArray()) -> bool:
+	if mode != Mode.COMPILED_SURVIVAL or not is_instance_valid(_mgr):
+		return false
 	if not mod_dir.is_empty():
 		push_error("[BevyClient] COMPILED_SURVIVAL 不准备旧 mod 包，拒绝 mod_dir")
-		return
+		return false
 	if not is_equal_approx(fixed_hz, 60.0) or not is_equal_approx(runner_hz, 60.0):
 		push_error("[BevyClient] COMPILED_SURVIVAL 仅支持固定 60 Hz（fixed_hz/runner_hz）")
-		return
-	if _mgr == null or not _mgr.has_method("start_bevy_compiled_survival"):
-		push_error("[BevyClient] 扩展缺少 start_bevy_compiled_survival()，拒绝回退旧入口")
-		return
-	_mgr.start_bevy_compiled_survival()
+		return false
+	var method := &"start_bevy_compiled_survival" if data.is_empty() else &"restore_bevy_compiled_survival"
+	if not _mgr.has_method(method):
+		push_error("[BevyClient] 扩展缺少 %s()" % method)
+		return false
+	_reset_field_state()
+	if data.is_empty():
+		_mgr.start_bevy_compiled_survival()
+	else:
+		_mgr.restore_bevy_compiled_survival(data)
+	return true
 
 
-## 只读打开一个世界（不 tick、不写盘）。供主菜单 / 校验界面在「查看」时调用。
-##
-## 要求本节点尚未启动后端（场景里把 autostart 设为 false），启动后再调用不会重启；
-## 目录为空时后端只警告不启动。
-func open_world_readonly(directory: String) -> void:
-	if _mgr == null:
-		push_error("[BevyClient] 找不到 BevyAppManager，无法只读打开世界")
-		return
-	save_dir = directory
-	mode = Mode.STREAMING
-	read_only = true
-	_start_backend()
+## 编译生存快照。暂停时也可调用；切换世界或退出前须 await 完成。
+## 失败返回空数组，调用方不得用空数据覆盖存档。
+func capture_save() -> PackedByteArray:
+	if mode != Mode.COMPILED_SURVIVAL or not _backend_started or not is_inside_tree():
+		push_error("只能导出已启动的编译生存会话")
+		return PackedByteArray()
+	if not is_instance_valid(_mgr) or not _mgr.has_method("request_save_bytes") or not _mgr.request_save_bytes():
+		push_error("存档请求被拒绝，请检查扩展版本或等待当前请求完成")
+		return PackedByteArray()
+	while is_inside_tree() and is_instance_valid(_mgr) and _backend_started:
+		var result: Dictionary = _mgr.take_save_bytes()
+		if result.has("error"):
+			push_error("导出存档失败：%s" % result.error)
+			return PackedByteArray()
+		if result.has("data"):
+			return result.data
+		await get_tree().process_frame
+	return PackedByteArray()
+
+
+## 仅写入 Godot 用户目录。临时文件与目标同目录，写入失败时保留原档。
+func save_world(path: String = "user://survival.save") -> Error:
+	if not path.begins_with("user://") or path.get_file().is_empty() or ".." in path or "\\" in path:
+		return ERR_INVALID_PARAMETER
+	var bytes := await capture_save()
+	if bytes.is_empty():
+		return ERR_CANT_CREATE
+	var temp := "%s.%s.tmp" % [path, Time.get_ticks_usec()]
+	var file := FileAccess.open(temp, FileAccess.WRITE)
+	if file == null:
+		return FileAccess.get_open_error()
+	var written := file.store_buffer(bytes)
+	file.flush()
+	var status := file.get_error()
+	file.close()
+	if not written or status != OK:
+		DirAccess.remove_absolute(temp)
+		return ERR_FILE_CANT_WRITE
+	status = DirAccess.rename_absolute(temp, path)
+	if status != OK:
+		DirAccess.remove_absolute(temp)
+	return status
 
 
 ## 既有入口：实体演示 / 生产装配（start_bevy_with_config）。
@@ -478,8 +487,6 @@ func _process(_dt: float) -> void:
 	if not frame.is_empty() and int(frame["command_count"]) > 0:
 		_tick = int(frame["tick"])
 		dispatcher.apply(frame)
-	
-	_poll_world_load_diff()
 
 	events.route(_bridge.drain_events())
 	# 空闲/全静止时不进 interp，也不做 render_alpha 的 FFI。
@@ -558,41 +565,13 @@ func _on_bevy_started() -> void:
 		input.refresh_actions()
 	_sync_gameplay_input_enabled()
 	_refresh_mod_ui_snapshot()
+	bevy_started.emit()
 
 
 func _on_bevy_error(code: String, message: String) -> void:
 	_reset_field_state()
 	last_error = {"code": code, "message": message}
 	bevy_error.emit(code, message)
-	# 读档拒绝：世界停在「已 Started 但没建世界」的半死状态，必须在这里收尾。
-	# 同时通知外部（差异面板），再走既有 stop 入口把后端线程干净停掉。
-	if code.begins_with("save."):
-		_set_mod_ui_snapshot({})
-		_world_load_diff_pending = false
-		world_load_failed.emit(code, message)
-		if _mgr != null and _mgr.has_method("stop_bevy"):
-			_mgr.call_deferred("stop_bevy")
-
-
-## 只读读档成功后取一次装配差异。
-##
-## 诊断里的 world 是读档完成才写入的快照；没有它说明还在 bootstrap / 已失败。
-## 取完即停轮询，避免每帧过 FFI。
-func _poll_world_load_diff() -> void:
-	if not _world_load_diff_pending or _mgr == null:
-		return
-	if not _mgr.has_method("get_world_load_diff") or not _mgr.has_method("streaming_diagnostics"):
-		_world_load_diff_pending = false
-		return
-	var diagnostics: Variant = _mgr.streaming_diagnostics()
-	if typeof(diagnostics) != TYPE_DICTIONARY:
-		return
-	var world: Variant = (diagnostics as Dictionary).get("world", {})
-	if typeof(world) != TYPE_DICTIONARY or (world as Dictionary).is_empty():
-		return
-	var raw: Variant = _mgr.get_world_load_diff()
-	_world_load_diff_pending = false
-	world_load_diff_ready.emit(raw if typeof(raw) == TYPE_DICTIONARY else {})
 
 
 func _on_input_controlled_changed(e: EntityData) -> void:
@@ -611,7 +590,6 @@ func _on_bevy_stopped(exit_code: int) -> void:
 	_backend_started = false
 	input.set_gameplay_input_enabled(false)
 	# 后端停止后不会再有 INPUTCAPS / 字段帧：先清空，再通知外部。
-	_world_load_diff_pending = false
 	_reset_field_state()
 	input_context.reset()
 	_set_mod_ui_snapshot({})

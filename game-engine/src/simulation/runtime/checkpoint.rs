@@ -361,12 +361,41 @@ where
     restore_candidate_with_order(snapshot, app, ordered, Some(restore_host))
 }
 
+/// 与 [`restore_candidate_ordered_with_host`] 相同，但直接在调用方现有 `App` 上恢复。
+///
+/// 供插件 `build` 阶段无法 `finish`/`cleanup` 或整体丢弃 `App` 的宿主复用；校验与恢复
+/// 语义和 owned 版本完全一致，失败时不会回滚已修改的候选 `App`，调用方须整体丢弃。
+pub fn restore_candidate_ordered_with_host_into<F>(
+    snapshot: &GlobalSnapshot,
+    app: &mut App,
+    ordered: &[StableEntityId],
+    restore_host: F,
+) -> Result<DynamicWorld, CheckpointError>
+where
+    F: FnOnce(&mut World) -> Result<(), String>,
+{
+    restore_candidate_with_order_into(snapshot, app, ordered, Some(restore_host))
+}
+
 fn restore_candidate_with_order<F>(
     snapshot: &GlobalSnapshot,
     mut app: App,
     ordered: &[StableEntityId],
     restore_host: Option<F>,
 ) -> Result<(App, DynamicWorld), CheckpointError>
+where
+    F: FnOnce(&mut World) -> Result<(), String>,
+{
+    let dynamic = restore_candidate_with_order_into(snapshot, &mut app, ordered, restore_host)?;
+    Ok((app, dynamic))
+}
+
+fn restore_candidate_with_order_into<F>(
+    snapshot: &GlobalSnapshot,
+    app: &mut App,
+    ordered: &[StableEntityId],
+    restore_host: Option<F>,
+) -> Result<DynamicWorld, CheckpointError>
 where
     F: FnOnce(&mut World) -> Result<(), String>,
 {
@@ -453,7 +482,7 @@ where
             state.set_active(entity, &rule, Some(active));
         }
     }
-    Ok((app, dynamic))
+    Ok(dynamic)
 }
 
 /// 在全新候选 App 中恢复 global 逻辑快照；与 [`restore_candidate`] 共用同一验证逻辑。

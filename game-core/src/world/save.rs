@@ -51,6 +51,26 @@ use crate::simulation_rules::CompiledSurvivalHost;
 use crate::voxel::body::{Body, BodyKind};
 use crate::world::{IslandId, IslandRegistry, WorldSeed};
 
+/// 独立的流式存储调用方可指定严格创建或打开。未插入该资源时沿用自动模式。
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldSlotMode {
+    Create,
+    Open,
+}
+
+fn has_frozen_header(paths: &SavePaths) -> bool {
+    use std::io::Read;
+    let main = paths.world_meta();
+    [paths.recovered(&main), main].iter().any(|path| {
+        let mut header = [0; 10];
+        std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+            && header[..8] == game_engine::save::WORLD_MAGIC
+            && u16::from_le_bytes([header[8], header[9]]) >= 3
+    })
+}
+
 /// 存档闸门：存在时**任何**写盘入口都提前返回，一个字节都不写。
 ///
 /// 读档被拒绝或规则状态无法安全保存时插入：档本身可能是好的，
@@ -575,7 +595,7 @@ fn read_target(
             if expected.is_none()
                 && !rules
                 && !error.kind().is_world_rejection()
-                && !crate::bevy_backend::has_frozen_header(&check) =>
+                && !has_frozen_header(&check) =>
         {
             None
         }

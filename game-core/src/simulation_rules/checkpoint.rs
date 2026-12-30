@@ -21,7 +21,7 @@ use game_engine::dynamic::DynamicWorld;
 use game_engine::identity::StableEntityId;
 use game_engine::save::SaveStore;
 use game_engine::simulation::runtime::{
-    capture as capture_engine, restore_candidate_ordered_with_host,
+    capture as capture_engine, restore_candidate_ordered_with_host_into,
     CheckpointError as EngineCheckpointError,
 };
 use game_engine::snapshot::{
@@ -607,11 +607,32 @@ pub fn restore_in_memory(
     restore_with_mode(snapshot, app, false)
 }
 
+/// 在调用方现有 `App` 中按磁盘语义恢复完整 GlobalSnapshot。
+///
+/// 供插件 `build` 阶段不能 `finish`/`cleanup` 或丢弃当前 `App` 的宿主复用；不调用
+/// `finish`/`cleanup`，不修改时钟步频，也不保留瞬时 `PlayerInput`。
+pub(crate) fn restore_into(
+    snapshot: &GlobalSnapshot,
+    app: &mut App,
+) -> Result<DynamicWorld, CheckpointError> {
+    restore_validated(snapshot, app, true, false)
+}
+
 fn restore_with_mode(
     snapshot: &GlobalSnapshot,
     mut app: App,
     disk: bool,
 ) -> Result<(App, DynamicWorld), CheckpointError> {
+    let dynamic = restore_validated(snapshot, &mut app, disk, true)?;
+    Ok((app, dynamic))
+}
+
+fn restore_validated(
+    snapshot: &GlobalSnapshot,
+    app: &mut App,
+    disk: bool,
+    prepare: bool,
+) -> Result<DynamicWorld, CheckpointError> {
     if app.world().contains_resource::<SaveStore>() {
         return Err(CheckpointError::LegacySaveStoreMix);
     }
@@ -682,16 +703,21 @@ fn restore_with_mode(
         }
     }
 
-    // 候选已完成 finish/cleanup 时不再重复调用。
-    prepare_candidate(&mut app);
+    if prepare {
+        // 候选已完成 finish/cleanup 时不再重复调用。
+        prepare_candidate(app);
+    }
 
     // 传入前取走宿主模块，引擎只恢复 GlobalSnapshot 主体；Actor 主体按源 Entity
     // 相对次序占用本地 Entity，其余主体仍按稳定 ID 升序。
     let mut engine_snapshot = snapshot.clone();
     engine_snapshot.modules.clear();
     let residency_subjects = subjects.clone();
-    let (mut app, dynamic) =
-        restore_candidate_ordered_with_host(&engine_snapshot, app, &actor_order, move |world| {
+    let dynamic = restore_candidate_ordered_with_host_into(
+        &engine_snapshot,
+        app,
+        &actor_order,
+        move |world| {
             participants
                 .restore(world, &subjects, disk)
                 .map_err(|reason| participant_error(reason).to_string())?;
@@ -706,11 +732,12 @@ fn restore_with_mode(
                     .map_err(|error| error.to_string())?;
             }
             Ok(())
-        })?;
+        },
+    )?;
     if let Some(checkpoint) = &residency_checkpoint {
         residency::restore_residency(app.world_mut(), checkpoint, &residency_subjects)?;
     }
-    Ok((app, dynamic))
+    Ok(dynamic)
 }
 
 #[cfg(test)]

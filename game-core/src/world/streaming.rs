@@ -109,7 +109,7 @@ use crate::world::actor::{ActorFootprint, ActorMotionGate};
 use crate::world::load::{
     load_world_with_mode, LoadMode, WorldLoadRejection, WorldLoadRejectionHandle,
 };
-use crate::world::save::SaveBlocked;
+use crate::world::save::{SaveBlocked, WorldSlotMode};
 use crate::world::save_plugin::{OrphanPolicy, SaveRoot};
 use crate::world::seed::WorldSeed;
 use crate::world::IslandRegistry;
@@ -281,9 +281,7 @@ fn bootstrap_streaming_world(world: &mut World) {
                 return;
             }
             Ok(None) => {
-                if world.get_resource::<crate::bevy_backend::WorldSlotMode>()
-                    == Some(&crate::bevy_backend::WorldSlotMode::Open)
-                {
+                if world.get_resource::<WorldSlotMode>() == Some(&WorldSlotMode::Open) {
                     reject_world_load(
                         world,
                         &SaveError::semantic(
@@ -307,7 +305,7 @@ fn bootstrap_streaming_world(world: &mut World) {
             Err(error)
                 if read_only
                     || world.contains_resource::<crate::rules::RuleSaveSession>()
-                    || world.contains_resource::<crate::bevy_backend::WorldSlotMode>()
+                    || world.contains_resource::<WorldSlotMode>()
                     || error.kind().is_world_rejection() =>
             {
                 // 身份不符（mod / 插件 / 动作表 / 参数 / 版本）：档本身是好的，
@@ -358,9 +356,7 @@ fn bootstrap_streaming_world(world: &mut World) {
 
 /// 在第一个模拟 tick 前提交新存档，成功后才确认启动。
 pub(super) fn persist_new_slot(world: &mut World) {
-    if world.get_resource::<crate::bevy_backend::WorldSlotMode>()
-        != Some(&crate::bevy_backend::WorldSlotMode::Create)
-    {
+    if world.get_resource::<WorldSlotMode>() != Some(&WorldSlotMode::Create) {
         return;
     }
     let release_reservation = |world: &World| {
@@ -1301,7 +1297,7 @@ mod tests {
             let mut app =
                 terrain_app_with_root(Some(TerrainMode::Streaming), true, Some(dir.path()));
             if create_mode {
-                app.insert_resource(crate::bevy_backend::WorldSlotMode::Create);
+                app.insert_resource(WorldSlotMode::Create);
             }
             if use_compiled_host {
                 app.insert_resource(

@@ -401,8 +401,6 @@ func _test_compiled_survival_mode() -> void:
 	var saved_mode: int = _client.mode
 	var saved_fixed: float = _client.fixed_hz
 	var saved_runner: float = _client.runner_hz
-	var saved_read_only: bool = _client.read_only
-	var saved_save_dir: String = _client.save_dir
 	var saved_mod_dir: String = _client.mod_dir
 	var saved_compiled: int = _manager.compiled_starts
 	var saved_entity: int = _manager.entity_starts
@@ -412,8 +410,6 @@ func _test_compiled_survival_mode() -> void:
 	_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
 	_client.fixed_hz = 60.0
 	_client.runner_hz = 60.0
-	_client.read_only = false
-	_client.save_dir = ""
 	_client.mod_dir = ""
 	_manager.next_frame = {}
 	_manager.next_field_frame = _field_frame(
@@ -432,17 +428,7 @@ func _test_compiled_survival_mode() -> void:
 	_check(_client.field_values([ENTITY_ID], ["hunger_current"]).is_empty(),
 		"compiled survival: start clears prior field values")
 
-	# 拒绝 read_only / 旧存档 / 旧 mod 包 / 非 60Hz；不能偷偷启动或扫描。
-	_client.read_only = true
-	_client._start_backend()
-	_check(_manager.compiled_starts == saved_compiled + 1,
-		"compiled survival: rejects read_only")
-	_client.read_only = false
-	_client.save_dir = "old_save"
-	_client._start_backend()
-	_check(_manager.compiled_starts == saved_compiled + 1,
-		"compiled survival: rejects old save_dir")
-	_client.save_dir = ""
+	# 拒绝旧 mod 包 / 非 60Hz；不能偷偷启动或扫描。
 	_client.mod_dir = "mods"
 	_client._start_backend()
 	_check(_manager.compiled_starts == saved_compiled + 1
@@ -479,8 +465,6 @@ func _test_compiled_survival_mode() -> void:
 	_client.mode = saved_mode
 	_client.fixed_hz = saved_fixed
 	_client.runner_hz = saved_runner
-	_client.read_only = saved_read_only
-	_client.save_dir = saved_save_dir
 	_client.mod_dir = saved_mod_dir
 
 

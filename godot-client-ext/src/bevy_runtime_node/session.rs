@@ -5,7 +5,6 @@ use game_core::bevy_backend::{
 };
 use game_core::package::ActiveModUi;
 use game_core::presentation::semantics::SemanticRegistry;
-use game_core::rules::source::Options as RuleOptions;
 use game_core::rules::RuleTraceHandle;
 use game_core::spec::{ClientBridge, SessionTables};
 use game_core::static_data::ObjectTablesHandle;
@@ -39,11 +38,11 @@ pub(super) struct BackendSession {
     // 候选后端拥有独立的诊断缓冲区，只有 Started 才一起切换。
     pub(super) rule_trace: RuleTraceHandle,
     candidate: Option<Box<BackendSession>>,
-    save_dir: Option<std::path::PathBuf>,
     tables: SessionTables,
     pending: Option<Receiver<SessionTables>>,
     /// 编译生存把真实对象表句柄单独回传；不能伪造默认句柄冒充已发布。
     pending_objects: Option<Receiver<ObjectTablesHandle>>,
+    save_reply: Option<Receiver<Result<Vec<u8>, String>>>,
     accepting_input: bool,
     pub(super) objects: ObjectTablesHandle,
     candidate_objects: Option<ObjectTablesHandle>,
@@ -95,159 +94,74 @@ impl BackendSession {
         self.mod_ui.rows()
     }
 
-    /// 不让候选线程覆盖现有会话的表和输入桥，也不允许两个写者打开同一个目录。
-    pub(super) fn launch(
+    /// 候选会话只有启动成功后才能替换当前会话。
+    fn launch_candidate(
         &mut self,
-        config: BevyBackendConfig,
         semantics: SemanticRegistry,
-        survival: Option<RuleOptions>,
+        spawn: impl FnOnce(
+            &mut Self,
+            Receiver<BevyControlMsg>,
+            Sender<FromBevy>,
+            ClientBridge,
+            Sender<SessionTables>,
+        ) -> JoinHandle<()>,
     ) {
         self.candidate.take();
-        if self.is_running() {
+        let next = if self.is_running() {
             let mut candidate = Box::<Self>::default();
             candidate.id = self.id;
-            if self
-                .save_dir
-                .as_ref()
-                .zip(config.save_dir.as_ref())
-                .is_some_and(|(a, b)| {
-                    a == b
-                        || a.canonicalize()
-                            .ok()
-                            .zip(b.canonicalize().ok())
-                            .is_some_and(|(a, b)| a == b)
-                })
-            {
-                let (tx, rx) = unbounded();
-                candidate.from_bevy = Some(rx);
-                let _ = tx.send(FromBevy {
-                    session: self.id,
-                    payload: BevyLifecycleMsg::Error {
-                        code: "save.slot_in_use".into(),
-                        message: "请先停止当前世界再打开同一存档".into(),
-                    },
-                });
-            } else {
-                candidate.spawn(config, semantics, survival);
-            }
-            self.candidate = Some(candidate);
+            self.candidate.insert(candidate).as_mut()
         } else {
-            self.spawn(config, semantics, survival);
-        }
-    }
-
-    /// 显式启动编译生存会话（仅内存离线 60 Hz，无旧档/旧规则选项/旧 mod UI）。
-    ///
-    /// 仍走候选会话隔离：正在运行时新会话作为候选，失败不会覆盖现有会话。
-    pub(super) fn launch_compiled_survival(&mut self, semantics: SemanticRegistry) {
-        self.candidate.take();
-        if self.is_running() {
-            let mut candidate = Box::<Self>::default();
-            candidate.id = self.id;
-            candidate.spawn_compiled_survival(semantics);
-            self.candidate = Some(candidate);
-        } else {
-            self.spawn_compiled_survival(semantics);
-        }
-    }
-
-    fn spawn_compiled_survival(&mut self, semantics: SemanticRegistry) {
-        assert!(
-            !self.is_running(),
-            "previous backend still owns shared handles"
-        );
-        self.id = self.id.wrapping_add(1);
-        self.save_dir = None;
-        let session = self.id;
-
+            self
+        };
+        next.id = next.id.wrapping_add(1);
         let (ctrl_tx, ctrl_rx) = unbounded();
         let (life_tx, life_rx) = unbounded();
         let (tables_tx, tables_rx) = bounded(1);
-        let (objects_tx, objects_rx) = bounded(1);
-        self.rule_trace.clear_snapshot();
-        self.pending = Some(tables_rx);
-        self.candidate_objects = None;
-        self.pending_objects = Some(objects_rx);
-        self.accepting_input = false;
-        self.to_bevy = Some(ctrl_tx);
-        self.from_bevy = Some(life_rx);
-        // 新版编译生存不接旧 mod / 包 UI，保持 Inactive。
-        self.mod_ui = ModUiSession::Inactive;
-
-        let bridge = ClientBridge::with_semantics(session, semantics);
-        let thread_bridge = bridge.clone();
-        self.bridge = Some(bridge);
-
-        self.worker = Some(thread::spawn(move || {
-            let _ = game_core::bevy_backend::run_bevy_backend_compiled_survival_with_tables(
-                ctrl_rx,
-                life_tx,
-                session,
-                thread_bridge,
-                tables_tx,
-                objects_tx,
-            );
-        }));
+        next.rule_trace.clear_snapshot();
+        next.pending = Some(tables_rx);
+        next.accepting_input = false;
+        next.to_bevy = Some(ctrl_tx);
+        next.from_bevy = Some(life_rx);
+        let bridge = ClientBridge::with_semantics(next.id, semantics);
+        next.bridge = Some(bridge.clone());
+        next.worker = Some(spawn(next, ctrl_rx, life_tx, bridge, tables_tx));
     }
 
-    fn spawn(
-        &mut self,
-        mut config: BevyBackendConfig,
-        semantics: SemanticRegistry,
-        survival: Option<RuleOptions>,
-    ) {
-        assert!(
-            !self.is_running(),
-            "previous backend still owns shared handles"
-        );
-        self.id = self.id.wrapping_add(1);
-        self.save_dir.clone_from(&config.save_dir);
-        let session = self.id;
-
-        let (ctrl_tx, ctrl_rx) = unbounded();
-        let (life_tx, life_rx) = unbounded();
-        let (tables_tx, tables_rx) = bounded(1);
-        config.session_tables_tx = Some(tables_tx);
-        self.rule_trace.clear_snapshot();
-        config.rule_trace = Some(self.rule_trace.clone());
-        self.pending = Some(tables_rx);
-        self.pending_objects = None;
-        self.candidate_objects = Some(ObjectTablesHandle::default());
-        config.object_tables = self.candidate_objects.clone();
-        self.accepting_input = false;
-
-        self.to_bevy = Some(ctrl_tx);
-        self.from_bevy = Some(life_rx);
-
-        // This entry point launches a local simulation, not a remote replica. Read-only
-        // inspection relaxes the saved mod identity checks, so do not mount UI there.
-        self.mod_ui = if config.read_only {
-            ModUiSession::Inactive
-        } else {
+    pub(super) fn launch(&mut self, mut config: BevyBackendConfig, semantics: SemanticRegistry) {
+        self.launch_candidate(semantics, |next, control, life, bridge, tables| {
+            let id = next.id;
+            config.session_tables_tx = Some(tables);
+            config.rule_trace = Some(next.rule_trace.clone());
+            next.pending_objects = None;
+            next.candidate_objects = Some(ObjectTablesHandle::default());
+            config.object_tables = next.candidate_objects.clone();
             let (ui_tx, ui_rx) = bounded(1);
             config.active_mod_ui_tx = Some(ui_tx);
-            ModUiSession::Starting(ui_rx)
-        };
+            next.mod_ui = ModUiSession::Starting(ui_rx);
+            thread::spawn(move || {
+                run_bevy_backend(control, life, id, config, bridge);
+            })
+        });
+    }
 
-        // 跨边界句柄：Godot 主线程留一份，后台线程拿一份克隆（内部是 Arc 共享）。
-        let bridge = ClientBridge::with_semantics(session, semantics);
-        let thread_bridge = bridge.clone();
-        self.bridge = Some(bridge);
-
-        self.worker = Some(thread::spawn(move || {
-            if let Some(options) = survival {
-                game_core::bevy_backend::run_bevy_backend_with_rule_options(
-                    ctrl_rx,
-                    life_tx,
-                    session,
-                    config,
-                    thread_bridge,
-                    options,
+    pub(super) fn launch_compiled_survival(
+        &mut self,
+        semantics: SemanticRegistry,
+        save: Option<Vec<u8>>,
+    ) {
+        self.launch_candidate(semantics, |next, control, life, bridge, tables| {
+            let id = next.id;
+            let (objects_tx, objects_rx) = bounded(1);
+            next.candidate_objects = None;
+            next.pending_objects = Some(objects_rx);
+            next.mod_ui = ModUiSession::Inactive;
+            thread::spawn(move || {
+                let _ = game_core::bevy_backend::run_bevy_backend_compiled_survival_with_tables(
+                    control, life, id, bridge, tables, objects_tx, save,
                 );
-            } else {
-                run_bevy_backend(ctrl_rx, life_tx, session, config, thread_bridge);
-            }
-        }));
+            })
+        });
     }
 
     /// 仅取一条，先更新资源状态，再由节点发信号。
@@ -310,6 +224,35 @@ impl BackendSession {
         Some(msg.payload)
     }
 
+    pub(super) fn request_save(&mut self) -> bool {
+        if !self.accepting_input || self.save_reply.is_some() || self.candidate.is_some() {
+            return false;
+        }
+        let (tx, rx) = bounded(1);
+        if !self
+            .to_bevy
+            .as_ref()
+            .is_some_and(|control| control.send(BevyControlMsg::CaptureSave(tx)).is_ok())
+        {
+            return false;
+        }
+        self.save_reply = Some(rx);
+        true
+    }
+
+    pub(super) fn take_save(&mut self) -> Option<Result<Vec<u8>, String>> {
+        let Some(rx) = &self.save_reply else {
+            return Some(Err("没有待完成的存档请求或会话已切换".into()));
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Err("存档后端已停止".into()),
+        };
+        self.save_reply = None;
+        Some(result)
+    }
+
     pub(super) fn send_control(&self, msg: BevyControlMsg) {
         if let Some(tx) = &self.to_bevy {
             let _ = tx.send(msg);
@@ -321,6 +264,7 @@ impl BackendSession {
         self.rule_trace = RuleTraceHandle::default();
         self.pending = None;
         self.pending_objects = None;
+        self.save_reply = None;
         self.candidate_objects = None;
         self.accepting_input = false;
         self.mod_ui = ModUiSession::Inactive;
@@ -401,6 +345,32 @@ mod tests {
     }
 
     #[test]
+    fn save_request_is_single_use_and_bound_to_the_active_session() {
+        let (control, requests) = unbounded();
+        let mut session = BackendSession::default();
+        session.to_bevy = Some(control);
+        assert!(!session.request_save());
+        session.accepting_input = true;
+        assert!(session.request_save());
+        assert!(!session.request_save());
+        let BevyControlMsg::CaptureSave(reply) = requests.try_recv().unwrap() else {
+            panic!("expected a snapshot request");
+        };
+        assert!(session.take_save().is_none());
+        reply.send(Ok(vec![1, 2])).unwrap();
+        assert_eq!(session.take_save(), Some(Ok(vec![1, 2])));
+        assert!(matches!(session.take_save(), Some(Err(_))));
+
+        assert!(session.request_save());
+        let BevyControlMsg::CaptureSave(late) = requests.try_recv().unwrap() else {
+            panic!("expected a second snapshot request");
+        };
+        session.deactivate();
+        assert!(late.try_send(Ok(vec![3])).is_err());
+        assert!(matches!(session.take_save(), Some(Err(_))));
+    }
+
+    #[test]
     fn mod_ui_session_only_reveals_rows_after_started() {
         let (tx, rx) = bounded(1);
         let mut state = ModUiSession::Starting(rx);
@@ -446,7 +416,7 @@ mod tests {
             rule_trace: RuleTraceHandle::default(),
             id: 7,
             candidate: None,
-            save_dir: None,
+            save_reply: None,
             worker: Some(worker),
             to_bevy: Some(tx),
             from_bevy: Some(incoming),
@@ -475,7 +445,7 @@ mod tests {
             rule_trace: RuleTraceHandle::default(),
             id: 1,
             candidate: None,
-            save_dir: None,
+            save_reply: None,
             worker: Some(thread::spawn(|| {})),
             from_bevy: Some(incoming),
             bridge: Some(ClientBridge::with_semantics(1, SemanticRegistry::new())),
@@ -528,7 +498,7 @@ mod tests {
             rule_trace: RuleTraceHandle::default(),
             id: 3,
             candidate: None,
-            save_dir: None,
+            save_reply: None,
             worker: Some(thread::spawn(|| {})),
             to_bevy: Some(unbounded().0),
             from_bevy: Some(incoming),
@@ -584,7 +554,7 @@ mod tests {
             rule_trace: RuleTraceHandle::default(),
             id: 9,
             candidate: None,
-            save_dir: None,
+            save_reply: None,
             worker: Some(worker),
             to_bevy: Some(ctrl_tx),
             from_bevy: Some(incoming),

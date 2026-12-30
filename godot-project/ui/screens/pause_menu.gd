@@ -22,6 +22,7 @@ extends Control
 
 signal resume_requested
 signal world_list_requested
+signal quit_requested
 signal mods_requested
 signal ui_scale_changed(value: float)
 signal debug_overlay_requested(enabled: bool)
@@ -559,8 +560,18 @@ func _on_world_list_pressed() -> void:
 	world_list_requested.emit()
 
 
+func reset_world_list_button() -> void:
+	if _world_list_button != null:
+		_world_list_button.disabled = false
+		_world_list_button.text = "保存并返回世界列表"
+		_rebuild_focus_order()
+
+
 func _on_quit_pressed() -> void:
-	get_tree().quit()
+	if quit_requested.get_connections().is_empty():
+		get_tree().quit()
+	else:
+		quit_requested.emit()
 
 
 func _on_scale_value_changed(value: float) -> void:

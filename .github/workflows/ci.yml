@@ -5,7 +5,7 @@ on:
     branches: ["**"]
   pull_request:
   schedule:
-    # UTC，避开整点。夜间检查默认分支上的流式存档。
+    # UTC，避开整点。夜间检查默认分支上的流式世界和编译生存快照。
     - cron: "17 3 * * *"
 
 concurrency:
@@ -606,15 +606,10 @@ jobs:
         timeout-minutes: 3
         run: godot --headless --path godot-project --script res://test/compiled_survival_smoke.gd
 
-      - name: UI and active Mod world check (headless)
+      - name: Rule trace and compiled survival snapshot check (headless)
         if: matrix.name == 'linux-x86_64'
-        timeout-minutes: 10
-        run: bash tools/ui_check.sh --mod-ui
-
-      - name: Rule trace and world slot integration (headless)
-        if: matrix.name == 'linux-x86_64'
-        timeout-minutes: 30
-        run: bash tools/ui_check.sh --world
+        timeout-minutes: 15
+        run: bash tools/ui_check.sh --snapshot
 
       # 作者改了 defs 却没重跑 bake 时，CI 通过这里发现（tiles/*.res 会与参数不一致）。
       - name: Voxel material assets are up to date
@@ -668,7 +663,7 @@ jobs:
   # 编辑器固定从 bin/debug 槽位加载扩展，所以把优化库放进该槽位再跑探针。
   # ---------------------------------------------------------------------------
   streaming:
-    name: World streaming and save check
+    name: In-memory world streaming check
     needs: streaming_gate
     if: needs.streaming_gate.outputs.enabled == 'true'
     runs-on: ubuntu-22.04

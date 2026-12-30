@@ -1,90 +1,65 @@
 extends SceneTree
-## In-memory bridge plus isolated user-data fixture. Never reads real slots or mods.
+## 独立 *.save 文件列表、命名新建、读档与保存退出契约。
+## 使用内存伪客户端和隔离 user:// 夹具，不启动真实后端。
 
 const LAUNCHER := preload("res://ui/world/world_launcher.gd")
+const WORLD_GAME := preload("res://ui/world/world_game.gd")
 const MENU := preload("res://ui/world/world_launcher_menu.tscn")
-const PACKAGE := "package:extra"
-const WITHOUT_PARAMS := "package:no_params"
+const MAX_SAVE_BYTES := 1048576
+
 var failures := PackedStringArray()
 
 
+class FakeClient extends Node:
+	var started: Array = []
+	var saves: Array = []
+	var save_parent_ready: Array = []
+	var start_ok := true
+	var save_error := OK
+	var next_save_data := PackedByteArray([7, 8, 9])
+
+	func start_world(data: PackedByteArray = PackedByteArray()) -> bool:
+		started.append(data)
+		return start_ok
+
+	func save_world(path: String) -> Error:
+		saves.append(path)
+		save_parent_ready.append(
+			DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(path.get_base_dir())))
+		if save_error != OK:
+			return save_error
+		var file := FileAccess.open(path, FileAccess.WRITE)
+		if file == null:
+			return FileAccess.get_open_error()
+		file.store_buffer(next_save_data)
+		file.close()
+		return OK
+
+
 class FakeManager extends Node:
-	var created: Array = []
-	var loaded: Array = []
-	var schema_calls := 0
-	var scanned := PackedStringArray()
-	var options := [
-		{"id": "prediction", "kind": "profile"},
-		{"id": "invalid", "kind": "package"},
-		{"id": PACKAGE, "kind": "package"},
-	]
+	signal bev_started
+	var stops := 0
+	var stop_blocks := 0
 
-	func scan_mod_packages(path: String) -> Dictionary:
-		scanned.append(path)
-		return {"ok": true}
+	func request_stop() -> void:
+		stops += 1
 
-	func get_world_plugin_options() -> Array:
-		return options
-
-	func get_world_param_schema(ids: PackedStringArray) -> Dictionary:
-		schema_calls += 1
-		var entries: Array = []
-		if ids.has(PACKAGE):
-			entries.append({"key": "extra.count", "kind": "int", "scope": "world", "min": 1, "max": 8, "default": 2})
-			entries.append({"key": "extra.debug", "kind": "bool", "scope": "debug"})
-		return {"ok": true, "schema": entries}
-
-	func create_bevy_world(_f: float, _r: float, path: String, ids: PackedStringArray, params: Dictionary) -> Dictionary:
-		created.append([path, ids, params])
-		return {"ok": true}
-
-	func load_bevy_world(_f: float, _r: float, path: String) -> Dictionary:
-		loaded.append(path)
-		return {"ok": false, "errors": [{"code": "save.missing", "message": "missing plugin"}]}
+	func stop_bevy() -> void:
+		stop_blocks += 1
 
 
-class SurvivalManager extends FakeManager:
-	var previews: Array = []
-	var survival_created: Array = []
+class FakePauseMenu extends Control:
+	var resets := 0
 
-	func preview_bevy_survival(ids: PackedStringArray) -> Dictionary:
-		previews.append(ids)
-		if ids.has(WITHOUT_PARAMS):
-			return {"ok": false, "message": "rule conflict"}
-		return {"ok": true, "rules": 3, "batches": 2, "fingerprint": "abcdef01".repeat(8)}
-
-	func create_bevy_survival_world(f: float, r: float, path: String, ids: PackedStringArray, params: Dictionary) -> Dictionary:
-		survival_created.append([f, r, path, ids, params])
-		return {"ok": true}
+	func reset_world_list_button() -> void:
+		resets += 1
 
 
-class RuleManager extends SurvivalManager:
-	func get_world_creation_config(path: String) -> Dictionary:
-		var source := path.path_join("world.meta")
-		if FileAccess.file_exists(source + ".recovered") or FileAccess.get_file_as_bytes(source).is_empty():
-			return {"error": "原档校验失败"}
-		return {"packages": PackedStringArray([PACKAGE]),
-			"params": {"extra.count": {"kind": "int", "scale": 0, "value": 7}}, "rules": {}}
+class FakeLauncher extends Node:
+	var failed_message := ""
 
-	func preview_bevy_survival_with_options(ids: PackedStringArray, options: Dictionary) -> Dictionary:
-		if ids.has(WITHOUT_PARAMS):
-			return {"ok": false, "message": "a/rules.json: $.overrides[0] 与 b/rules.json 冲突"}
-		var result := preview_bevy_survival(ids)
-		var defaults := {"enabled": true, "interval_ticks": 30 if ids.has(PACKAGE) else 60, "damage_amount": 1}
-		var fields := []
-		for key in defaults:
-			fields.append({"rule": "core:starvation", "key": key, "value": int(options.get(key, defaults[key])),
-				"origin": "建档配置" if options.has(key) else "rules.json: $.definitions[0]",
-				"min": 1, "max": 3200})
-		result.fields = fields
-		result.dependencies = [{"id": "extra", "requires": PackedStringArray(["base"]),
-			"optional": PackedStringArray(["effects"])}] if ids.has(PACKAGE) else []
-		return result
-
-	func create_bevy_survival_world_with_options(f: float, r: float, path: String, ids: PackedStringArray,
-			params: Dictionary, options: Dictionary) -> Dictionary:
-		survival_created.append([f, r, path, ids, params, options.duplicate()])
-		return {"ok": true}
+	func start_failed(message: String = "") -> void:
+		failed_message = message
 
 
 func _initialize() -> void:
@@ -92,254 +67,289 @@ func _initialize() -> void:
 
 
 func _run() -> void:
-	var base := ProjectSettings.globalize_path("user://launcher-check-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
-	var existing := base.path_join("Existing")
-	if DirAccess.make_dir_recursive_absolute(existing) != OK:
-		push_error("cannot make isolated test fixture")
+	var base := "user://launcher-check-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	var save_root := base.path_join("worlds")
+	if not _write_file(save_root.path_join("Existing.save"), PackedByteArray([10, 20, 30])) \
+			or not _write_file(save_root.path_join("Empty.save"), PackedByteArray()) \
+			or not _write_file(save_root.path_join("ignored.tmp"), PackedByteArray([1])) \
+			or not _write_file(save_root.path_join("Old/world.meta"), PackedByteArray()):
+		push_error("cannot create isolated test fixture")
 		quit(1)
 		return
-	var meta := FileAccess.open(existing.path_join("world.meta"), FileAccess.WRITE)
-	if meta == null:
-		quit(1)
-		return
-	meta.close()
-	var mgr := FakeManager.new()
-	var ui := LAUNCHER.new()
-	ui.manager = mgr
-	ui.slot_root = base
-	ui.mod_root = base.path_join("no-mods")
-	root.add_child(ui)
-	ui._load.pressed.emit()
-	check(mgr.scanned == PackedStringArray([ui.mod_root]), "missing package directory still refreshes catalog")
-	check(mgr.loaded == [existing] and mgr.schema_calls == 0, "load uses only slot, never opens editor")
-	check(ui._error.text.contains("save.missing"), "load errors are visible")
-	ui._begin_create()
-	check(not ui._survival.visible and not ui._preview.visible, "legacy bridge hides survival controls")
-	check(ui._checks.keys() == [PACKAGE] and ui._selection().is_empty(),
-		"only valid gameplay packages appear and none starts selected")
-	ui._checks[PACKAGE].button_pressed = true
-	ui._panel.set_value("extra.count", 7)
-	ui._name_input.text = "Canceled"
-	ui._panel.close_button().pressed.emit()
-	check(mgr.created.is_empty() and not DirAccess.dir_exists_absolute(base.path_join("Canceled")), "cancel leaves no slot")
-	mgr.options.append({"id": WITHOUT_PARAMS, "kind": "package"})
-	ui._begin_create()
-	check(ui._panel.collect_values().is_empty() and ui._name_input.text.is_empty(), "fresh draft has no prior values")
-	ui._checks[WITHOUT_PARAMS].button_pressed = true
-	check(ui._panel._empty_label.visible and ui._panel._empty_label.text.contains("没有可调参数")
-		and not ui._panel.apply_button().disabled, "a selected pack without parameters shows an empty state and remains usable")
-	ui._checks[WITHOUT_PARAMS].button_pressed = false
-	ui._name_input.text = "../bad"
-	ui._create_selected()
-	ui._name_input.text = "Existing"
-	ui._create_selected()
-	check(mgr.created.is_empty(), "invalid and existing names cannot create")
-	ui._name_input.text = "New"
-	ui._checks[PACKAGE].button_pressed = true
-	ui._panel.set_value("extra.count", 6)
-	ui._checks[PACKAGE].button_pressed = false
-	check(ui._panel.collect_values().is_empty(), "disabled package contributes no parameters")
-	ui._checks[PACKAGE].button_pressed = true
-	check(ui._panel.collect_values() == {"extra.count": 6}, "reselect restores only the world parameter draft")
-	ui._panel.set_value("extra.count", 5)
-	ui._panel.apply_button().pressed.emit()
-	ui._create_selected()
-	check(mgr.created.size() == 1, "confirm is single shot")
-	if mgr.created.size() == 1:
-		check(mgr.created[0] == [base.path_join("New"), PackedStringArray([PACKAGE]), {"extra.count": 5}], "only selected plugins and world values go to create")
-	check(not DirAccess.dir_exists_absolute(base.path_join("New")), "only the backend may reserve the actual slot")
-	ui.free()
-	mgr.free()
-	_check_survival(base)
-	_check_rule_options(base)
-	_check_copy(base, existing)
+	_check_main_entry()
+	_check_list_and_load(save_root)
+	_check_create(base)
+	_check_limits(base)
+	await _check_world_game(base)
 	await _check_mobile(base)
-	DirAccess.remove_absolute(existing.path_join("world.meta"))
-	DirAccess.remove_absolute(existing)
-	DirAccess.remove_absolute(base)
+	_remove_dir(base)
 	for failure in failures:
 		push_error(failure)
 	print("world_launcher_check: %d failures" % failures.size())
 	quit(0 if failures.is_empty() else 1)
 
 
-func _check_copy(base: String, existing: String) -> void:
-	var mgr := RuleManager.new()
-	var ui := LAUNCHER.new()
-	ui.slot_root = base.path_join("empty")
-	ui.mod_root = base.path_join("no-mods")
-	root.add_child(ui)
-	ui.manager = mgr # The host injects its manager after the launcher is ready.
-	check(ui._copy.visible and ui._copy.disabled, "copy requires a source slot")
-	ui.slot_root = base
-	ui._cancel()
-	check(not ui._copy.disabled, "an existing slot enables config copy")
-	ui._copy.pressed.emit()
-	check(ui._home.visible and ui._error.visible and mgr.scanned.is_empty(),
-		"invalid metadata fails before opening a draft")
-	var source := existing.path_join("world.meta")
-	var bytes := _copy_fixture()
-	var corrupted := bytes.duplicate()
-	corrupted[24] ^= 1
-	var recovery := FileAccess.open(source + ".recovered", FileAccess.WRITE)
-	recovery.store_buffer(corrupted)
-	recovery.close()
-	var file := FileAccess.open(source, FileAccess.WRITE)
-	file.store_buffer(bytes)
+func _write_file(path: String, data: PackedByteArray) -> bool:
+	if DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir())) != OK:
+		return false
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		return false
+	if not data.is_empty():
+		file.store_buffer(data)
 	file.close()
-	ui._copy.pressed.emit()
-	check(ui._home.visible and ui._error.text.contains("校验失败")
-		and FileAccess.get_file_as_bytes(source + ".recovered") == corrupted,
-		"copy displays backend verification errors and leaves recovery files intact")
-	DirAccess.remove_absolute(source + ".recovered")
-	var catalog := mgr.options
-	mgr.options = []
-	ui._copy.pressed.emit()
-	check(ui._home.visible and ui._error.text.contains(PACKAGE), "missing package prevents silent config loss")
-	mgr.options = catalog
-	ui._copy.pressed.emit()
-	check(ui._copy_notice.is_visible_in_tree() and ui._copy_notice.text.contains("Existing")
-		and ui._copy_notice.text.contains("不迁移进度") and ui._copy_notice.text.contains("原档不动")
-		and ui._copy_notice.text.contains("世界参数") and ui._copy_notice.text.contains("当前插件版本")
-		and ui._name_input.text.is_empty(), "copy identifies source and explains progress")
-	check(ui._selection() == PackedStringArray([PACKAGE]) and ui._panel.collect_values() == {"extra.count": 7}
-		and not ui._survival.button_pressed, "copy preselects v2 packages and world values")
-	ui._name_input.text = "Canceled"
-	ui._panel.close_button().pressed.emit()
-	check(mgr.created.is_empty() and mgr.loaded.is_empty() and ui._home.visible,
-		"canceling a copy neither creates nor loads a slot")
+	return true
+
+
+func _make_launcher(save_root: String, client: FakeClient, accepted: Array):
+	var ui = LAUNCHER.new()
+	ui.client = client
+	ui.save_root = save_root
+	ui.launch_accepted.connect(func(path: String): accepted.append(path))
+	root.add_child(ui)
+	return ui
+
+
+func _make_game(client: FakeClient, manager: FakeManager, pause_menu: FakePauseMenu = null):
+	var game = WORLD_GAME.new()
+	manager.name = "BevyAppManager"
+	game.add_child(manager)
+	if pause_menu != null:
+		game.add_child(pause_menu)
+		game._pause_menu = pause_menu
+	game._client = client
+	return game
+
+
+func _check_main_entry() -> void:
+	var scene := FileAccess.get_file_as_string("res://ui/world/world_game.tscn")
+	check(scene.contains("mode = 5"), "main scene selects mode 5 COMPILED_SURVIVAL")
+	check(scene.contains("autostart = false"), "main scene keeps BevyClient autostart disabled")
+	check(not scene.contains("source_id = 4"), "compiled survival uses default LOCAL_SOURCE 1")
+	var files := DirAccess.get_files_at("res://ui/world")
+	check(not ("world_copy_config.gd" in files), "unused world_copy_config dependency is removed")
+
+
+func _check_list_and_load(save_root: String) -> void:
+	var client := FakeClient.new()
+	var accepted: Array = []
+	var ui = _make_launcher(save_root, client, accepted)
+	check(ui._slots.item_count() == 2 and ui._slot_paths == PackedStringArray([
+		save_root.path_join("Empty.save"), save_root.path_join("Existing.save")]),
+		"lists only direct *.save files, ignoring old directories and temp files")
+	check(not ui._load.disabled and ui._slots.selected == 0,
+		"existing saves enable load and select the first entry")
+	check(not ui.has_method("_begin_copy") and not ui.has_method("_add_slots"),
+		"old copy and legacy directory entry points are removed")
+	ui._load.pressed.emit()
+	check(client.started.is_empty() and ui._error.visible and ui._error.text.contains("空"),
+		"empty save is rejected instead of starting a new world")
+	check(not ui._busy, "empty save failure leaves launcher usable")
+	ui._slots.select(1)
+	ui._load.pressed.emit()
+	check(client.started == [PackedByteArray([10, 20, 30])]
+		and accepted == [save_root.path_join("Existing.save")],
+		"load passes save bytes to start_world and reports its path")
+	check(ui._busy, "accepted load is single shot")
+	ui._load.pressed.emit()
+	check(client.started.size() == 1 and accepted.size() == 1,
+		"repeated load is ignored while busy")
+	ui.free()
+	client.free()
+
+	client = FakeClient.new()
+	accepted.clear()
+	ui = _make_launcher(save_root, client, accepted)
+	var missing_path := save_root.path_join("Missing.save")
+	_write_file(missing_path, PackedByteArray([1, 2]))
+	ui._refresh_saves()
+	ui._slots.select(ui._slot_paths.find(missing_path))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(missing_path))
+	ui._load.pressed.emit()
+	check(client.started.is_empty() and ui._error.visible and ui._slots.item_count() == 2,
+		"removed save is rejected and the list refreshes")
+	ui._slots.select(ui._slot_paths.find(save_root.path_join("Existing.save")))
+	client.start_ok = false
+	ui._load.pressed.emit()
+	check(client.started.size() == 1 and accepted.is_empty() and not ui._busy and ui._error.visible,
+		"rejected start_world keeps launcher on error")
+	ui.free()
+	client.free()
+
+
+func _check_create(base: String) -> void:
+	var save_root := base.path_join("fixture-worlds")
+	_write_file(save_root.path_join("Existing.save"), PackedByteArray([1, 2, 3]))
+	var client := FakeClient.new()
+	var accepted: Array = []
+	var ui = _make_launcher(save_root, client, accepted)
 	ui._new.pressed.emit()
-	check(ui._columns.visible and not ui._copy_notice.visible and ui._copy_source.is_empty()
-		and ui._panel.apply_button().text == "确认创建", "ordinary creation forgets the copy draft")
-	ui._cancel()
-	var config := LAUNCHER.COPY_CONFIG.new()
-	check(config.read_slot(mgr, existing).is_empty(), "fixture is readable")
-	config.params["extra.count"].value = 9
-	ui._begin_create(config, existing)
-	check(ui._home.visible and ui._error.text.contains("extra.count"), "copy rejects clamped parameters")
-	config.params["extra.count"].value = 7
-	config.rules = {"enabled": false, "interval_ticks": 17, "damage_amount": 3}
-	ui._begin_create(config, existing)
-	check(ui._survival.button_pressed and not ui._rule_enabled.button_pressed
-		and ui._rule_inputs.interval_ticks.value == 17 and ui._copy_notice.text.contains("最终值"),
-		"copy restores survival fields and explains their origin")
-	for invalid in ["", "../bad", " Existing "]:
+	check(ui.is_creating() and not ui._home.visible, "new opens the naming draft")
+	for invalid in ["", "../bad", ".hidden", "trailing.", "a/b", "Existing"]:
 		ui._name_input.text = invalid
-		ui._panel.apply_button().pressed.emit()
-	check(mgr.survival_created.is_empty(), "copy rejects invalid targets and refuses to overwrite the source")
-	ui._panel.set_value("extra.count", 5)
-	ui._name_input.text = " Copied "
-	ui._panel.apply_button().pressed.emit()
-	ui._create_selected()
-	var target := base.path_join("Copied")
-	check(mgr.survival_created == [[ui.fixed_hz, ui.runner_hz, target, PackedStringArray([PACKAGE]),
-		{"extra.count": 5}, config.rules]] and mgr.loaded.is_empty() and mgr.created.is_empty(),
-		"confirmation creates only the edited new world once")
-	check(FileAccess.get_file_as_bytes(source) == bytes and not DirAccess.dir_exists_absolute(target),
-		"launcher leaves source intact and backend reserves new slot")
+		ui._confirm.pressed.emit()
+		check(client.started.is_empty(), "invalid or existing name is rejected: %s" % invalid)
+	check(FileAccess.get_file_as_bytes(save_root.path_join("Existing.save")) == PackedByteArray([1, 2, 3]),
+		"rejected names never overwrite an existing save")
+	ui._name_input.text = "Canceled"
+	ui._cancel_button.pressed.emit()
+	check(ui._home.visible and not ui.is_creating()
+		and not FileAccess.file_exists(save_root.path_join("Canceled.save")),
+		"cancel leaves no save and returns home")
+	check(not ui._error.visible, "cancel clears errors")
 	ui.free()
-	mgr.free()
+	client.free()
 
-
-func _copy_fixture() -> PackedByteArray:
-	# Independent v2 fixture: seed 123, tick 9900, extra.count = 7, including the wire digest.
-	return ("5658574f524c440002003000010000007b00000000000000ac26000000000000"
-		+ "07000000000000000000000000000000010000000500657874726101000000"
-		+ "010000000b0065787472612e636f756e7401000000000700000000000000"
-		+ "0000000000000000000001000000504f11f5ac4795a4").hex_decode()
-
-
-func _check_survival(base: String) -> void:
-	var mgr := SurvivalManager.new()
-	mgr.options.append({"id": WITHOUT_PARAMS, "kind": "package"})
-	var ui := LAUNCHER.new()
-	ui.manager = mgr
-	ui.fixed_hz = 30.0
-	ui.runner_hz = 45.0
-	ui.slot_root = base
-	ui.mod_root = base.path_join("no-mods")
-	root.add_child(ui)
-	ui._begin_create()
-	check(ui._survival.is_visible_in_tree() and not ui._survival.button_pressed
-		and mgr.previews.is_empty(), "survival is opt-in")
-	ui._survival.button_pressed = true
-	check(mgr.previews == [PackedStringArray()] and ui._preview.is_visible_in_tree()
-		and ui._preview.text.contains("abcdef01") and ui._preview.text.contains("3 条")
-		and ui._preview.text.contains("2 个批次"), "base survival preview shows fingerprint and counts")
-	ui._cancel()
-	ui._begin_create()
-	check(not ui._survival.button_pressed and not ui._preview.visible, "cancel resets survival")
-	ui._name_input.text = "Survival"
-	ui._checks[WITHOUT_PARAMS].button_pressed = true
-	ui._survival.button_pressed = true
-	check(ui._panel.apply_button().disabled and ui._preview.text.contains("rule conflict"),
-		"preview failure explains why creation is blocked")
-	ui._create_selected()
-	check(mgr.survival_created.is_empty() and mgr.created.is_empty(), "failed preview blocks submission")
-	ui._survival.button_pressed = false
-	check(not ui._preview.visible and not ui._panel.apply_button().disabled, "opting out clears preview failure")
-	ui._survival.button_pressed = true
-	ui._checks[WITHOUT_PARAMS].button_pressed = false
-	ui._checks[PACKAGE].button_pressed = true
-	check(mgr.previews.back() == PackedStringArray([PACKAGE]) and not ui._panel.apply_button().disabled
-		and not ui._preview.text.contains("rule conflict"), "package changes refresh preview and recover")
-	ui._panel.set_value("extra.count", 4)
-	ui._panel.apply_button().pressed.emit()
-	check(mgr.created.is_empty() and mgr.survival_created == [
-		[30.0, 45.0, base.path_join("Survival"), PackedStringArray([PACKAGE]), {"extra.count": 4}]],
-		"survival creation forwards rates, slot, packages and world parameters")
+	var created_root := base.path_join("created").path_join("worlds")
+	client = FakeClient.new()
+	accepted.clear()
+	ui = _make_launcher(created_root, client, accepted)
+	check(not DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(created_root)),
+		"fixture save root does not exist yet")
+	ui._new.pressed.emit()
+	ui._name_input.text = " New "
+	ui._confirm.pressed.emit()
+	check(client.started == [PackedByteArray()], "new world calls start_world with empty array")
+	check(accepted == [created_root.path_join("New.save")],
+		"new world derives its independent .save path")
+	check(DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(created_root)),
+		"launcher creates the user:// subfolder before saving")
+	check(not FileAccess.file_exists(created_root.path_join("New.save")),
+		"launcher does not write the save file itself")
+	ui._confirm.pressed.emit()
+	check(client.started.size() == 1 and accepted.size() == 1, "confirmation is single shot")
 	ui.free()
-	mgr.free()
+	client.free()
 
-
-func _check_rule_options(base: String) -> void:
-	var mgr := RuleManager.new()
-	mgr.options.append({"id": WITHOUT_PARAMS, "kind": "package"})
-	var ui := LAUNCHER.new()
-	ui.manager = mgr
-	ui.slot_root = base
-	ui.mod_root = base.path_join("no-mods")
-	root.add_child(ui)
-	ui._begin_create()
-	ui._survival.button_pressed = true
-	var ticks: SpinBox = ui._rule_inputs.interval_ticks
-	check(ui._rule_form.is_visible_in_tree() and ticks.value == 60 and ticks.max_value == 3200
-		and ui._rule_options.is_empty(), "rule controls inherit bridge defaults and limits")
-	ui._rule_inputs.damage_amount.value = 6
-	ui._checks[PACKAGE].button_pressed = true
-	ui._details_toggle.button_pressed = true
-	check(ticks.value == 30 and ui._rule_options == {"damage_amount": 6}
-		and ui._details.is_visible_in_tree() and ui._details.text.contains("base")
-		and ui._details.text.contains("默认：30") and ui._details.text.contains("默认：1")
-		and ui._details.text.contains("effects") and ui._details.text.contains("建档配置")
-		and ui._details.text.contains("$.definitions[0]"), "package changes preserve only explicit overrides and show sources")
-	ui._checks[WITHOUT_PARAMS].button_pressed = true
-	check(ui._panel.apply_button().disabled and not ui._details.visible
-		and ui._preview.text.contains("$.overrides[0]"), "conflict replaces stale details with source location")
-	ui._checks[WITHOUT_PARAMS].button_pressed = false
-	check(ui._rule_inputs.damage_amount.value == 6 and not ui._panel.apply_button().disabled,
-		"resolving a conflict recovers rule edits")
-	ui._rule_reset.pressed.emit()
-	check(ui._rule_options.is_empty() and ticks.value == 30 and ui._rule_inputs.damage_amount.value == 1,
-		"reset inherits package values")
-	ui._rule_enabled.button_pressed = false
-	ui._cancel()
-	ui._begin_create()
-	ui._survival.button_pressed = true
-	check(ui._rule_enabled.button_pressed and ui._rule_options.is_empty(), "new drafts discard rule edits")
-	ui._name_input.text = "Custom"
-	ui._rule_enabled.button_pressed = false
-	ticks.value = 17
-	ui._rule_inputs.damage_amount.value = 9
-	ui._create_selected()
-	check(mgr.survival_created == [[ui.fixed_hz, ui.runner_hz, base.path_join("Custom"), PackedStringArray(),
-		{}, {"enabled": false, "interval_ticks": 17, "damage_amount": 9}]], "rule options stay separate from package params")
+	client = FakeClient.new()
+	accepted.clear()
+	ui = _make_launcher(created_root.path_join("fail"), client, accepted)
+	client.start_ok = false
+	ui._new.pressed.emit()
+	ui._name_input.text = "Nope"
+	ui._confirm.pressed.emit()
+	check(client.started.size() == 1 and accepted.is_empty() and not ui._busy and ui._error.visible,
+		"failed new world shows error and stays editable")
 	ui.free()
-	mgr.free()
+	client.free()
+
+
+func _check_limits(base: String) -> void:
+	var root := base.path_join("limits-worlds")
+	_write_file(root.path_join("Empty.save"), PackedByteArray())
+	var oversized := PackedByteArray()
+	oversized.resize(MAX_SAVE_BYTES + 1)
+	_write_file(root.path_join("TooBig.save"), oversized)
+	var client := FakeClient.new()
+	var accepted: Array = []
+	var ui = _make_launcher(root, client, accepted)
+	check(ui._slot_paths.size() == 2, "size limit fixtures are listed")
+	ui._slots.select(ui._slot_paths.find(root.path_join("TooBig.save")))
+	ui._load.pressed.emit()
+	check(client.started.is_empty() and ui._error.visible and ui._error.text.contains("上限"),
+		"save larger than 1 MiB is rejected before start_world")
+	check(not ui._busy, "oversized save failure leaves launcher usable")
+	ui.free()
+	client.free()
+
+
+func _check_world_game(base: String) -> void:
+	var root := base.path_join("game-saves")
+	var nested := root.path_join("Nested").path_join("World.save")
+	var client := FakeClient.new()
+	var manager := FakeManager.new()
+	var game = _make_game(client, manager)
+	game._playing = true
+	game._save_path = nested
+	var error = await game._save_current()
+	check(error == OK, "save_current succeeds")
+	check(client.saves == [nested] and client.save_parent_ready == [true],
+		"save_current creates user:// subfolder before awaiting client.save_world")
+	check(FileAccess.get_file_as_bytes(nested) == client.next_save_data,
+		"save_current writes through the current client save_world")
+	var saves_before := client.saves.size()
+	game._save_path = "res://bad.save"
+	check(await game._save_current() == ERR_INVALID_PARAMETER, "non user:// save path rejected")
+	game._save_path = "user://../escape.save"
+	check(await game._save_current() == ERR_INVALID_PARAMETER, "traversal save path rejected")
+	check(client.saves.size() == saves_before, "invalid save paths never call client.save_world")
+	game.free()
+	client.free()
+
+	client = FakeClient.new()
+	manager = FakeManager.new()
+	var pause := FakePauseMenu.new()
+	game = _make_game(client, manager, pause)
+	game._playing = true
+	game._save_path = root.path_join("FailReturn.save")
+	client.save_error = ERR_FILE_CANT_WRITE
+	await game._on_world_list_requested()
+	check(game._playing and not game._returning and manager.stops == 0,
+		"return save failure stays in game and does not stop backend")
+	check(game._save_dialog != null and pause.resets >= 1,
+		"return save failure shows retry dialog and resets world list button")
+	client.save_error = OK
+	game._dismiss_save_dialog()
+	await process_frame
+	await game._on_world_list_requested()
+	check(game._returning and manager.stops == 1,
+		"retrying return after save failure saves and stops backend")
+	game.free()
+	client.free()
+
+	client = FakeClient.new()
+	manager = FakeManager.new()
+	pause = FakePauseMenu.new()
+	game = _make_game(client, manager, pause)
+	game._playing = true
+	game._save_path = root.path_join("FailQuit.save")
+	client.save_error = ERR_FILE_CANT_WRITE
+	await game._request_quit()
+	check(game._playing and not game._closing and not game._quitting and manager.stops == 0,
+		"window close/quit save failure stays in game")
+	check(game._save_dialog != null and pause.resets >= 1,
+		"window close/quit save failure shows retry dialog")
+	client.save_error = OK
+	game._dismiss_save_dialog()
+	await process_frame
+	await game._request_quit()
+	check(game._quitting and not game._closing and manager.stops == 1,
+		"window close/quit retry saves then requests backend stop")
+	game.free()
+	client.free()
+
+	client = FakeClient.new()
+	manager = FakeManager.new()
+	game = _make_game(client, manager)
+	game._on_launch_accepted("user://worlds/Pending.save")
+	check(game._starting and not game._playing, "launch waits for bev_started before entering game")
+	await game._on_world_list_requested()
+	check(client.saves.is_empty() and manager.stops == 0,
+		"saving is unavailable before bev_started/playing")
+	game.free()
+	client.free()
+
+	client = FakeClient.new()
+	manager = FakeManager.new()
+	var fake_launcher := FakeLauncher.new()
+	game = _make_game(client, manager)
+	game.add_child(fake_launcher)
+	game._launcher = fake_launcher
+	game._on_launch_accepted("user://worlds/Error.save")
+	game._on_error("save.invalid", "bad snapshot")
+	check(not game._starting and not game._playing
+		and fake_launcher.failed_message.contains("save.invalid") and manager.stop_blocks == 0,
+		"start error returns to launcher without re-entering the manager during its signal")
+	game.free()
+	client.free()
 
 
 func _check_mobile(base: String) -> void:
 	check(not Input.emulate_mouse_from_touch, "touch test runs without mouse emulation")
+	var save_root := base.path_join("mobile-worlds")
+	_write_file(save_root.path_join("Existing.save"), PackedByteArray([4, 5, 6]))
+	for index in 12:
+		_write_file(save_root.path_join("Save%02d.save" % index), PackedByteArray([index]))
 	var portrait_size := Vector2i(1080, 1920)
 	var landscape_size := Vector2i(2160, 1080)
 	var portrait_safe := Rect2(48, 80, 980, 1760)
@@ -351,149 +361,131 @@ func _check_mobile(base: String) -> void:
 	var menu = MENU.instantiate()
 	menu._mobile = true
 	var ui = menu.get_node("Scroll/Launcher")
-	var mgr := RuleManager.new()
-	for index in 12:
-		mgr.options.append({"id": "package:extra_%d" % index, "kind": "package",
-			"label": "long_gameplay_plugin_name_".repeat(3) + str(index)})
-	ui.manager = mgr
-	ui.slot_root = base
-	ui.mod_root = base.path_join("no-mods")
+	var client := FakeClient.new()
+	var accepted: Array = []
+	ui.client = client
+	ui.save_root = save_root
+	ui.launch_accepted.connect(func(path: String): accepted.append(path))
 	viewport.add_child(menu)
-	menu.set_process(false) # Supply simulated safe bounds instead of querying the host display.
+	menu.set_process(false)
 	await process_frame
 	menu._layout(portrait_safe)
 	await process_frame
 	var scroll: TouchScrollContainer = menu.scroll
-	check(portrait_safe.encloses(_rect(scroll)) and scroll.scale.x > 1.0, "portrait launcher scales inside the safe area")
+	check(portrait_safe.encloses(_rect(scroll)) and scroll.scale.x > 1.0,
+		"portrait launcher scales inside the safe area")
+	check(ui._slot_paths.size() == 13
+		and ui._slot_paths.has(save_root.path_join("Existing.save")),
+		"mobile lists independent save files")
 	_tap(viewport, ui._slots._toggle)
 	await process_frame
 	await _check_choice(viewport, ui._slots)
+	client.start_ok = false
 	_tap(viewport, ui._load)
-	check(mgr.loaded == [base.path_join("Existing")], "touch can select and load an existing slot")
+	await process_frame
+	check(client.started == [PackedByteArray([4, 5, 6])] and ui._error.visible,
+		"touch load passes selected save bytes and shows rejected start")
+	client.start_ok = true
 	_tap(viewport, ui._new)
 	await process_frame
 	await process_frame
-	check(ui._draft.visible and not ui._empty_packages.visible, "touch opens the installed-pack form")
-	_tap(viewport, ui._survival)
-	await process_frame
-	check(ui._preview.is_visible_in_tree(), "touch enables survival preview")
+	check(ui._draft.visible and not ui._home.visible, "touch opens naming draft")
 	_check_form_layout(ui, scroll, false)
-	check(ui._panel._empty_label.is_visible_in_tree() and ui._panel._empty_label.text.contains("勾选"),
-		"before selection the parameter pane explains how to start")
 	check(not quit_on_go_back, "Android back is handled by the UI instead of SceneTree.quit()")
 	ui._name_input.text = "Canceled by Back"
 	root.propagate_notification(Node.NOTIFICATION_WM_GO_BACK_REQUEST)
-	check(ui._home.visible and not ui._draft.visible and mgr.created.is_empty(),
-		"Android back cancels the draft without creating a world")
+	check(ui._home.visible and not ui._draft.visible, "Android back cancels naming draft")
 	await process_frame
 	_tap(viewport, ui._new)
 	await process_frame
 	await process_frame
 	ui._name_input.release_focus()
 	_tap(viewport, ui._name_input)
-	check(ui._name_input.has_focus() and ui._name_input.is_editing(), "tap starts native name editing")
+	check(ui._name_input.has_focus() and ui._name_input.is_editing(),
+		"tap starts native name editing")
 	ui._name_input.text = "Mobile"
 	ui._name_input.release_focus()
-	var pack: CheckBox = ui._checks[PACKAGE]
-	var start := _rect(pack).get_center()
-	_swipe(viewport, start, start - Vector2(0, 150))
-	check(scroll.scroll_vertical > 0 and not pack.button_pressed, "drag starting on a checkbox scrolls without toggling it")
-	scroll.scroll_vertical = 0
-	await process_frame
-	_tap(viewport, pack)
-	check(ui._selection() == PackedStringArray([PACKAGE]), "tap toggles one gameplay package")
-
 	viewport.size = landscape_size
 	await process_frame
 	menu._layout(landscape_safe)
 	await process_frame
 	check(landscape_safe.encloses(_rect(scroll)), "landscape form fits asymmetric safe-area bounds")
 	_check_form_layout(ui, scroll, true)
-	check(not ui._panel._empty_label.is_visible_in_tree(), "the right pane now shows editable parameters")
-	var spin: SpinBox = ui._panel.rows()["extra.count"].control
-	scroll.ensure_control_visible(spin)
-	await process_frame
-	var editor := spin.get_line_edit()
-	_tap(viewport, editor)
-	check(editor.has_focus() and editor.is_editing(), "integer parameter editor accepts touch")
-	editor.text = "7"
-	spin.apply()
-	editor.release_focus()
 	viewport.size = portrait_size
 	await process_frame
 	menu._layout(portrait_safe)
 	await process_frame
 	_check_form_layout(ui, scroll, false)
-	check(ui._panel.rows()["extra.count"].control == spin and ui._panel.collect_values() == {"extra.count": 7}
-		and ui._selection() == PackedStringArray([PACKAGE]) and ui._name_input.text == "Mobile",
-		"switching back to portrait preserves the same editor, draft values and selected package")
+	check(ui._name_input.text == "Mobile", "layout switch preserves the draft name")
+	_tap(viewport, ui._confirm)
+	await process_frame
+	check(client.started.back() == PackedByteArray()
+		and accepted == [save_root.path_join("Mobile.save")]
+		and not FileAccess.file_exists(save_root.path_join("Mobile.save")),
+		"touch confirmation starts a new world and leaves file writing to save_world")
+	menu.free()
+
 	viewport.size = landscape_size
 	await process_frame
-	menu._layout(landscape_safe)
-	await process_frame
-	var confirm: Button = ui._panel.apply_button()
-	await _swipe_to_bottom(viewport, scroll)
-	check(_rect(scroll).grow(1.0).encloses(_rect(confirm)),
-		"confirm remains reachable by swipe on a long form: scroll=%s, confirm=%s, offset=%d" % [
-			_rect(scroll), _rect(confirm), scroll.scroll_vertical])
-	_tap(viewport, confirm)
-	check(mgr.created == [[base.path_join("Mobile"), PackedStringArray([PACKAGE]), {"extra.count": 7}]],
-		"touch confirmation submits the chosen package and edited parameter")
-
-	# A fresh desktop launcher with no installed packs still supports a base world.
-	menu.free()
 	menu = MENU.instantiate()
 	menu._mobile = false
 	ui = menu.get_node("Scroll/Launcher")
-	mgr.created.clear()
-	mgr.options.clear()
-	ui.manager = mgr
-	ui.slot_root = base
-	ui.mod_root = base.path_join("no-mods")
+	var empty_root := base.path_join("desktop-empty-worlds")
+	var desktop_client := FakeClient.new()
+	var desktop_accepted: Array = []
+	ui.client = desktop_client
+	ui.save_root = empty_root
+	ui.launch_accepted.connect(func(path: String): desktop_accepted.append(path))
 	viewport.add_child(menu)
+	await process_frame
+	menu._layout(Rect2(0, 0, 2160, 1080))
 	await process_frame
 	scroll = menu.scroll
 	var home_width := scroll.size.x
 	_tap(viewport, ui._new)
 	await process_frame
 	_check_form_layout(ui, scroll, true)
-	check(scroll.size.x > home_width, "the desktop create page widens without resizing the viewport")
-	check(ui._empty_packages.is_visible_in_tree() and ui._panel._empty_label.is_visible_in_tree()
-		and not ui._panel.apply_button().disabled, "an empty catalog still allows creating a base world")
-	_tap(viewport, ui._panel.close_button())
+	check(scroll.size.x > home_width, "the desktop naming page widens without resizing the viewport")
+	_tap(viewport, ui._cancel_button)
 	await process_frame
-	check(ui._home.visible and is_equal_approx(scroll.size.x, home_width), "cancel restores the compact home page")
+	check(ui._home.visible and is_equal_approx(scroll.size.x, home_width),
+		"cancel restores the compact home page")
 	_tap(viewport, ui._new)
 	await process_frame
 	ui._name_input.text = "Base"
-	_tap(viewport, ui._panel.apply_button())
-	check(mgr.created == [[base.path_join("Base"), PackedStringArray(), {}]], "no package is needed to create")
+	_tap(viewport, ui._confirm)
+	check(desktop_client.started == [PackedByteArray()]
+		and desktop_accepted == [empty_root.path_join("Base.save")]
+		and DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(empty_root)),
+		"missing save directory still allows naming a new world and is created")
+	menu.free()
 	viewport.free()
-	mgr.free()
+	client.free()
+	desktop_client.free()
 
 
-func _check_form_layout(ui: Control, scroll: TouchScrollContainer, wide: bool) -> void:
-	var packages := _rect(ui._options.get_parent())
-	var params := _rect(ui._panel)
-	var actions := _rect(ui._panel.apply_button().get_parent())
+func _check_form_layout(ui, scroll: TouchScrollContainer, wide: bool) -> void:
+	var form := _rect(ui._form_pane)
+	var info := _rect(ui._info_pane)
+	var actions := _rect(ui._actions)
 	if wide:
-		check(is_equal_approx(packages.position.y, params.position.y) and packages.end.x < params.position.x,
-			"wide form puts the parameter pane directly to the right of the plugins")
+		check(is_equal_approx(form.position.y, info.position.y) and form.end.x < info.position.x,
+			"wide form puts the info pane to the right of the name field")
 	else:
-		check(is_equal_approx(packages.position.x, params.position.x) and packages.end.y < params.position.y,
-			"narrow form stacks the parameter pane below the plugins")
+		check(is_equal_approx(form.position.x, info.position.x) and form.end.y < info.position.y,
+			"narrow form stacks the info pane below the name field")
 	var bounds := _rect(scroll).grow(1.0)
-	for pane: Rect2 in [packages, params, actions]:
+	for pane: Rect2 in [form, info, actions]:
 		check(pane.position.x >= bounds.position.x and pane.end.x <= bounds.end.x,
 			"a pane or footer extends beyond the scroll width: %s vs %s" % [pane, bounds])
 	check(not scroll.get_h_scroll_bar().visible, "the form needs only vertical scrolling")
-	check(actions.position.y > maxf(packages.end.y, params.end.y), "confirmation belongs below both panes")
+	check(actions.position.y > maxf(form.end.y, info.end.y), "confirmation belongs below both panes")
 
 
 func _check_choice(viewport: Viewport, choice: Control) -> void:
-	check(choice._items.is_visible_in_tree(), "slot picker opens a touchable list")
+	check(choice._items.is_visible_in_tree(), "save picker opens a touchable list")
 	_tap(viewport, choice._items.get_child(0))
-	check(not choice._items.is_visible_in_tree(), "selecting a slot closes the inline list")
+	check(not choice._items.is_visible_in_tree(), "selecting a save closes the inline list")
 	await process_frame
 
 
@@ -515,26 +507,15 @@ func _tap(viewport: Viewport, control: Control) -> void:
 	_contact(viewport, point, false)
 
 
-func _swipe(viewport: Viewport, start: Vector2, end: Vector2) -> void:
-	_contact(viewport, start, true)
-	var drag := InputEventScreenDrag.new()
-	drag.index = 0
-	drag.position = end
-	drag.relative = end - start
-	viewport.push_input(drag, true)
-	_contact(viewport, end, false)
-
-
-func _swipe_to_bottom(viewport: Viewport, scroll: TouchScrollContainer) -> void:
-	var bounds := _rect(scroll)
-	# Stay inside the viewport; start clear of the scrollbar track.
-	var point := bounds.position + bounds.size * Vector2(0.9, 0.8)
-	for attempt in 8:
-		var previous := scroll.scroll_vertical
-		_swipe(viewport, point, point - Vector2(0, bounds.size.y * 0.65))
-		await process_frame
-		if scroll.scroll_vertical == previous:
-			break
+func _remove_dir(path: String) -> void:
+	var absolute := ProjectSettings.globalize_path(path)
+	if not DirAccess.dir_exists_absolute(absolute):
+		return
+	for file in DirAccess.get_files_at(absolute):
+		DirAccess.remove_absolute(absolute.path_join(file))
+	for folder in DirAccess.get_directories_at(absolute):
+		_remove_dir(absolute.path_join(folder))
+	DirAccess.remove_absolute(absolute)
 
 
 func check(ok: bool, label: String) -> void:
