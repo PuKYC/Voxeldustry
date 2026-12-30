@@ -28,11 +28,7 @@
 //! 仍完整扫描全部主体）。初始世界构造、实体生成、预热、每迭代重置、结果自检都在
 //! `iter_custom` 的计时区外完成，不计入采样时间。
 //!
-//! 对照组 `runtime_generic` 通过显式 `EvalPolicy::REFERENCE` 走真实安装的通用
-//! 规则运行时；`runtime_precompiled` 通过显式
-//! `EvalPolicy::PRECOMPILED_STEP_TOWARD` 安装预编译固定字段槽位与通用
-//! `step_toward_i32` 模板候选（默认关闭，策略在安装时冻结）；`runtime_jit` 仅在
-//! 支持平台且启用 `jit` feature 时通过显式 `EvalPolicy::AUTO` 安装，并断言
+//! `runtime_jit` 通过生产安装入口运行真实机器码，并断言
 //! `jit_rule_count > 0`；`handwritten_native` 是独立的 Bevy 原生组件系统，使用
 //! 同样的条件、5 tick 周期、`step_toward_i32` 夹紧语义与相同的主体规模，代表同一
 //! 算子的手写路径。各路径在每个场景开始前先做一次全量逐主体等价性检查（同 tick、
@@ -80,8 +76,7 @@ use game_engine::identity::{StableEntityId, StableIdAllocator};
 use game_engine::modding::{preflight_api4, ManifestInput};
 use game_engine::simulation::runtime::capture;
 use game_engine::simulation::{
-    install, install_with_eval_policy, state, Budget, EvalPolicy, DEFAULT_MAX_COMMANDS,
-    DEFAULT_MAX_EVALUATIONS, DEFAULT_MAX_SUBJECTS,
+    install, state, Budget, DEFAULT_MAX_COMMANDS, DEFAULT_MAX_EVALUATIONS, DEFAULT_MAX_SUBJECTS,
 };
 use game_engine::snapshot::{GlobalSnapshot, MAX_ENCODED_BYTES, MAX_ENTITIES};
 
@@ -199,24 +194,11 @@ struct RuntimeHarness {
 
 impl RuntimeHarness {
     fn new(n: usize, case: TriggerCase, budget: Budget) -> Self {
-        Self::new_with_policy(n, case, budget, None)
-    }
-
-    fn new_with_policy(
-        n: usize,
-        case: TriggerCase,
-        budget: Budget,
-        policy: Option<EvalPolicy>,
-    ) -> Self {
         assert!(n > 0, "基准主体数必须大于 0");
         let simulation = load_incubator();
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
-        let dynamic = match policy {
-            Some(policy) => install_with_eval_policy(&mut app, simulation, budget, policy)
-                .expect("安装指定策略模拟运行时"),
-            None => install(&mut app, simulation, budget).expect("安装真实模拟运行时"),
-        };
+        let dynamic = install(&mut app, simulation, budget).expect("安装真实模拟运行时");
         app.finish();
         app.cleanup();
 
@@ -595,36 +577,8 @@ fn bench_rule_settlement(c: &mut Criterion) {
 
     for n in SUBJECT_COUNTS {
         for case in CASES {
-            let mut runtime = RuntimeHarness::new_with_policy(
-                n,
-                case,
-                bench_budget(),
-                Some(EvalPolicy::REFERENCE),
-            );
-            runtime.run_ticks(WARMUP_TICKS);
-            runtime.assert_warmed();
-
-            let mut precompiled = RuntimeHarness::new_with_policy(
-                n,
-                case,
-                bench_budget(),
-                Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
-            );
-            precompiled.run_ticks(WARMUP_TICKS);
-            precompiled.assert_warmed();
-
-            #[cfg(all(
-                feature = "jit",
-                any(target_arch = "x86_64", target_arch = "aarch64"),
-                any(target_os = "linux", target_os = "windows", target_os = "macos")
-            ))]
             let mut jit = {
-                let mut harness = RuntimeHarness::new_with_policy(
-                    n,
-                    case,
-                    bench_budget(),
-                    Some(EvalPolicy::AUTO),
-                );
+                let mut harness = RuntimeHarness::new(n, case, bench_budget());
                 assert!(
                     game_engine::simulation::jit_rule_count(harness.app.world()) > 0,
                     "runtime_jit 必须至少编译一条 JIT 规则"
@@ -642,57 +596,11 @@ fn bench_rule_settlement(c: &mut Criterion) {
             handwritten.run_ticks(WARMUP_TICKS);
             handwritten.assert_warmed();
 
-            verify_equivalent(&mut runtime, &mut handwritten, n, case);
-            verify_equivalent(&mut precompiled, &mut handwritten, n, case);
-            #[cfg(all(
-                feature = "jit",
-                any(target_arch = "x86_64", target_arch = "aarch64"),
-                any(target_os = "linux", target_os = "windows", target_os = "macos")
-            ))]
             verify_equivalent(&mut jit, &mut handwritten, n, case);
 
             let group_name = format!("rule_settlement/n{}/{}", n, case.label());
             let mut group = c.benchmark_group(group_name);
 
-            group.bench_function("runtime_generic", |b| {
-                b.iter_custom(|iters| {
-                    let mut total = Duration::ZERO;
-                    for _ in 0..iters {
-                        runtime.reset_current();
-                        let tick_before = runtime.tick();
-                        let start = Instant::now();
-                        runtime.run_ticks(WINDOW_TICKS);
-                        let elapsed = start.elapsed();
-                        assert_eq!(runtime.tick() - tick_before, INTERVAL_TICKS);
-                        runtime.assert_window_completed(EXPECTED_AFTER_DUE);
-                        total += elapsed;
-                    }
-                    total
-                });
-            });
-
-            group.bench_function("runtime_precompiled", |b| {
-                b.iter_custom(|iters| {
-                    let mut total = Duration::ZERO;
-                    for _ in 0..iters {
-                        precompiled.reset_current();
-                        let tick_before = precompiled.tick();
-                        let start = Instant::now();
-                        precompiled.run_ticks(WINDOW_TICKS);
-                        let elapsed = start.elapsed();
-                        assert_eq!(precompiled.tick() - tick_before, INTERVAL_TICKS);
-                        precompiled.assert_window_completed(EXPECTED_AFTER_DUE);
-                        total += elapsed;
-                    }
-                    total
-                });
-            });
-
-            #[cfg(all(
-                feature = "jit",
-                any(target_arch = "x86_64", target_arch = "aarch64"),
-                any(target_os = "linux", target_os = "windows", target_os = "macos")
-            ))]
             group.bench_function("runtime_jit", |b| {
                 b.iter_custom(|iters| {
                     let mut total = Duration::ZERO;

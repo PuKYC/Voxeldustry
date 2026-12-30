@@ -1,14 +1,15 @@
-//! 规则求值纯函数：只读阶段输入，输出下次到期与有序写入意图。
+//! 模拟规则求值的错误、写入意图与测试专用参考求值器。
 //!
-//! 本模块不访问 Bevy `World`，也不提交写入；所有动作共享同一份回调输入。
+//! 生产路径由 [`precompiled`] 规则 IR 编译到 Cranelift 或宿主后端；
+//! 参考求值器只在单元测试中编译，用于差分核对。
 
 use crate::definition::rules::HostRequestArgument;
-#[cfg(any(test, feature = "validation"))]
+#[cfg(test)]
 use crate::definition::{
     Access, ActionPlan, ConditionPlan, ConstValue, RulePlan, TriggerPlan, ValueExpr,
 };
 use crate::definition::{FieldAddress, FieldId, FieldValue, RulePhase, StableTypeId, ValueType};
-#[cfg(any(test, feature = "validation"))]
+#[cfg(test)]
 use crate::rules::{advance, Active, Trigger, MAX_TICKS};
 
 pub mod precompiled;
@@ -105,12 +106,12 @@ pub(super) struct ActionResult {
     pub(super) requests: Vec<HostRequestIntent>,
 }
 
-#[cfg(any(test, feature = "validation"))]
+#[cfg(test)]
 pub(super) use reference::evaluate_into;
-#[cfg(any(test, feature = "validation"))]
+#[cfg(test)]
 pub use reference::{evaluate, evaluate_active, ActiveEvaluation, Evaluation};
 
-#[cfg(any(test, feature = "validation"))]
+#[cfg(test)]
 mod reference {
     use super::*;
     /// 一次求值输出的下次到期、有序写入与宿主请求意图。

@@ -7,8 +7,7 @@
 //! 可选参数 `--layout-report` 输出 M8 动态布局分析报告（固定 `reference` 模式，
 //! 不更改运行布局或权威身份）；`--layout-input <文件>` 读取显式运行观测 JSON 并
 //! 同时输出布局报告，未提供的运行数据在报告中明确标为未知。
-//! `--execution-plan` 输出 RFC §14.3 执行计划报告，分别标注安装默认策略与候选策略
-//! （候选仅报告，不切换默认）。
+//! `--execution-plan` 输出系统工厂的执行计划。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,7 +20,6 @@ use game_engine::layout_report::{
 use game_engine::modding::{load_packages, PackageSet, PackageSourceError, TrustedPackage};
 use game_engine::simulation::runtime::{
     build_execution_plan_report, collect_rule_access_set, render_execution_plan_report,
-    ExecutionPlanPolicy,
 };
 
 const EMBEDDED_ENGINE_MANIFEST: &str = include_str!("../tests/fixtures/incubator/engine/mod.json");
@@ -102,17 +100,8 @@ fn run() -> Result<(), String> {
         .map_err(display_source_error)?;
     print_report(&set, &compiled);
     if execution_plan {
-        for (title, policy) in [
-            ("默认执行计划（安装默认策略）", ExecutionPlanPolicy::DEFAULT),
-            (
-                "候选执行计划（融合+预编译候选，仅报告未切换默认）",
-                ExecutionPlanPolicy::CANDIDATE,
-            ),
-        ] {
-            println!("\n===== {title} =====");
-            let report = build_execution_plan_report(&compiled, policy);
-            print!("{}", render_execution_plan_report(&report));
-        }
+        let report = build_execution_plan_report(&compiled);
+        print!("{}", render_execution_plan_report(&report));
     }
     if layout_report {
         let input = match layout_input_path {
@@ -143,7 +132,7 @@ fn print_usage() {
             -h, --help               显示本帮助\n\
             --layout-report          输出 M8 动态布局分析报告（固定 reference 模式，不应用布局）\n\
             --layout-input <文件>    有界读取显式运行观测 JSON（最多 {MAX_LAYOUT_INPUT_BYTES} 字节）并输出布局分析报告\n\
-            --execution-plan         输出执行计划报告（分别标注默认与候选策略，候选仅报告）\n\
+            --execution-plan         输出执行计划报告\n\
          默认检查 tests/fixtures/incubator/lab；可信 engine 身份包来自示例内嵌文件，\
          不接受任何 trusted/core 路径参数。未提供的运行数据在布局报告中标记为未知。"
     );

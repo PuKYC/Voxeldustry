@@ -8,14 +8,47 @@ use crate::definition::rules::{
     HostRequestArgument, HostRequestCapability, HostRequestShape, RuleCapabilities,
 };
 use crate::definition::{
-    DeclarationFile, HostAuthorization, QueryPlan, RulePhase, ValueExpr as Expr,
+    CompiledSimulation, DeclarationFile, HostAuthorization, QueryPlan, RulePhase, ValueExpr as Expr,
 };
 use crate::dynamic::{DynamicValue, DynamicWorld};
 use crate::identity::StableEntityId;
 use crate::modding::{preflight_api4, ManifestInput};
 use crate::simulation::eval::evaluate_active;
-use crate::simulation::runtime::HostRequestOutput;
+use crate::simulation::runtime::{HostRequestOutput, InstallError, ReferenceWorld};
 use crate::simulation::{install, pause, requests, resume, state, Budget};
+
+impl PrecompiledRule {
+    fn evaluate_active(
+        &self,
+        tick: u64,
+        active: Option<Active>,
+        read: impl Fn(&FieldAddress) -> Option<FieldValue>,
+    ) -> Result<ActiveEvaluation, EvalError> {
+        self.evaluate_active_cached(tick, active, read, &mut self.scratch())
+    }
+    fn evaluate_active_cached(
+        &self,
+        tick: u64,
+        active: Option<Active>,
+        read: impl Fn(&FieldAddress) -> Option<FieldValue>,
+        scratch: &mut EvalScratch,
+    ) -> Result<ActiveEvaluation, EvalError> {
+        let mut result = super::super::ActionResult::default();
+        let next = Kernel::native(self).evaluate(
+            self,
+            tick,
+            active,
+            self.addresses().map(read),
+            scratch,
+            &mut result,
+        )?;
+        Ok(ActiveEvaluation {
+            next,
+            writes: result.writes,
+            requests: result.requests,
+        })
+    }
+}
 
 const THERMAL: u32 = 7001;
 const HEATER: u32 = 7002;
@@ -229,7 +262,7 @@ fn backend_contract_jit_matches_reference_including_action_errors() {
     let mut plan = fixture_plan();
     plan.when.truncate(1);
     plan.actions.push(plan.actions[0].clone());
-    let ir = EvalPolicy::AUTO.compile(&plan).unwrap();
+    let ir = PrecompiledRule::compile(&plan).unwrap();
     let kernel = Kernel::compile(&ir, &plan, None).unwrap();
     assert!(kernel.is_jit());
     let mut scratch = ir.scratch();
@@ -243,9 +276,9 @@ fn backend_contract_jit_matches_reference_including_action_errors() {
         let fields = fixture_map(from, target, step, enabled);
         for (tick, active) in [(1, None), (6, Some(Active::Due(6))), (u64::MAX, None)] {
             let mut result = super::super::ActionResult::default();
-            let actual = ir
-                .evaluate_slots(
-                    Some(&kernel),
+            let actual = kernel
+                .evaluate(
+                    &ir,
                     tick,
                     active,
                     ir.addresses().map(read_map(&fields)),
@@ -268,7 +301,7 @@ fn backend_contract_jit_matches_reference_including_action_errors() {
 #[test]
 fn interval_and_on_enter_timing_directions_match_reference() {
     let plan = fixture_plan();
-    let compiled = PrecompiledRule::compile(&plan).expect("heat 模板应可预编译");
+    let compiled = PrecompiledRule::compile(&plan).expect("heat 应可编译");
     assert_eq!(compiled.slot_count(), 4);
 
     let mut map = fixture_map(20_000, 20_500, 250, true);
@@ -432,7 +465,7 @@ fn all_condition_operators_constants_and_slot_cache_reuse_are_equivalent() {
 }
 
 #[test]
-fn runtime_errors_and_unsupported_fallbacks_match_reference() {
+fn jit_errors_match_reference() {
     let always = |actions: Vec<ActionPlan>| -> RulePlan {
         RulePlan {
             id: "test:always".to_string(),
@@ -605,7 +638,7 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
         phase: RulePhase::EngineSimulate,
         argument: HostRequestArgument::PositiveI32(3),
     }]);
-    assert!(PrecompiledRule::compile(&host_request).is_none());
+    assert!(PrecompiledRule::compile(&host_request).is_some());
     let request_result = evaluate_active(&host_request, 5, due, read_map(&map)).unwrap();
     assert_eq!(request_result.writes.len(), 0);
     assert_eq!(request_result.requests.len(), 1);
@@ -613,7 +646,7 @@ fn runtime_errors_and_unsupported_fallbacks_match_reference() {
 }
 
 #[test]
-fn malformed_plans_fall_back_and_boundaries_hold() {
+fn malformed_plans_are_rejected_and_boundaries_hold() {
     let write = i32_rw(THERMAL, 1);
     let empty = RulePlan {
         id: "test:empty".to_string(),
@@ -804,17 +837,16 @@ struct ExcludedMarker;
 fn build_world(
     simulation: CompiledSimulation,
     budget: Budget,
-    policy: Option<EvalPolicy>,
+    reference: bool,
     entities: usize,
 ) -> (App, DynamicWorld, Vec<Entity>) {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
     DynamicWorld::register_query_exclusion_marker::<ExcludedMarker>(app.world_mut());
-    let dynamic = match policy {
-        Some(policy) => install_with_eval_policy(&mut app, simulation, budget, policy)
-            .expect("install policy world"),
-        None => install(&mut app, simulation, budget).expect("install reference world"),
-    };
+    if reference {
+        app.insert_resource(ReferenceWorld);
+    }
+    let dynamic = install(&mut app, simulation, budget).expect("install test world");
     app.finish();
     app.cleanup();
     app.world_mut()
@@ -903,7 +935,7 @@ fn capture_trace(world: &World, dynamic: &DynamicWorld, entities: &[Entity]) -> 
 }
 
 #[test]
-fn world_install_policy_is_frozen_and_matches_reference_schedule() {
+fn jit_matches_reference_schedule() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
     let identity = simulation.simulation_identity_bytes();
     let compiled_rule =
@@ -912,22 +944,13 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
     assert_eq!(compiled_rule.slot_count(), 4);
     assert_eq!(simulation.simulation_identity_bytes(), identity);
 
-    let (mut reference, reference_dynamic, reference_entities) = build_world(
-        simulation.clone(),
-        Budget::default(),
-        Some(EvalPolicy::REFERENCE),
-        128,
-    );
-    let (mut candidate, candidate_dynamic, candidate_entities) = build_world(
-        simulation.clone(),
-        Budget::default(),
-        Some(EvalPolicy::AUTO),
-        128,
-    );
+    let (mut reference, reference_dynamic, reference_entities) =
+        build_world(simulation.clone(), Budget::default(), true, 128);
+    let (mut candidate, candidate_dynamic, candidate_entities) =
+        build_world(simulation.clone(), Budget::default(), false, 128);
     assert_eq!(crate::simulation::jit_rule_count(candidate.world()), 1);
     let mut trajectory = Vec::new();
     assert_eq!(simulation.simulation_identity_bytes(), identity);
-    assert!(candidate.world().get_resource::<EvalPolicy>().is_none());
 
     for tick in 1..=12u64 {
         if tick == 7 {
@@ -944,8 +967,6 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
         }
         reference.world_mut().run_schedule(FixedUpdate);
         candidate.world_mut().run_schedule(FixedUpdate);
-        // 安装后改变策略资源不能切换已冻结的执行路径。
-        candidate.world_mut().insert_resource(EvalPolicy::REFERENCE);
         let snapshot = |app: &App| {
             crate::simulation::runtime::capture(app.world())
                 .unwrap()
@@ -985,13 +1006,8 @@ fn world_install_policy_is_frozen_and_matches_reference_schedule() {
 fn direct_query_matches_reference_across_trace_and_table_order_changes() {
     use crate::simulation::RuleTrace;
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
-    let mut reference = build_world(simulation.clone(), Budget::default(), None, 5);
-    let mut candidate = build_world(
-        simulation,
-        Budget::default(),
-        Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
-        5,
-    );
+    let mut reference = build_world(simulation.clone(), Budget::default(), true, 5);
+    let mut candidate = build_world(simulation, Budget::default(), false, 5);
     for tick in 1..=13 {
         for (app, _, entities) in [&mut reference, &mut candidate] {
             let world = app.world_mut();
@@ -1026,13 +1042,8 @@ fn direct_query_matches_reference_across_trace_and_table_order_changes() {
 #[test]
 fn direct_query_matches_reference_across_markers_and_exclusion() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
-    let mut reference = build_world(simulation.clone(), Budget::default(), None, 5);
-    let mut candidate = build_world(
-        simulation,
-        Budget::default(),
-        Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
-        5,
-    );
+    let mut reference = build_world(simulation.clone(), Budget::default(), true, 5);
+    let mut candidate = build_world(simulation, Budget::default(), false, 5);
     for (app, _, entities) in [&mut reference, &mut candidate] {
         let world = app.world_mut();
         world.entity_mut(entities[0]).insert(TableMarker);
@@ -1080,8 +1091,7 @@ fn adding_a_fixed_system_restores_the_commit_barrier() {
     use crate::simulation::runtime::{immediate_commits, RuntimeSet};
     use bevy::ecs::schedule::IntoScheduleConfigs;
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
-    let (mut app, dynamic, entities) =
-        build_world(simulation, Budget::default(), Some(EvalPolicy::AUTO), 128);
+    let (mut app, dynamic, entities) = build_world(simulation, Budget::default(), false, 128);
     for _ in 0..5 {
         app.world_mut().run_schedule(FixedUpdate);
     }
@@ -1119,13 +1129,8 @@ fn adding_a_fixed_system_restores_the_commit_barrier() {
 #[test]
 fn cached_columns_detect_same_count_membership_changes_and_reentry() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
-    let mut reference = build_world(
-        simulation.clone(),
-        Budget::default(),
-        Some(EvalPolicy::REFERENCE),
-        128,
-    );
-    let mut candidate = build_world(simulation, Budget::default(), Some(EvalPolicy::AUTO), 128);
+    let mut reference = build_world(simulation.clone(), Budget::default(), true, 128);
+    let mut candidate = build_world(simulation, Budget::default(), false, 128);
     for tick in 1..=15 {
         for (app, dynamic, entities) in [&mut reference, &mut candidate] {
             if matches!(tick, 3 | 5) {
@@ -1166,9 +1171,8 @@ fn column_interval_preserves_mixed_deadlines_and_budget_faults() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
     for limit in [31, 64] {
         let budget = Budget::new(64, 64, limit);
-        let mut reference =
-            build_world(simulation.clone(), budget, Some(EvalPolicy::REFERENCE), 64);
-        let mut candidate = build_world(simulation.clone(), budget, Some(EvalPolicy::AUTO), 64);
+        let mut reference = build_world(simulation.clone(), budget, true, 64);
+        let mut candidate = build_world(simulation.clone(), budget, false, 64);
         for tick in 1..=8 {
             for (app, dynamic, entities) in [&mut reference, &mut candidate] {
                 if limit == 64 && tick == 3 {
@@ -1201,18 +1205,14 @@ fn column_interval_preserves_mixed_deadlines_and_budget_faults() {
 }
 
 #[test]
-fn budget_fault_and_unsupported_host_request_fallback_match_reference() {
+fn budget_fault_and_compiled_host_request_match_reference() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
     let budget = Budget::new(16, 16, 1);
     // 3 个主体中 2 个启用，到期步产生 2 条命令，超过上限 1。
     let (mut reference, reference_dynamic, reference_entities) =
-        build_world(simulation.clone(), budget, None, 3);
-    let (mut candidate, candidate_dynamic, candidate_entities) = build_world(
-        simulation,
-        budget,
-        Some(EvalPolicy::PRECOMPILED_STEP_TOWARD),
-        3,
-    );
+        build_world(simulation.clone(), budget, true, 3);
+    let (mut candidate, candidate_dynamic, candidate_entities) =
+        build_world(simulation, budget, false, 3);
     for _ in 0..6 {
         reference.world_mut().run_schedule(FixedUpdate);
         candidate.world_mut().run_schedule(FixedUpdate);
@@ -1261,14 +1261,10 @@ fn budget_fault_and_unsupported_host_request_fallback_match_reference() {
         .unwrap();
     let request_simulation = compile_incubator(REQUEST_RULE, &capabilities);
     assert!(
-        PrecompiledRule::compile(request_simulation.rules().rule("lab:req").unwrap()).is_none()
+        PrecompiledRule::compile(request_simulation.rules().rule("lab:req").unwrap()).is_some()
     );
-    let (mut app, _dynamic, _entities) = build_world(
-        request_simulation,
-        Budget::default(),
-        Some(EvalPolicy::AUTO),
-        1,
-    );
+    let (mut app, _dynamic, _entities) =
+        build_world(request_simulation, Budget::default(), false, 1);
     assert_eq!(crate::simulation::jit_rule_count(app.world()), 1);
     app.world_mut().run_schedule(FixedUpdate);
     let simulation_state = state(app.world()).unwrap();

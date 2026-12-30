@@ -63,12 +63,36 @@ impl ScheduleBuildPass for CheckIsolation {
     }
 }
 
-pub(super) fn eligible(indices: &[usize], rules: &[RuleRuntime], fusion: FusionPolicy) -> bool {
-    !indices.is_empty()
-        && (!fusion.enabled() || indices.len() == 1)
-        && indices
-            .iter()
-            .all(|&index| rules[index].precompiled.is_some())
+#[cfg(test)]
+#[derive(Resource)]
+pub(crate) struct ReferenceWorld;
+
+#[cfg(test)]
+struct Oracle(RulePlan, Vec<(StableTypeId, FieldId)>);
+
+#[cfg(test)]
+impl BoundOperator for Oracle {
+    fn apply(
+        &mut self,
+        tick: u64,
+        active: Option<Active>,
+        values: &[DynamicValue],
+        result: &mut ActionResult,
+    ) -> Result<Option<Active>, EvalError> {
+        super::super::eval::evaluate_into(
+            &self.0,
+            tick,
+            active,
+            |address| {
+                let slot = self
+                    .1
+                    .binary_search(&(address.component_id, address.field_id))
+                    .ok()?;
+                field_value(values[slot])
+            },
+            result,
+        )
+    }
 }
 
 /// 工厂只在安装时访问整张规则表，生成的系统各自持有单条规则的算子。
@@ -77,60 +101,65 @@ pub(super) fn make_systems(
     specs: Vec<(usize, String, RulePhase, RuleReadQuery)>,
 ) -> Vec<ScheduleConfigs<ScheduleSystem>> {
     let runtime = world.resource::<RuntimeData>();
-    let fusion = world
-        .get_resource::<FusionPolicy>()
-        .copied()
-        .unwrap_or_default();
-    let simulate = eligible(&runtime.simulate_rules, &runtime.rules, fusion);
-    let reaction = eligible(&runtime.reaction_rules, &runtime.rules, fusion);
     let rules = Arc::clone(&runtime.rules);
     let budget = runtime.budget;
     let simulate_count = runtime.simulate_rules.len();
     let reaction_count = runtime.reaction_rules.len();
     let mut systems = Vec::with_capacity(specs.len() * 2);
     for (index, id, phase, query) in specs {
-        let (direct, observe, evaluate) = match phase {
-            RulePhase::EngineSimulate => (
-                simulate,
-                RuntimeSet::SimulateObserve,
-                RuntimeSet::SimulateEvaluate,
-            ),
-            RulePhase::EngineReaction => (
-                reaction,
-                RuntimeSet::ReactionObserve,
-                RuntimeSet::ReactionEvaluate,
-            ),
+        let (observe, evaluate) = match phase {
+            RulePhase::EngineSimulate => {
+                (RuntimeSet::SimulateObserve, RuntimeSet::SimulateEvaluate)
+            }
+            RulePhase::EngineReaction => {
+                (RuntimeSet::ReactionObserve, RuntimeSet::ReactionEvaluate)
+            }
         };
         let name = format!("observe::{id}");
         let sole_rule = match phase {
             RulePhase::EngineSimulate => simulate_count == 1,
             RulePhase::EngineReaction => reaction_count == 1,
         };
-        if direct {
-            let rule = &rules[index];
-            let compiled = rule.precompiled.as_ref().expect("eligible phase");
-            let slots = compiled
-                .bind_slots(&query.read_fields().collect::<Vec<_>>())
-                .expect("all compiled operands belong to the rule query");
-            let spec = SystemSpec {
-                immediate: false,
-                inputs: Vec::new(),
-                scratch: None,
-                sole_rule,
-                index,
-                id: id.clone(),
-                budget,
-            };
-            // 仅这里按后端分派；返回值在生成完整 System 之后才做类型擦除。
-            let system = match compiled.bind_operator(rule.kernel.as_ref(), slots) {
+        let rule = &rules[index];
+        let compiled = rule.precompiled.as_ref().expect("eligible phase");
+        let slots = compiled
+            .bind_slots(&query.read_fields().collect::<Vec<_>>())
+            .expect("all compiled operands belong to the rule query");
+        let spec = SystemSpec {
+            immediate: false,
+            inputs: Vec::new(),
+            scratch: None,
+            sole_rule,
+            index,
+            id: id.clone(),
+            budget,
+        };
+        // 仅这里按后端分派；返回值在生成完整 System 之后才做类型擦除。
+        #[cfg(test)]
+        let reference = world.contains_resource::<ReferenceWorld>();
+        #[cfg(not(test))]
+        let reference = false;
+        let system = if reference {
+            #[cfg(test)]
+            {
+                make_system(
+                    world,
+                    phase,
+                    &query,
+                    spec,
+                    Oracle(rule.plan.clone(), query.read_fields().collect()),
+                )
+            }
+            #[cfg(not(test))]
+            unreachable!()
+        } else {
+            match compiled.bind_operator(rule.kernel.as_ref(), slots) {
                 BoundRule::Interval(op) => make_system(world, phase, &query, spec, op),
                 BoundRule::OnEnter(op) => make_system(world, phase, &query, spec, op),
                 BoundRule::External(op) => make_system(world, phase, &query, spec, op),
-                #[cfg(any(test, feature = "validation"))]
-                BoundRule::Template(op) => make_system(world, phase, &query, spec, op),
-            };
-            systems.push(system.in_set(evaluate).in_set(Internal));
-        }
+            }
+        };
+        systems.push(system.in_set(evaluate).in_set(Internal));
         if sole_rule {
             let mut ids = world.query::<&StableEntityId>();
             let mut reader = (query.param_builder(),).build_state(world);
@@ -151,7 +180,7 @@ pub(super) fn make_systems(
                     budget.max_evaluations,
                     &param,
                     frame,
-                    direct && !world.resource::<RuleTrace>().is_enabled(),
+                    !world.resource::<RuleTrace>().is_enabled(),
                 );
                 finish_observe(world, phase);
             };
@@ -179,7 +208,7 @@ pub(super) fn make_systems(
                         budget.max_evaluations,
                         &param,
                         &frame,
-                        direct && !trace.is_enabled(),
+                        !trace.is_enabled(),
                     );
                 },
             )

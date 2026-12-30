@@ -21,8 +21,6 @@ SCHEMA_VERSION = 1
 RULE_SIZES = (1000, 10000, 100000)
 RULE_CASES = ("low_1pct", "full_100pct")
 RULE_FUNCTIONS = (
-    "runtime_generic",
-    "runtime_precompiled",
     "runtime_jit",
     "handwritten_native",
 )
@@ -30,9 +28,7 @@ RULE_FUNCTIONS = (
 VARIANT_SIZES = (1000, 10000)
 VARIANT_FUNCTIONS = (
     "field_id_order_independent",
-    "field_id_order_fused",
     "aligned_compact_independent",
-    "aligned_compact_fused",
 )
 
 SNAPSHOT_SIZES = (1, 64, 512, 4096)
@@ -51,8 +47,8 @@ OBSERVER_ENTITIES = 128
 JIT_ACCEPTANCE_MAX_RATIO = 1.2
 
 CATEGORY_TITLES = (
-    ("rule_settlement", "规则结算（手写 / 通用 / 预编译 / JIT）"),
-    ("layout_fusion", "布局 × 融合"),
+    ("rule_settlement", "规则结算（Cranelift JIT / 手写对照）"),
+    ("layout", "双规则布局"),
     ("snapshot", "逻辑快照采集与编码"),
     ("observer_projection", "观察者投影与表现采样"),
 )
@@ -79,11 +75,9 @@ def build_expected():
     for n in RULE_SIZES:
         for case in RULE_CASES:
             group = f"rule_settlement/n{n}/{case}"
-            reference = f"{group}/runtime_generic"
+            reference = f"{group}/handwritten_native"
             roles = {
-                "runtime_generic": "通用运行时参考",
-                "runtime_precompiled": "特化预编译候选",
-                "runtime_jit": "JIT 自动策略候选",
+                "runtime_jit": "Cranelift JIT",
                 "handwritten_native": "独立手写对照",
             }
             for function_id in RULE_FUNCTIONS:
@@ -97,14 +91,12 @@ def build_expected():
                     scenario=case,
                     reference_full_id=reference,
                     reference_kind="optimization_reference",
-                    is_reference=function_id == "runtime_generic",
+                    is_reference=function_id == "handwritten_native",
                 )
 
     variant_roles = {
-        "field_id_order_independent": "布局 FieldIdOrder · 融合关闭（参考）",
-        "field_id_order_fused": "布局 FieldIdOrder · 融合开启",
-        "aligned_compact_independent": "布局 AlignedCompact · 融合关闭",
-        "aligned_compact_fused": "布局 AlignedCompact · 融合开启",
+        "field_id_order_independent": "布局 FieldIdOrder · 独立系统（参考）",
+        "aligned_compact_independent": "布局 AlignedCompact · 独立系统",
     }
     for n in VARIANT_SIZES:
         group = f"variants/n{n}"
@@ -115,16 +107,14 @@ def build_expected():
                 if function_id.startswith("field_id_order")
                 else "AlignedCompact"
             )
-            fusion = "fused" if function_id.endswith("_fused") else "independent"
             add(
-                "layout_fusion",
+                "layout",
                 group,
                 function_id,
                 variant_roles[function_id],
                 entities=n,
                 window_ticks=5,
                 layout=layout,
-                fusion=fusion,
                 reference_full_id=reference,
                 reference_kind="optimization_reference",
                 is_reference=function_id == "field_id_order_independent",
@@ -297,7 +287,6 @@ def _build_entry(expected, benchmark, metrics):
         "observer_count": expected.get("observer_count") if expected else None,
         "scenario": expected.get("scenario") if expected else None,
         "layout": expected.get("layout") if expected else None,
-        "fusion": expected.get("fusion") if expected else None,
         "reference_full_id": expected.get("reference_full_id") if expected else None,
         "reference_kind": expected.get("reference_kind") if expected else None,
         "is_reference": expected.get("is_reference", False) if expected else False,
@@ -340,7 +329,7 @@ def _measurement_model():
             "index = (sample_count - 1) * q"
         ),
         "per_entity": (
-            "median / entities; for rule_settlement and layout_fusion iterations "
+            "median / entities; for rule_settlement and layout iterations "
             "cover a fixed 5-tick window, per_entity_tick_ns divides by "
             "entities * window_ticks; observer per_entity_observer_ns divides by "
             "entities * observer_count."
@@ -808,18 +797,16 @@ def _write_fixture_benchmark(root, spec, median, iters, times):
 
 def run_self_test():
     expected = build_expected()
-    assert len(expected) == 57, f"expected 57 real benchmark ids, got {len(expected)}"
+    assert len(expected) == 41, f"expected 41 real benchmark ids, got {len(expected)}"
     expected_by_id = {item["full_id"]: item for item in expected}
-    assert "rule_settlement/n1000/low_1pct/runtime_generic" in expected_by_id
+    assert "rule_settlement/n1000/low_1pct/handwritten_native" in expected_by_id
     assert "rule_settlement/n1000/low_1pct/runtime_jit" in expected_by_id
-    assert "variants/n1000/aligned_compact_fused" in expected_by_id
+    assert "variants/n1000/aligned_compact_independent" in expected_by_id
     assert "snapshot/n4096/capture_entities_archetype_cached" in expected_by_id
     assert "observer_projection/observers32/transfer/publish_frame" in expected_by_id
 
-    special_id = "rule_settlement/n1000/low_1pct/runtime_generic"
-    precompiled_id = "rule_settlement/n1000/low_1pct/runtime_precompiled"
+    special_id = "rule_settlement/n1000/low_1pct/handwritten_native"
     jit_id = "rule_settlement/n1000/low_1pct/runtime_jit"
-    handwritten_id = "rule_settlement/n1000/low_1pct/handwritten_native"
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "criterion"
@@ -833,12 +820,8 @@ def run_self_test():
                 median = 175.0
                 iters = [1.0, 2.0, 4.0, 1.0]
                 times = [100.0, 400.0, 900.0, 150.0]
-            elif spec["full_id"] == precompiled_id:
-                median = 350.0
             elif spec["full_id"] == jit_id:
-                median = 105.0
-            elif spec["full_id"] == handwritten_id:
-                median = 87.5
+                median = 210.0
             paths[spec["full_id"]] = _write_fixture_benchmark(
                 root, spec, median, iters, times
             )
@@ -846,7 +829,7 @@ def run_self_test():
         report = build_report(root)
         assert not report["missing_expected"], report["missing_expected"]
         assert not report["invalid"], report["invalid"]
-        assert report["measured_count"] == 57
+        assert report["measured_count"] == 41
         by_id = {entry["full_id"]: entry for entry in report["benchmarks"]}
         special = by_id[special_id]
         assert math.isclose(special["median_ns"], 175.0)
@@ -854,13 +837,7 @@ def run_self_test():
         assert math.isclose(special["sample_iteration_mean_p99_ns"], 224.25)
         assert math.isclose(special["per_entity_ns"], 175.0 / 1000.0)
         assert math.isclose(special["per_entity_tick_ns"], 175.0 / 5000.0)
-        assert math.isclose(
-            by_id[precompiled_id]["reference_ratio_median"], 2.0
-        )
-        assert math.isclose(by_id[jit_id]["reference_ratio_median"], 0.6)
-        assert math.isclose(
-            by_id[handwritten_id]["reference_ratio_median"], 0.5
-        )
+        assert math.isclose(by_id[jit_id]["reference_ratio_median"], 1.2)
         observer = by_id["observer_projection/observers8/full/publish_frame"]
         assert observer["reference_kind"] == "scaling_reference"
         assert observer["reference_ratio_status"] == "ok"

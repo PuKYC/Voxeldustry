@@ -1,10 +1,4 @@
-//! M8 联合优化候选基准：动态布局（`FieldIdOrder` / `AlignedCompact`）× 求值融合
-//! （规则独立 / 兼容规则二元组）。
-//!
-//! 仅用于参考测量，不启用任何默认优化，不修改运行时、预算或放行阈值：
-//! - 布局由 [`DynamicWorld::enable_compact_layout`] 在首次绑定前显式选择；
-//! - 融合由 [`install_with_fusion_policy`] 在安装期显式选择，默认仍为
-//!   [`FusionPolicy::REFERENCE`]。
+//! 比较两种动态布局在相同 JIT 系统上的表现。
 //!
 //! 复用 `incubator` 夹具的 engine/lab 声明与视图，并以同一夹具组件在内存中编译
 //! 两条同阶段（`engine:simulate`）的兼容规则：
@@ -12,20 +6,20 @@
 //! - `lab:heat_down`：`enabled && target_mc < current_mc`。
 //!
 //! 二者查询、读取字段集合、周期（5 固定步）与动作相同，条件互斥，同一到期步
-//! 最多一条规则写入 `current_mc`，满足融合候选的兼容条件且不会产生重复写冲突。
+//! 最多一条规则写入 `current_mc`，不会产生重复写冲突。
 //! 基准把偶数下标主体的 `target_mc` 保持夹具默认高温（`lab:heat_up` 触发），奇数
 //! 下标主体设为更低的 `target_mc`（`lab:heat_down` 触发），使两条兼容规则都真实
 //! 写入且互斥。`lab:heater` 的 bool `enabled`（ID 1）与 i32 `step_mc`（ID 2）交错
 //! 相邻，`FieldIdOrder` 与 `AlignedCompact` 会为二者产生不同的物理偏移，而逻辑值
 //! 不变。
 //!
-//! 计时前对每个规模执行真实 `FixedUpdate` 逐步对照：四个组合（2 布局 × 2 融合）
+//! 计时前对每个规模执行真实 `FixedUpdate` 逐步对照：两种布局
 //! 都必须与 `FieldIdOrder + 独立` 参考等价。1,000 主体逐步比较完整 [`capture`]
 //! 逻辑快照（不超过 `MAX_ENTITIES` / `MAX_RULE_TIMERS`）；10,000 主体超过有界快照
 //! 上限，不触发 `capture`，改为按稳定 ID 逐主体核对全部夹具字段、权威固定步时钟、
 //! 固定步长、稳定 ID 发号器与真实规则到期计时状态。同时对两个观察者（所有者 /
 //! 非所有者订阅者）刷新授权目录与投影，逐项比较可见字段、私有字段隐藏
-//! （`target_mc` / `setpoint_c`）、投影帧内容与增量语义，确认布局与融合不改变
+//! （`target_mc` / `setpoint_c`）、投影帧内容与增量语义，确认布局不改变
 //! 可见性。10,000 主体投影使用覆盖冷热主体和首尾的确定性样本，样本更新数、
 //! 分片数与目录/组件/字段计数均不超过公开线协议上限，不提高任何上限。
 //!
@@ -60,7 +54,7 @@ use game_engine::projection::{
     MAX_WIRE_CHUNKS, MAX_WIRE_COMPONENTS, MAX_WIRE_FIELDS_PER_COMPONENT, MAX_WIRE_UPDATES,
 };
 use game_engine::sim::DEFAULT_FIXED_HZ;
-use game_engine::simulation::runtime::{capture, install_with_fusion_policy, FusionPolicy};
+use game_engine::simulation::runtime::{capture, install};
 use game_engine::simulation::{state, Budget};
 use game_engine::snapshot::{MAX_ENTITIES, MAX_RULE_TIMERS};
 
@@ -201,52 +195,23 @@ enum LayoutCase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FusionCase {
-    Independent,
-    Fused,
-}
-
-impl FusionCase {
-    fn policy(self) -> FusionPolicy {
-        match self {
-            Self::Independent => FusionPolicy::REFERENCE,
-            Self::Fused => FusionPolicy::FUSED,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Variant {
     layout: LayoutCase,
-    fusion: FusionCase,
 }
 
 impl Variant {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 2] = [
         Self {
             layout: LayoutCase::FieldIdOrder,
-            fusion: FusionCase::Independent,
-        },
-        Self {
-            layout: LayoutCase::FieldIdOrder,
-            fusion: FusionCase::Fused,
         },
         Self {
             layout: LayoutCase::AlignedCompact,
-            fusion: FusionCase::Independent,
-        },
-        Self {
-            layout: LayoutCase::AlignedCompact,
-            fusion: FusionCase::Fused,
         },
     ];
-
     fn label(self) -> &'static str {
-        match (self.layout, self.fusion) {
-            (LayoutCase::FieldIdOrder, FusionCase::Independent) => "field_id_order_independent",
-            (LayoutCase::FieldIdOrder, FusionCase::Fused) => "field_id_order_fused",
-            (LayoutCase::AlignedCompact, FusionCase::Independent) => "aligned_compact_independent",
-            (LayoutCase::AlignedCompact, FusionCase::Fused) => "aligned_compact_fused",
+        match self.layout {
+            LayoutCase::FieldIdOrder => "field_id_order_independent",
+            LayoutCase::AlignedCompact => "aligned_compact_independent",
         }
     }
 }
@@ -266,13 +231,8 @@ impl VariantHarness {
         if variant.layout == LayoutCase::AlignedCompact {
             DynamicWorld::enable_compact_layout(app.world_mut()).expect("显式启用紧凑动态布局");
         }
-        let dynamic = install_with_fusion_policy(
-            &mut app,
-            simulation,
-            Budget::default(),
-            variant.fusion.policy(),
-        )
-        .expect("安装 variants 模拟运行时");
+        let dynamic =
+            install(&mut app, simulation, Budget::default()).expect("安装 variants 模拟运行时");
         app.finish();
         app.cleanup();
 
@@ -740,7 +700,7 @@ fn assert_visibility_semantics(snapshot: &VisibilitySnapshot, projected_n: usize
     }
 }
 
-fn assert_logical_equivalence(harnesses: &[VariantHarness; 4], n: usize, step: usize) {
+fn assert_logical_equivalence(harnesses: &[VariantHarness; 2], n: usize, step: usize) {
     let reference_world = harnesses[0].app.world();
     let reference_state = state(reference_world).expect("已安装 SimulationState");
     let reference_tick = reference_state.tick();
@@ -849,7 +809,7 @@ fn assert_logical_equivalence(harnesses: &[VariantHarness; 4], n: usize, step: u
 }
 
 fn compare_step(
-    harnesses: &mut [VariantHarness; 4],
+    harnesses: &mut [VariantHarness; 2],
     probes: &mut [VisibilityProbe],
     n: usize,
     projected_n: usize,
@@ -887,7 +847,7 @@ fn compare_step(
 }
 
 fn verify_equivalence(
-    harnesses: &mut [VariantHarness; 4],
+    harnesses: &mut [VariantHarness; 2],
     compiled: &CompiledSimulation,
     n: usize,
 ) {

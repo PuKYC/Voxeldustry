@@ -31,8 +31,6 @@ cranelift-module = { version = "=0.130.2", optional = true }
 
 [features]
 default = ["jit"]
-# 仅在对照基准中允许安装旧参考与模板求值器。
-validation = []
 jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module"]
 # Actor 状态机（上游要求 Rust 1.98）。
 actor = ["dep:actor_runtime"]
@@ -76,7 +74,7 @@ required-features = ["voxel", "physics"]
 [[bench]]
 name = "simulation"
 harness = false
-required-features = ["jit", "validation"]
+required-features = ["jit"]
 
 [lints]
 workspace = true

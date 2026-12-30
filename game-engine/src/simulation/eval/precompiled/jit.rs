@@ -24,7 +24,7 @@ mod native;
     any(target_os = "linux", target_os = "windows", target_os = "macos")
 )))]
 mod native {
-    pub(super) enum Code {}
+    pub(super) struct Code;
     impl Code {
         pub(super) fn batch(
             &self,
@@ -34,13 +34,13 @@ mod native {
             _: &mut [u32],
             _: &mut [i32],
         ) -> Option<usize> {
-            match *self {}
+            None
         }
         pub(super) fn compile(_: &super::PrecompiledRule) -> Option<Self> {
             None
         }
         pub(super) fn invoke(&self, _: &[i32], _: bool, _: &mut [i32]) -> i32 {
-            match *self {}
+            0
         }
     }
 }
@@ -105,8 +105,6 @@ pub(in crate::simulation) enum BoundRule {
     Interval(NativeOperator<false>),
     OnEnter(NativeOperator<true>),
     External(ExternalOperator),
-    #[cfg(any(test, feature = "validation"))]
-    Template(TemplateOperator),
 }
 
 struct BoundRuleData {
@@ -253,27 +251,7 @@ impl BoundOperator for ExternalOperator {
     }
 }
 
-/// 对照路径使用的模板算子，仅在测试或验证特性中编译。
-#[cfg(any(test, feature = "validation"))]
-pub(in crate::simulation) struct TemplateOperator {
-    data: BoundRuleData,
-}
-
-#[cfg(any(test, feature = "validation"))]
-impl BoundOperator for TemplateOperator {
-    fn apply(
-        &mut self,
-        tick: u64,
-        active: Option<Active>,
-        values: &[DynamicValue],
-        result: &mut ActionResult,
-    ) -> Result<Option<Active>, EvalError> {
-        let rule = &self.data.rule;
-        let fields = bound_fields(&self.data.slots, values);
-        rule.evaluate_slots(None, tick, active, fields, &mut self.data.scratch, result)
-    }
-}
-
+/// 安装期绑定规则、后端和字段槽位。
 impl PrecompiledRule {
     /// 安装期绑定单条规则、后端和字段槽位；每个系统持有独立暂存区。
     pub(in crate::simulation) fn bind_operator(
@@ -300,11 +278,6 @@ impl PrecompiledRule {
                 data: BoundRuleData::new(self, slots),
                 code: Arc::clone(code),
             }),
-            #[cfg(any(test, feature = "validation"))]
-            None => BoundRule::Template(TemplateOperator {
-                data: BoundRuleData::new(self, slots),
-            }),
-            #[cfg(not(any(test, feature = "validation")))]
             None => {
                 unreachable!("compile_backend rejects missing kernels before system construction")
             }
@@ -340,7 +313,14 @@ impl Kernel {
             .ok_or_else(|| "Cranelift JIT unavailable or compilation failed; register a RuleBackendProvider before installation".into())
     }
 
-    /// 有错误时不发布写入意图，不通过其他执行器重放。
+    #[cfg(test)]
+    pub(super) fn native(rule: &PrecompiledRule) -> Self {
+        Self(Implementation::Cranelift(Arc::new(
+            native::Code::compile(rule).expect("JIT"),
+        )))
+    }
+
+    #[cfg(test)]
     pub(super) fn evaluate(
         &self,
         rule: &PrecompiledRule,

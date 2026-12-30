@@ -129,7 +129,7 @@ jobs:
           cargo run --locked -p game-engine --no-default-features --example check_simulation -- \
             --execution-plan --layout-report "$fixture" > "$RUNNER_TEMP/plan.txt"
           grep -F 'factory:produce' "$RUNNER_TEMP/plan.txt"
-          grep -F 'candidate' "$RUNNER_TEMP/plan.txt"
+          grep -F 'Cranelift JIT' "$RUNNER_TEMP/plan.txt"
           cargo run --locked -p game-engine --no-default-features --example simulation_schema -- \
             "$fixture" > "$RUNNER_TEMP/schema.json"
           jq -e '.schema_version == 2 and (.packages | length == 1) and
@@ -206,7 +206,7 @@ jobs:
             grep -m1 "model name" /proc/cpuinfo || true
           } > target/criterion-reference/metadata.txt
           # 编译 cranelift JIT 会显著增加构建时间，超时已相应放宽。
-          cargo bench --locked -p game-engine --no-default-features --features jit,validation --bench simulation -- \
+          cargo bench --locked -p game-engine --no-default-features --features jit --bench simulation -- \
             --warm-up-time 1 \
             --measurement-time 2 \
             --sample-size 10 \

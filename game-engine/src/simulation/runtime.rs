@@ -13,7 +13,7 @@ use bevy::ecs::component::ComponentId;
 use bevy::prelude::*;
 use bevy::time::Fixed;
 
-use super::eval::precompiled::{EvalPolicy, Kernel, PrecompiledRule};
+use super::eval::precompiled::{Kernel, PrecompiledRule};
 use super::eval::{ActionResult, EvalError, FieldKey, HostRequestIntent, WriteIntent};
 use crate::definition::rules::HostRequestArgument;
 use crate::definition::{
@@ -26,22 +26,23 @@ use crate::sim::{EngineSet, EngineSetPlugin, DEFAULT_FIXED_HZ};
 
 mod checkpoint;
 mod direct;
+#[cfg(test)]
+pub(crate) use direct::ReferenceWorld;
 pub mod execution_plan;
-pub mod fusion;
+#[cfg(test)]
+mod factory_tests;
 pub mod trace;
 pub use checkpoint::{
     capture, restore, restore_candidate, restore_candidate_ordered,
     restore_candidate_ordered_with_host, restore_candidate_with_host, CheckpointError,
 };
 pub use execution_plan::{
-    build_candidate_execution_plan_report, build_default_execution_plan_report,
-    build_execution_plan_report, collect_rule_access_set, render_execution_plan_report,
-    CommitSystemPlan, DependencyKind, EvaluationKind, EvaluationPath, EvaluationSystemPlan,
-    ExecutionPlanPolicy, ExecutionPlanReport, ExecutionPlanVariant, LayoutAnalysisRelation,
-    ObservationSystemPlan, PhaseExecutionPlan, RuleAccessSet, RuleDependency, RuleExecutionPlan,
-    RuleHostRequestPlan, SerialBarrier, SerialBarrierKind, EXECUTION_PLAN_SCHEMA_VERSION,
+    build_default_execution_plan_report, build_execution_plan_report, collect_rule_access_set,
+    render_execution_plan_report, CommitSystemPlan, DependencyKind, EvaluationKind, EvaluationPath,
+    EvaluationSystemPlan, ExecutionPlanReport, LayoutAnalysisRelation, ObservationSystemPlan,
+    PhaseExecutionPlan, RuleAccessSet, RuleDependency, RuleExecutionPlan, RuleHostRequestPlan,
+    SerialBarrier, SerialBarrierKind, EXECUTION_PLAN_SCHEMA_VERSION,
 };
-pub use fusion::{install_with_fusion_policy, FusionPolicy};
 pub use trace::{
     RuleTrace, RuleTraceAction, RuleTraceCommand, RuleTraceConflict, RuleTraceRecord,
     SimulationTrace, TraceAction, TraceCommand, TraceConflict, TraceRecord, DEFAULT_TRACE_CAPACITY,
@@ -680,7 +681,6 @@ struct ColumnPublication {
     old: Option<Active>,
 }
 
-#[cfg(any(test, feature = "validation"))]
 #[derive(Resource, Default)]
 struct ColumnCommits {
     batches: usize,
@@ -695,16 +695,14 @@ pub(crate) fn immediate_commits(world: &World) -> usize {
         .map_or(0, |c| c.immediate)
 }
 
-/// 验证用：成功通过密集列事务提交的批次数，不计入规范模拟状态。
-#[cfg(any(test, feature = "validation"))]
+/// 诊断用：成功通过密集列事务提交的批次数，不计入规范模拟状态。
 pub fn column_commits(world: &World) -> usize {
     world
         .get_resource::<ColumnCommits>()
         .map_or(0, |c| c.batches)
 }
 
-/// 验证用：已成功写入的密集列行数（累计），不进入规范快照。
-#[cfg(any(test, feature = "validation"))]
+/// 诊断用：已成功写入的密集列行数（累计），不进入规范快照。
 pub fn column_writes(world: &World) -> usize {
     world
         .get_resource::<ColumnCommits>()
@@ -953,19 +951,8 @@ fn compile_backend(
     app: &App,
     simulation: &CompiledSimulation,
 ) -> Result<Vec<RuleRuntime>, InstallError> {
-    let policy = app
-        .world()
-        .get_resource::<EvalPolicy>()
-        .copied()
-        .unwrap_or_default();
-    if !cfg!(any(test, feature = "validation")) && !policy.automatic() {
-        return Err(InstallError::Backend {
-            rule: "<policy>".into(),
-            reason: "comparison evaluators require the validation feature".into(),
-        });
-    }
-    let mut rules = build_rule_runtimes(simulation, policy);
-    if policy.automatic() {
+    let mut rules = build_rule_runtimes(simulation);
+    {
         let provider = app.world().get_resource::<super::RuleBackendProvider>();
         for rule in &mut rules {
             let ir = rule
@@ -1166,26 +1153,14 @@ pub fn install(
             schedule.add_build_pass(direct::CheckIsolation);
         });
     }
-    fusion::install_phase(
-        app,
-        RulePhase::EngineSimulate,
-        RuntimeSet::SimulateEvaluate,
-        &simulate_indices,
-    );
-    fusion::install_phase(
-        app,
-        RulePhase::EngineReaction,
-        RuntimeSet::ReactionEvaluate,
-        &reaction_indices,
-    );
     Ok(dynamic)
 }
 
-fn build_rule_runtimes(simulation: &CompiledSimulation, policy: EvalPolicy) -> Vec<RuleRuntime> {
+fn build_rule_runtimes(simulation: &CompiledSimulation) -> Vec<RuleRuntime> {
     simulation
         .rules()
         .rules()
-        .map(|plan| build_rule_runtime(plan, policy))
+        .map(|plan| build_rule_runtime(plan))
         .collect()
 }
 
@@ -1197,14 +1172,14 @@ fn phase_rule_indices(rules: &[RuleRuntime], phase: RulePhase) -> Vec<usize> {
         .collect()
 }
 
-fn build_rule_runtime(plan: &RulePlan, policy: EvalPolicy) -> RuleRuntime {
+fn build_rule_runtime(plan: &RulePlan) -> RuleRuntime {
     RuleRuntime {
         id: plan.id.clone(),
         priority: plan.priority,
         phase: plan.phase,
         query: plan.query.all.iter().map(|item| item.type_id).collect(),
         plan: plan.clone(),
-        precompiled: policy.compile(plan),
+        precompiled: PrecompiledRule::compile(plan),
         kernel: None,
     }
 }
@@ -1544,110 +1519,6 @@ fn dynamic_fault(
     }
 }
 
-fn evaluate_rule_at(
-    rule_index: usize,
-    phase: RulePhase,
-    data: &RuntimeData,
-    observation: &SharedObservation,
-    state: &SimulationState,
-) -> Result<RulePublication, RuntimeFault> {
-    let snapshot = observation
-        .get(phase)
-        .ok_or(RuntimeFault::MissingObservation)?;
-    let rule = data
-        .rules
-        .get(rule_index)
-        .ok_or(RuntimeFault::Internal("rule index out of bounds"))?;
-    let observed = &snapshot
-        .rules
-        .get(rule_index)
-        .ok_or(RuntimeFault::Internal("observation rule mismatch"))?
-        .batch;
-    evaluate_batch(
-        rule_index,
-        rule,
-        observed,
-        snapshot.tick,
-        state,
-        data.budget,
-    )
-}
-
-fn evaluate_batch(
-    rule_index: usize,
-    rule: &RuleRuntime,
-    observed: &RuleReadBatch,
-    tick: u64,
-    state: &SimulationState,
-    budget: Budget,
-) -> Result<RulePublication, RuntimeFault> {
-    let mut subjects = Vec::with_capacity(observed.subjects.len());
-    let mut actions = ActionResult::default();
-    let mut scratch = rule.precompiled.as_ref().map(PrecompiledRule::scratch);
-    let mut timers = state.timers(&rule.id).peekable();
-    for &(StableEntityId(stable_id), entity, offset) in &observed.subjects {
-        // 两路均按稳定 ID 升序，跳过已移除主体，避免每主体查树。
-        while timers.peek().is_some_and(|(id, _)| *id < stable_id) {
-            timers.next();
-        }
-        let active = timers
-            .next_if(|(id, _)| *id == stable_id)
-            .map(|(_, active)| active);
-        let writes_start = actions.writes.len();
-        let requests_start = actions.requests.len();
-        let read = |address: &crate::definition::FieldAddress| {
-            let slot = observed
-                .keys
-                .binary_search(&(address.component_id, address.field_id))
-                .ok()?;
-            field_value(observed.values[offset + slot])
-        };
-        let next_active = match (rule.precompiled.as_ref(), scratch.as_mut()) {
-            (Some(compiled), Some(scratch)) => compiled.evaluate_slots(
-                rule.kernel.as_ref(),
-                tick,
-                active,
-                compiled.addresses().map(read),
-                scratch,
-                &mut actions,
-            ),
-            #[cfg(any(test, feature = "validation"))]
-            _ => super::eval::evaluate_into(&rule.plan, tick, active, read, &mut actions),
-            #[cfg(not(any(test, feature = "validation")))]
-            _ => Err(EvalError::InvalidTriggerState),
-        }
-        .map_err(|error| RuntimeFault::Evaluation {
-            rule: rule.id.clone(),
-            stable_id,
-            error,
-        })?;
-        let command_count = actions.writes.len().saturating_add(actions.requests.len());
-        let total = state.step_commands.saturating_add(command_count);
-        if total > budget.max_commands {
-            return Err(RuntimeFault::BudgetExceeded {
-                stage: RuntimeStage::Evaluate,
-                resource: "commands",
-                limit: budget.max_commands,
-                actual: total,
-            });
-        }
-        subjects.push(SubjectOutcome {
-            stable_id,
-            entity,
-            next_active,
-            writes: writes_start..actions.writes.len(),
-            requests: requests_start..actions.requests.len(),
-        });
-    }
-    Ok(RulePublication {
-        column: None,
-        rule_index,
-        tick,
-        subjects,
-        actions,
-    })
-}
-
 struct MergedWrite<'a> {
     rule_index: usize,
     subject: &'a SubjectOutcome,
@@ -1884,7 +1755,6 @@ impl ColumnPublication {
                 outputs,
             )
         };
-        #[cfg(any(test, feature = "validation"))]
         if committed {
             let mut counters = world.get_resource_or_init::<ColumnCommits>();
             counters.batches = counters.batches.wrapping_add(1);

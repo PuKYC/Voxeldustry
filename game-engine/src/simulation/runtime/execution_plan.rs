@@ -1,85 +1,18 @@
-//! RFC §14.3 执行计划报告：只读解释真实安装路径使用的规则运行时、观察顺序、
-//! 独立/融合求值批次、提交合并、串行屏障与规则间依赖。
-//!
-//! 本模块直接复用安装阶段使用的 [`build_rule_runtimes`]、[`phase_rule_indices`]、
-//! [`super::fusion::plan_batches`] 与真实求值路径记录，不维护第二套调度器，
-//! 也不安装 `World` 或推进固定步。默认策略与候选策略分别标注，候选仅报告不切换默认。
+//! RFC §14.3：系统工厂的规则访问、阶段屏障、提交与依赖。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
-use super::fusion::{fusion_blocker, plan_batches, EvalBatch, FusionPolicy};
 use super::{build_rule_runtimes, phase_rule_indices, RuntimeSet};
 use crate::definition::rules::HostRequestArgument;
 use crate::definition::{
     ActionPlan, CompiledSimulation, ConditionPlan, RulePhase, RulePlan, TriggerPlan, ValueExpr,
 };
-use crate::simulation::eval::precompiled::EvalPolicy;
 
 /// 执行计划报告结构版本。
 pub const EXECUTION_PLAN_SCHEMA_VERSION: u32 = 1;
 /// 依赖图条目上限；达到上限后停止枚举并在报告中标记不完整。
 pub const MAX_EXECUTION_PLAN_DEPENDENCIES: usize = 8_192;
-
-/// 执行计划所用的安装期策略：求值候选与融合候选分别记录。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExecutionPlanPolicy {
-    pub eval: EvalPolicy,
-    pub fusion: FusionPolicy,
-}
-
-impl ExecutionPlanPolicy {
-    /// 安装默认策略（宿主后端或 Cranelift、每规则独立系统）。
-    pub const DEFAULT: Self = Self {
-        eval: EvalPolicy::AUTO,
-        fusion: FusionPolicy::REFERENCE,
-    };
-    /// 显式候选策略（预编译求值 + 融合二元组，仅用于报告或显式安装）。
-    pub const CANDIDATE: Self = Self {
-        eval: EvalPolicy::PRECOMPILED_STEP_TOWARD,
-        fusion: FusionPolicy::FUSED,
-    };
-
-    /// 该策略是否为安装默认参考路径。
-    #[must_use]
-    pub const fn is_default(self) -> bool {
-        self.eval.automatic() && !self.fusion.enabled()
-    }
-
-    /// 默认与候选的明确标签。
-    #[must_use]
-    pub const fn variant(self) -> ExecutionPlanVariant {
-        if self.is_default() {
-            ExecutionPlanVariant::Default
-        } else {
-            ExecutionPlanVariant::Candidate
-        }
-    }
-}
-
-impl Default for ExecutionPlanPolicy {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-/// 报告对应默认参考路径还是候选策略。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExecutionPlanVariant {
-    Default,
-    Candidate,
-}
-
-impl ExecutionPlanVariant {
-    /// 稳定可读标签。
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default(宿主后端或 Cranelift JIT)",
-            Self::Candidate => "candidate(候选，仅报告未切换默认)",
-        }
-    }
-}
 
 /// 规则触发的宿主请求动作计划。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,7 +68,7 @@ pub fn collect_rule_access_set(plan: &RulePlan) -> RuleAccessSet {
             } => {
                 let field = field_address(write);
                 writes.insert(field.clone());
-                // 求值读取旧值；RuleReadQuery 与参考求值器都把它纳入读取集合。
+                // 求值读取旧值；RuleReadQuery 与动作都把它纳入读取集合。
                 reads.insert(field);
                 collect_expr_reads(target, &mut reads);
                 collect_expr_reads(step, &mut reads);
@@ -186,11 +119,10 @@ pub struct ObservationSystemPlan {
     pub query_components: Vec<String>,
 }
 
-/// 求值系统形态：独立单规则或融合固定二元组。
+/// 工厂为每条规则绑定独立系统。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvaluationKind {
     Independent,
-    FusedPair,
 }
 
 impl EvaluationKind {
@@ -198,12 +130,11 @@ impl EvaluationKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Independent => "independent(独立)",
-            Self::FusedPair => "fused_pair(融合二元组)",
         }
     }
 }
 
-/// 单个真实求值系统（由安装期 `install_single`/`install_pair` 生成）的计划。
+/// 安装时生成的求值系统计划。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvaluationSystemPlan {
     pub kind: EvaluationKind,
@@ -240,17 +171,14 @@ pub struct RuleExecutionPlan {
     pub observe_system: String,
     pub evaluation_system: String,
     pub evaluation_kind: EvaluationKind,
-    pub fused_partner: Option<String>,
     pub evaluation_path: EvaluationPath,
     pub evaluation_path_note: String,
 }
 
-/// 求值器路径：参考解释求值或预编译模板候选。
+/// 编译后端。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvaluationPath {
     Backend,
-    Reference,
-    PrecompiledCandidate,
 }
 
 impl EvaluationPath {
@@ -258,8 +186,6 @@ impl EvaluationPath {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Backend => "backend(安装时编译，无隐式回退)",
-            Self::Reference => "reference(参考求值器 evaluate_active)",
-            Self::PrecompiledCandidate => "candidate(预编译固定槽位 + step_toward_i32 模板)",
         }
     }
 }
@@ -358,8 +284,6 @@ pub struct LayoutAnalysisRelation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutionPlanReport {
     pub schema_version: u32,
-    pub variant: ExecutionPlanVariant,
-    pub policy: ExecutionPlanPolicy,
     pub identity_bytes: usize,
     pub phases: Vec<PhaseExecutionPlan>,
     pub serial_barriers: Vec<SerialBarrier>,
@@ -374,8 +298,8 @@ pub struct ExecutionPlanReport {
 impl ExecutionPlanReport {
     /// 按真实安装路径规划逻辑构造报告；只读，不安装或运行 `World`。
     #[must_use]
-    pub fn build(simulation: &CompiledSimulation, policy: ExecutionPlanPolicy) -> Self {
-        build_execution_plan_report(simulation, policy)
+    pub fn build(simulation: &CompiledSimulation) -> Self {
+        build_execution_plan_report(simulation)
     }
 
     /// 阶段计划查询。
@@ -412,27 +336,16 @@ impl fmt::Display for ExecutionPlanReport {
     }
 }
 
-/// 构造默认参考路径的执行计划报告。
+/// 构造系统工厂的执行计划报告。
 #[must_use]
 pub fn build_default_execution_plan_report(simulation: &CompiledSimulation) -> ExecutionPlanReport {
-    build_execution_plan_report(simulation, ExecutionPlanPolicy::DEFAULT)
+    build_execution_plan_report(simulation)
 }
 
-/// 构造显式候选策略的执行计划报告（仅报告，不切换安装默认）。
+/// 只读构造系统工厂执行计划。
 #[must_use]
-pub fn build_candidate_execution_plan_report(
-    simulation: &CompiledSimulation,
-) -> ExecutionPlanReport {
-    build_execution_plan_report(simulation, ExecutionPlanPolicy::CANDIDATE)
-}
-
-/// 按给定策略构造执行计划报告；直接复用真实规则运行时构造与批次规划函数。
-#[must_use]
-pub fn build_execution_plan_report(
-    simulation: &CompiledSimulation,
-    policy: ExecutionPlanPolicy,
-) -> ExecutionPlanReport {
-    let rules = build_rule_runtimes(simulation, policy.eval);
+pub fn build_execution_plan_report(simulation: &CompiledSimulation) -> ExecutionPlanReport {
+    let rules = build_rule_runtimes(simulation);
     let access_sets: Vec<RuleAccessSet> = rules
         .iter()
         .map(|rule| collect_rule_access_set(&rule.plan))
@@ -446,14 +359,8 @@ pub fn build_execution_plan_report(
         (RulePhase::EngineSimulate, &simulate_indices),
         (RulePhase::EngineReaction, &reaction_indices),
     ] {
-        let phase_plan = build_phase_plan(
-            phase,
-            indices,
-            &rules,
-            &access_sets,
-            policy,
-            &mut serial_barriers,
-        );
+        let phase_plan =
+            build_phase_plan(phase, indices, &rules, &access_sets, &mut serial_barriers);
         phases.push(phase_plan);
     }
     serial_barriers.push(SerialBarrier {
@@ -474,8 +381,6 @@ pub fn build_execution_plan_report(
     let identity_bytes = simulation.simulation_identity_bytes().len();
     ExecutionPlanReport {
         schema_version: EXECUTION_PLAN_SCHEMA_VERSION,
-        variant: policy.variant(),
-        policy,
         identity_bytes,
         phases,
         serial_barriers,
@@ -487,7 +392,7 @@ pub fn build_execution_plan_report(
             runtime_layout_changed: false,
             layout_report_execution_mode: "reference",
             identity_bytes,
-            explanation: "执行计划报告与参考布局分析读取同一冻结定义与规则读写集合（含 step_toward_i32 写字段隐式读取）；布局报告仅分析字段布局候选且不应用，本报告描述实际安装系统与依赖，不改变布局、候选策略或权威身份",
+            explanation: "执行计划报告与参考布局分析读取同一冻结定义与规则读写集合（含 step_toward_i32 写字段隐式读取）；布局报告仅分析字段布局候选且不应用，本报告描述实际安装系统与依赖，不改变布局或权威身份",
         },
     }
 }
@@ -497,7 +402,6 @@ fn build_phase_plan(
     indices: &[usize],
     rules: &[super::RuleRuntime],
     access_sets: &[RuleAccessSet],
-    policy: ExecutionPlanPolicy,
     barriers: &mut Vec<SerialBarrier>,
 ) -> PhaseExecutionPlan {
     let (observe_set, evaluate_set, commit_set, prefix) = match phase {
@@ -514,18 +418,13 @@ fn build_phase_plan(
             "reaction",
         ),
     };
-    let direct = super::direct::eligible(indices, rules, policy.fusion);
     let observation_systems: Vec<ObservationSystemPlan> = indices
         .iter()
         .enumerate()
         .map(|(serial_order, &rule_index)| ObservationSystemPlan {
             rule_id: rules[rule_index].id.clone(),
             rule_index,
-            system: if direct {
-                "reserve_query_budget（追踪时保留输入）"
-            } else {
-                "observe_rule"
-            },
+            system: "reserve_query_budget（追踪时保留输入）",
             rule_set: format!("RuleObserveSet({rule_index})"),
             set: observe_set,
             serial_order,
@@ -533,77 +432,17 @@ fn build_phase_plan(
         })
         .collect();
 
-    let batches = plan_batches(phase, indices, rules, policy.fusion);
-    let mut evaluation_systems = Vec::with_capacity(batches.len());
-    let mut rule_eval: Vec<Option<(String, EvaluationKind, Option<String>)>> =
-        vec![None; rules.len()];
-    let mut cursor = 0usize;
-    for (batch_index, batch) in batches.iter().enumerate() {
-        match *batch {
-            EvalBatch::Single(rule_index) => {
-                let rule = &rules[rule_index];
-                let decision = if !policy.fusion.enabled() {
-                    "默认参考策略：融合候选关闭，每规则独立系统".to_string()
-                } else if let Some(next_index) = indices.get(cursor + 1) {
-                    match fusion_blocker(phase, rule, &rules[*next_index]) {
-                        Some(blocker) => format!(
-                            "候选融合未配对：与下一条规则 {} 不兼容（{}），保持独立系统",
-                            rules[*next_index].id,
-                            blocker.label()
-                        ),
-                        None => {
-                            "候选融合未配对：沿用实际 plan_batches 结果保持独立系统".to_string()
-                        }
-                    }
-                } else {
-                    "候选融合未配对：阶段内无下一条规则".to_string()
-                };
-                let system = format!("evaluate_single[{}]({})", batch_index, rule.id);
-                evaluation_systems.push(EvaluationSystemPlan {
-                    kind: EvaluationKind::Independent,
-                    rules: vec![rule.id.clone()],
-                    rule_indices: vec![rule_index],
-                    system: if direct {
-                        "rule::<id>（独立 Bevy System，安装时绑定查询、槽位及算子）"
-                    } else {
-                        "evaluate_rule_at（独立单规则系统）"
-                    },
-                    set: evaluate_set,
-                    decision,
-                });
-                rule_eval[rule_index] = Some((system, EvaluationKind::Independent, None));
-                cursor += 1;
-            }
-            EvalBatch::Pair(first, second) => {
-                let first_rule = &rules[first];
-                let second_rule = &rules[second];
-                let system = format!(
-                    "evaluate_pair[{}]({}, {})",
-                    batch_index, first_rule.id, second_rule.id
-                );
-                let decision = "候选融合配对：同阶段、同触发计划且查询必需组件与完整读集合（含 step_toward_i32 写字段隐式读取）一致；批内依次调用 evaluate_rule_at 并分别发布槽位".to_string();
-                evaluation_systems.push(EvaluationSystemPlan {
-                    kind: EvaluationKind::FusedPair,
-                    rules: vec![first_rule.id.clone(), second_rule.id.clone()],
-                    rule_indices: vec![first, second],
-                    system: "evaluate_rule_at（融合二元组系统）",
-                    set: evaluate_set,
-                    decision,
-                });
-                rule_eval[first] = Some((
-                    system.clone(),
-                    EvaluationKind::FusedPair,
-                    Some(second_rule.id.clone()),
-                ));
-                rule_eval[second] = Some((
-                    system,
-                    EvaluationKind::FusedPair,
-                    Some(first_rule.id.clone()),
-                ));
-                cursor += 2;
-            }
-        }
-    }
+    let evaluation_systems = indices
+        .iter()
+        .map(|&rule_index| EvaluationSystemPlan {
+            kind: EvaluationKind::Independent,
+            rules: vec![rules[rule_index].id.clone()],
+            rule_indices: vec![rule_index],
+            system: "rule::<id>（独立 Bevy System，安装时绑定查询、槽位及算子）",
+            set: evaluate_set,
+            decision: "默认每规则独立系统；独占调度满足条件时合并列事务".into(),
+        })
+        .collect::<Vec<_>>();
 
     let mut merged_rules: Vec<&super::RuleRuntime> =
         indices.iter().map(|&index| &rules[index]).collect();
@@ -625,37 +464,11 @@ fn build_phase_plan(
         .map(|&rule_index| {
             let rule = &rules[rule_index];
             let access = &access_sets[rule_index];
-            let (evaluation_system, evaluation_kind, fused_partner) =
-                rule_eval[rule_index].clone().unwrap_or_else(|| {
-                    (
-                        format!("missing({})", rule.id),
-                        EvaluationKind::Independent,
-                        None,
-                    )
-                });
-            let (evaluation_path, evaluation_path_note) = if policy.eval.automatic() {
-                (
-                    EvaluationPath::Backend,
-                    "默认 Cranelift JIT；宿主可显式注册 RuleBackendProvider，缺少后端时拒绝安装"
-                        .into(),
-                )
-            } else if rule.precompiled.is_some() {
-                (
-                    EvaluationPath::PrecompiledCandidate,
-                    "候选：预编译固定字段槽位 + 通用 step_toward_i32 模板（安装期冻结）"
-                        .to_string(),
-                )
-            } else if policy.eval.enabled() {
-                (
-                    EvaluationPath::Reference,
-                    "候选已请求但规则形态不支持预编译，回退参考求值器 evaluate_active".to_string(),
-                )
-            } else {
-                (
-                    EvaluationPath::Reference,
-                    "默认参考求值器 evaluate_active（预编译候选未启用）".to_string(),
-                )
-            };
+            let evaluation_system = format!("rule::{}", rule.id);
+            let evaluation_kind = EvaluationKind::Independent;
+            let evaluation_path = EvaluationPath::Backend;
+            let evaluation_path_note =
+                "Cranelift JIT；宿主可显式注册 RuleBackendProvider，缺少后端时拒绝安装".into();
             RuleExecutionPlan {
                 rule_id: rule.id.clone(),
                 rule_index,
@@ -666,17 +479,9 @@ fn build_phase_plan(
                 reads: access.reads.clone(),
                 writes: access.writes.clone(),
                 host_requests: access.host_requests.clone(),
-                observe_system: format!(
-                    "{}[RuleObserveSet({rule_index})]",
-                    if direct {
-                        "reserve_query_budget"
-                    } else {
-                        "observe_rule"
-                    }
-                ),
+                observe_system: format!("reserve_query_budget[RuleObserveSet({rule_index})]"),
                 evaluation_system,
                 evaluation_kind,
-                fused_partner,
                 evaluation_path,
                 evaluation_path_note,
             }
@@ -1008,23 +813,7 @@ fn host_argument_label(argument: HostRequestArgument) -> String {
 pub fn render_execution_plan_report(report: &ExecutionPlanReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "执行计划报告 schema={}", report.schema_version);
-    let _ = writeln!(out, "变体: {}", report.variant.label());
-    let _ = writeln!(
-        out,
-        "安装期策略: eval={} fusion={}（仅报告；不安装 World/不推进固定步；候选不切换默认）",
-        if report.policy.eval.automatic() {
-            "AUTO"
-        } else if report.policy.eval.enabled() {
-            "PRECOMPILED_STEP_TOWARD"
-        } else {
-            "REFERENCE"
-        },
-        if report.policy.fusion.enabled() {
-            "FUSED"
-        } else {
-            "REFERENCE"
-        }
-    );
+    let _ = writeln!(out, "安装期后端: 宿主后端或 Cranelift JIT");
     let _ = writeln!(out, "权威身份字节数: {}", report.identity_bytes);
     for phase in &report.phases {
         render_phase(&mut out, phase);
@@ -1144,11 +933,10 @@ fn render_phase(out: &mut String, phase: &PhaseExecutionPlan) {
         }
         let _ = writeln!(
             out,
-            "      observe_system={} evaluation_system={} evaluation_kind={} fused_partner={}",
+            "      observe_system={} evaluation_system={} evaluation_kind={}",
             rule.observe_system,
             rule.evaluation_system,
             rule.evaluation_kind.label(),
-            rule.fused_partner.as_deref().unwrap_or("无")
         );
         let _ = writeln!(
             out,
@@ -1320,13 +1108,7 @@ mod tests {
     fn default_report_uses_real_planner_and_complete_access_sets() {
         let simulation = plan_simulation();
         let report = build_default_execution_plan_report(&simulation);
-        assert_eq!(
-            report,
-            build_execution_plan_report(&simulation, ExecutionPlanPolicy::DEFAULT)
-        );
-        assert_eq!(report.variant, ExecutionPlanVariant::Default);
-        assert_eq!(report.policy.eval, EvalPolicy::AUTO);
-        assert!(!report.policy.fusion.enabled());
+        assert_eq!(report, build_execution_plan_report(&simulation));
 
         let simulate = report.phase(RulePhase::EngineSimulate).unwrap();
         assert_eq!(
@@ -1379,7 +1161,6 @@ mod tests {
         );
         assert_eq!(sim_a.evaluation_path, EvaluationPath::Backend);
         assert_eq!(sim_a.evaluation_kind, EvaluationKind::Independent);
-        assert_eq!(sim_a.fused_partner, None);
 
         let reaction = report.rule("lab:react_req").unwrap();
         assert_eq!(reaction.host_requests.len(), 1);
@@ -1488,77 +1269,10 @@ mod tests {
         assert_eq!(report.layout_relation.identity_bytes, report.identity_bytes);
         let rendered = report.render();
         assert!(rendered.contains("执行计划报告 schema=1"));
-        assert!(rendered.contains("default(宿主后端或 Cranelift JIT)"));
+        assert!(rendered.contains("宿主后端或 Cranelift JIT"));
         assert!(rendered.contains("reads=[lab:heater.enabled, lab:heater.step_mc, lab:thermal.current_mc, lab:thermal.target_mc]"));
         assert!(rendered.contains("host_request #0 op=lab:react version=1"));
         assert!(rendered.contains("与参考布局分析的关系"));
-    }
-
-    #[test]
-    fn candidate_report_matches_actual_fused_batches_and_marks_precompiled_path() {
-        let simulation = plan_simulation();
-        let default = build_default_execution_plan_report(&simulation);
-        let candidate = build_candidate_execution_plan_report(&simulation);
-        assert_eq!(candidate.variant, ExecutionPlanVariant::Candidate);
-        assert!(candidate.policy.eval.enabled());
-        assert!(candidate.policy.fusion.enabled());
-
-        let simulate = candidate.phase(RulePhase::EngineSimulate).unwrap();
-        assert_eq!(
-            simulate
-                .evaluation_systems
-                .iter()
-                .map(|system| system.kind)
-                .collect::<Vec<_>>(),
-            vec![EvaluationKind::Independent, EvaluationKind::FusedPair]
-        );
-        assert_eq!(simulate.evaluation_systems[0].rules, vec!["lab:sim_a"]);
-        assert!(simulate.evaluation_systems[0]
-            .decision
-            .contains("触发计划不同"));
-        assert_eq!(
-            simulate.evaluation_systems[1].rules,
-            vec!["lab:sim_b", "lab:sim_c"]
-        );
-        assert!(simulate.evaluation_systems[1].decision.contains("融合配对"));
-
-        let sim_a = candidate.rule("lab:sim_a").unwrap();
-        assert_eq!(sim_a.evaluation_kind, EvaluationKind::Independent);
-        assert_eq!(sim_a.fused_partner, None);
-        assert_eq!(sim_a.evaluation_path, EvaluationPath::PrecompiledCandidate);
-        let sim_b = candidate.rule("lab:sim_b").unwrap();
-        assert_eq!(sim_b.evaluation_kind, EvaluationKind::FusedPair);
-        assert_eq!(sim_b.fused_partner.as_deref(), Some("lab:sim_c"));
-        assert_eq!(sim_b.evaluation_path, EvaluationPath::PrecompiledCandidate);
-        let sim_c = candidate.rule("lab:sim_c").unwrap();
-        assert_eq!(sim_c.evaluation_kind, EvaluationKind::FusedPair);
-        assert_eq!(sim_c.fused_partner.as_deref(), Some("lab:sim_b"));
-        assert_eq!(sim_c.evaluation_path, EvaluationPath::PrecompiledCandidate);
-
-        let reaction = candidate.rule("lab:react_req").unwrap();
-        assert_eq!(reaction.evaluation_kind, EvaluationKind::Independent);
-        // 宿主请求动作不支持预编译模板，候选下真实路径回退参考求值器。
-        assert_eq!(reaction.evaluation_path, EvaluationPath::Reference);
-        assert!(reaction.evaluation_path_note.contains("回退"));
-
-        // 融合与预编译只改变系统外壳/求值路径，不改变读写依赖与串行点；
-        // 融合后 simulate 求值系统由 3 个降为 2 个，屏障标注随真实系统数更新。
-        assert_eq!(candidate.dependencies, default.dependencies);
-        let mut expected_barriers = default.serial_barriers.clone();
-        let simulate_eval_to_commit = expected_barriers
-            .iter_mut()
-            .find(|barrier| {
-                barrier.kind == SerialBarrierKind::EvaluateToCommit
-                    && barrier.phase == Some(RulePhase::EngineSimulate)
-            })
-            .expect("simulate evaluate-to-commit barrier");
-        simulate_eval_to_commit.before = "RuntimeSet::SimulateEvaluate（2 个求值系统）".to_string();
-        assert_eq!(candidate.serial_barriers, expected_barriers);
-        let rendered = candidate.render();
-        assert!(rendered.contains("candidate(候选，仅报告未切换默认)"));
-        assert!(rendered.contains("FUSED"));
-        assert!(rendered.contains("PRECOMPILED_STEP_TOWARD"));
-        assert!(rendered.contains("fused_pair(融合二元组)"));
     }
 
     #[test]
