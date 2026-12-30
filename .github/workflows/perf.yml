@@ -1,6 +1,6 @@
 name: Perf
 
-# 两个互补的性能门禁。
+# JIT 跨平台一致性、模拟性能报告和两个互补的性能门禁。
 #
 #   bench         墙钟时间。同一台 runner 上交替跑「基线代码」和「当前代码」，
 #                 由 gate.py 按 thresholds.json 判定回归，抵消 runner 机型差异。
@@ -19,6 +19,7 @@ on:
       - "crates/**"
       - "game-core/**"
       - "game-engine/**"
+      - "tools/simulation_report.py"
       - ".github/workflows/perf.yml"
       - ".github/scripts/perf/**"
   push:
@@ -29,6 +30,7 @@ on:
       - "crates/**"
       - "game-core/**"
       - "game-engine/**"
+      - "tools/simulation_report.py"
       - ".github/workflows/perf.yml"
       - ".github/scripts/perf/**"
   workflow_dispatch:
@@ -52,6 +54,154 @@ env:
   RUST_TOOLCHAIN: "1.95"
 
 jobs:
+  jit_trajectory:
+    name: JIT trajectory (${{ matrix.name }})
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+          - name: windows-x86_64
+            os: windows-2022
+          - name: macos-arm64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          rustflags: ""
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Capture canonical JIT trajectory
+        env:
+          VOXELDUSTRY_JIT_TRAJECTORY: ${{ runner.temp }}/jit-trajectory.bin
+        run: cargo test --locked --release -p game-engine --no-default-features --features jit --lib jit_matches_reference_schedule
+
+      - name: Publish canonical JIT trajectory
+        uses: actions/upload-artifact@v4
+        with:
+          name: jit-trajectory-${{ matrix.name }}
+          path: ${{ runner.temp }}/jit-trajectory.bin
+          if-no-files-found: error
+
+  jit_determinism:
+    name: JIT determinism
+    permissions:
+      contents: read
+    needs: jit_trajectory
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: jit-trajectory-*
+      - name: Compare complete canonical snapshots for each tick
+        shell: bash
+        run: |
+          echo '## JIT 逐帧快照一致性（基准：Linux x86_64）' >> "$GITHUB_STEP_SUMMARY"
+          baseline=jit-trajectory-linux-x86_64/jit-trajectory.bin
+          status=0
+          for platform in windows-x86_64 macos-arm64; do
+            if test -s "$baseline" && cmp "$baseline" "jit-trajectory-$platform/jit-trajectory.bin"; then
+              echo "- $platform：一致" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- $platform：快照缺失或不一致" >> "$GITHUB_STEP_SUMMARY"
+              status=1
+            fi
+          done
+          exit "$status"
+
+  simulation_reference:
+    name: JIT performance (Criterion)
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          rustflags: ""
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: simulation-criterion
+          cache-on-failure: false
+
+      - name: Self-check simulation report generator
+        shell: bash
+        run: python3 -B tools/simulation_report.py --self-test
+
+      - name: Collect simulation Criterion reference data
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/criterion-reference
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "ref=$GITHUB_REF"
+            echo "runner=$RUNNER_OS/$RUNNER_ARCH"
+            rustc -Vv
+            grep -m1 "model name" /proc/cpuinfo || true
+          } > target/criterion-reference/metadata.txt
+          # 编译 cranelift JIT 会显著增加构建时间，超时已相应放宽。
+          cargo bench --locked -p game-engine --no-default-features --features jit --bench simulation -- \
+            --warm-up-time 1 \
+            --measurement-time 2 \
+            --sample-size 10 \
+            --nresamples 1000 2>&1 | tee target/criterion-reference/bench.log
+          test -f target/criterion/report/index.html
+          test -n "$(find target/criterion -name estimates.json -type f -print -quit)"
+
+      - name: Generate simulation reference summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/simulation_report.py \
+            --criterion-dir target/criterion \
+            --output-dir target/criterion-reference \
+            --strict
+
+      - name: Publish simulation reference job summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f target/criterion-reference/simulation-summary.md ]]; then
+            cat target/criterion-reference/simulation-summary.md >> "$GITHUB_STEP_SUMMARY"
+            if ! jq -e '.jit_acceptance.passed == true' target/criterion-reference/simulation-summary.json > /dev/null; then
+              echo "::warning::JIT 性能未达标或数据不完整，详见 Actions 摘要中的场景对比表"
+            fi
+          else
+            echo "模拟参考摘要缺失：未生成 target/criterion-reference/simulation-summary.md" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Upload simulation Criterion report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulation-criterion-${{ github.run_id }}
+          path: |
+            target/criterion/
+            target/criterion-reference/
+          if-no-files-found: error
+          retention-days: 30
+
   bench:
     name: Criterion A/B
     runs-on: ubuntu-24.04

@@ -86,16 +86,7 @@ jobs:
       # 与本地口径一致：godot-client-ext 依赖 Godot 运行时，测试环境中
       # 无法加载 gdext，故排除；该 crate 由下面 gdext/godot job 构建并做冒烟。
       - name: Test
-        env:
-          VOXELDUSTRY_JIT_TRAJECTORY: ${{ runner.temp }}/jit-trajectory.bin
         run: cargo test --no-fail-fast --workspace --exclude godot-client-ext
-
-      - name: Publish canonical JIT trajectory
-        uses: actions/upload-artifact@v4
-        with:
-          name: jit-trajectory-${{ matrix.name }}
-          path: ${{ runner.temp }}/jit-trajectory.bin
-          if-no-files-found: error
 
       - name: Test game-core with all features
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
@@ -150,102 +141,6 @@ jobs:
       - name: Replay saved rules with 1, 2, 4 and 8 threads
         if: ${{ !cancelled() }}
         run: cargo test --locked -p game-core --lib rules::tests::performance::replay_thread_counts -- --ignored --exact
-
-  jit_determinism:
-    needs: test
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: jit-trajectory-*
-      - name: Compare complete canonical snapshots for each tick
-        run: |
-          cmp jit-trajectory-linux-x86_64/jit-trajectory.bin jit-trajectory-windows-x86_64/jit-trajectory.bin
-          cmp jit-trajectory-linux-x86_64/jit-trajectory.bin jit-trajectory-macos-arm64/jit-trajectory.bin
-
-  # ---------------------------------------------------------------------------
-  # 模拟参考数据：push 时在独立 Linux runner 上采集 Criterion 墙钟参考数据并
-  # 上传报告。没有实际产出即失败，禁止在性能数据缺失/未知时放行优化结论。
-  # 采样强度与总时长均显式收紧，避免拖慢普通 CI。
-  # ---------------------------------------------------------------------------
-  simulation_reference:
-    name: Simulation reference Criterion
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          rustflags: ""
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: simulation-criterion
-          cache-on-failure: false
-
-      - name: Self-check simulation report generator
-        shell: bash
-        run: python3 -B tools/simulation_report.py --self-test
-
-      - name: Collect simulation Criterion reference data
-        timeout-minutes: 35
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p target/criterion-reference
-          {
-            echo "commit=$(git rev-parse HEAD)"
-            echo "ref=$GITHUB_REF"
-            echo "runner=$RUNNER_OS/$RUNNER_ARCH"
-            rustc -Vv
-            grep -m1 "model name" /proc/cpuinfo || true
-          } > target/criterion-reference/metadata.txt
-          # 编译 cranelift JIT 会显著增加构建时间，超时已相应放宽。
-          cargo bench --locked -p game-engine --no-default-features --features jit --bench simulation -- \
-            --warm-up-time 1 \
-            --measurement-time 2 \
-            --sample-size 10 \
-            --nresamples 1000 2>&1 | tee target/criterion-reference/bench.log
-          test -f target/criterion/report/index.html
-          test -n "$(find target/criterion -name estimates.json -type f -print -quit)"
-
-      - name: Generate simulation reference summary
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -B tools/simulation_report.py \
-            --criterion-dir target/criterion \
-            --output-dir target/criterion-reference \
-            --strict
-
-      - name: Publish simulation reference job summary
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ -f target/criterion-reference/simulation-summary.md ]]; then
-            cat target/criterion-reference/simulation-summary.md >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "模拟参考摘要缺失：未生成 target/criterion-reference/simulation-summary.md" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-      - name: Upload simulation Criterion report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: simulation-criterion-${{ github.run_id }}
-          path: |
-            target/criterion/
-            target/criterion-reference/
-          if-no-files-found: error
-          retention-days: 30
 
   # ---------------------------------------------------------------------------
   # 流式存档探针的准入：夜间默认分支必跑；PR 只在与运行时代码 / 构建相关时跑。
