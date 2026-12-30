@@ -218,17 +218,20 @@ func _test_states_and_fallback() -> void:
 func _test_hints() -> void:
 	_ensure_hint_events()
 	var context := { "target_kind": InputBindings.TARGET_NONE, "interact_enabled": false }
-	_check(InputBindings.hint_text(UiState.Scheme.TOUCH, CHANNELS, _states(), context) == "",
+	var layout := UiState.ActionLayout.CONTEXT
+	var entries := InputBindings.resolve_touch(layout, CHANNELS, _states(), context)
+	_check(InputBindings.hint_text(UiState.Scheme.TOUCH, layout, entries) == "",
 		"hint：触屏方案返回空串")
-	var text := InputBindings.hint_text(UiState.Scheme.KBM, CHANNELS, _states(), context)
+	var text := InputBindings.hint_text(UiState.Scheme.KBM, layout, entries)
 	_check(text.contains("Attack"), "hint：含 Attack（实际 \"%s\"）" % text)
 	_check(text.contains("LMB"), "hint：鼠标左键显示 LMB（实际 \"%s\"）" % text)
 	_check(text.contains("Place"), "hint：含 Place（实际 \"%s\"）" % text)
 	_check(text.contains("Jump"), "hint：含 Jump（实际 \"%s\"）" % text)
 	_check(text.contains("Space"), "hint：跳跃显示 Space（实际 \"%s\"）" % text)
 	_check(text.contains("[") and text.contains("]"), "hint：按键名带方括号")
-	var block_text := InputBindings.hint_text(UiState.Scheme.KBM, CHANNELS, _states(),
+	var block_entries := InputBindings.resolve_touch(layout, CHANNELS, _states(),
 		{ "target_kind": InputBindings.TARGET_BLOCK, "interact_enabled": false })
+	var block_text := InputBindings.hint_text(UiState.Scheme.KBM, layout, block_entries)
 	_check(block_text.contains("Break"), "hint+BLOCK：主提示变 Break（实际 \"%s\"）" % block_text)
 
 

@@ -1515,7 +1515,7 @@ mod tests {
             let store = world.resource::<SaveStore>();
             assert!(store.has_worker(), "SaveRoot 存在时必须起后台存档线程");
             let paths = world.resource::<WorldSavePaths>();
-            assert_eq!(paths.paths().root(), dir.path());
+            assert_eq!(paths.root(), dir.path());
         }
 
         // 显式停后台线程：App drop 前把 worker join 掉，避免测试进程漏线程。

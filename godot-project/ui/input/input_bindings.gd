@@ -10,18 +10,8 @@ extends RefCounted
 ##   primary = attack（target=BLOCK 时与 break_block 互换，主按钮仍是攻/破）
 ##   secondary = place_block，jump / interact / glide / flight 各一个。
 ## SPLIT 布局把三个工具动作拆成独立按钮，便于未来做自定义 HUD。
-##
-## UiState 新字段由 touch-settings 模块提供；这里用脚本反射读取（has_method /
-## 属性兜底），在字段尚未落地时退回到 CONTEXT / 1.0 / 0.75 / 右手，保证本模块
-## 可以独立跑测试，最终与 UiState 契约一致。
 
-const UI_STATE_SCRIPT: GDScript = preload("res://ui/ui_state.gd")
-
-## 动作簇布局。与 UiState.ActionLayout 数值一致。
-enum Layout {
-	CONTEXT = 0,
-	SPLIT = 1,
-}
+const Layout = UiState.ActionLayout
 
 ## Rust INTERACTION 载荷的 target 取值（game-core payload::INTERACTION_TARGET_*）。
 const TARGET_NONE := 0
@@ -65,60 +55,6 @@ const SLOTS_SPLIT: Array = [
 ## 键鼠 / 手柄提示里要展示的 role（主 / 副 / 跳跃；SPLIT 下展示三个工具动作）。
 const HINT_ROLES_CONTEXT: Array = ["primary", "secondary", "jump"]
 const HINT_ROLES_SPLIT: Array = ["attack", "break_block", "place_block", "jump"]
-
-
-# ───────────────────────── UiState 兼容读取 ─────────────────────────
-
-## 当前动作簇布局（UiState 字段缺失时回退 CONTEXT）。
-static func ui_layout() -> int:
-	if "action_layout" in UI_STATE_SCRIPT:
-		var value: Variant = UI_STATE_SCRIPT.get("action_layout")
-		if value is int or value is float:
-			return int(value)
-	return Layout.CONTEXT
-
-
-## 按钮缩放（UiState 字段缺失时回退 1.0）。
-static func ui_button_scale() -> float:
-	if "button_scale" in UI_STATE_SCRIPT:
-		var value: Variant = UI_STATE_SCRIPT.get("button_scale")
-		if value is int or value is float:
-			return maxf(0.05, float(value))
-	return 1.0
-
-
-## 按钮不透明度（UiState 字段缺失时回退 0.75）。
-static func ui_button_opacity() -> float:
-	if "button_opacity" in UI_STATE_SCRIPT:
-		var value: Variant = UI_STATE_SCRIPT.get("button_opacity")
-		if value is int or value is float:
-			return clampf(float(value), 0.05, 1.0)
-	return 0.75
-
-
-## 左手模式（UiState 字段缺失时回退右手）。
-static func ui_left_handed() -> bool:
-	if "left_handed" in UI_STATE_SCRIPT:
-		return bool(UI_STATE_SCRIPT.get("left_handed"))
-	return false
-
-
-## 单个动作按钮边长（像素）。优先用 UiState.action_button_units（已含 button_scale /
-## 平板放大 / 物理单位换算）；UiState 尚未落地时按 10mm 基准的近似像素兜底。
-static func ui_button_units(size_role: String) -> float:
-	if UI_STATE_SCRIPT.has_method("action_button_units"):
-		var value: Variant = UI_STATE_SCRIPT.call("action_button_units", size_role)
-		if value is int or value is float:
-			return maxf(1.0, float(value))
-	var base := 86.0
-	match size_role:
-		"main":
-			base = 96.0
-		"jump":
-			base = 91.0
-		_:
-			base = 86.0
-	return base * ui_button_scale()
 
 
 # ───────────────────────── 槽位解析 ─────────────────────────
@@ -228,11 +164,9 @@ static func label_for_action(action: String) -> String:
 
 ## 键鼠 / 手柄的按键提示：触屏返回空串（触屏没有物理按键可提示）。
 ## 例：CONTEXT -> "[LMB] Attack  [RMB] Place  [Space] Jump"
-static func hint_text(scheme: int, channels: Array, states: Dictionary, context: Dictionary) -> String:
+static func hint_text(scheme: int, layout: int, entries: Array) -> String:
 	if (scheme & UiState.Scheme.TOUCH) != 0:
 		return ""
-	var layout := ui_layout()
-	var entries := resolve_touch(layout, channels, states, context)
 	var roles: Array = HINT_ROLES_SPLIT if layout == Layout.SPLIT else HINT_ROLES_CONTEXT
 	var parts: PackedStringArray = []
 	for role in roles:
@@ -243,7 +177,7 @@ static func hint_text(scheme: int, channels: Array, states: Dictionary, context:
 		var key_text := action_key_text(action)
 		if key_text.is_empty():
 			continue
-		parts.append("[%s] %s" % [key_text, label_for_action(action)])
+		parts.append("[%s] %s" % [key_text, entry["label"]])
 	return "  ".join(parts)
 
 

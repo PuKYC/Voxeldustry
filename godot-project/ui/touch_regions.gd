@@ -13,16 +13,11 @@ var _regions: Dictionary = {}
 
 
 ## 登记一个触摸区域（同名覆盖）。reserves 为该区域需要 HUD 槽位避让的 inset。
-func register(name: StringName, rect: Rect2, reserves: Dictionary = {}) -> void:
+func update(name: StringName, rect: Rect2, reserves: Dictionary = {}) -> void:
 	_regions[name] = {
 		"rect": rect,
 		"reserves": reserves.duplicate(true),
 	}
-
-
-## 更新一个已登记区域；未登记时等价于 register。
-func update(name: StringName, rect: Rect2, reserves: Dictionary = {}) -> void:
-	register(name, rect, reserves)
 
 
 func release(name: StringName) -> void:

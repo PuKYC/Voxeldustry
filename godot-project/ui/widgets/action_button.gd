@@ -161,16 +161,8 @@ func available() -> bool:
 	return _available
 
 
-func is_available() -> bool:
-	return _available
-
-
 func is_holding() -> bool:
 	return _held
-
-
-func size_px() -> float:
-	return _size_px
 
 
 ## 应用按钮边长（像素）：同步控件最小尺寸 / 实际尺寸 / 字号。

@@ -167,13 +167,8 @@ func _build_theme() -> Theme:
 
 # ───────────────────────── 避让层 ─────────────────────────
 
-## 触控区域登记 / 更新占用矩形，reverses 形如 {"bottom_begin": Vector4(...)}。
+## 触控区域登记 / 更新占用矩形，reserves 形如 {"bottom_begin": Vector4(...)}。
 ## HUD 只想让开某些槽位时用 reserves；只登记不避让就传空字典（例如视角区）。
-func register_touch_region(name: StringName, rect: Rect2, reserves: Dictionary = {}) -> void:
-	_touch_regions.register(name, rect, reserves)
-	_apply_slot_insets()
-
-
 func update_touch_region(name: StringName, rect: Rect2, reserves: Dictionary = {}) -> void:
 	_touch_regions.update(name, rect, reserves)
 	_apply_slot_insets()
@@ -182,10 +177,6 @@ func update_touch_region(name: StringName, rect: Rect2, reserves: Dictionary = {
 func release_touch_region(name: StringName) -> void:
 	_touch_regions.release(name)
 	_apply_slot_insets()
-
-
-func touch_regions() -> Dictionary:
-	return _touch_regions.regions()
 
 
 ## 把登记表里的 inset 落到 9 个槽位上；平板触屏额外把底部槽位往里收一点。
@@ -649,13 +640,6 @@ func _discard_gameplay_input() -> void:
 	var input: Variant = client.get("input")
 	if is_instance_valid(input) and input.has_method("discard_gameplay_input"):
 		input.discard_gameplay_input()
-
-
-func toggle_pause_menu() -> void:
-	if UiState.is_menu_open():
-		close_pause_menu()
-	else:
-		open_pause_menu()
 
 
 ## 打开只读差异面板。菜单保持打开、后端暂停，只是把暂停面板换成差异面板。

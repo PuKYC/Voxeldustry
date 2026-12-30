@@ -147,7 +147,7 @@ pub enum OrphanPolicy {
 ///
 /// 以 SaveConfig::root 构造；SaveConfig 在 build 时还没出现（装配顺序反了）
 /// 就用 SaveConfig::default().root 兜底，系统第一次存档前按真实根目录重建。
-#[derive(Resource, Debug)]
+#[derive(Resource, Debug, bevy::prelude::Deref)]
 pub struct WorldSavePaths(pub SavePaths);
 
 /// ActorRuntime 只允许在 FixedUpdate 调度退出后采集。
@@ -162,14 +162,6 @@ const MAX_RULE_SAVE_RETRIES: u8 = 3;
 #[derive(bevy::ecs::schedule::ScheduleLabel, Debug, Clone, Copy, Hash, PartialEq, Eq)]
 struct AfterActorInbox;
 
-impl WorldSavePaths {
-    /// 底层路径对象。
-    #[must_use]
-    pub fn paths(&self) -> &SavePaths {
-        &self.0
-    }
-}
-
 /// 世界存盘插件：插配置 / 状态 / 路径，注册 [SaveNow] 与 exclusive 存档系统。
 #[derive(Clone, Debug, Default)]
 pub struct WorldSavePlugin {
@@ -179,36 +171,20 @@ pub struct WorldSavePlugin {
 
 impl Plugin for WorldSavePlugin {
     fn build(&self, app: &mut App) {
-        let configured_root = app
-            .world()
-            .get_resource::<SaveConfig>()
-            .map(|config| config.root.clone());
-        if configured_root.is_none() {
+        if !app.world().contains_resource::<SaveConfig>() {
             warn!(
                 "WorldSavePlugin：装配时还没有 SaveConfig（建议先 add_plugins(SavePlugin)）；\
                  暂用默认根目录 {:?}，第一次存档前会按 SaveConfig 重建",
                 SaveConfig::default().root
             );
         }
-        let root = configured_root.unwrap_or_else(|| SaveConfig::default().root);
-        // 只读会话以资源为准（存档层的 SaveConfig 可能还没插进来）；两者任意一个
-        // 说只读，路径对象就必须是只读的，否则刷新路径时会把闸门悄悄拆掉。
-        let read_only = app.world().contains_resource::<ReadOnlySession>()
-            || app
-                .world()
-                .get_resource::<SaveConfig>()
-                .is_some_and(|config| config.read_only);
+        refresh_paths(app.world_mut());
 
         app.insert_resource(self.config.clone())
             .init_resource::<WorldSaveStatus>()
             // 装配方可以用 insert_resource(OrphanPolicy::Delete) 覆盖；这里 init
             // 一次保证读档引导读得到默认值（Keep）。
             .init_resource::<OrphanPolicy>()
-            .insert_resource(WorldSavePaths(if read_only {
-                SavePaths::read_only(root)
-            } else {
-                SavePaths::new(root)
-            }))
             .add_message::<SaveNow>()
             .configure_sets(
                 FixedUpdate,
@@ -261,45 +237,7 @@ fn guard_pending_writes(world: &mut World) {
     let Some(store) = world.get_resource::<SaveStore>() else {
         return;
     };
-    if !store.config().read_only {
-        if let Err(error) = super::save::check_legacy_save_host(world) {
-            world.insert_resource(SaveBlocked);
-            record_error(world, error.to_string());
-            return;
-        }
-    }
-    if !store.config().read_only
-        && world
-            .get_resource::<crate::rules::RuleFault>()
-            .is_some_and(|fault| fault.0.is_some())
-    {
-        if let Err(error) = super::save::check_save_session(world) {
-            world.insert_resource(SaveBlocked);
-            record_error(world, error.to_string());
-        }
-        return;
-    }
-    if store.config().read_only || store.dirty_count() == 0 {
-        return;
-    }
-    if world.contains_resource::<ReadOnlySession>()
-        || world
-            .get_resource::<SaveConfig>()
-            .is_some_and(|c| c.read_only || c.root != store.config().root)
-    {
-        world.insert_resource(SaveBlocked);
-        record_error(world, "只读会话或存档根目录不一致，已阻止后台写入");
-        return;
-    }
-    let paths = SavePaths::new(store.config().root.clone());
-    let rules = world.contains_resource::<crate::rules::RuleSaveSession>();
-    let expected = world
-        .get_resource::<SlotRevision>()
-        .copied()
-        .or_else(|| rules.then(SlotRevision::default));
-    if let Err(error) = super::save::check_save_session(world)
-        .and_then(|_| super::save::read_target(&paths, expected, rules))
-    {
+    if let Err(error) = super::save::check_pending_writes(world, store) {
         world.insert_resource(SaveBlocked);
         record_error(world, error.to_string());
     }
@@ -307,34 +245,26 @@ fn guard_pending_writes(world: &mut World) {
 
 /// 让 [WorldSavePaths] 跟上 SaveConfig::root。
 ///
-/// 只在根目录变化（或资源被移除）时重建；正常情况下零分配、零 IO。重建会丢掉
-/// [SavePaths] 本会话的 .recovered / quarantine 粘性状态，所以只在装配顺序
-/// 导致根目录不一致时发生。
+/// 初始化、切换目录或进入只读时才构造路径，其他情况保留 .recovered / quarantine 状态。
 fn refresh_paths(world: &mut World) {
-    let configured = world
-        .get_resource::<SaveConfig>()
-        .map(|config| config.root.clone());
-    let root = match configured {
-        Some(root) => root,
-        None => world.get_resource::<WorldSavePaths>().map_or_else(
-            || SaveConfig::default().root,
-            |paths| paths.0.root().to_path_buf(),
-        ),
-    };
+    let config = world.get_resource::<SaveConfig>();
+    let current = world.get_resource::<WorldSavePaths>();
+    let root = config
+        .map(|config| config.root.as_path())
+        .or_else(|| current.map(|paths| paths.root()));
     let read_only = world.contains_resource::<ReadOnlySession>()
-        || world
-            .get_resource::<WorldSavePaths>()
-            .is_some_and(|paths| paths.0.is_read_only());
-    let stale = world.get_resource::<WorldSavePaths>().is_none_or(|paths| {
-        paths.0.root() != root.as_path() || paths.0.is_read_only() != read_only
-    });
-    if stale {
-        world.insert_resource(WorldSavePaths(if read_only {
-            SavePaths::read_only(root)
-        } else {
-            SavePaths::new(root)
-        }));
+        || config.is_some_and(|config| config.read_only)
+        || current.is_some_and(|paths| paths.is_read_only());
+    if current.is_some_and(|paths| Some(paths.root()) == root && paths.is_read_only() == read_only)
+    {
+        return;
     }
+    let root = root.map_or_else(|| SaveConfig::default().root, |path| path.to_path_buf());
+    world.insert_resource(WorldSavePaths(if read_only {
+        SavePaths::read_only(root)
+    } else {
+        SavePaths::new(root)
+    }));
 }
 
 /// exclusive 存档系统：&mut World 才能跑 [capture_world]。
@@ -447,7 +377,7 @@ fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
     refresh_paths(world);
     if world
         .get_resource::<SaveStore>()
-        .is_some_and(|s| s.config().root != world.resource::<WorldSavePaths>().paths().root())
+        .is_some_and(|s| s.config().root != world.resource::<WorldSavePaths>().root())
     {
         world.insert_resource(SaveBlocked);
         record_error(world, "存档路径与后台写入目录不一致");
@@ -456,7 +386,7 @@ fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
 
     // v3 先确认规则、Actor 和定义都可保存，避免错误会话触发后台写屏障。
     let prepared = match capture_world(world, tick, generator_version).and_then(|capture| {
-        super::save::check_target(world.resource::<WorldSavePaths>().paths(), &capture)?;
+        capture.check_target(world.resource::<WorldSavePaths>())?;
         let revision = SlotRevision::of(&capture.meta, capture.frozen.as_ref())?;
         Ok((capture, revision))
     }) {
@@ -539,11 +469,11 @@ fn try_save(world: &mut World, tick: u64, retries: Option<u8>) {
             == Some(&crate::bevy_backend::WorldSlotMode::Create)
             && world.resource::<WorldSaveStatus>().saves == 0
         {
-            publish_initial_slot(&paths.0, &capture, expected_step, |stage| {
+            publish_initial_slot(paths, &capture, expected_step, |stage| {
                 write_capture(stage, &capture)
             })
         } else {
-            write_capture(&paths.0, &capture)
+            write_capture(paths, &capture)
         }
     };
     match written {
@@ -1809,6 +1739,25 @@ mod tests {
             .expect("读 meta")
             .expect("world.meta 必须存在");
         assert_eq!(meta.world_tick, 2, "meta 里的 tick 必须是最后一次");
+    }
+
+    #[test]
+    fn late_save_config_updates_root_without_reopening_read_only_paths() {
+        let mut world = World::new();
+        refresh_paths(&mut world);
+        world.insert_resource(SaveConfig {
+            root: "late-slot".into(),
+            read_only: true,
+            ..Default::default()
+        });
+        refresh_paths(&mut world);
+        let paths = world.resource::<WorldSavePaths>();
+        assert_eq!(paths.root(), Path::new("late-slot"));
+        assert!(paths.is_read_only());
+
+        world.resource_mut::<SaveConfig>().read_only = false;
+        refresh_paths(&mut world);
+        assert!(world.resource::<WorldSavePaths>().is_read_only());
     }
 
     #[test]

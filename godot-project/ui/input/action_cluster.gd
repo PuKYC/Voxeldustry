@@ -19,8 +19,6 @@ var _entries: Dictionary[String, Dictionary] = {}
 var _order: Array[String] = []
 var _buttons: Dictionary[String, ActionButton] = {}
 var _rects: Dictionary = {}
-var _button_scale := 1.0
-var _opacity := 0.75
 var _left_handed := false
 var _updating := false
 var _sink: Object = null
@@ -115,25 +113,6 @@ func slot_rects() -> Dictionary:
 	return _rects.duplicate()
 
 
-func set_button_scale(value: float) -> void:
-	_button_scale = maxf(0.05, value)
-	refresh_layout()
-
-
-func button_scale() -> float:
-	return _button_scale
-
-
-func set_opacity(value: float) -> void:
-	_opacity = clampf(value, 0.05, 1.0)
-	for button in _buttons.values():
-		button.set_opacity(_opacity)
-
-
-func opacity() -> float:
-	return _opacity
-
-
 ## 左手模式改落 bottom_begin，水平镜像按钮位置。
 func set_left_handed(value: bool) -> void:
 	if _left_handed != value:
@@ -148,9 +127,9 @@ func left_handed() -> bool:
 
 
 func refresh_settings() -> void:
-	_button_scale = InputBindings.ui_button_scale()
-	set_opacity(InputBindings.ui_button_opacity())
-	set_left_handed(InputBindings.ui_left_handed())
+	for button in _buttons.values():
+		button.set_opacity(UiState.button_opacity)
+	set_left_handed(UiState.left_handed)
 
 
 func release_all() -> void:
@@ -239,8 +218,7 @@ func _pack_optional(packed: Dictionary, roles: Array[String], bounds: Vector2) -
 
 func _desired_side(role: String, factor: float) -> float:
 	var size_role := String(_entries[role].get("size_role", "sub"))
-	var ratio := _button_scale / InputBindings.ui_button_scale()
-	return ceilf(maxf(ActionButton.MIN_SIZE, InputBindings.ui_button_units(size_role) * ratio * factor))
+	return ceilf(maxf(ActionButton.MIN_SIZE, UiState.action_button_units(size_role) * factor))
 
 
 ## 候选点是边界和已放按钮的边缘，不扫描像素。只接受真实矩形及间距，选最近的空位。
@@ -306,7 +284,7 @@ func _ensure_button(role: String) -> ActionButton:
 	button.name = ("btn_" + role).validate_node_name()
 	button.widget_id = StringName("btn_" + role)
 	button.set_virtual_input(_sink)
-	button.set_opacity(_opacity)
+	button.set_opacity(UiState.button_opacity)
 	button.hide()
 	add_child(button)
 	_buttons[role] = button

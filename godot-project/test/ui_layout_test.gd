@@ -398,8 +398,8 @@ func _check_oversized(tag: String, slots: Dictionary) -> void:
 
 func _test_touch_registry() -> void:
 	var registry := TouchRegionRegistry.new()
-	registry.register(&"joystick", Rect2(24.0, 270.0, 140.0, 140.0), {"bottom_begin": Vector4(180.0, 0.0, 0.0, 0.0)})
-	registry.register(&"look_area", Rect2(380.0, 0.0, 464.0, 390.0), {"mid_end": Vector4(0.0, 0.0, 0.0, 40.0)})
+	registry.update(&"joystick", Rect2(24.0, 270.0, 140.0, 140.0), {"bottom_begin": Vector4(180.0, 0.0, 0.0, 0.0)})
+	registry.update(&"look_area", Rect2(380.0, 0.0, 464.0, 390.0), {"mid_end": Vector4(0.0, 0.0, 0.0, 40.0)})
 
 	var insets := registry.slot_insets()
 	_check(insets.size() == 2 and insets.has("bottom_begin") and insets.has("mid_end"),
@@ -409,7 +409,7 @@ func _test_touch_registry() -> void:
 	_check((insets.get("mid_end", Vector4.ZERO) as Vector4).is_equal_approx(Vector4(0.0, 0.0, 0.0, 40.0)),
 		"TouchRegion：视角区 reserve 的 mid_end bottom=40")
 
-	registry.register(&"pause", Rect2(760.0, 12.0, 56.0, 56.0), {"bottom_begin": Vector4(40.0, 0.0, 90.0, 20.0)})
+	registry.update(&"pause", Rect2(760.0, 12.0, 56.0, 56.0), {"bottom_begin": Vector4(40.0, 0.0, 90.0, 20.0)})
 	var merged: Vector4 = registry.slot_insets()["bottom_begin"]
 	_check(merged.is_equal_approx(Vector4(180.0, 0.0, 90.0, 20.0)),
 		"TouchRegion：同槽位多区域每边取 max（实际 %s）" % str(merged))
@@ -431,7 +431,7 @@ func _test_touch_registry() -> void:
 
 	var none := registry.overlapping([[&"joystick", &"look_area"]])
 	_check(none.is_empty(), "TouchRegion：不相交区域诊断为空（实际 %s）" % str(none))
-	registry.register(&"wide", Rect2(0.0, 0.0, 500.0, 390.0))
+	registry.update(&"wide", Rect2(0.0, 0.0, 500.0, 390.0))
 	var pairs := registry.overlapping([&"joystick", &"look_area", &"wide"])
 	_check(pairs.size() == 2, "TouchRegion：相交诊断报告 2 对重叠（实际 %s）" % str(pairs))
 

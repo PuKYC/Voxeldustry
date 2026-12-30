@@ -375,7 +375,7 @@ func _movement_strength(action: String) -> float:
 func _remap(actions: Array) -> Array:
 	if _input_context == null or not is_instance_valid(_input_context):
 		return actions
-	var layout: int = int(INPUT_BINDINGS.ui_layout())
+	var layout := UiState.action_layout
 	var channels: Array = []
 	var states: Dictionary = {}
 	var target_kind := 0

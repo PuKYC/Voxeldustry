@@ -42,8 +42,7 @@ func setup(ui_root: Node, registry: HudRegistry) -> void:
 	_registry = registry
 	_connect_ui_root()
 	_build_widgets()
-	_bind_client()
-	_reload_channels()
+	refresh()
 
 
 ## 补偿刷新：UiRoot 在 client 的 input_capabilities_changed 时调用。
@@ -51,14 +50,18 @@ func setup(ui_root: Node, registry: HudRegistry) -> void:
 ## 「channels() 晚于 input_context 就绪」三种晚到情况。
 func refresh() -> void:
 	_bind_client()
-	_reload_channels()
+	_load_channels(_input_channels())
 	refresh_settings()
 
 
 ## 测试 / 外部注入：直接设通道表并重建槽位。
-## 行里显式给 present / available 时以行为准（方便构造异常态）；
-## 有 input_context 时以真实能力位为准。
 func apply_channels(rows: Array) -> void:
+	_load_channels(rows)
+	_refresh()
+
+
+## 先收集状态，调用方合并设置或信号里的变化后再刷新一次。
+func _load_channels(rows: Array) -> void:
 	_channels = rows.duplicate(true)
 	_channel_states.clear()
 	for raw in _channels:
@@ -68,19 +71,14 @@ func apply_channels(rows: Array) -> void:
 		var key := String(channel.get("key", ""))
 		if key.is_empty():
 			continue
-		var present := true
-		var available := true
-		if channel.has("present"):
-			present = bool(channel["present"])
-		if channel.has("available"):
-			available = bool(channel["available"])
+		var present := bool(channel.get("present", true))
+		var available := bool(channel.get("available", true))
 		if _input_context != null:
 			if _input_context.has_method("has_channel"):
 				present = bool(_input_context.has_channel(key))
 			if _input_context.has_method("is_channel_available"):
 				available = bool(_input_context.is_channel_available(key))
 		_channel_states[key] = [present, available]
-	_refresh()
 
 
 ## Set the pinned Mod shortcut entries in caller priority order. Each role must be
@@ -118,10 +116,6 @@ func set_interaction_target(target_kind: int, enabled: bool) -> void:
 	_context["target_kind"] = target_kind
 	_context["interact_enabled"] = enabled
 	_refresh()
-
-
-func interaction_context() -> Dictionary:
-	return _context.duplicate()
 
 
 ## 从 UiState 重新读取按钮缩放 / 透明度 / 左手模式并重排。
@@ -200,8 +194,6 @@ func _mount_widget(widget: HudWidget) -> void:
 		widget.attach(_ui_root)
 	elif not widget.is_inside_tree():
 		add_child(widget)
-	if _ui_root != null and is_instance_valid(_ui_root):
-		widget.attach(_ui_root)
 	widget.refresh_scheme(UiState.scheme)
 	widget.apply_compact(UiState.compact_level)
 	widget.refresh_menu()
@@ -220,31 +212,30 @@ func _destroy_widget(widget: HudWidget) -> void:
 		widget.queue_free()
 
 
-func _reload_channels() -> void:
-	var rows: Array = []
-	if _input_context != null and _input_context.has_method("channels"):
-		rows = _input_context.channels()
-	apply_channels(rows)
-
-
 # ───────────────────────── 刷新 ─────────────────────────
 
 func _refresh() -> void:
 	if _cluster == null:
 		return
-	var layout := InputBindings.ui_layout()
+	var layout := UiState.action_layout
 	if _layout != layout:
 		# Even shared roles should wait for a fresh contact after changing presets.
 		release_all()
 		_layout = layout
 	var entries := InputBindings.resolve_touch(layout, _channels, _channel_states, _context)
+	if _hints != null:
+		_hints.set_hint(InputBindings.hint_text(UiState.scheme, layout, entries))
 	entries.append_array(_external_slots)
 	_cluster.apply_slots(entries)
-	if _hints != null:
-		_hints.set_hint(InputBindings.hint_text(UiState.scheme, _channels, _channel_states, _context))
 
 
 # ───────────────────────── 真实链路 ─────────────────────────
+
+func _input_channels() -> Array:
+	if _input_context != null and _input_context.has_method("channels"):
+		return _input_context.channels()
+	return []
+
 
 func _resolve_client():
 	if _ui_root != null and is_instance_valid(_ui_root):
@@ -281,25 +272,11 @@ func _bind_client() -> void:
 	_input_context = context
 	context.channel_changed.connect(_on_channel_changed)
 	if context.has_signal("interaction_target_changed"):
-		context.interaction_target_changed.connect(_on_interaction_target_changed)
-	_sync_context_from_input()
-
-
-## 把 context 当前的交互目标同步进 _context（去抖：只在变化时刷新）。
-func _sync_context_from_input() -> void:
-	if _input_context == null:
-		return
-	var target := InputBindings.TARGET_NONE
-	var enabled := false
-	if _input_context.has_method("interaction_target"):
-		target = int(_input_context.interaction_target())
-	if _input_context.has_method("interaction_enabled"):
-		enabled = bool(_input_context.interaction_enabled())
-	if int(_context.get("target_kind", 0)) == target and bool(_context.get("interact_enabled", false)) == enabled:
-		return
-	_context["target_kind"] = target
-	_context["interact_enabled"] = enabled
-	_refresh()
+		context.interaction_target_changed.connect(set_interaction_target)
+	_context["target_kind"] = (
+		int(context.interaction_target()) if context.has_method("interaction_target") else InputBindings.TARGET_NONE
+	)
+	_context["interact_enabled"] = context.has_method("interaction_enabled") and bool(context.interaction_enabled())
 
 
 func _disconnect_input_context() -> void:
@@ -308,8 +285,8 @@ func _disconnect_input_context() -> void:
 			if _input_context.channel_changed.is_connected(_on_channel_changed):
 				_input_context.channel_changed.disconnect(_on_channel_changed)
 		if _input_context.has_signal("interaction_target_changed"):
-			if _input_context.interaction_target_changed.is_connected(_on_interaction_target_changed):
-				_input_context.interaction_target_changed.disconnect(_on_interaction_target_changed)
+			if _input_context.interaction_target_changed.is_connected(set_interaction_target):
+				_input_context.interaction_target_changed.disconnect(set_interaction_target)
 	_input_context = null
 
 
@@ -341,15 +318,11 @@ func _on_channel_changed(key: String, present: bool, available: bool) -> void:
 	# 未知 key 说明本宿主的通道表还是旧的 / 空的（client bind 晚于 UiRoot._ready），
 	# 立刻重新拉表重建槽位；不能直接 return，否则按钮永远补不回来。
 	if not _channel_states.has(key):
-		_reload_channels()
-		if _channel_states.has(key):
-			set_channel_state(key, present, available)
-		return
+		_load_channels(_input_channels())
+		if not _channel_states.has(key):
+			_refresh()
+			return
 	set_channel_state(key, present, available)
-
-
-func _on_interaction_target_changed(target: int, enabled: bool) -> void:
-	set_interaction_target(target, enabled)
 
 
 func _on_menu_changed(open: bool) -> void:

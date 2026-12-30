@@ -1,4 +1,4 @@
-use crate::rules::{Action, Program, Rule, Trigger};
+use crate::rules::{Program, Rule};
 use game_engine::rules::{
     split_code_prefix, BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation, MAX_TICKS,
 };
@@ -825,6 +825,3 @@ pub(super) fn parse(owner: &str, path: &str, text: &str) -> Result<(), String> {
         .map(drop)
         .map_err(|errors| errors.to_string())
 }
-
-#[allow(dead_code)]
-fn _keep_imports_used(_: Action, _: Trigger) {}

@@ -1270,7 +1270,7 @@ pub fn persist_pending_unloads(world: &mut World) {
     }
     // 只读与副本角色：磁盘一个字都不能动。条目保持 version == None，释放阶段
     // 照常回收内存（只读查看 / 副本不需要把块留在容器里）。
-    if crate::world::save::legacy_write_blocked_by_role(world) {
+    if crate::world::save::check_write_role(world).is_err() {
         // 不写盘；[release_pending_unloads] 把条目当「无需确认」立即释放，内存不会
         // 积压。刷屏风险高（走动时每 tick 都有卸载），用 debug。
         debug!("stream: 只读或副本角色不写卸载块，本 tick 跳过落盘");
@@ -1434,7 +1434,7 @@ pub fn release_pending_unloads(world: &mut World) {
         let has_worker = store.is_some_and(|store| store.has_worker());
         // 只读/副本角色永远不会有写入确认（persist_pending_unloads 直接跳过），
         // 不特殊处理的话条目永远留在表里、块永不释放，内存只增不减。
-        let read_only = crate::world::save::legacy_write_blocked_by_role(world);
+        let read_only = crate::world::save::check_write_role(world).is_err();
         for (pair, mut entry) in pending {
             if pinned.contains(&pair) {
                 // 原版本没有覆盖驻留期间的变化。解除保护后必须重新采集。
