@@ -699,9 +699,24 @@ fn bench_rule_settlement(c: &mut Criterion) {
                     for _ in 0..iters {
                         jit.reset_current();
                         let tick_before = jit.tick();
+                        let writes = game_engine::simulation::column_writes(jit.app.world());
+                        let batches = game_engine::simulation::column_commits(jit.app.world());
                         let start = Instant::now();
                         jit.run_ticks(WINDOW_TICKS);
                         let elapsed = start.elapsed();
+                        assert_eq!(
+                            game_engine::simulation::column_commits(jit.app.world())
+                                .wrapping_sub(batches),
+                            WINDOW_TICKS
+                        );
+                        assert_eq!(
+                            game_engine::simulation::column_writes(jit.app.world())
+                                .wrapping_sub(writes),
+                            match case {
+                                TriggerCase::Low1Pct => n.div_ceil(100),
+                                TriggerCase::Full100Pct => n,
+                            }
+                        );
                         assert_eq!(jit.tick() - tick_before, INTERVAL_TICKS);
                         jit.assert_window_completed(EXPECTED_AFTER_DUE);
                         total += elapsed;

@@ -48,6 +48,10 @@ pub(super) fn make_systems(
             ),
         };
         let name = format!("observe::{id}");
+        let sole_rule = match phase {
+            RulePhase::EngineSimulate => simulate_count == 1,
+            RulePhase::EngineReaction => reaction_count == 1,
+        };
         if direct {
             let rule = &rules[index];
             let compiled = rule.precompiled.as_ref().expect("eligible phase");
@@ -56,10 +60,7 @@ pub(super) fn make_systems(
                 .expect("all compiled operands belong to the rule query");
             let spec = SystemSpec {
                 scratch: None,
-                sole_rule: match phase {
-                    RulePhase::EngineSimulate => simulate_count == 1,
-                    RulePhase::EngineReaction => reaction_count == 1,
-                },
+                sole_rule,
                 index,
                 id: id.clone(),
                 budget,
@@ -73,6 +74,33 @@ pub(super) fn make_systems(
                 BoundRule::Template(op) => make_system(world, phase, &query, spec, op),
             };
             systems.push(system.in_set(evaluate));
+        }
+        if sole_rule {
+            let mut ids = world.query::<&StableEntityId>();
+            let mut reader = (query.param_builder(),).build_state(world);
+            let observer = move |world: &mut World| {
+                match phase {
+                    RulePhase::EngineSimulate => simulate_observe(world),
+                    RulePhase::EngineReaction => reaction_observe(world),
+                }
+                let frame = world.resource::<ObserveFrame>();
+                if !frame.is_active() {
+                    return;
+                }
+                validate_identity_census(&ids.query(world), frame, world.resource::<RuntimeData>());
+                let (param,) = reader.get(world).expect("installed read query");
+                observe_rule(
+                    index,
+                    &id,
+                    budget.max_evaluations,
+                    &param,
+                    frame,
+                    direct && !world.resource::<RuleTrace>().is_enabled(),
+                );
+                finish_observe(world, phase);
+            };
+            systems.push(observer.in_set(observe).in_set(RuleObserveSet(index)));
+            continue;
         }
         let observer = (
             query.param_builder(),
@@ -109,6 +137,30 @@ fn make_system<O: BoundOperator>(
 ) -> ScheduleSystem {
     let index = spec.index;
     let name = format!("rule::{}", spec.id);
+    if spec.sole_rule {
+        let mut reader = (query.direct_param_builder(),).build_state(world);
+        let system = move |world: &mut World| {
+            let state = world.resource::<SimulationState>();
+            if !state.phase_ready(phase) {
+                return;
+            }
+            let (param,) = reader.get(world).expect("installed column query");
+            let result = world
+                .resource::<SharedObservation>()
+                .get(phase)
+                .ok_or(RuntimeFault::MissingObservation)
+                .and_then(|snapshot| {
+                    let observed = &snapshot.rules[index];
+                    let source = match observed.direct_count {
+                        Some(count) => Source::Query(&param, count),
+                        None => Source::Batch(&observed.batch),
+                    };
+                    spec.run(&mut operator, source, snapshot.tick, state)
+                });
+            world.resource::<Frame>().slots[index].publish(result);
+        };
+        return Box::new(IntoSystem::into_system(system).with_name(name));
+    }
     Box::new(
         (
             query.direct_param_builder(),
@@ -187,6 +239,8 @@ impl SystemSpec {
         query.single_table(count, |entities, ids, fields| {
             let buffer = self.scratch.get_or_insert_with(|| {
                 Arc::new(ColumnPublication {
+                    matches: 0,
+                    writes: 0,
                     entities: Vec::new(),
                     ids: Vec::new(),
                     selected: Vec::new(),
@@ -202,14 +256,17 @@ impl SystemSpec {
             batch.next = next;
             let selected = &mut batch.selected;
             let outputs = &mut batch.outputs;
-            selected.resize(count, 0);
-            if fire {
+            // 保留已初始化的尾部，只发布本次命中的前缀，稀疏命中时无需反复清零整列。
+            if selected.len() < count {
+                selected.resize(count, 0);
+            }
+            if fire && outputs.len() < count {
                 outputs.resize(count, 0);
-            } else {
-                outputs.clear();
             }
             let matches = operator.batch(fields, count, fire, selected, outputs)?;
-            selected.truncate(matches);
+            batch.matches = matches;
+            batch.writes = if fire { matches } else { 0 };
+            let selected = &selected[..matches];
             if old.is_some()
                 && !match active? {
                     Timers::Uniform { ids: previous, .. } if previous.len() == matches => {
@@ -239,11 +296,26 @@ impl SystemSpec {
             if fire && matches > self.budget.max_commands.saturating_sub(state.step_commands) {
                 return None;
             }
-            outputs.truncate(if fire { matches } else { 0 });
-            batch.entities.clear();
-            batch.entities.extend_from_slice(entities);
-            batch.ids.clear();
-            batch.ids.extend_from_slice(ids);
+            if batch.entities.len() != entities.len()
+                || !batch
+                    .entities
+                    .iter()
+                    .zip(entities)
+                    .fold(true, |ok, (a, b)| ok & (a == b))
+            {
+                batch.entities.clear();
+                batch.entities.extend_from_slice(entities);
+            }
+            if batch.ids.len() != ids.len()
+                || !batch
+                    .ids
+                    .iter()
+                    .zip(ids)
+                    .fold(true, |ok, (a, b)| ok & (a == b))
+            {
+                batch.ids.clear();
+                batch.ids.extend_from_slice(ids);
+            }
             Some(RulePublication {
                 rule_index: self.index,
                 tick,

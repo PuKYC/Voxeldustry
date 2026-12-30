@@ -48,6 +48,8 @@ OBSERVER_SCENARIOS = ("sparse", "full", "transfer")
 OBSERVER_FUNCTION = "publish_frame"
 OBSERVER_ENTITIES = 128
 
+JIT_ACCEPTANCE_MAX_RATIO = 1.2
+
 CATEGORY_TITLES = (
     ("rule_settlement", "规则结算（手写 / 通用 / 预编译 / JIT）"),
     ("layout_fusion", "布局 × 融合"),
@@ -351,9 +353,65 @@ def _measurement_model():
     }
 
 
+def _build_jit_acceptance(by_id):
+    scenarios = []
+    for entities in RULE_SIZES:
+        for case in RULE_CASES:
+            group_id = f"rule_settlement/n{entities}/{case}"
+            jit_id = f"{group_id}/runtime_jit"
+            handwritten_id = f"{group_id}/handwritten_native"
+            jit = by_id.get(jit_id)
+            handwritten = by_id.get(handwritten_id)
+            missing_ids = [
+                full_id
+                for full_id, entry in ((jit_id, jit), (handwritten_id, handwritten))
+                if entry is None
+            ]
+            row = {
+                "group_id": group_id,
+                "entities": entities,
+                "scenario": case,
+                "runtime_jit_full_id": jit_id,
+                "handwritten_native_full_id": handwritten_id,
+                "missing_full_ids": missing_ids,
+                "runtime_jit_median_ns": None,
+                "handwritten_native_median_ns": None,
+                "ratio": None,
+                "limit": JIT_ACCEPTANCE_MAX_RATIO,
+                "passed": False,
+                "status": "missing" if missing_ids else "fail",
+            }
+            if not missing_ids:
+                jit_median = jit["median_ns"]
+                handwritten_median = handwritten["median_ns"]
+                row["runtime_jit_median_ns"] = jit_median
+                row["handwritten_native_median_ns"] = handwritten_median
+                if _is_finite_positive(jit_median) and _is_finite_positive(
+                    handwritten_median
+                ):
+                    ratio = jit_median / handwritten_median
+                    row["ratio"] = ratio
+                    row["passed"] = ratio <= JIT_ACCEPTANCE_MAX_RATIO
+                    row["status"] = "pass" if row["passed"] else "fail"
+                else:
+                    row["status"] = "invalid"
+            scenarios.append(row)
+    passed = bool(scenarios) and all(row["passed"] for row in scenarios)
+    return {
+        "name": "runtime_jit_vs_handwritten_native",
+        "metric": "同轮同场景 runtime_jit 中位数 / handwritten_native 中位数",
+        "max_ratio": JIT_ACCEPTANCE_MAX_RATIO,
+        "passed": passed,
+        "passed_count": sum(1 for row in scenarios if row["passed"]),
+        "scenario_count": len(scenarios),
+        "missing_count": sum(1 for row in scenarios if row["status"] == "missing"),
+        "scenarios": scenarios,
+    }
+
+
 def _release_section(missing_expected, invalid, benchmarks):
     reasons = [
-        "未配置事先约定的性能回归容差或放行阈值；禁止捏造阈值，本工具不自动放行优化。",
+        "规则执行按同轮手写耗时的 1.2 倍验收；整体发布还需其他门禁，本工具不自动放行。",
         "本报告只汇总本次 Criterion 参考采集，未复核多轮可重复性、波动范围、正确性门禁或指令数结果；优化放行须人工评审。",
     ]
     if missing_expected:
@@ -532,6 +590,7 @@ def build_report(criterion_dir):
         "invalid": invalid,
         "unexpected": sorted(unexpected_ids),
         "benchmarks": benchmarks,
+        "jit_acceptance": _build_jit_acceptance(by_id),
         "release": _release_section(missing_expected, invalid, benchmarks),
     }
 
@@ -592,7 +651,7 @@ def render_markdown(report):
     lines = [
         "# 模拟参考基准摘要（Criterion 墙钟）",
         "",
-        "> 仅读取 Criterion `new/{benchmark,estimates,sample}.json`；不运行基准、不设定阈值、不自动放行。",
+        "> 仅读取 Criterion `new/{benchmark,estimates,sample}.json`；不运行基准、不自动放行。",
         "",
         "## 口径",
         "",
@@ -609,6 +668,41 @@ def render_markdown(report):
     ]
     for reason in report["release"]["reasons"]:
         lines.append(f"- {reason}")
+    acceptance = report["jit_acceptance"]
+    lines.extend(
+        [
+            "",
+            f"## JIT 验收（runtime_jit / handwritten_native ≤ {acceptance['max_ratio']}）",
+            "",
+            (
+                f"**整体：达标**（{acceptance['passed_count']}/{acceptance['scenario_count']} 场景）"
+                if acceptance["passed"]
+                else f"**整体：未达标**（{acceptance['passed_count']}/{acceptance['scenario_count']} 场景达标，"
+                f"缺失 {acceptance['missing_count']} 场景；缺失不能通过）"
+            ),
+            "",
+            "| 规模 | 场景 | runtime_jit 中位数 | handwritten_native 中位数 | 比值 | 状态 |",
+            "|---:|---|---:|---:|---:|---|",
+        ]
+    )
+    for row in acceptance["scenarios"]:
+        status = {"pass": "通过", "fail": "超标", "missing": "缺失（不通过）"}.get(
+            row["status"], "无效（不通过）"
+        )
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    str(row["entities"]),
+                    _md_escape(row["scenario"]),
+                    _format_ns(row.get("runtime_jit_median_ns")),
+                    _format_ns(row.get("handwritten_native_median_ns")),
+                    _format_ratio(row.get("ratio")),
+                    status,
+                ]
+            )
+            + " |"
+        )
     lines.extend(["", "## 缺失 / 无效数据", ""])
     if not report["missing_expected"] and not report["invalid"]:
         lines.append("未发现缺失或无效的预期基准数据。")
@@ -774,8 +868,19 @@ def run_self_test():
         assert report["release"]["automatic_approval"] is False
         assert report["release"]["thresholds_configured"] is False
         assert report["release"]["reasons"]
+        acceptance = report["jit_acceptance"]
+        assert acceptance["scenario_count"] == 6
+        assert acceptance["passed_count"] == 6
+        assert acceptance["passed"] is True
+        assert acceptance["missing_count"] == 0
+        special_row = next(
+            row for row in acceptance["scenarios"] if row["group_id"] == "rule_settlement/n1000/low_1pct"
+        )
+        assert math.isclose(special_row["ratio"], 1.2)
+        assert special_row["passed"] is True
         markdown = render_markdown(report)
         assert "未放行" in markdown
+        assert "整体：达标" in markdown
         assert "不是单 tick" in markdown
         assert exit_code_for(report, strict=True) == 0
 
@@ -800,6 +905,16 @@ def run_self_test():
         assert any(item.get("full_id") == invalid_id for item in damaged["invalid"])
         assert exit_code_for(damaged, strict=True) == 1
         assert exit_code_for(damaged, strict=False) == 0
+        shutil.rmtree(paths[jit_id])
+        missing_jit = build_report(root)
+        assert missing_jit["jit_acceptance"]["passed"] is False
+        missing_row = next(
+            row
+            for row in missing_jit["jit_acceptance"]["scenarios"]
+            if row["group_id"] == "rule_settlement/n1000/low_1pct"
+        )
+        assert missing_row["status"] == "missing"
+        assert missing_row["passed"] is False
 
 
 def main(argv=None):

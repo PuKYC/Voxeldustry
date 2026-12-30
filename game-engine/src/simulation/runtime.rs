@@ -667,6 +667,8 @@ struct RulePublication {
 }
 
 struct ColumnPublication {
+    matches: usize,
+    writes: usize,
     entities: Vec<Entity>,
     ids: Vec<StableEntityId>,
     selected: Vec<u32>,
@@ -679,12 +681,25 @@ struct ColumnPublication {
 
 #[cfg(any(test, feature = "validation"))]
 #[derive(Resource, Default)]
-struct ColumnCommits(usize);
+struct ColumnCommits {
+    batches: usize,
+    writes: usize,
+}
 
 /// 验证用：成功通过密集列事务提交的批次数，不计入规范模拟状态。
 #[cfg(any(test, feature = "validation"))]
 pub fn column_commits(world: &World) -> usize {
-    world.get_resource::<ColumnCommits>().map_or(0, |c| c.0)
+    world
+        .get_resource::<ColumnCommits>()
+        .map_or(0, |c| c.batches)
+}
+
+/// 验证用：已成功写入的密集列行数（累计），不进入规范快照。
+#[cfg(any(test, feature = "validation"))]
+pub fn column_writes(world: &World) -> usize {
+    world
+        .get_resource::<ColumnCommits>()
+        .map_or(0, |c| c.writes)
 }
 
 struct SubjectOutcome {
@@ -1062,43 +1077,7 @@ pub fn install(
     )
     .add_systems(
         FixedUpdate,
-        simulate_observe
-            .in_set(RuntimeSet::SimulateObserve)
-            .in_set(ObservePhaseSet::Setup(RulePhase::EngineSimulate)),
-    )
-    .add_systems(
-        FixedUpdate,
-        validate_simulate_ids
-            .in_set(RuntimeSet::SimulateObserve)
-            .in_set(ObservePhaseSet::Validate(RulePhase::EngineSimulate)),
-    )
-    .add_systems(
-        FixedUpdate,
-        simulate_observe_finish
-            .in_set(RuntimeSet::SimulateObserve)
-            .in_set(ObservePhaseSet::Finish(RulePhase::EngineSimulate)),
-    )
-    .add_systems(
-        FixedUpdate,
         simulate_commit.in_set(RuntimeSet::SimulateCommit),
-    )
-    .add_systems(
-        FixedUpdate,
-        reaction_observe
-            .in_set(RuntimeSet::ReactionObserve)
-            .in_set(ObservePhaseSet::Setup(RulePhase::EngineReaction)),
-    )
-    .add_systems(
-        FixedUpdate,
-        validate_reaction_ids
-            .in_set(RuntimeSet::ReactionObserve)
-            .in_set(ObservePhaseSet::Validate(RulePhase::EngineReaction)),
-    )
-    .add_systems(
-        FixedUpdate,
-        reaction_observe_finish
-            .in_set(RuntimeSet::ReactionObserve)
-            .in_set(ObservePhaseSet::Finish(RulePhase::EngineReaction)),
     )
     .add_systems(
         FixedUpdate,
@@ -1108,6 +1087,41 @@ pub fn install(
         (RulePhase::EngineSimulate, &simulate_indices),
         (RulePhase::EngineReaction, &reaction_indices),
     ] {
+        let observe = match phase {
+            RulePhase::EngineSimulate => RuntimeSet::SimulateObserve,
+            RulePhase::EngineReaction => RuntimeSet::ReactionObserve,
+        };
+        // 单规则由工厂合并观察工作；空阶段没有主体普查或规则观察。
+        if indices.len() == 1 {
+            continue;
+        }
+        let setup = match phase {
+            RulePhase::EngineSimulate => simulate_observe,
+            RulePhase::EngineReaction => reaction_observe,
+        };
+        if indices.is_empty() {
+            app.add_systems(
+                FixedUpdate,
+                (move |world: &mut World| {
+                    setup(world);
+                    finish_observe(world, phase);
+                })
+                .in_set(observe),
+            );
+            continue;
+        }
+        app.add_systems(
+            FixedUpdate,
+            (
+                setup.in_set(observe).in_set(ObservePhaseSet::Setup(phase)),
+                validate_ids
+                    .in_set(observe)
+                    .in_set(ObservePhaseSet::Validate(phase)),
+                (move |world: &mut World| finish_observe(world, phase))
+                    .in_set(observe)
+                    .in_set(ObservePhaseSet::Finish(phase)),
+            ),
+        );
         app.configure_sets(
             FixedUpdate,
             ObservePhaseSet::Setup(phase).before(ObservePhaseSet::Validate(phase)),
@@ -1269,14 +1283,6 @@ fn reset_frame(world: &mut World) {
     }
 }
 
-fn simulate_observe_finish(world: &mut World) {
-    finish_observe(world, RulePhase::EngineSimulate);
-}
-
-fn reaction_observe_finish(world: &mut World) {
-    finish_observe(world, RulePhase::EngineReaction);
-}
-
 fn finish_observe(world: &mut World, phase: RulePhase) {
     if !world.resource::<ObserveFrame>().is_active() {
         return;
@@ -1355,19 +1361,7 @@ fn finish_observe(world: &mut World, phase: RulePhase) {
     );
 }
 
-fn validate_simulate_ids(
-    ids: Query<&StableEntityId>,
-    frame: Res<ObserveFrame>,
-    data: Res<RuntimeData>,
-) {
-    validate_identity_census(&ids, &frame, &data);
-}
-
-fn validate_reaction_ids(
-    ids: Query<&StableEntityId>,
-    frame: Res<ObserveFrame>,
-    data: Res<RuntimeData>,
-) {
+fn validate_ids(ids: Query<&StableEntityId>, frame: Res<ObserveFrame>, data: Res<RuntimeData>) {
     validate_identity_census(&ids, &frame, &data);
 }
 
@@ -1749,7 +1743,7 @@ fn run_commit(world: &mut World, phase: RulePhase) -> Result<(), RuntimeFault> {
     if let [publication] = publications.as_slice() {
         if let Some(column) = &publication.column {
             let rule = &rules[publication.rule_index].id;
-            let commands = base_commands.saturating_add(column.outputs.len());
+            let commands = base_commands.saturating_add(column.writes);
             if commands > budget.max_commands {
                 return Err(RuntimeFault::BudgetExceeded {
                     stage: RuntimeStage::Commit,
@@ -1857,17 +1851,21 @@ impl ColumnPublication {
         dynamic: &DynamicWorld,
         rule: &str,
     ) -> Result<(), RuntimeFault> {
+        let selected = &self.selected[..self.matches];
+        let outputs = &self.outputs[..self.writes];
         let committed = dynamic.try_column_commit(
             world,
             &self.entities,
             &self.ids,
             (self.ty, self.field),
-            &self.selected,
-            &self.outputs,
+            selected,
+            outputs,
         );
         #[cfg(any(test, feature = "validation"))]
         if committed {
-            world.get_resource_or_init::<ColumnCommits>().0 += 1;
+            let mut counters = world.get_resource_or_init::<ColumnCommits>();
+            counters.batches = counters.batches.wrapping_add(1);
+            counters.writes = counters.writes.wrapping_add(outputs.len());
         }
         if !committed {
             // 表在阶段之间迁移时仍按原实体逐一验证，保留首错与回滚语义。
@@ -1879,9 +1877,9 @@ impl ColumnPublication {
             dynamic
                 .commit_fields(
                     world,
-                    self.outputs.iter().enumerate().map(|(i, &v)| {
+                    outputs.iter().enumerate().map(|(i, &v)| {
                         (
-                            self.entities[self.selected[i] as usize],
+                            self.entities[selected[i] as usize],
                             self.ty,
                             self.field,
                             FieldValue::I32(v),
@@ -1891,13 +1889,10 @@ impl ColumnPublication {
                 .map_err(|(i, error)| {
                     dynamic_fault(
                         RuntimeStage::Commit,
-                        self.selected
+                        outputs.get(i).map(|_| rule),
+                        selected
                             .get(i)
-                            .filter(|_| !self.outputs.is_empty())
-                            .map(|_| rule),
-                        self.selected
-                            .get(i)
-                            .filter(|_| !self.outputs.is_empty())
+                            .filter(|_| !outputs.is_empty())
                             .map(|&row| self.ids[row as usize].0),
                         error,
                     )
@@ -1905,14 +1900,13 @@ impl ColumnPublication {
         }
         let mut state = world.resource_mut::<SimulationState>();
         if let Some(Timers::Uniform { ids, next }) = state.active.get_mut(rule) {
-            if self.old.is_some() && ids.len() == self.selected.len() {
+            if self.old.is_some() && ids.len() == selected.len() {
                 *next = self.next;
                 return Ok(());
             }
         }
-        if !self.selected.is_empty() || state.active.contains_key(rule) {
-            let ids = self
-                .selected
+        if !selected.is_empty() || state.active.contains_key(rule) {
+            let ids = selected
                 .iter()
                 .map(|&row| self.ids[row as usize].0)
                 .collect();

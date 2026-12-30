@@ -8,7 +8,7 @@ pub use eval::precompiled::{
     RuleKernel,
 };
 #[cfg(any(test, feature = "validation"))]
-pub use runtime::column_commits;
+pub use runtime::{column_commits, column_writes};
 pub use runtime::{
     install, jit_rule_count, pause, prepare_backend, requests, resume, state, Budget,
     HostRequestOutput, HostRequestRecord, InstallError, RuleTrace, RuleTraceAction,
