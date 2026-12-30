@@ -5,9 +5,63 @@ use super::*;
 use crate::dynamic::{DirectReadParam, RuleReadQuery};
 use crate::simulation::eval::precompiled::{BoundOperator, BoundRule};
 use bevy::ecs::{
-    schedule::ScheduleConfigs,
+    schedule::{
+        graph::{DiGraph, Direction},
+        FlattenedDependencies, NodeId, ScheduleBuildError, ScheduleBuildPass, ScheduleConfigs,
+        ScheduleGraph, SystemKey, SystemSetKey,
+    },
     system::{ParamBuilder, ScheduleSystem, SystemParamBuilder},
 };
+
+#[derive(SystemSet, Debug, Clone, Copy, Hash, Eq, PartialEq)]
+pub(super) struct Internal;
+
+#[derive(Resource)]
+struct Isolated(bool);
+
+/// 只在整个固定步都是无条件的内置独占系统时允许合并。增删系统或条件时重新判定。
+#[derive(Debug)]
+pub(super) struct CheckIsolation;
+
+impl ScheduleBuildPass for CheckIsolation {
+    type EdgeOptions = ();
+    fn add_dependency(&mut self, _: NodeId, _: NodeId, _: Option<&()>) {}
+    fn collapse_set(
+        &mut self,
+        _: SystemSetKey,
+        _: &indexmap::IndexSet<SystemKey, bevy::platform::hash::FixedHasher>,
+        _: &DiGraph<NodeId>,
+    ) -> impl Iterator<Item = (NodeId, NodeId)> {
+        std::iter::empty()
+    }
+    fn build(
+        &mut self,
+        world: &mut World,
+        graph: &mut ScheduleGraph,
+        _: FlattenedDependencies<'_>,
+    ) -> Result<(), ScheduleBuildError> {
+        let closed = graph
+            .system_sets
+            .get_key(Internal.intern())
+            .is_some_and(|internal| {
+                graph
+                    .system_sets
+                    .iter()
+                    .all(|(_, _, conditions)| conditions.is_empty())
+                    && graph.systems.iter().all(|(key, system, conditions)| {
+                        conditions.is_empty()
+                            && system.is_exclusive()
+                            && graph
+                                .hierarchy()
+                                .graph()
+                                .edges_directed(NodeId::System(key), Direction::Incoming)
+                                .any(|(parent, _)| parent == NodeId::Set(internal))
+                    })
+            });
+        world.insert_resource(Isolated(closed));
+        Ok(())
+    }
+}
 
 pub(super) fn eligible(indices: &[usize], rules: &[RuleRuntime], fusion: FusionPolicy) -> bool {
     !indices.is_empty()
@@ -59,6 +113,7 @@ pub(super) fn make_systems(
                 .bind_slots(&query.read_fields().collect::<Vec<_>>())
                 .expect("all compiled operands belong to the rule query");
             let spec = SystemSpec {
+                immediate: false,
                 inputs: Vec::new(),
                 scratch: None,
                 sole_rule,
@@ -74,7 +129,7 @@ pub(super) fn make_systems(
                 #[cfg(any(test, feature = "validation"))]
                 BoundRule::Template(op) => make_system(world, phase, &query, spec, op),
             };
-            systems.push(system.in_set(evaluate));
+            systems.push(system.in_set(evaluate).in_set(Internal));
         }
         if sole_rule {
             let mut ids = world.query::<&StableEntityId>();
@@ -100,7 +155,12 @@ pub(super) fn make_systems(
                 );
                 finish_observe(world, phase);
             };
-            systems.push(observer.in_set(observe).in_set(RuleObserveSet(index)));
+            systems.push(
+                observer
+                    .in_set(observe)
+                    .in_set(RuleObserveSet(index))
+                    .in_set(Internal),
+            );
             continue;
         }
         let observer = (
@@ -146,6 +206,7 @@ fn make_system<O: BoundOperator>(
                 return;
             }
             let (param,) = reader.get(world).expect("installed column query");
+            spec.immediate = world.get_resource::<Isolated>().is_some_and(|s| s.0);
             let result = world
                 .resource::<SharedObservation>()
                 .get(phase)
@@ -158,7 +219,13 @@ fn make_system<O: BoundOperator>(
                     };
                     spec.run(&mut operator, source, snapshot.tick, state)
                 });
+            let immediate = result
+                .as_ref()
+                .is_ok_and(|p| p.column.as_ref().is_some_and(|c| c.current.is_some()));
             world.resource::<Frame>().slots[index].publish(result);
+            if immediate {
+                commit_phase(world, phase);
+            }
         };
         return Box::new(IntoSystem::into_system(system).with_name(name));
     }
@@ -211,6 +278,7 @@ enum Source<'a, 'w, 's> {
 }
 
 struct SystemSpec {
+    immediate: bool,
     inputs: Vec<Vec<u8>>,
     scratch: Option<Arc<ColumnPublication>>,
     sole_rule: bool,
@@ -241,6 +309,7 @@ impl SystemSpec {
         query.single_table(count, |entities, ids, fields, columns| {
             let buffer = self.scratch.get_or_insert_with(|| {
                 Arc::new(ColumnPublication {
+                    current: None,
                     matches: 0,
                     writes: 0,
                     entities: Vec::new(),
@@ -254,8 +323,12 @@ impl SystemSpec {
                 })
             });
             let batch = Arc::get_mut(buffer)?;
-            let same_ids = crate::identity::id_words(ids) == crate::identity::id_words(&batch.ids);
-            if !same_ids && !crate::identity::strictly_increasing(ids, 0) {
+            let immediate =
+                self.immediate && old.is_some() && matches!(active, Some(Timers::Uniform { .. }));
+            let same_ids = !immediate
+                && crate::identity::id_words(ids) == crate::identity::id_words(&batch.ids);
+            let full = matches!(active, Some(Timers::Uniform { ids, .. }) if ids.len() == count);
+            if !full && !same_ids && !crate::identity::strictly_increasing(ids, 0) {
                 return None;
             }
             batch.old = old;
@@ -331,13 +404,15 @@ impl SystemSpec {
             if fire && matches > self.budget.max_commands.saturating_sub(state.step_commands) {
                 return None;
             }
-            if crate::dynamic::entity_words(&batch.entities)
-                != crate::dynamic::entity_words(entities)
+            batch.current = immediate.then_some((entities[0], count));
+            if !immediate
+                && crate::dynamic::entity_words(&batch.entities)
+                    != crate::dynamic::entity_words(entities)
             {
                 batch.entities.clear();
                 batch.entities.extend_from_slice(entities);
             }
-            if !same_ids {
+            if !immediate && !same_ids {
                 batch.ids.clear();
                 batch.ids.extend_from_slice(ids);
             }

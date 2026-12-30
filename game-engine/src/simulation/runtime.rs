@@ -667,6 +667,7 @@ struct RulePublication {
 }
 
 struct ColumnPublication {
+    current: Option<(Entity, usize)>,
     matches: usize,
     writes: usize,
     entities: Vec<Entity>,
@@ -684,6 +685,14 @@ struct ColumnPublication {
 struct ColumnCommits {
     batches: usize,
     writes: usize,
+    immediate: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn immediate_commits(world: &World) -> usize {
+    world
+        .get_resource::<ColumnCommits>()
+        .map_or(0, |c| c.immediate)
 }
 
 /// 验证用：成功通过密集列事务提交的批次数，不计入规范模拟状态。
@@ -1077,11 +1086,15 @@ pub fn install(
     )
     .add_systems(
         FixedUpdate,
-        simulate_commit.in_set(RuntimeSet::SimulateCommit),
+        simulate_commit
+            .in_set(RuntimeSet::SimulateCommit)
+            .in_set(direct::Internal),
     )
     .add_systems(
         FixedUpdate,
-        reaction_commit.in_set(RuntimeSet::ReactionCommit),
+        reaction_commit
+            .in_set(RuntimeSet::ReactionCommit)
+            .in_set(direct::Internal),
     );
     for (phase, indices) in [
         (RulePhase::EngineSimulate, &simulate_indices),
@@ -1106,7 +1119,8 @@ pub fn install(
                     setup(world);
                     finish_observe(world, phase);
                 })
-                .in_set(observe),
+                .in_set(observe)
+                .in_set(direct::Internal),
             );
             continue;
         }
@@ -1146,6 +1160,11 @@ pub fn install(
     }
     for system in direct::make_systems(app.world_mut(), observe_specs) {
         app.add_systems(FixedUpdate, system);
+    }
+    if simulate_indices.len() <= 1 && reaction_indices.len() <= 1 {
+        app.edit_schedule(FixedUpdate, |schedule| {
+            schedule.add_build_pass(direct::CheckIsolation);
+        });
     }
     fusion::install_phase(
         app,
@@ -1853,50 +1872,94 @@ impl ColumnPublication {
     ) -> Result<(), RuntimeFault> {
         let selected = &self.selected[..self.matches];
         let outputs = &self.outputs[..self.writes];
-        let committed = dynamic.try_column_commit(
-            world,
-            &self.entities,
-            &self.ids,
-            (self.ty, self.field),
-            selected,
-            outputs,
-        );
+        let committed = if let Some(key) = self.current {
+            dynamic.commit_current_table(world, key, (self.ty, self.field), selected, outputs)
+        } else {
+            dynamic.try_column_commit(
+                world,
+                &self.entities,
+                &self.ids,
+                (self.ty, self.field),
+                selected,
+                outputs,
+            )
+        };
         #[cfg(any(test, feature = "validation"))]
         if committed {
             let mut counters = world.get_resource_or_init::<ColumnCommits>();
             counters.batches = counters.batches.wrapping_add(1);
             counters.writes = counters.writes.wrapping_add(outputs.len());
+            counters.immediate = counters
+                .immediate
+                .wrapping_add(usize::from(self.current.is_some()));
         }
         if !committed {
-            // 表在阶段之间迁移时仍按原实体逐一验证，保留首错与回滚语义。
-            for (&entity, &id) in self.entities.iter().zip(&self.ids) {
-                if world.get::<StableEntityId>(entity) != Some(&id) {
-                    return Err(RuntimeFault::StaleSubject { stable_id: id.0 });
-                }
-            }
-            dynamic
-                .commit_fields(
-                    world,
-                    outputs.iter().enumerate().map(|(i, &v)| {
-                        (
-                            self.entities[selected[i] as usize],
-                            self.ty,
-                            self.field,
-                            FieldValue::I32(v),
-                        )
-                    }),
-                )
-                .map_err(|(i, error)| {
-                    dynamic_fault(
-                        RuntimeStage::Commit,
-                        outputs.get(i).map(|_| rule),
-                        selected
-                            .get(i)
-                            .filter(|_| !outputs.is_empty())
-                            .map(|&row| self.ids[row as usize].0),
-                        error,
+            if let Some((first, len)) = self.current {
+                // 不常见组件宽度仍走逐条事务，行映射来自当前独占调用的同一张表。
+                let table = world
+                    .entities()
+                    .get_spawned(first)
+                    .ok()
+                    .and_then(|location| world.storages().tables.get(location.table_id))
+                    .filter(|table| table.entities().len() == len)
+                    .ok_or(RuntimeFault::Internal("exclusive table missing"))?;
+                let entities = table.entities().to_vec();
+                dynamic
+                    .commit_fields(
+                        world,
+                        outputs.iter().enumerate().map(|(i, &v)| {
+                            (
+                                entities[selected[i] as usize],
+                                self.ty,
+                                self.field,
+                                FieldValue::I32(v),
+                            )
+                        }),
                     )
-                })?;
+                    .map_err(|(i, error)| {
+                        dynamic_fault(
+                            RuntimeStage::Commit,
+                            Some(rule),
+                            selected
+                                .get(i)
+                                .and_then(|&row| {
+                                    world.get::<StableEntityId>(entities[row as usize])
+                                })
+                                .map(|id| id.0),
+                            error,
+                        )
+                    })?;
+            } else {
+                // 表在阶段之间迁移时仍按原实体逐一验证，保留首错与回滚语义。
+                for (&entity, &id) in self.entities.iter().zip(&self.ids) {
+                    if world.get::<StableEntityId>(entity) != Some(&id) {
+                        return Err(RuntimeFault::StaleSubject { stable_id: id.0 });
+                    }
+                }
+                dynamic
+                    .commit_fields(
+                        world,
+                        outputs.iter().enumerate().map(|(i, &v)| {
+                            (
+                                self.entities[selected[i] as usize],
+                                self.ty,
+                                self.field,
+                                FieldValue::I32(v),
+                            )
+                        }),
+                    )
+                    .map_err(|(i, error)| {
+                        dynamic_fault(
+                            RuntimeStage::Commit,
+                            outputs.get(i).map(|_| rule),
+                            selected
+                                .get(i)
+                                .filter(|_| !outputs.is_empty())
+                                .map(|&row| self.ids[row as usize].0),
+                            error,
+                        )
+                    })?;
+            }
         }
         let mut state = world.resource_mut::<SimulationState>();
         if let Some(Timers::Uniform { ids, next }) = state.active.get_mut(rule) {

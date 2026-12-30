@@ -101,8 +101,39 @@ impl super::DynamicWorld {
         if current != crate::identity::id_words(ids) {
             return false;
         }
+        self.commit_current_table(
+            world,
+            (entities[0], entities.len()),
+            target,
+            selected,
+            outputs,
+        )
+    }
+
+    /// 仅限同一次独占调用：读取后无结构变更，表和行由本次查询提供。
+    pub(crate) fn commit_current_table(
+        &self,
+        world: &mut World,
+        table_key: (Entity, usize),
+        target: (StableTypeId, crate::definition::FieldId),
+        selected: &[u32],
+        outputs: &[i32],
+    ) -> bool {
+        if self.check_world(world).is_err() {
+            return false;
+        }
         if outputs.is_empty() {
             return true;
+        }
+        let Ok(location) = world.entities().get_spawned(table_key.0) else {
+            return false;
+        };
+        let Some(table) = world.storages().tables.get(location.table_id) else {
+            return false;
+        };
+        let entities = table.entities();
+        if entities.first() != Some(&table_key.0) || entities.len() != table_key.1 {
+            return false;
         }
         let Ok((binding, plan)) = self.write_plan(target.0, target.1) else {
             return false;

@@ -1076,6 +1076,47 @@ fn direct_query_matches_reference_across_markers_and_exclusion() {
 }
 
 #[test]
+fn adding_a_fixed_system_restores_the_commit_barrier() {
+    use crate::simulation::runtime::{immediate_commits, RuntimeSet};
+    use bevy::ecs::schedule::IntoScheduleConfigs;
+    let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
+    let (mut app, dynamic, entities) =
+        build_world(simulation, Budget::default(), Some(EvalPolicy::AUTO), 128);
+    for _ in 0..5 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    assert_eq!(immediate_commits(app.world()), 4);
+    let entity = entities[0];
+    let reader = dynamic.clone();
+    app.add_systems(
+        FixedUpdate,
+        (move |world: &mut World| {
+            assert_eq!(
+                reader
+                    .read_field(world, entity, StableTypeId::new(THERMAL), FieldId::new(1))
+                    .unwrap(),
+                DynamicValue::I32(20_000)
+            );
+        })
+        .after(RuntimeSet::SimulateEvaluate)
+        .before(RuntimeSet::SimulateCommit),
+    );
+    app.world_mut().run_schedule(FixedUpdate);
+    assert_eq!(immediate_commits(app.world()), 4);
+    assert_eq!(
+        dynamic
+            .read_field(
+                app.world(),
+                entity,
+                StableTypeId::new(THERMAL),
+                FieldId::new(1)
+            )
+            .unwrap(),
+        DynamicValue::I32(20_250)
+    );
+}
+
+#[test]
 fn cached_columns_detect_same_count_membership_changes_and_reentry() {
     let simulation = compile_incubator(LAB_RULES, &RuleCapabilities::with_core_ops());
     let mut reference = build_world(

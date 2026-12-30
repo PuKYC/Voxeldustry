@@ -2497,6 +2497,7 @@ dependencies = [
  "crossbeam-channel",
  "fixed",
  "gungraun",
+ "indexmap",
  "postcard",
  "rand_core",
  "rand_pcg",
