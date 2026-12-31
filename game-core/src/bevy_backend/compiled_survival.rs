@@ -1119,7 +1119,7 @@ mod tests {
         }
         drop(restored);
 
-        let (mut new_world, _) = build_compiled_app_with_launch(
+        let (new_world, _) = build_compiled_app_with_launch(
             63,
             CompiledSurvivalLaunch::New(CompiledWorldOptions {
                 content_packages: vec![package.path()],
@@ -1139,7 +1139,7 @@ mod tests {
 
         // 移除原内容包后，存档仍能独立恢复。
         fs::remove_dir_all(package.path()).expect("移除内容包目录");
-        let (mut restored_without_package, _) = build_compiled_app(64, Some(save));
+        let (restored_without_package, _) = build_compiled_app(64, Some(save));
         assert!(restored_without_package
             .world()
             .get_resource::<ModuleBuildFailure>()
@@ -1177,7 +1177,7 @@ mod tests {
                 .is_none());
             assert_eq!(source.world().resource::<WorldSeed>().0, seed);
             let save = capture_save(&mut source);
-            let (mut restored, _) = build_compiled_app(session + 10, Some(save.clone()));
+            let (restored, _) = build_compiled_app(session + 10, Some(save.clone()));
             assert!(restored
                 .world()
                 .get_resource::<ModuleBuildFailure>()
