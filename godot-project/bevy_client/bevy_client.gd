@@ -49,6 +49,8 @@ enum Mode {
 
 ## 路径 B：体素材质库（外观真相源，Godot 资源）。留空 = 加载下面的默认路径。
 @export var voxel_material_library: VoxelMaterialLibrary = null
+## 开发模式开关：仅开启后允许新建/快速重建隔离的调试世界。
+@export var development_mode: bool = false
 
 @export_group("Runtime")
 @export var autostart: bool = true
@@ -80,6 +82,8 @@ enum Mode {
 const DEFAULT_MATERIAL_LIBRARY_PATH := "res://bevy_client/voxel_material/voxel_material_library.tres"
 const WORLD_SAVE := preload("res://bevy_client/world_save.gd")
 const DEFAULT_WORLD_SEED := 0x00C0FFEE
+## 调试世界存档隔离目录；不得与正式存档目录混用。
+const DEBUG_SAVE_ROOT := "user://debug_worlds"
 
 signal entity_added(entity: EntityData)
 signal entity_state_changed(entity: EntityData)
@@ -123,6 +127,10 @@ var last_error: Dictionary = {}
 var _backend_started := false
 var _input_configured := false
 var _mod_ui_snapshot: Dictionary = {}
+## 最近一次新建世界的参数，用于同种子/同内容包快速重建调试世界。
+var _last_new_world_options: Dictionary = {}
+var _debug_world := false
+var _debug_rebuild_pending := false
 
 
 func _ready() -> void:
@@ -273,28 +281,90 @@ func start_world(data: PackedByteArray = PackedByteArray(), options: Dictionary 
 		push_error("[BevyClient] COMPILED_SURVIVAL 仅支持固定 60 Hz（fixed_hz/runner_hz）")
 		return false
 	if data.is_empty():
+		var is_debug := bool(options.get("debug", false))
+		if is_debug and not development_mode:
+			push_error("[BevyClient] 未开启开发模式，拒绝新建调试世界")
+			return false
 		var seed_value := int(options.get("seed", DEFAULT_WORLD_SEED))
 		if seed_value < 0:
 			push_error("[BevyClient] 世界种子必须是非负整数")
 			return false
 		var packages := _compiled_content_packages(options)
 		if _mgr.has_method("start_bevy_compiled_survival_with_options"):
-			_reset_field_state()
+			if not _debug_rebuild_pending:
+				_reset_field_state()
 			_mgr.start_bevy_compiled_survival_with_options(packages, seed_value)
-		elif packages.is_empty() and seed_value == DEFAULT_WORLD_SEED \
+		elif not is_debug and packages.is_empty() and seed_value == DEFAULT_WORLD_SEED \
 				and _mgr.has_method("start_bevy_compiled_survival"):
 			_reset_field_state()
 			_mgr.start_bevy_compiled_survival()
 		else:
 			push_error("[BevyClient] 扩展缺少 start_bevy_compiled_survival_with_options()")
 			return false
+		_last_new_world_options = {
+			"seed": seed_value,
+			"packages": packages.duplicate(),
+			"debug": is_debug,
+		}
+		_debug_world = is_debug
 	else:
 		if not _mgr.has_method("restore_bevy_compiled_survival"):
 			push_error("[BevyClient] 扩展缺少 restore_bevy_compiled_survival()")
 			return false
 		_reset_field_state()
 		_mgr.restore_bevy_compiled_survival(data)
+		_last_new_world_options = {}
+		_debug_world = false
 	return true
+
+
+## 当前是否允许使用开发模式入口（由启动器 / 测试开关控制）。
+func development_mode_enabled() -> bool:
+	return development_mode
+
+
+## 设置开发模式开关；关闭后不会终止当前世界，但拒绝新的调试重启。
+func set_development_mode(enabled: bool) -> void:
+	development_mode = enabled
+
+
+func is_debug_world() -> bool:
+	return _debug_world
+
+
+## 最近一次新建世界的隔离重建参数副本（恢复的正式世界返回空字典）。
+func current_debug_options() -> Dictionary:
+	var out := {}
+	if _last_new_world_options.has("seed"):
+		out["seed"] = int(_last_new_world_options["seed"])
+	if _last_new_world_options.has("packages"):
+		var packages: PackedStringArray = _last_new_world_options["packages"]
+		out["packages"] = packages.duplicate()
+	if _last_new_world_options.has("debug"):
+		out["debug"] = bool(_last_new_world_options["debug"])
+	return out
+
+
+## 用原种子和最新 JSONC 内容包重新走 2.2 新建路径；不保存旧进度、不做热重载。
+## 失败由 Rust 候选会话回传 bevy_error，当前会话保持不变。
+func rebuild_debug_world() -> bool:
+	if mode != Mode.COMPILED_SURVIVAL or not is_instance_valid(_mgr):
+		return false
+	if not development_mode:
+		last_error = {"code": "debug.rebuild", "message": "请先开启开发模式。"}
+		push_error("[BevyClient] 未开启开发模式，拒绝快速重建调试世界")
+		return false
+	if not _debug_world or _last_new_world_options.is_empty():
+		last_error = {"code": "debug.rebuild", "message": "只有通过新建创建的调试世界可以快速重建。"}
+		push_error("[BevyClient] 当前不是可重建的调试世界")
+		return false
+	var options := current_debug_options()
+	options["debug"] = true
+	_debug_rebuild_pending = true
+	var submitted := start_world(PackedByteArray(), options)
+	if not submitted:
+		_debug_rebuild_pending = false
+	return submitted
 
 
 func _compiled_content_packages(options: Dictionary) -> PackedStringArray:
@@ -344,6 +414,9 @@ func capture_save() -> PackedByteArray:
 func save_world(path: String = "user://survival.save") -> Error:
 	if not WORLD_SAVE.is_safe_save_path(path):
 		return ERR_INVALID_PARAMETER
+	if _debug_world and not _is_debug_save_path(path):
+		push_error("[BevyClient] 调试世界只能保存到隔离的调试存档目录")
+		return ERR_INVALID_PARAMETER
 	var bytes := await capture_save()
 	if bytes.is_empty():
 		return ERR_CANT_CREATE
@@ -354,6 +427,11 @@ func save_world(path: String = "user://survival.save") -> Error:
 			return ERR_CANT_CREATE
 		return ERR_FILE_CANT_WRITE
 	return OK
+
+
+func _is_debug_save_path(path: String) -> bool:
+	return path.begins_with(DEBUG_SAVE_ROOT + "/") and not ".." in path \
+		and not path.get_file().is_empty()
 
 
 ## 既有入口：实体演示 / 生产装配（start_bevy_with_config）。
@@ -593,6 +671,7 @@ func _on_bevy_started() -> void:
 	if _mgr.has_method("is_bevy_running") and not _mgr.is_bevy_running():
 		return
 	# 新会话可能复用同一节点：先清掉上一会话的授权表现值。
+	_debug_rebuild_pending = false
 	_reset_field_state()
 	_backend_started = true
 	if enable_input:
@@ -603,7 +682,10 @@ func _on_bevy_started() -> void:
 
 
 func _on_bevy_error(code: String, message: String) -> void:
-	_reset_field_state()
+	# 候选装配失败时当前会话仍有效，保留其授权字段。
+	if not (_debug_rebuild_pending and _backend_started):
+		_reset_field_state()
+	_debug_rebuild_pending = false
 	last_error = {"code": code, "message": message}
 	bevy_error.emit(code, message)
 
@@ -621,6 +703,7 @@ func _on_input_look_changed(available: bool) -> void:
 
 
 func _on_bevy_stopped(exit_code: int) -> void:
+	_debug_rebuild_pending = false
 	_backend_started = false
 	input.set_gameplay_input_enabled(false)
 	# 后端停止后不会再有 INPUTCAPS / 字段帧：先清空，再通知外部。

@@ -50,7 +50,7 @@ func _run() -> void:
 
 	_test_voxel_target(host)
 	_test_client_field_channel()
-	_test_compiled_survival_mode()
+	await _test_compiled_survival_mode()
 	_hud.detach()
 	host.free()
 	_client.free()
@@ -456,6 +456,44 @@ func _test_compiled_survival_mode() -> void:
 	_client._start_backend()
 	_check(_manager.compiled_starts == compiled_before_reject,
 		"compiled survival: rejects non-60 runner_hz")
+	_client.runner_hz = 60.0
+
+	# 开发模式与隔离调试重建：必须显式开启，重建复用原种子/最新内容包路径，恢复正式世界清空调试参数。
+	var saved_development_mode: bool = _client.development_mode_enabled()
+	var starts_before_debug := _manager.compiled_starts
+	_check(not _client.start_world(PackedByteArray(), {"debug": true}),
+		"debug rebuild: requires development mode")
+	_check(_manager.compiled_starts == starts_before_debug,
+		"debug rebuild: disabled mode never launches backend")
+	_client.set_development_mode(true)
+	_check(_client.development_mode_enabled(), "debug rebuild: development mode toggle enables")
+	_check(_client.start_world(PackedByteArray(), {
+		"seed": 0x55, "packages": PackedStringArray(["user://pkg_dbg"]), "debug": true,
+	}), "debug rebuild: debug world starts through new-world path")
+	_check(_manager.compiled_options.back() == [
+		PackedStringArray([ProjectSettings.globalize_path("user://pkg_dbg")]), 0x55,
+	], "debug rebuild: forwards original seed and content packages")
+	_check(_client.is_debug_world(), "debug rebuild: session marked as debug world")
+	var debug_starts := _manager.compiled_starts
+	_check(_client.rebuild_debug_world(),
+		"debug rebuild: rebuild reuses original new-world options")
+	_check(_manager.compiled_starts == debug_starts + 1
+		and _manager.compiled_options.back() == [
+			PackedStringArray([ProjectSettings.globalize_path("user://pkg_dbg")]), 0x55,
+		], "debug rebuild: latest JSONC packages and same seed resubmitted")
+	_check(await _client.save_world("user://worlds/Formal.save") == ERR_INVALID_PARAMETER,
+		"debug rebuild: debug world rejects formal save paths")
+	_client.set_development_mode(false)
+	_check(not _client.rebuild_debug_world(),
+		"debug rebuild: disabled development mode blocks rebuild")
+	_client.set_development_mode(true)
+	_check(_client.start_world(PackedByteArray([1, 2, 3])),
+		"debug rebuild: restore path still accepted")
+	_check(not _client.is_debug_world() and _client.current_debug_options().is_empty(),
+		"debug rebuild: restored formal world clears debug rebuild options")
+	_check(not _client.rebuild_debug_world(),
+		"debug rebuild: restored formal world cannot quick-rebuild")
+	_client.set_development_mode(saved_development_mode)
 
 	# 旧扩展缺少 start_bevy_compiled_survival：报错且绝不回退旧入口。
 	var old_manager := LegacyExtensionFixture.new()
@@ -500,6 +538,7 @@ class StreamFixture extends Node:
 	var next_field_frame: Dictionary = {}
 	var compiled_starts := 0
 	var compiled_options: Array = []
+	var restore_calls := 0
 	var entity_starts := 0
 	var scan_calls := 0
 
@@ -520,6 +559,9 @@ class StreamFixture extends Node:
 	func start_bevy_compiled_survival_with_options(packages: PackedStringArray, seed: int) -> void:
 		compiled_starts += 1
 		compiled_options.append([packages, seed])
+
+	func restore_bevy_compiled_survival(_data: PackedByteArray) -> void:
+		restore_calls += 1
 
 	func start_bevy_with_config(_fixed_hz: float, _runner_hz: float, _enable_demo: bool) -> void:
 		entity_starts += 1

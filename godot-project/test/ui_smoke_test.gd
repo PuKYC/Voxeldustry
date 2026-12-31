@@ -698,6 +698,19 @@ func _run() -> void:
 	debug_button.pressed.emit()
 	await process_frame
 	_check(pause_menu.get_node("%DebugPanel").visible, "P6：打开 Debug 面板")
+	var rebuild_button: Button = pause_menu.call("rebuild_debug_button")
+	_check(rebuild_button != null and not rebuild_button.visible,
+		"开发模式：快速重建按钮默认隐藏")
+	var rebuild_events: Array = []
+	pause_menu.rebuild_debug_world_requested.connect(func(): rebuild_events.append(true))
+	pause_menu.call("set_world_rebuild_available", true)
+	await process_frame
+	_check(rebuild_button.visible, "开发模式：开启后显示一键重建入口")
+	rebuild_button.pressed.emit()
+	_check(rebuild_events.size() == 1, "开发模式：一键重建按钮发出信号")
+	pause_menu.call("set_world_rebuild_available", false)
+	await process_frame
+	_check(not rebuild_button.visible, "开发模式：关闭后隐藏一键重建入口")
 	var overlay_button: Button = pause_menu.get_node("%DebugOverlayButton")
 	var force_touch_button: Button = pause_menu.get_node("%ForceTouchButton")
 	overlay_button.pressed.emit()

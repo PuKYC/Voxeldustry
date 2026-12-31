@@ -1322,4 +1322,74 @@ mod tests {
         assert_eq!(failure.code, "compiled_survival.definition");
         assert_eq!(local_player_count(&mut rejected), 0);
     }
+
+    #[test]
+    fn invalid_content_package_reports_source_file_and_position_without_player() {
+        let package = TempLabPackage::new("diagnostic");
+        let components = package.path().join("data/components.jsonc");
+        fs::write(
+            &components,
+            "{\n  \"components\": [{\n    { \"id\": \"lab:thermal\", \"type_id\": 7001, \"version\": 1, \"persist\": true, \"fields\": { \"value\": { \"id\": 1, \"type\": \"i32\", \"default\": } } }\n  ]\n}\n",
+        )
+        .expect("写入坏 JSONC 夹具");
+        let (mut broken_app, _) = build_compiled_app_with_launch(
+            91,
+            CompiledSurvivalLaunch::New(CompiledWorldOptions {
+                content_packages: vec![package.path()],
+                seed: 0x5EED,
+            }),
+        );
+        let failure = broken_app
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .expect("坏 JSONC 必须返回 ModuleBuildFailure");
+        assert_eq!(failure.code, "compiled_survival.packages");
+        assert!(
+            failure.message.contains("lab/data/components.jsonc"),
+            "诊断必须包含源文件：{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("line 3"),
+            "诊断必须包含 JSONC 行号：{}",
+            failure.message
+        );
+        assert_eq!(
+            local_player_count(&mut broken_app),
+            0,
+            "编译失败不得生成玩家"
+        );
+        drop(broken_app);
+
+        fs::write(
+            &components,
+            r#"{"components":[{"id":"lab:thermal","type_id":7001,"version":1,"persist":true,"fields":{"value":{"id":1,"type":"i32","default":"bad"}}}]}"#,
+        )
+        .expect("写入坏字段夹具");
+        let (mut invalid_field_app, _) = build_compiled_app_with_launch(
+            92,
+            CompiledSurvivalLaunch::New(CompiledWorldOptions {
+                content_packages: vec![package.path()],
+                seed: 0x5EED,
+            }),
+        );
+        let failure = invalid_field_app
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .expect("非法字段必须返回 ModuleBuildFailure");
+        assert_eq!(failure.code, "compiled_survival.packages");
+        assert!(
+            failure.message.contains("lab/data/components.jsonc"),
+            "字段诊断必须包含源文件：{}",
+            failure.message
+        );
+        assert!(
+            failure
+                .message
+                .contains("components[0].fields.value.default"),
+            "字段诊断必须包含字段位置：{}",
+            failure.message
+        );
+        assert_eq!(local_player_count(&mut invalid_field_app), 0);
+    }
 }

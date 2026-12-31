@@ -18,11 +18,27 @@ class FakeClient extends Node:
 	var start_ok := true
 	var save_error := OK
 	var next_save_data := PackedByteArray([7, 8, 9])
+	var development_mode := false
+	var rebuild_ok := true
+	var rebuild_calls := 0
+	var last_error: Dictionary = {}
 
 	func start_world(data: PackedByteArray = PackedByteArray(), options: Dictionary = {}) -> bool:
 		started.append(data)
 		started_options.append(options)
 		return start_ok
+
+	func set_development_mode(enabled: bool) -> void:
+		development_mode = enabled
+
+	func development_mode_enabled() -> bool:
+		return development_mode
+
+	func rebuild_debug_world() -> bool:
+		rebuild_calls += 1
+		if not rebuild_ok:
+			last_error = {"code": "debug.rebuild", "message": "重建被拒绝"}
+		return rebuild_ok
 
 	func save_world(path: String) -> Error:
 		saves.append(path)
@@ -84,6 +100,7 @@ func _run() -> void:
 	_check_main_entry()
 	_check_list_and_load(save_root, existing_package)
 	_check_create(base)
+	_check_development_mode(base)
 	_check_limits(base)
 	_check_corruption(base)
 	_check_world_save(base)
@@ -310,6 +327,51 @@ func _check_create(base: String) -> void:
 	ui._confirm.pressed.emit()
 	check(client.started.size() == 1 and accepted.is_empty() and not ui._busy and ui._error.visible,
 		"failed new world shows error and stays editable")
+	ui.free()
+	client.free()
+
+
+func _check_development_mode(base: String) -> void:
+	var formal_root := base.path_join("dev-formal-worlds")
+	var debug_root := base.path_join("dev-debug-worlds")
+	var formal_path := formal_root.path_join("Formal.save")
+	var formal_bytes := PackedByteArray([9, 8, 7, 6])
+	if not _write_file(formal_path, formal_bytes):
+		check(false, "development mode fixture formal save writes")
+	var client := FakeClient.new()
+	var accepted: Array = []
+	var debug_accepted: Array = []
+	var ui = _make_launcher(formal_root, client, accepted)
+	ui.debug_save_root = debug_root
+	ui.launch_debug_accepted.connect(func(path: String): debug_accepted.append(path))
+	check(not ui.development_mode and not ui._dev_toggle.button_pressed
+		and ui._new.text == "新建世界",
+		"development mode defaults to off")
+	ui._dev_toggle.set_pressed_no_signal(true)
+	ui._on_development_mode_toggled(true)
+	check(ui.development_mode and client.development_mode
+		and ui._new.text == "新建调试世界",
+		"development mode toggle switches launcher and client")
+	ui._new.pressed.emit()
+	ui._name_input.text = "DebugSlot"
+	ui._seed_input.text = "0x2A"
+	ui._package_input.text = "user://pkg_a; user://pkg_b"
+	ui._confirm.pressed.emit()
+	check(client.started == [PackedByteArray()] and accepted.is_empty()
+		and debug_accepted == [debug_root.path_join("DebugSlot.save")],
+		"development mode creates isolated debug slot and emits debug launch")
+	if client.started_options.size() == 1:
+		var options: Dictionary = client.started_options[0]
+		var debug_packages: PackedStringArray = options.get("packages", PackedStringArray())
+		check(bool(options.get("debug", false))
+			and int(options.get("seed", -1)) == 0x2A
+			and debug_packages == PackedStringArray(["user://pkg_a", "user://pkg_b"]),
+			"debug creation forwards seed, packages and debug flag")
+	check(DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(debug_root))
+		and not FileAccess.file_exists(formal_root.path_join("DebugSlot.save")),
+		"debug world directory is created without touching formal slots")
+	check(FileAccess.get_file_as_bytes(formal_path) == formal_bytes,
+		"debug creation keeps existing formal save bytes intact")
 	ui.free()
 	client.free()
 
@@ -564,6 +626,104 @@ func _check_world_game(base: String) -> void:
 	check(not game._starting and not game._playing
 		and fake_launcher.failed_message.contains("save.invalid") and manager.stop_blocks == 0,
 		"start error returns to launcher without re-entering the manager during its signal")
+	game.free()
+	client.free()
+
+	# 调试启动只接受隔离目录，正式路径不会进入调试启动流程。
+	var debug_root := base.path_join("game-debug-worlds")
+	client = FakeClient.new()
+	game = _make_game(client, FakeManager.new())
+	game.debug_save_root = debug_root
+	var formal_launch_path := root.path_join("FormalLaunch.save")
+	game._on_debug_launch_accepted(formal_launch_path)
+	check(not game._starting and not game._starting_debug and game._save_path.is_empty(),
+		"debug launch rejects save path outside debug directory")
+	var debug_launch_path := debug_root.path_join("DebugLaunch.save")
+	game._on_debug_launch_accepted(debug_launch_path)
+	check(game._starting and game._starting_debug
+		and game._pending_debug_path == debug_launch_path
+		and game._save_path == debug_launch_path,
+		"debug launch records isolated debug path")
+	game.free()
+	client.free()
+
+	# 调试世界保存隔离：调试会话拒绝正式路径，合法调试槽位不改写正式存档。
+	var formal_path := root.path_join("FormalDebug.save")
+	var formal_bytes := PackedByteArray([4, 3, 2, 1])
+	_write_file(root.path_join("Seed"), PackedByteArray([1]))
+	_write_file(formal_path, formal_bytes)
+	client = FakeClient.new()
+	manager = FakeManager.new()
+	game = _make_game(client, manager)
+	game.debug_save_root = debug_root
+	game._playing = true
+	game._debug_world = true
+	game._save_path = formal_path
+	var rejected_error = await game._save_current()
+	check(rejected_error == ERR_INVALID_PARAMETER and client.saves.is_empty()
+		and FileAccess.get_file_as_bytes(formal_path) == formal_bytes,
+		"debug world rejects formal save path without overwriting")
+	var debug_path := debug_root.path_join("QuickDebug.save")
+	game._save_path = debug_path
+	var debug_error = await game._save_current()
+	check(debug_error == OK and client.saves == [debug_path]
+		and FileAccess.get_file_as_bytes(formal_path) == formal_bytes,
+		"debug world saves only to isolated debug slot")
+	game.free()
+	client.free()
+
+	# 快速重建成功与编译失败：失败显示诊断并保留当前会话，不保存也不改路径。
+	client = FakeClient.new()
+	client.development_mode = true
+	manager = FakeManager.new()
+	game = _make_game(client, manager)
+	game.debug_save_root = debug_root
+	game._playing = true
+	game._debug_world = true
+	game._save_path = debug_path
+	game._on_rebuild_debug_requested()
+	check(client.rebuild_calls == 1 and game._rebuilding,
+		"quick rebuild requests candidate world without saving current progress")
+	game._on_error("compiled_survival.packages",
+		"编译生存装配失败：lab/data/components.jsonc:$: line 4 column 5: 解析失败")
+	check(game._playing and not game._rebuilding and manager.stops == 0
+		and client.saves.is_empty() and game._save_path == debug_path,
+		"rebuild compile failure keeps current debug session and save path")
+	check(game._rebuild_dialog != null
+		and game._rebuild_dialog.dialog_text.contains("lab/data/components.jsonc")
+		and game._rebuild_dialog.dialog_text.contains("line 4"),
+		"rebuild failure dialog includes source file and location")
+	check(game._failure_dialog == null,
+		"rebuild failure does not use destructive runtime failure dialog")
+	game._dismiss_rebuild_dialog()
+	game._on_rebuild_debug_requested()
+	game._on_bev_started()
+	check(game._playing and not game._rebuilding and game._debug_world
+		and game._save_path == debug_path and manager.stops == 0 and client.saves.is_empty(),
+		"rebuild success keeps debug slot without writing formal save")
+	game.free()
+	client.free()
+
+	# 正式世界或未开启开发模式时拒绝快速重建。
+	client = FakeClient.new()
+	client.development_mode = true
+	game = _make_game(client, FakeManager.new())
+	game.debug_save_root = debug_root
+	game._playing = true
+	game._debug_world = false
+	game._save_path = formal_path
+	game._on_rebuild_debug_requested()
+	check(client.rebuild_calls == 0 and game._rebuild_dialog != null,
+		"formal restored world cannot quick-rebuild")
+	game._dismiss_rebuild_dialog()
+	game._debug_world = true
+	game._save_path = debug_path
+	client.development_mode = false
+	game._on_rebuild_debug_requested()
+	check(client.rebuild_calls == 0 and game._rebuild_dialog != null
+		and game._rebuild_dialog.dialog_text.contains("开发模式"),
+		"disabled development mode blocks quick rebuild")
+	game._dismiss_rebuild_dialog()
 	game.free()
 	client.free()
 

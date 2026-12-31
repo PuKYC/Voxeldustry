@@ -23,6 +23,8 @@ const CONTENT_ROOT := "user://compiled_survival_content_test"
 const CONTENT_PACKAGE := "user://compiled_survival_content_test/probe"
 const CONTENT_SAVE_PATH := "user://compiled_survival_content_test.save"
 const CUSTOM_SEED := 0x5EED
+const DEBUG_SAVE_PATH := "user://debug_worlds/quick_debug_test.save"
+const FORMAL_ISOLATION_SAVE_PATH := "user://compiled_survival_snapshot_fixture/worlds/formal_isolation_test.save"
 
 var _manager: Node
 var _client
@@ -83,6 +85,7 @@ func run() -> void:
 
 	await _exercise_new_save_and_restore()
 	await _exercise_content_package_and_seed_roundtrip()
+	await _exercise_debug_rebuild_isolation()
 	await _exercise_corrupt_restore()
 	_finish()
 
@@ -285,6 +288,135 @@ func _exercise_content_package_and_seed_roundtrip() -> void:
 				"restored content package world continues from tick %d" % saved_tick)
 	await _stop_backend()
 	_remove_content_fixture()
+
+
+func _exercise_debug_rebuild_isolation() -> void:
+	if not _write_content_package():
+		_fail("cannot write API4 content package for debug rebuild")
+		return
+	var package_path := ProjectSettings.globalize_path(CONTENT_PACKAGE)
+	var formal_marker := PackedByteArray([11, 22, 33, 44, 55])
+	if not _write_fixture_bytes(FORMAL_ISOLATION_SAVE_PATH, formal_marker):
+		_fail("cannot write formal isolation fixture")
+		return
+	_client.set_development_mode(true)
+	_error_code = ""
+	_error_message = ""
+	var started_before := _started_count
+	_check(_client.start_world(PackedByteArray(), {
+		"seed": CUSTOM_SEED,
+		"packages": PackedStringArray([package_path]),
+		"debug": true,
+	}), "debug world accepts isolated new-world options")
+	if not await _wait_started(started_before):
+		_fail("debug world did not start (error=%s: %s)" % [_error_code, _error_message])
+		_cleanup_debug_isolation()
+		return
+	if not await _wait_client_started():
+		_fail("BevyClient did not observe debug world startup")
+		_cleanup_debug_isolation()
+		return
+	var initial_frame := await _wait_field_frame()
+	_validate_hunger_frame(initial_frame, "debug world")
+	_check(await _client.save_world(FORMAL_ISOLATION_SAVE_PATH) == ERR_INVALID_PARAMETER,
+		"debug world rejects formal save path")
+	_check(_read_file(FORMAL_ISOLATION_SAVE_PATH) == formal_marker,
+		"rejected formal save leaves formal fixture intact")
+	var first_bytes := await _capture_running_until_tick(MIN_SAVED_TICK)
+	if first_bytes.is_empty():
+		_cleanup_debug_isolation()
+		return
+	_check(_valid_snapshot(first_bytes, "debug world snapshot"),
+		"debug world runs and captures snapshots")
+	_check(await _client.save_world(DEBUG_SAVE_PATH) == OK,
+		"debug world saves only into isolated debug directory")
+	_check(_read_file(FORMAL_ISOLATION_SAVE_PATH) == formal_marker,
+		"debug world save does not touch formal save")
+	var debug_tick := _snapshot_tick(first_bytes)
+
+	# 最新 JSONC 含语法错误：一键重建必须报告文件/位置，且候选失败不替换当前会话。
+	var broken := '{"components":[{"id":"probe:marker","type_id":7401,"version":1,"persist":true,"fields":{"value":{"id":1,"type":"i32","default": nope}}}]}'
+	if not _write_content_package(broken):
+		_fail("cannot write broken JSONC fixture")
+		_cleanup_debug_isolation()
+		return
+	_error_code = ""
+	_error_message = ""
+	var failed_rebuild_before := _started_count
+	_check(_client.rebuild_debug_world(),
+		"quick rebuild submits latest JSONC with same seed and packages")
+	if not await _wait_error():
+		_fail("broken JSONC rebuild did not emit bev_error")
+		_cleanup_debug_isolation()
+		return
+	_check(_started_count == failed_rebuild_before,
+		"failed debug rebuild never emits bev_started")
+	_check(_error_code == "compiled_survival.packages",
+		"failed debug rebuild reports package compile error (got %s)" % _error_code)
+	_check(_error_message.contains("probe/data/components.jsonc"),
+		"compile failure identifies source file: %s" % _error_message)
+	_check(_error_message.contains("line ") or _error_message.contains("column"),
+		"compile failure identifies source position: %s" % _error_message)
+	_check(_manager.is_bevy_running(),
+		"failed debug rebuild keeps current backend session alive")
+	_check(_read_file(FORMAL_ISOLATION_SAVE_PATH) == formal_marker,
+		"compile failure does not touch formal save")
+	var after_failure := await _capture_running_until_tick(debug_tick)
+	if _valid_snapshot(after_failure, "snapshot after failed rebuild"):
+		_check(_snapshot_tick(after_failure) >= debug_tick,
+			"current session keeps running after failed rebuild")
+
+	# 修复 JSONC 后同种子重建成功；仍只允许调试槽位保存。
+	if not _write_content_package():
+		_fail("cannot restore valid JSONC fixture")
+		_cleanup_debug_isolation()
+		return
+	_error_code = ""
+	_error_message = ""
+	var rebuild_before := _started_count
+	_check(_client.rebuild_debug_world(), "debug rebuild retries after JSONC fix")
+	if not await _wait_started(rebuild_before):
+		_fail("rebuilt debug world did not start (error=%s: %s)" % [
+			_error_code, _error_message])
+		_cleanup_debug_isolation()
+		return
+	var rebuilt_frame := await _wait_field_frame()
+	_validate_hunger_frame(rebuilt_frame, "rebuilt debug world")
+	_check(_manager.is_bevy_running(), "rebuilt debug world backend is running")
+	_check(await _client.save_world(DEBUG_SAVE_PATH) == OK,
+		"rebuilt debug world saves into isolated debug slot")
+	_check(_read_file(FORMAL_ISOLATION_SAVE_PATH) == formal_marker,
+		"rebuilt debug world save keeps formal save intact")
+	await _stop_backend()
+	_client.set_development_mode(false)
+	_cleanup_debug_isolation()
+
+
+func _write_fixture_bytes(path: String, data: PackedByteArray) -> bool:
+	var directory := ProjectSettings.globalize_path(path.get_base_dir())
+	if DirAccess.make_dir_recursive_absolute(directory) != OK:
+		return false
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	if file == null:
+		return false
+	file.store_buffer(data)
+	file.close()
+	return true
+
+
+func _cleanup_debug_isolation() -> void:
+	_remove_save_at(DEBUG_SAVE_PATH)
+	var formal := ProjectSettings.globalize_path(FORMAL_ISOLATION_SAVE_PATH)
+	if FileAccess.file_exists(formal):
+		DirAccess.remove_absolute(formal)
+	_remove_content_fixture()
+
+
+func _wait_error() -> bool:
+	var deadline := Time.get_ticks_msec() + START_TIMEOUT_MS
+	while _error_code.is_empty() and Time.get_ticks_msec() < deadline:
+		await process_frame
+	return not _error_code.is_empty()
 
 
 func _write_content_package(overrides: String = "") -> bool:
@@ -509,11 +641,15 @@ func _read_package(path: String) -> PackedByteArray:
 
 
 func _remove_save_file() -> void:
-	var absolute := ProjectSettings.globalize_path(SAVE_PATH)
+	_remove_save_at(SAVE_PATH)
+
+
+func _remove_save_at(path: String) -> void:
+	var absolute := ProjectSettings.globalize_path(path)
 	if FileAccess.file_exists(absolute):
 		DirAccess.remove_absolute(absolute)
 	var chunks_absolute := ProjectSettings.globalize_path(
-		WORLD_SAVE.chunk_directory(SAVE_PATH))
+		WORLD_SAVE.chunk_directory(path))
 	if DirAccess.dir_exists_absolute(chunks_absolute):
 		for file in DirAccess.get_files_at(chunks_absolute):
 			DirAccess.remove_absolute(chunks_absolute.path_join(file))
@@ -552,6 +688,7 @@ func _finish() -> void:
 		_manager = null
 	_remove_save_file()
 	_remove_content_fixture()
+	_cleanup_debug_isolation()
 	if _failures.is_empty():
 		print("[compiled_survival_snapshot_test] %d checks passed" % _checks)
 		quit(0)

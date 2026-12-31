@@ -29,6 +29,8 @@ signal debug_overlay_requested(enabled: bool)
 signal debug_scheme_requested(scheme: int)
 ## 静态表重载：只发信号，Bevy 调用由 UiRoot 负责。
 signal reload_object_tables_requested
+## 快速重建隔离调试世界：由世界场景调用 BevyClient.rebuild_debug_world()。
+signal rebuild_debug_world_requested
 ## 期 3 设置区信号。
 signal action_layout_changed(value: int)
 signal button_scale_changed(value: float)
@@ -76,6 +78,9 @@ var _world_list_button: Button
 var _overlay_enabled := false
 ## 调试区「重载静态表」按钮（代码创建，唯一名不在场景里，用访问器给测试）。
 var _reload_tables_button: Button = null
+## 调试区「快速重建调试世界」按钮，仅在开发模式且调试验证入口开启时可见。
+var _rebuild_debug_button: Button = null
+var _world_rebuild_available := false
 
 ## 期 3 设置控件（代码创建；唯一名不在场景里，用访问器给测试）。
 var _action_layout_button: Button = null
@@ -434,6 +439,10 @@ func reload_tables_button() -> Button:
 	return _reload_tables_button
 
 
+func rebuild_debug_button() -> Button:
+	return _rebuild_debug_button
+
+
 ## name -> 控件，供测试按名字取（也方便文档 / 冒烟断言）。
 func settings_controls() -> Dictionary:
 	return {
@@ -475,6 +484,29 @@ func _build_debug_controls() -> void:
 	_reload_tables_button.custom_minimum_size = _debug_overlay_button.custom_minimum_size
 	_reload_tables_button.pressed.connect(_on_reload_tables_pressed)
 	_debug_panel.add_child(_reload_tables_button)
+	_rebuild_debug_button = _make_settings_button(
+		"RebuildDebugWorldButton", "快速重建调试世界")
+	_rebuild_debug_button.custom_minimum_size = _debug_overlay_button.custom_minimum_size
+	_rebuild_debug_button.pressed.connect(_on_rebuild_debug_world_pressed)
+	_rebuild_debug_button.visible = false
+	_debug_panel.add_child(_rebuild_debug_button)
+
+
+## 开发模式开启且当前世界支持时显示一键重建入口；不改变当前会话。
+func set_world_rebuild_available(available: bool) -> void:
+	if _world_rebuild_available == available:
+		return
+	_world_rebuild_available = available
+	if _rebuild_debug_button != null:
+		_rebuild_debug_button.visible = available
+		if not available and _rebuild_debug_button.has_focus():
+			_debug_back_button.grab_focus()
+		_rebuild_focus_order()
+
+
+func _on_rebuild_debug_world_pressed() -> void:
+	if _world_rebuild_available:
+		rebuild_debug_world_requested.emit()
 
 
 func _on_debug_pressed() -> void:

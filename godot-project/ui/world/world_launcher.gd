@@ -4,6 +4,8 @@ extends VBoxContainer
 ## 空数组新建，非空恢复。
 
 signal launch_accepted(save_path: String)
+## 调试世界启动：槽位位于隔离的 debug_save_root。
+signal launch_debug_accepted(save_path: String)
 signal page_changed
 
 const INLINE_CHOICE := preload("res://ui/widgets/inline_choice.gd")
@@ -16,9 +18,12 @@ const DEFAULT_WORLD_SEED := 0x00C0FFEE
 
 ## 新建世界默认追加的 API4 内容包目录；每个目录直接包含 mod.json。
 @export var content_package_dirs: PackedStringArray = PackedStringArray()
+## 开发模式开关：开启后新建世界使用隔离的调试槽位与调试参数。
+@export var development_mode: bool = false
 
 var client
 var save_root := SAVE_ROOT
+var debug_save_root := "user://debug_worlds"
 var _slots := INLINE_CHOICE.new()
 var _slot_paths := PackedStringArray()
 var _home := VBoxContainer.new()
@@ -30,6 +35,7 @@ var _name_input := TOUCH_LINE_EDIT.new()
 var _seed_input := TOUCH_LINE_EDIT.new()
 var _package_input := TOUCH_LINE_EDIT.new()
 var _new := Button.new()
+var _dev_toggle := CheckButton.new()
 var _load := Button.new()
 var _confirm := Button.new()
 var _cancel_button := Button.new()
@@ -54,6 +60,12 @@ func _ready() -> void:
 	_home.add_child(_load)
 	_configure_button(_new, "新建世界", _begin_create)
 	_home.add_child(_new)
+	_dev_toggle.text = "开发模式（隔离调试世界）"
+	_dev_toggle.button_pressed = development_mode
+	_dev_toggle.custom_minimum_size.y = ROW_HEIGHT
+	_dev_toggle.toggled.connect(_on_development_mode_toggled)
+	_home.add_child(_dev_toggle)
+	_refresh_development_mode_ui()
 	add_child(_draft)
 	_draft.add_theme_constant_override("separation", 12)
 	var draft_title := Label.new()
@@ -185,14 +197,39 @@ func _require_client(method: StringName) -> bool:
 	return false
 
 
-func _ensure_save_root() -> bool:
-	if not save_root.begins_with("user://") or ".." in save_root or save_root.get_file().is_empty():
+func _ensure_save_root(root: String = "") -> bool:
+	var target := save_root if root.is_empty() else root
+	if not target.begins_with("user://") or ".." in target or target.get_file().is_empty():
 		_set_error("存档目录必须位于 user:// 下。")
 		return false
-	if DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(save_root)) != OK:
+	if DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target)) != OK:
 		_set_error("无法创建存档目录。")
 		return false
 	return true
+
+
+func _on_development_mode_toggled(enabled: bool) -> void:
+	if _busy:
+		_dev_toggle.set_pressed_no_signal(development_mode)
+		return
+	development_mode = enabled
+	_refresh_development_mode_ui()
+	_sync_development_mode_to_client()
+
+
+func _refresh_development_mode_ui() -> void:
+	if _new != null:
+		_new.text = "新建调试世界" if development_mode else "新建世界"
+
+
+func _sync_development_mode_to_client() -> void:
+	if client != null and client.has_method("set_development_mode"):
+		client.set_development_mode(development_mode)
+
+
+## 由世界场景在挂接 client 后同步开关状态。
+func apply_development_mode_to_client() -> void:
+	_sync_development_mode_to_client()
 
 
 func _default_seed_text() -> String:
@@ -261,31 +298,38 @@ func _create_selected() -> void:
 	if not _valid_name(slot):
 		_set_error("请输入有效的世界名称（不能包含路径，且不能以点开头或结尾）。")
 		return
-	if not save_root.begins_with("user://") or ".." in save_root:
+	var is_debug := development_mode
+	var target_root := debug_save_root if is_debug else save_root
+	if not target_root.begins_with("user://") or ".." in target_root:
 		_set_error("存档目录必须位于 user:// 下。")
 		return
-	var path := save_root.path_join(slot + SAVE_EXT)
-	if FileAccess.file_exists(path) or DirAccess.dir_exists_absolute(path):
+	var path := target_root.path_join(slot + SAVE_EXT)
+	if not is_debug and (FileAccess.file_exists(path) or DirAccess.dir_exists_absolute(path)):
 		_set_error("名称已被使用；不会覆盖已有存档。")
 		return
 	var seed_parsed := _parse_seed(_seed_input.text)
 	if not bool(seed_parsed.get("ok", false)):
 		_set_error(String(seed_parsed.get("error", "世界种子无效。")))
 		return
-	if not _ensure_save_root():
+	if not _ensure_save_root(target_root):
 		return
 	_busy = true
 	var options := {
 		"seed": int(seed_parsed.get("value", DEFAULT_WORLD_SEED)),
 		"packages": _content_packages(),
 	}
+	if is_debug:
+		options["debug"] = true
 	if not client.start_world(PackedByteArray(), options):
 		_busy = false
 		if _error.text.is_empty():
 			_set_error("无法创建世界。")
 		return
 	_set_error("")
-	launch_accepted.emit(path)
+	if is_debug:
+		launch_debug_accepted.emit(path)
+	else:
+		launch_accepted.emit(path)
 
 
 func _load_selected() -> void:
