@@ -1,0 +1,7 @@
+# 固定开发与 CI 的 Rust 工具链（E12）。升级时同步修改：
+#   - Cargo.toml 的 workspace.package.rust-version
+#   - 各 workflow 的 RUST_TOOLCHAIN
+# 只声明 channel，不在工具链文件中额外拉取组件，避免本地/CI 触发自动下载；
+# CI 的 lint job 仍按需安装 rustfmt 与 clippy。
+[toolchain]
+channel = "1.95"

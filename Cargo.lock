@@ -75,7 +75,7 @@ dependencies = [
 [[package]]
 name = "actor_runtime"
 version = "0.1.0"
-source = "git+https://github.com/PuKYC/ActorRuntime.git?branch=main#76f6adb63ae3fe45bfabdde9ca587b1116c2c3da"
+source = "git+https://github.com/PuKYC/ActorRuntime.git?rev=76f6adb63ae3fe45bfabdde9ca587b1116c2c3da#76f6adb63ae3fe45bfabdde9ca587b1116c2c3da"
 dependencies = [
  "bevy",
  "fixedbitset",

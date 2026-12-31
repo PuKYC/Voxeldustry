@@ -1,0 +1,785 @@
+{
+  "schema": 1,
+  "task": "1.2",
+  "baseline": {
+    "commit": "c8ab7f9fa9c37e6a8090b8c15b5cb1ca0a9d0b8a",
+    "date": "2026-12-31",
+    "default_fixed_hz": 60,
+    "ci_evidence": [
+      {
+        "run_id": 52951599951,
+        "event": "schedule",
+        "conclusion": "success",
+        "note": "同提交 13 个 job 全部成功，含 Test (linux/windows/macos)、GDExtension debug 构建、Godot headless 冒烟、Rule trace and compiled survival snapshot、In-memory world streaming check。"
+      },
+      {
+        "run_id": 52828843136,
+        "event": "push",
+        "conclusion": "failure",
+        "note": "唯一失败为 Test (macos-arm64) 因 GitHub hosted runner 容量取消；其余 12 个 job 成功。"
+      }
+    ],
+    "local_verification": "本项由子代理实施时受约束未运行 cargo test/clippy/bench 或 Godot 冒烟；已复核文件存在性与 SHA-256，并给出主代理补验命令。"
+  },
+  "content_references": [
+    {
+      "path": "game-core/src/simulation_rules/data/survival.jsonc",
+      "kind": "jsonc",
+      "role": "core 生存声明（内嵌 core manifest id=core version=1 engine_api=4）",
+      "version": { "core_manifest": 1, "engine_api": 4 },
+      "bytes": 393,
+      "sha256": "956f475522f505105e9749c70b5f9134274c46b9706628c6a027bd4f8ac33e1d"
+    },
+    {
+      "path": "game-core/src/simulation_rules/rules/survival.jsonc",
+      "kind": "jsonc",
+      "role": "core 生存规则 core:starvation / core:death",
+      "version": { "schema": 2 },
+      "bytes": 1011,
+      "sha256": "7b7ad9ff6aa8e088ec4a452d7140fc5c5e35470cfe3cf0f3f97d0338592dec62"
+    },
+    {
+      "path": "game-core/src/simulation_rules/views/survival.jsonc",
+      "kind": "jsonc",
+      "role": "core owner 可见饥饿视图",
+      "version": { "core_manifest": 1 },
+      "bytes": 757,
+      "sha256": "559789761d07ac4068a10902fae6d1fd99520014a2b0b081caab879043d20836"
+    },
+    {
+      "path": "game-core/src/simulation_rules/data/dynamic_survival.jsonc",
+      "kind": "jsonc",
+      "role": "动态生存声明（与原生 ExactHealth/Hunger 同 ID/字段/版本）",
+      "version": { "health_version": 1, "hunger_version": 1, "engine_api": 4 },
+      "bytes": 1077,
+      "sha256": "7c29a89090d8ec541d9051f9f64f3fbc6230d7b72887b484e291be45546a55a0"
+    },
+    {
+      "path": "game-core/src/simulation_rules/engine/mod.json",
+      "kind": "json",
+      "role": "内嵌 engine 可信包清单",
+      "version": { "id": "engine", "version": 1, "engine_api": 4 },
+      "bytes": 99,
+      "sha256": "338e35cb9626ee9002299d8253d3b1d9e04d232b3e762277f79074b34cbeed2a"
+    },
+    {
+      "path": "game-core/src/simulation_rules/engine/data/identity.jsonc",
+      "kind": "jsonc",
+      "role": "内嵌 engine 稳定身份声明",
+      "version": { "engine_api": 4 },
+      "bytes": 165,
+      "sha256": "d33cf41d9089cb5380f4b1f0721157781c01cb46ff2c57a4e02ba3be362e1932"
+    },
+    {
+      "path": "game-core/src/static_data/data/rules/death.jsonc",
+      "kind": "jsonc",
+      "role": "旧规则死亡定义（compiled_survival 新旧对照基线）",
+      "version": { "schema": 1 },
+      "bytes": 335,
+      "sha256": "c81541c8dc412183267cc6bff9e96539b7b61760f5dc12fdf7764172eb8a430c"
+    },
+    {
+      "path": "game-core/src/static_data/data/rules/starvation.jsonc",
+      "kind": "jsonc",
+      "role": "旧规则饥饿定义（compiled_survival 新旧对照基线）",
+      "version": { "schema": 1 },
+      "bytes": 361,
+      "sha256": "8f192f0312bc0ff6a412b89f587e5610897375b4c2d6dddefccbbb127ee1c3c6"
+    },
+    {
+      "path": "game-core/src/static_data/data/biomes.jsonc",
+      "kind": "jsonc",
+      "role": "生物群系与地形高度参数（流式世界内容）",
+      "version": { "schema": 1 },
+      "bytes": 912,
+      "sha256": "86c2268c295b03b7797573a10334c51469002614e05c68ca978bb9b147c4859b"
+    },
+    {
+      "path": "game-core/src/static_data/data/voxel_objects.jsonc",
+      "kind": "jsonc",
+      "role": "方块对象表（地形/碰撞内容）",
+      "version": { "version": 1 },
+      "bytes": 1388,
+      "sha256": "ce77ce3bb530fb25c047063c708e0bb8baded17a785d503a0a294afb6f79f814"
+    },
+    {
+      "path": "game-core/src/static_data/data/entity_objects.jsonc",
+      "kind": "jsonc",
+      "role": "实体原型表（player 等）",
+      "version": { "version": 1 },
+      "bytes": 775,
+      "sha256": "aa683e456d90fcdacceb7942c6eea35b81a7fb811c10f6e211b9f1121c220d45"
+    },
+    {
+      "path": "game-core/src/static_data/data/item_placement.jsonc",
+      "kind": "jsonc",
+      "role": "物品定义与放置目标",
+      "version": { "version": 1 },
+      "bytes": 1367,
+      "sha256": "db5afadfec543982fac1f706e3ec9c54ae3325d176c58c76b79c857d0e1db115"
+    },
+    {
+      "path": "game-engine/tests/fixtures/incubator/engine/mod.json",
+      "kind": "json",
+      "role": "API4 incubator engine 清单夹具",
+      "version": { "id": "engine", "version": 1, "engine_api": 4 },
+      "bytes": 99,
+      "sha256": "338e35cb9626ee9002299d8253d3b1d9e04d232b3e762277f79074b34cbeed2a"
+    },
+    {
+      "path": "game-engine/tests/fixtures/incubator/engine/data/identity.jsonc",
+      "kind": "jsonc",
+      "role": "API4 incubator engine 身份声明夹具",
+      "version": { "engine_api": 4 },
+      "bytes": 165,
+      "sha256": "d33cf41d9089cb5380f4b1f0721157781c01cb46ff2c57a4e02ba3be362e1932"
+    },
+    {
+      "path": "game-engine/tests/fixtures/incubator/lab/mod.json",
+      "kind": "json",
+      "role": "API4 incubator lab 普通包清单夹具",
+      "version": { "id": "lab", "version": 1, "engine_api": 4 },
+      "bytes": 192,
+      "sha256": "1db1845c4ef75337ca4eaf5701bc54112fb06631fd929c5d1d8054993f921df4"
+    },
+    {
+      "path": "game-engine/tests/fixtures/incubator/lab/data/components.jsonc",
+      "kind": "jsonc",
+      "role": "lab 温控组件声明夹具",
+      "version": { "engine_api": 4 },
+      "bytes": 766,
+      "sha256": "f221f2f69bcfb79b4b0210c6339f4bfb31611227afd833d959b5f5e52759d9de"
+    },
+    {
+      "path": "game-engine/tests/fixtures/incubator/lab/data/prototypes.jsonc",
+      "kind": "jsonc",
+      "role": "lab incubator 原型夹具",
+      "version": { "version": 1 },
+      "bytes": 209,
+      "sha256": "787a23f302f2c262609865996cf3d91a12c2545efca00288265ecb88c88cff6e"
+    },
+    {
+      "path": "game-engine/tests/fixtures/incubator/lab/rules/heat.jsonc",
+      "kind": "jsonc",
+      "role": "lab:heat 规则夹具（5 tick interval，每次 +250 mC）",
+      "version": { "schema": 2 },
+      "bytes": 816,
+      "sha256": "028f507f37516186c6c89a736d3115e627bb7f88e5033fe3f4b820146d18aa46"
+    },
+    {
+      "path": "game-engine/tests/fixtures/incubator/lab/views/thermal.jsonc",
+      "kind": "jsonc",
+      "role": "lab thermal 视图夹具",
+      "version": { "engine_api": 4 },
+      "bytes": 652,
+      "sha256": "258cf0223960d9f567c5f385292dfbbb8b5dbd7a90aa1c920aa492d5a727735f"
+    },
+    {
+      "path": "game-core/tests/golden/chunk_hashes.txt",
+      "kind": "golden",
+      "role": "固定 seed 下 3×100 个 LOD0 子块 chunk_content_hash 黄金语料",
+      "version": { "data_lines": 300, "seeds": ["0", "0x00C0FFEE", "0xDEADBEEFCAFEF00D"] },
+      "bytes": 12307,
+      "sha256": "f8de5545dff34374d9f6b46b52eb9cc5f03215261d5bc16a65aabe203c49db9d"
+    },
+    {
+      "path": "game-core/tests/fixtures/rules/starvation_timeline.json",
+      "kind": "json",
+      "role": "旧规则饥饿时间线样本（周期 60，含逐步输入与预期事件）",
+      "version": { "schema": 1 },
+      "bytes": 385,
+      "sha256": "b6473ae1e3e6c9510235f5332d008f198c5b5dbfa10f22c4c8c11745f11e6a75"
+    },
+    {
+      "path": "game-core/tests/fixtures/pr1/rfc_minimal_death_timeline.json",
+      "kind": "json",
+      "role": "RFC §7.4 最小死亡时间线样本（周期 60，含分界保存点）",
+      "version": { "schema": 1 },
+      "bytes": 523,
+      "sha256": "163ab24d46fbc54b5e11564cd4043cec4c90e6ad19103b149920ddbe4fc918f1"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "new_world",
+      "title": "新建",
+      "cases": [
+        {
+          "name": "compiled_builder_fixed_tick",
+          "test": "game-core/tests/compiled_builder.rs::real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory",
+          "command": "cargo test --locked -p game-core --test compiled_builder real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory -- --exact --nocapture",
+          "seed": null,
+          "seed_note": "无地形；使用内嵌可信 core JSONC 与生存规则转换",
+          "fixed_hz": 60,
+          "jsonc_refs": [
+            "game-core/src/simulation_rules/data/survival.jsonc",
+            "game-core/src/simulation_rules/rules/survival.jsonc",
+            "game-core/src/simulation_rules/views/survival.jsonc"
+          ],
+          "inputs": [
+            "装配 profile gameplay+death+stable_id，offline rules: survival=true, interval_ticks=2, damage_amount=1",
+            "tick 0: 生成 player Actor，StableEntityId=41，ExactHealth=2/2，Hunger=0/10",
+            "tick 1..=6: 每步执行一次 FixedUpdate，不提交额外输入"
+          ],
+          "expected": [
+            "每步 SimulationState.tick 等于步号且 fault() 为 None",
+            "damage_events=[(3,1),(5,1)]",
+            "death_events=[5]，actor_die=[6]",
+            "第 6 步实体已被移除，Deaths.count=1",
+            "安装 CompiledSurvivalHost/SimulationState；旧 RuleTick/RuleSaveSession 不存在"
+          ]
+        },
+        {
+          "name": "compiled_survival_new_world_defaults",
+          "test": "game-core/src/bevy_backend/compiled_survival.rs::module_builds_compiled_streaming_world_with_real_player",
+          "command": "cargo test --locked -p game-core --lib bevy_backend::compiled_survival::tests::module_builds_compiled_streaming_world_with_real_player -- --exact --nocapture",
+          "seed": "0x00C0FFEE",
+          "seed_note": "local_world.rs CONFIG: seed=0x00C0FFEE, generator_version=1, biome=default(meadow)",
+          "fixed_hz": 60,
+          "jsonc_refs": [
+            "game-core/src/simulation_rules/data/survival.jsonc",
+            "game-core/src/simulation_rules/rules/survival.jsonc",
+            "game-core/src/simulation_rules/views/survival.jsonc"
+          ],
+          "inputs": [
+            "session=7，save=None（新建）",
+            "装配 COMPILED_SURVIVAL_PROFILE 后检查初始世界"
+          ],
+          "expected": [
+            "恰好 1 个 LocalPlayer，StableEntityId 非零且索引双向一致",
+            "ExactHealth=(100,100)，Hunger=(100,100)，PerceptionMask=1，CoreRequiredPerception=0b0100",
+            "存在 ActorInstance/ControlledBy；LocalProjection observer=1 且 session 已建立",
+            "无旧 world/streaming/terrain/voxel_mesh_refresh/block_edit 插件，无旧 RuleTick/SaveStore"
+          ]
+        },
+        {
+          "name": "compiled_streaming_create_identity",
+          "test": "game-core/src/world/streaming/compiled.rs::create_uses_explicit_identity_and_skips_legacy_persistence_and_startup",
+          "command": "cargo test --locked -p game-core --lib world::streaming::compiled::tests::create_uses_explicit_identity_and_skips_legacy_persistence_and_startup -- --exact --nocapture",
+          "seed": "0x51EED7007007",
+          "seed_note": "generator_version=7, biome=default，独立临时槽位目录",
+          "fixed_hz": 60,
+          "inputs": [
+            "create(root, CompiledStreamingConfig::new(0x51EED7007007, 7))",
+            "运行一次 app.update()"
+          ],
+          "expected": [
+            "首存槽位 generation=1",
+            "唯一地形体稳定 ID 非零，IslandRegistry.len=1（anchored=true, drift=0）",
+            "WorldSeed/VoxelCheckpointConfig/TerrainConfig/VoxelStreamConfig 的 seed/version/biome 一致",
+            "初始 VoxVolume.chunk_count=0；不安装旧 Persist/Save/Streaming/World 插件"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "movement_collision",
+      "title": "移动与碰撞",
+      "cases": [
+        {
+          "name": "movement_fixed_step_determinism",
+          "test": "game-core/src/gameplay/movement.rs::replaced_strategy_changes_movement_and_stays_deterministic",
+          "command": "cargo test --locked -p game-core --lib gameplay::movement::tests::replaced_strategy_changes_movement_and_stays_deterministic -- --exact --nocapture",
+          "seed": "none",
+          "fixed_hz": 60,
+          "inputs": [
+            "8 个实体初始 Transform=(0,0,0)，Velocity.x=1..8，y=z=0",
+            "运行 10 个 FixedUpdate tick；两组默认策略运行 + 两组 Frozen 替换策略运行"
+          ],
+          "expected": [
+            "默认策略两次运行的 Transform.x 位模式排序后完全一致且产生位移",
+            "Frozen 策略两次运行一致且 x 全为 0",
+            "默认与 Frozen 结果不同"
+          ]
+        },
+        {
+          "name": "movement_distance_time_invariance",
+          "test": "game-core/src/gameplay/movement.rs::forward_distance_is_invariant_to_fixed_hz",
+          "command": "cargo test --locked -p game-core --lib gameplay::movement::tests::forward_distance_is_invariant_to_fixed_hz -- --exact --nocapture",
+          "seed": "none",
+          "inputs": [
+            "Velocity=(6.0,0,0)，NoDamp 策略",
+            "60Hz×30 tick 与 30Hz×15 tick（均为 0.5 秒）"
+          ],
+          "expected": [
+            "两者位移均约 3.0（误差 <1e-4）"
+          ]
+        },
+        {
+          "name": "gameplay_platform_landing_collision",
+          "test": "game-core/src/dev/gameplay_test.rs::scene_spawns_visible_platform_and_player_with_collision",
+          "command": "cargo test --locked -p game-core --lib dev::gameplay_test::tests::scene_spawns_visible_platform_and_player_with_collision -- --exact --nocapture",
+          "seed": "none",
+          "seed_note": "合成 32×4×32 GRASS 平台 chunk (0,0,0)；未使用世界种子",
+          "fixed_hz": null,
+          "fixed_step_note": "测试未显式插入 60Hz Time<Fixed>，执行 60 次 run_fixed_update；碰撞结果只断言平台顶面附近区间",
+          "inputs": [
+            "Startup 生成静态体素平台，顶面 y=1.8m",
+            "本地玩家出生位置 (7.2, 2.05, 7.2)，动态刚体+胶囊碰撞体",
+            "推进 60 个固定步"
+          ],
+          "expected": [
+            "恰有 1 个带 VoxChunkGroupRaw + RigidBody::Static 的可见平台，原始体素可 mesh",
+            "玩家碰撞体是挂到玩家刚体的子实体，带 Collider/ColliderOf",
+            "至少派生 1 个 VoxelCollisionChunk",
+            "玩家最终 y ∈ (1.7, 3.0)，未穿过 1.8m 平台顶面"
+          ]
+        },
+        {
+          "name": "streamed_owner_walk_jump_land",
+          "test": "game-core/tests/net_loopback/streamed.rs::streamed_owner_turns_locally_and_walks_and_jumps_on_authority",
+          "command": "cargo test --locked -p game-core --all-features --test net_loopback streamed::streamed_owner_turns_locally_and_walks_and_jumps_on_authority -- --exact --nocapture",
+          "seed": "TerrainConfig::default() 0x00C0FFEE",
+          "seed_note": "测试手动注入 FLOOR_TOP=6 的石头地板 chunk；不依赖地形生成",
+          "fixed_hz": null,
+          "fixed_step_note": "每个 server_step 推进一个 Time<Fixed> 步；测试未显式固定为 60Hz",
+          "inputs": [
+            "玩家在 chunk (0,0,0) 石头地板上方 (6.0, surface, 6.0) 准入",
+            "输入 move_forward，axis=(0,1)，look_x=524.0",
+            "输入 jump pressed/held",
+            "继续 5 步 + 90 步"
+          ],
+          "expected": [
+            "移动后 dx ∈ [0.05, 0.10)，z 变化 <0.01",
+            "起跳后 y 比移动后 >0.06，velocity.y >5.0",
+            "按住 jump 后下一权威步 vy 下降，客户端未确认输入不积分 Y",
+            "90 步后落地 |y-surface|<0.02 且 |vy|<0.1"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chunk_unload_reload",
+      "title": "区块卸载重载",
+      "cases": [
+        {
+          "name": "unload_then_regenerate_identical_hash",
+          "test": "game-core/src/voxel/stream/tests.rs::upgrade_after_unload_regenerates_identically",
+          "command": "cargo test --locked -p game-core --lib voxel::stream::tests::upgrade_after_unload_regenerates_identically -- --exact --nocapture",
+          "seed": "0x00C0FFEE",
+          "fixed_hz": null,
+          "inputs": [
+            "请求 chunk (8,0,8) 升到 Data 档并 settle",
+            "降档到 None 并 tick 确认卸载",
+            "再次请求同一 chunk 升到 Data 档并 settle"
+          ],
+          "expected": [
+            "首次与重载后的 chunk_content_hash 相同，且等于直接生成器结果",
+            "重载后 VoxVolume 重新包含该 chunk",
+            "StreamStats.generated=2，unloaded=1"
+          ]
+        },
+        {
+          "name": "compiled_streaming_unload_save_open_restore",
+          "test": "game-core/src/world/streaming/compiled.rs::unload_save_and_open_restore_single_terrain_identity_chunk_and_entities_once",
+          "command": "cargo test --locked -p game-core --lib world::streaming::compiled::tests::unload_save_and_open_restore_single_terrain_identity_chunk_and_entities_once -- --exact --nocapture",
+          "seed": "0x51EED7007007",
+          "seed_note": "generator_version=7；EDIT_KEY=(1,0,-1)，编辑体素 (1,2,3)=5",
+          "fixed_hz": 60,
+          "inputs": [
+            "create 世界后编辑地形 chunk (1,0,-1) 的 voxel (1,2,3)=5 并标记 dirty",
+            "生成本地玩家，位置 (3,4,5)",
+            "登记 PendingUnload 并运行 Last 触发保存卸载",
+            "丢弃 App，再用同一目录 open"
+          ],
+          "expected": [
+            "槽位 generation 从 1 推进到 2；UnloadedVoxelEdits 含该编辑",
+            "恢复唯一地形体与玩家稳定 ID 不变，实体总数不重复",
+            "玩家 LocalPlayer 数量=1 且 Transform=(3,4,5)",
+            "编辑体素恢复为 5，DirtySet 标记 edited；IslandRegistry.len=1 且 anchored/drift 正确",
+            "恢复后 Last 不重复写盘（文件树不变）"
+          ]
+        },
+        {
+          "name": "boundary_voxel_edits_unload_reload_reopen",
+          "test": "game-core/src/voxel/stream/tests.rs::boundary_voxel_edits_survive_unload_reload_and_world_reopen",
+          "command": "cargo test --locked -p game-core --lib voxel::stream::tests::boundary_voxel_edits_survive_unload_reload_and_world_reopen -- --exact --nocapture",
+          "seed": "0x00C0FFEE",
+          "fixed_hz": null,
+          "inputs": [
+            "打开/新建槽位世界，加载左块 (-1,-1,0) 与右块 (0,-1,0)",
+            "左块边界 (31,7,11) 先 AIR 再 DIRT；右块边界 (0,7,11) 改为 AIR；对照 (…,7,12) 保持 STONE",
+            "落盘卸载两块后同会话回读，再新会话打开原目录",
+            "新会话把右块 (0,7,11) 改为 GRASS，仅卸载右块后再次新会话打开"
+          ],
+          "expected": [
+            "首次回读与新会话打开后的四格值均为 [DIRT,AIR,STONE,STONE]，两块哈希与编辑后一致",
+            "WorldLoadReport=(loaded_from_save=true, bodies=1, chunks=2, stale_chunks=0)，seed 保持 0x00C0FFEE",
+            "第二次编辑后值 [DIRT,GRASS,STONE,STONE]；左块哈希不变、右块哈希变化并跨新会话保留"
+          ]
+        },
+        {
+          "name": "godot_streaming_unload_reload_smoke",
+          "test": "godot-project/test/streaming_check.gd",
+          "command": "GODOT_BIN=/tmp/opencode/Godot_v4.7.2-stable_linux.arm64; \"$GODOT_BIN\" --headless --path godot-project res://test/streaming_check.tscn",
+          "seed": "TerrainConfig::default() 0x00C0FFEE",
+          "seed_note": "Mode.STREAMING，纯内存、不写盘；使用优化(release)扩展并在 debug 槽位被加载，时限与性能相关",
+          "fixed_hz": 60,
+          "inputs": [
+            "SPAWN_POS=(7.2,20.0,7.2) 启动并等待流式加载",
+            "观察者推到 FAR_POS=(600.0,80.0,0.0) 等待批量卸载",
+            "观察者推回 SPAWN_POS 等待重新流式生成",
+            "memory_soft_limit=0 后推至 PRESSURE_POS=(300.0,40.0,300.0)，再撤销上限"
+          ],
+          "expected": [
+            "首快照 <3s 且 render_groups<=8，随后 generated/render_groups 增长且队列归零",
+            "unloaded 至少增加 8、pending_unloads=0，回程 generated 重新增长且 render_chunks/render_groups>0",
+            "内存软上限=0 时 deferred_upgrades 增长，撤销后不回退"
+          ],
+          "note": "阶段使用墙钟超时，非逐位字节确定性；同提交 nightly CI 成功。"
+        }
+      ]
+    },
+    {
+      "id": "save_restore",
+      "title": "保存恢复",
+      "cases": [
+        {
+          "name": "compiled_survival_save_restore_rebind",
+          "test": "game-core/src/bevy_backend/compiled_survival.rs::exported_save_restores_into_new_session_and_rebinds_local_player",
+          "command": "cargo test --locked -p game-core --lib bevy_backend::compiled_survival::tests::exported_save_restores_into_new_session_and_rebinds_local_player -- --exact --nocapture",
+          "seed": "0x00C0FFEE",
+          "seed_note": "local_world CONFIG seed/generator_version=1；本用例不比较地形块，只比较快照实体与玩家",
+          "fixed_hz": 60,
+          "inputs": [
+            "session=31 新建，把本地玩家 Transform 改为 (3.0,4.0,5.0)，Health 改为 37/100",
+            "通过 SaveEncoder 导出 VXWORLD1 包并解码确认实体含源玩家 ID",
+            "session=32 以该包恢复，随后再次导出"
+          ],
+          "expected": [
+            "恢复后唯一 LocalPlayer 的 StableEntityId 与源相同",
+            "Health=(37,100)，Transform=(3,4,5)，PlayerInput=NONE",
+            "ControlledBy.source=LOCAL_SOURCE，输入绑定唯一为 [(LOCAL_SOURCE, source_id)]",
+            "运行期 Size/PresentationState/PerceptionMask/AoiObserver/MoveDirection/InputBuffer/RenderHistory 等组件补回",
+            "再次导出的 snapshot.entities 与 tick 与首次解码一致"
+          ]
+        },
+        {
+          "name": "jsonc_package_fixed_steps_and_checkpoint_restore",
+          "test": "game-core/tests/simulation_packages.rs::thermal_package_and_native_survival_run_fixed_steps_and_restore_in_same_world",
+          "command": "cargo test --locked -p game-core --test simulation_packages thermal_package_and_native_survival_run_fixed_steps_and_restore_in_same_world -- --exact --nocapture",
+          "seed": "0x00C0FFEE",
+          "seed_note": "使用内嵌 core JSONC + incubator/lab JSONC 夹具；按 tick 驱动",
+          "fixed_hz": null,
+          "fixed_step_note": "直接 run_schedule(FixedUpdate)；测试未显式设置 Time<Fixed> 为 60Hz，规则周期按 tick 计",
+          "jsonc_refs": [
+            "game-core/src/simulation_rules/data/survival.jsonc",
+            "game-core/src/simulation_rules/rules/survival.jsonc",
+            "game-core/src/simulation_rules/views/survival.jsonc",
+            "game-engine/tests/fixtures/incubator/engine/mod.json",
+            "game-engine/tests/fixtures/incubator/engine/data/identity.jsonc",
+            "game-engine/tests/fixtures/incubator/lab/mod.json",
+            "game-engine/tests/fixtures/incubator/lab/data/components.jsonc",
+            "game-engine/tests/fixtures/incubator/lab/data/prototypes.jsonc",
+            "game-engine/tests/fixtures/incubator/lab/rules/heat.jsonc",
+            "game-engine/tests/fixtures/incubator/lab/views/thermal.jsonc"
+          ],
+          "inputs": [
+            "生成 survivor StableEntityId=42，Health=1/1，Hunger=0/10",
+            "生成 lab:incubator 原型，得到 StableEntityId=43；thermal current=20000,target=20500,step=250",
+            "tick 1..=10 每步一次 FixedUpdate",
+            "第 10 步 capture/encode/decode/restore 到独立候选 App",
+            "live 与 restored 分别继续 tick 11..=65"
+          ],
+          "expected": [
+            "tick 10: starvation due=61，lab:heat due=11，survivor health=1，incubator thermal current=20250",
+            "恢复后 tick=10、due 同上、survivor Health=(1,1)/Hunger=0、thermal=20250",
+            "tick 11..65 恢复轨迹与连续运行逐步完全一致",
+            "damage=[(61,42,1)]，death=[(61,42)]，actor_die=[(62,42)]，present=false at 62，health at 61=0",
+            "thermal current 在 tick 11=20500；两端 tick=65、Deaths=1、fault=None"
+          ]
+        },
+        {
+          "name": "old_rule_timeline_checkpoint_restarts",
+          "test": "game-core/tests/survival_rules.rs::timeline_and_independent_restarts",
+          "command": "cargo test --locked -p game-core --test survival_rules timeline_and_independent_restarts -- --exact --nocapture",
+          "seed": "none",
+          "fixture_refs": ["game-core/tests/fixtures/rules/starvation_timeline.json"],
+          "inputs": [
+            "读取 fixture：entity=42, actor=player, health=2, hunger=1, period=60",
+            "tick 100 与 159 把 hunger 设为 0",
+            "在 split_after=[159,190,220] 处冻结 RuleCheckpoint 并在独立 App 恢复"
+          ],
+          "expected": [
+            "damage_ticks=[160,220]，death_accepted_ticks=[220]，actor_die_ticks=[221]，removed_ticks=[221]，deaths=1",
+            "每个切断点恢复后的后续 rules_checksum_v2 序列与不中断基线完全一致",
+            "period=30 变体预期 damage=[130,160]，death=[160]，actor_die/removed=[161]，切点 159 一致"
+          ]
+        },
+        {
+          "name": "rfc_minimal_death_timeline",
+          "test": "game-core/tests/survival_rules.rs::rfc_minimal_death_timeline_and_boundary_checkpoints",
+          "command": "cargo test --locked -p game-core --test survival_rules rfc_minimal_death_timeline_and_boundary_checkpoints -- --exact --nocapture",
+          "seed": "none",
+          "fixture_refs": ["game-core/tests/fixtures/pr1/rfc_minimal_death_timeline.json"],
+          "inputs": [
+            "health=1, hunger=0, period=60，无中途输入",
+            "在 split_after=[60,61,62] 保存并独立恢复"
+          ],
+          "expected": [
+            "damage_ticks=[61]，death_accepted_ticks=[61]，actor_die_ticks=[62]，removed_ticks=[62]，deaths=1",
+            "三个边界切断恢复后的后续校验和序列与连续运行一致"
+          ]
+        },
+        {
+          "name": "frozen_rule_package_disk_restore",
+          "test": "game-core/tests/guide_acceptance.rs::p06_package_identity_and_disk_restore_preserve_frozen_rules",
+          "command": "cargo test --locked -p game-core --test guide_acceptance p06_package_identity_and_disk_restore_preserve_frozen_rules -- --exact --nocapture",
+          "seed": "0x5EED",
+          "seed_note": "world_identity(rules_fingerprint, 0x5EED, 1)",
+          "inputs": [
+            "临时规则包 hardmode v1：starve.jsonc damage=1；仅修改注释后重载",
+            "用旧包新建世界，实体 42 Health=5 Hunger=0/10，tick 61 后冻结 v3 档",
+            "用改 damage=2 的新包源码恢复旧档并 tick 60 步；新建新世界 tick 61",
+            "把包 manifest.version 改为 2 后尝试恢复旧档"
+          ],
+          "expected": [
+            "注释变化不改变规则/定义指纹；damage 变化改变指纹与 world_identity",
+            "旧档恢复保留旧定义指纹，继续按每次扣 1：tick 121 时 Health=3",
+            "恢复/打开不修改原 world_meta 字节；新世界按每次扣 2：tick 61 时 Health=3",
+            "包版本不兼容恢复被拒绝，错误含定义/指纹不匹配，原档字节不变"
+          ]
+        },
+        {
+          "name": "old_new_survival_65_step_parity",
+          "test": "game-core/tests/compiled_survival.rs::old_and_new_worlds_match_step_61_damage_death_and_step_62_actor_cleanup",
+          "command": "cargo test --locked -p game-core --test compiled_survival old_and_new_worlds_match_step_61_damage_death_and_step_62_actor_cleanup -- --exact --nocapture",
+          "seed": "none",
+          "fixed_hz": null,
+          "fixed_step_note": "直接 run_schedule(FixedUpdate)；测试未显式设置 Time<Fixed> 为 60Hz",
+          "inputs": [
+            "旧执行器与新 CompiledSurvivalHost 各建独立 World",
+            "实体 StableEntityId=42，Health=1/1，Hunger=0/10",
+            "tick 1..=65"
+          ],
+          "expected": [
+            "新旧 Trace 完全相等，deaths=1",
+            "damage=[(61,1)]，death=[61]，actor_die=[62]，removed=[62]，tick61 health=0"
+          ]
+        },
+        {
+          "name": "godot_compiled_snapshot_roundtrip",
+          "test": "godot-project/test/compiled_survival_snapshot_test.gd",
+          "command": "GODOT_BIN=/tmp/opencode/Godot_v4.7.2-stable_linux.arm64; \"$GODOT_BIN\" --headless --path godot-project --script res://test/compiled_survival_snapshot_test.gd",
+          "seed": "0x00C0FFEE",
+          "seed_note": "真实 COMPILED_SURVIVAL，60Hz，扩展默认配置 generator_version=1",
+          "fixed_hz": 60,
+          "protocol": {
+            "package_magic": "VXWORLD1",
+            "snapshot_magic": "VXSNAP01",
+            "snapshot_version": 3,
+            "manifest_format": 1,
+            "max_package_bytes": 71303168,
+            "max_chunks": 65536,
+            "max_chunk_bytes": 1048576,
+            "max_global_bytes": 1048576,
+            "max_manifest_bytes": 8388608
+          },
+          "inputs": [
+            "start_world() 空数组新建，等待 Started/field frame，运行至 snapshot tick>=30",
+            "pause，分别经 manager.request_save_bytes 与 client.capture_save 导出",
+            "save_world(user://compiled_survival_snapshot_test.save) 两次，并篡改/修复首个 chunk 文件",
+            "request_stop 后 start_world(saved) 恢复并暂停再导出",
+            "stop 后 start_world(PackedByteArray([1,2,3,4])) 尝试损坏恢复"
+          ],
+          "expected": [
+            "manager 与 client 暂停导出 tick 相同且 >=30；包为 VXWORLD1 + VXSNAP01 v3",
+            "磁盘清单 format=1，chunk 按 SHA256 内容寻址，重复保存 manifest 字节与文件集合不变",
+            "损坏 chunk 被读档拒绝，修复后通过；非法 save 路径被拒绝",
+            "stop 退出码 0 且线程回收；恢复后 tick>=保存 tick，field frame observer=1/session>0 且含 core:hunger aliases",
+            "损坏快照触发 bev_error、不 emit bev_started，清理后不运行",
+            "成功输出包含每个包字节数与 chunk 数（用于采集存档传输量）"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "world_switch",
+      "title": "切换世界",
+      "cases": [
+        {
+          "name": "godot_launcher_world_switch_contracts",
+          "test": "godot-project/test/world_launcher_check.gd",
+          "command": "GODOT_BIN=/tmp/opencode/Godot_v4.7.2-stable_linux.arm64; \"$GODOT_BIN\" --headless --path godot-project --script res://test/gen_class_cache.gd && \"$GODOT_BIN\" --headless --path godot-project --script res://test/world_launcher_check.gd",
+          "seed": "none",
+          "inputs": [
+            "隔离 user:// 夹具：Existing.save(tick=7), Empty.save(空), ignored.tmp, Old/world.meta",
+            "选择空档/现有档/缺失档/超大清单/损坏 JSON/缺块/坏哈希；新建名称含空、../bad、.hidden、trailing.、a/b、Existing",
+            "新建 New，返回保存失败后重试，退出保存失败后重试，启动错误返回世界列表"
+          ],
+          "expected": [
+            "只列直属 *.save 且排序；空档/越界/损坏在 start_world 前拒绝且不改原档",
+            "现有档加载重组完整包，busy 期间重复加载忽略；新建调用 start_world(空数组) 且派生独立路径",
+            "return/quit 保存失败保持游戏且 stops=0；重试成功后保存并 request_stop",
+            "启动错误回 launcher；world_game.tscn 为 mode=5 COMPILED_SURVIVAL 且 autostart=false"
+          ]
+        },
+        {
+          "name": "bridge_reset_isolates_sessions",
+          "test": "game-core/tests/guide_acceptance.rs::b05_two_action_tables_do_not_cross_sessions_and_reset_clears_input",
+          "command": "cargo test --locked -p game-core --test guide_acceptance b05_two_action_tables_do_not_cross_sessions_and_reset_clears_input -- --exact --nocapture",
+          "seed": "none",
+          "fixed_hz": 60,
+          "inputs": [
+            "两个并存 App 分别使用 alpha / beta 动作表",
+            "提交 alpha_two 与 beta_only 按下帧；再向 session=1 bridge 提交 held+pressed 帧 seq=9",
+            "调用 bridge.reset(2)"
+          ],
+          "expected": [
+            "各自只解析本会话动作表，事件与 PlayerInput 不串表",
+            "reset 后 session=2、submitted_frames=0、unknown_actions=0、input.source_count=0",
+            "新会话 take_for_tick 不再返回旧按键边沿或按住状态"
+          ]
+        },
+        {
+          "name": "session_candidate_failure_keeps_current",
+          "test": "godot-client-ext/src/bevy_runtime_node/session.rs::tests::candidate_failure_keeps_the_current_input_and_session",
+          "command": "cargo test --locked -p godot-client-ext --lib bevy_runtime_node::session::tests::candidate_failure_keeps_the_current_input_and_session -- --exact --nocapture",
+          "status": "supplementary-unverified",
+          "seed": "none",
+          "inputs": [
+            "当前 session id=7，trace 开启，accepting_input=true，bridge 存在",
+            "候选 session id=8 发送 Error{code:save.invalid}"
+          ],
+          "expected": [
+            "错误消息透传，候选被丢弃；当前 id 仍为 7，input/bridge/trace 保留",
+            "request_shutdown 后 trace 关闭"
+          ],
+          "note": "godot-client-ext 默认被 workspace 测试排除（依赖 Godot 运行时），本代理未执行；作为切换世界会话隔离的代码样本，需主代理在可用环境补验。"
+        },
+        {
+          "name": "session_only_current_stop_joins",
+          "test": "godot-client-ext/src/bevy_runtime_node/session.rs::tests::only_current_stop_joins_and_preserves_final_snapshot",
+          "command": "cargo test --locked -p godot-client-ext --lib bevy_runtime_node::session::tests::only_current_stop_joins_and_preserves_final_snapshot -- --exact --nocapture",
+          "status": "supplementary-unverified",
+          "seed": "none",
+          "inputs": [
+            "当前 session id=1；先收到 session=0 的 Stopped(1)，再收到 session=1 的 Stopped(1)"
+          ],
+          "expected": [
+            "旧 session 的 Stopped 被忽略且 worker 仍在",
+            "当前 Stopped 被接受并 join，bridge 保留到 shutdown_blocking 后清空"
+          ],
+          "note": "补齐场景：真实 Godot 快速切换两世界的端到端自动化仍为缺口（见 4.1/E09）；当前由 launcher UI 契约 + bridge reset + session 单元 + snapshot stop/restart 组合覆盖。"
+        }
+      ]
+    },
+    {
+      "id": "shutdown",
+      "title": "关闭",
+      "cases": [
+        {
+          "name": "godot_compiled_survival_shutdown",
+          "test": "godot-project/test/compiled_survival_smoke.gd",
+          "command": "GODOT_BIN=/tmp/opencode/Godot_v4.7.2-stable_linux.arm64; \"$GODOT_BIN\" --headless --path godot-project --script res://test/compiled_survival_smoke.gd",
+          "seed": "0x00C0FFEE",
+          "seed_note": "真实 COMPILED_SURVIVAL 默认配置；60Hz",
+          "fixed_hz": 60,
+          "inputs": [
+            "start_bevy_compiled_survival()，等待 Started 与首个授权字段帧",
+            "request_stop()，等待 Stopped；再调用 stop_bevy()"
+          ],
+          "expected": [
+            "暴露 start/restore/request_save_bytes/take_save_bytes/take_field_frame/get_action_table/request_stop/stop_bevy/is_bevy_running 与 bev_started/bev_stopped/bev_error",
+            "action table 含 jump 非零 bit；active mod UI 为空数组",
+            "field frame 含 core:hunger aliases、无 core:health、catalog/batch 版本一致、observer=1、session>0、采样有限",
+            "Stopped exit_code=0；is_bevy_running=false；stop_bevy 后通道清空；进程退出码 0"
+          ]
+        },
+        {
+          "name": "rust_headless_startup_pause_save_shutdown",
+          "test": "game-core/src/bevy_backend/compiled_survival.rs::real_headless_startup_reports_started_and_publishes_authorized_fields",
+          "command": "cargo test --locked -p game-core --lib bevy_backend::compiled_survival::tests::real_headless_startup_reports_started_and_publishes_authorized_fields -- --exact --nocapture",
+          "seed": "0x00C0FFEE",
+          "fixed_hz": 60,
+          "inputs": [
+            "后台线程启动 session=17 新会话（save=None）",
+            "等待 Started、真实会话动作表/对象表句柄、表现帧与字段帧",
+            "发送 Pause，再发送 CaptureSave；随后发送 Shutdown 并 join"
+          ],
+          "expected": [
+            "首条生命周期为 Started；动作表含 jump；对象表句柄已发布真实对象表",
+            "表现帧 session=17、附着真实玩家、发布非隐私可见载荷、不泄漏 Health",
+            "字段帧 observer=1、session/public_catalog_version 存在且非空",
+            "收到 Paused；导出包可解码且 snapshot.entities 非空",
+            "收到 Stopped(0)，线程 join 完成"
+          ]
+        },
+        {
+          "name": "session_queued_stop_join",
+          "test": "godot-client-ext/src/bevy_runtime_node/session.rs::tests::request_once_then_join_preserves_queued_stop",
+          "command": "cargo test --locked -p godot-client-ext --lib bevy_runtime_node::session::tests::request_once_then_join_preserves_queued_stop -- --exact --nocapture",
+          "status": "supplementary-unverified",
+          "seed": "none",
+          "inputs": [
+            "session id=7 带 worker 线程；连续两次 request_shutdown，再 shutdown_blocking"
+          ],
+          "expected": [
+            "request_shutdown 仅发一次 Shutdown；is_running 仍 true 直到 join",
+            "shutdown_blocking 后 is_running=false；可读到排队的 Stopped(0)，之后 poll 为空"
+          ],
+          "note": "被默认 workspace 测试排除；作为关闭幂等/回收代码样本，需在 Godot 可用环境补验。"
+        }
+      ]
+    }
+  ],
+  "performance_baseline": {
+    "status": "partial-environment-only",
+    "environment": {
+      "platform": "Linux 6.17.0-PRoot-Distro aarch64",
+      "cpu": "8 在线逻辑 CPU（4× Cortex-A510 + Cortex-A710 混合核；见 lscpu）",
+      "memory_total": "7376860 kB (约 7.0 GiB)",
+      "rust": "rustc 1.100.1 (20ddd017 2026-11-25)，cargo 1.100.1，LLVM 23.1.5，host aarch64-unknown-linux-gnu；仓库 rust-version/CI=1.95，非 CI 等价",
+      "godot": "4.7.2.stable.official.ed1daf0bf（/tmp/opencode/Godot_v4.7.2-stable_linux.arm64；本机缺 libfontconfig.so.1 警告）",
+      "build_config": "Rust 场景默认 debug（cargo test --locked，game-core default feature=physics；game-core/Cargo.toml 启用 bevy std+multi_threaded+bevy_log）；Godot 冒烟使用 debug 扩展，流式探针要求 release 扩展放入 bin/debug 槽位；正式性能用 release",
+      "threads": "game-core 启用 Bevy multi_threaded；测试未固定 ComputeTaskPool 线程数，默认取可用逻辑 CPU（本机 8）。规则性能矩阵支持 RULE_THREADS=1,2,4,8，但本次未运行故实际线程配置结果缺口。"
+    },
+    "metrics": {
+      "logical_step_time": {
+        "status": "gap",
+        "reason": "子代理禁止本地 test/bench；同提交 c8ab7f9 为纯文档提交，GitHub API 查询 perf.yml 无运行（0），rule-matrix.yml 未触发，无可引用的真实基线结果。",
+        "command": [
+          "RULE_THREADS=1 RULE_SAMPLES=10 RULE_SIZE=1000 cargo test --locked --release -p game-core --lib rules::tests::performance::offline_matrix -- --ignored --exact --nocapture",
+          "cargo bench --locked -p game-engine --no-default-features --features jit --bench simulation -- --warm-up-time 1 --measurement-time 2 --sample-size 10 --nresamples 1000",
+          "python3 -B tools/simulation_report.py --criterion-dir target/criterion --output-dir target/baseline-1.2 --strict"
+        ],
+        "note": "offline_matrix 覆盖旧规则固定步 Idle/Change/Churn/Due 的 P50/P95/P99；simulation bench 覆盖 API4 规则结算 5 tick 窗口与快照 capture/encode；完整 compiled survival 逐帧（含物理/流式地形）尚无专用基准，列为缺口。"
+      },
+      "peak_memory": {
+        "status": "gap",
+        "reason": "未运行测试/基准，无真实进程峰值 RSS。",
+        "command": [
+          "RULE_THREADS=1 RULE_SAMPLES=10 RULE_SIZE=1000 cargo test --locked --release -p game-core --lib rules::tests::performance::offline_matrix -- --ignored --exact --nocapture",
+          "# Linux 下 offline_matrix 行尾打印 max_rss_kib（/proc/self/status VmRSS）；其他进程建议用 /usr/bin/time -v（若已安装）包装对应测试/基准"
+        ]
+      },
+      "save_transfer_bytes": {
+        "status": "gap",
+        "reason": "未运行 Godot 真实扩展冒烟，未采集 VXWORLD1 包/清单/区块实际字节数；现有测试会输出这些值。",
+        "command": [
+          "GODOT_BIN=/tmp/opencode/Godot_v4.7.2-stable_linux.arm64 godot --headless --path godot-project --script res://test/compiled_survival_snapshot_test.gd 2>&1 | tee target/baseline-1.2-compiled-snapshot.log",
+          "grep -E 'VXWORLD1 package with v3 snapshot|saved tick|restored tick' target/baseline-1.2-compiled-snapshot.log"
+        ],
+        "note": "日志中 `VXWORLD1 package with v3 snapshot (N bytes, M chunks)` 即暂停时全量包大小与区块数；当前无增量传输分项测量。"
+      },
+      "voxel_terrain_and_collision": {
+        "status": "gap",
+        "reason": "未运行 Criterion/Gungraun 基准。",
+        "command": [
+          "cargo bench --locked -p game-core --bench voxel_terrain",
+          "cargo bench --locked -p game-engine --bench voxel_rebuild"
+        ]
+      }
+    }
+  },
+  "verification_notes": {
+    "content_integrity": "在仓库根目录执行 sha256sum -c game-core/tests/fixtures/baseline/SHA256SUMS（macOS 可用 shasum -a 256 -c）",
+    "json_parse": "python3 -m json.tool game-core/tests/fixtures/baseline/regression_scenarios.json",
+    "local_change_scope": "仅新增基线说明、基线清单/校验文件并在实施计划追加 1.2 记录；未改生产代码、配置、依赖或用户存档，未删除文件，未提交。",
+    "unverified_gaps": [
+      "本地未执行任何 cargo test/bench/clippy 或 Godot 冒烟（子代理约束）；同提交 CI run 52951599951 的既有 job 全成功作为参考。",
+      "真实快速切换两个编译生存世界的端到端 headless 自动化仍缺；godot-client-ext 会话单元测试未被默认 CI 执行。",
+      "逻辑步耗时、峰值内存、存档传输量无本提交真实数值，需主代理按 performance_baseline.metrics 命令补验。"
+    ]
+  }
+}

@@ -129,17 +129,17 @@ build_target() {
     # 执行构建。使用 if ! 以兼容 set -e，同时拿到失败状态。
     if [ -n "$NDK_ABI" ]; then
         # cargo-ndk：ABI 由 -t 指定，target triple 仅用于定位产物目录。
-        if ! "$CARGO_CMD" ndk -t "$NDK_ABI" build $RELEASE_FLAG; then
+        if ! "$CARGO_CMD" ndk -t "$NDK_ABI" build --locked $RELEASE_FLAG; then
             echo "❌ 构建失败: $os $arch"
             return 1
         fi
     elif [ -n "$current_target" ]; then
-        if ! "$CARGO_CMD" build $RELEASE_FLAG --target "$current_target"; then
+        if ! "$CARGO_CMD" build --locked $RELEASE_FLAG --target "$current_target"; then
             echo "❌ 构建失败: $os $arch"
             return 1
         fi
     else
-        if ! "$CARGO_CMD" build $RELEASE_FLAG; then
+        if ! "$CARGO_CMD" build --locked $RELEASE_FLAG; then
             echo "❌ 构建失败: $os $arch"
             return 1
         fi

@@ -19,12 +19,15 @@ runner 镜像并不统一：`lint`、`perf`、`test` 的 Linux leg、`gdext` 的
 
 | 项 | 位置 | 当前值 |
 | --- | --- | --- |
-| Rust 工具链 | 各 workflow 的 `RUST_TOOLCHAIN`，以及 `Cargo.toml` 的 `workspace.package.rust-version` | `1.95` |
+| Rust 工具链 | `rust-toolchain.toml` 的 `channel`、各 workflow 的 `RUST_TOOLCHAIN`，以及 `Cargo.toml` 的 `workspace.package.rust-version` | `1.95` |
 | Godot（编辑器/导出模板） | 各 workflow 的 `GODOT_VERSION`（`setup-godot`） | `4.7.2` |
 | Godot 项目特性 | `godot-project/project.godot` 的 `config/features` | `4.7` |
 
 > `godot-project/main.gdextension` 用 `compatibility_minimum = 4.2`，Rust 侧 `godot = { features = ["api-4-2"] }`：
 > 扩展按 4.2 API 编译，可被更高版本 Godot 加载，因此“兼容旧 Godot”无需额外处理。
+
+> ActorRuntime 在根 `Cargo.toml` 固定到明确的 `rev`，与 `Cargo.lock` 的 `source`（`?rev=<commit>#<commit>`）保持一致。
+> 各 workflow 的 cargo 构建、测试、基准命令（含 `build.sh` 与 `.github/scripts/perf/ab.sh` 内的 cargo 调用）统一带 `--locked`；`cargo fmt` 不读写锁文件，不加该参数。
 
 ## 3. 动态库路径约定
 
@@ -56,9 +59,9 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 六个 job（`lint`、`test`、`gdext`、`godot`、`streaming_gate`、`streaming`）：
 
 - `lint`（`ubuntu-24.04`，阻塞）：安装 Rust `1.95` + rustfmt/clippy，跑 `cargo fmt --all --check` 与
-  `cargo clippy --workspace --all-targets -- -D warnings`。
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`。
 - `test`（矩阵：`linux-x86_64`/`ubuntu-24.04`、`windows-x86_64`/`windows-2022`、`macos-arm64`/`macos-latest`）：
-  每个平台保留 `cargo test --workspace --exclude godot-client-ext`。仅 Linux x86_64 同一项内追加：
+  每个平台保留 `cargo test --locked --workspace --exclude godot-client-ext`。仅 Linux x86_64 同一项内追加：
   - `cargo test --locked -p game-core --all-features --lib --tests`（单元与集成测试，不跑基准）；
   - `cargo check --locked -p game-core --no-default-features`（无默认 feature 的编译检查）。
 - `gdext`（矩阵）：

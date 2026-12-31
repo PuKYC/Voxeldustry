@@ -53,7 +53,7 @@ jobs:
       - name: Lint
         run: |
           cargo fmt --all --check
-          cargo clippy --keep-going --workspace --all-targets -- -D warnings
+          cargo clippy --locked --keep-going --workspace --all-targets -- -D warnings
 
   # ---------------------------------------------------------------------------
   # Test：平台矩阵，多 OS 并行跑单元测试。
@@ -86,7 +86,7 @@ jobs:
       # 与本地口径一致：godot-client-ext 依赖 Godot 运行时，测试环境中
       # 无法加载 gdext，故排除；该 crate 由下面 gdext/godot job 构建并做冒烟。
       - name: Test
-        run: cargo test --no-fail-fast --workspace --exclude godot-client-ext
+        run: cargo test --locked --no-fail-fast --workspace --exclude godot-client-ext
 
       - name: Test game-core with all features
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}

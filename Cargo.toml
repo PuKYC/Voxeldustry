@@ -8,7 +8,9 @@ edition = "2021"
 rust-version = "1.95"
 
 [workspace.dependencies]
-actor_runtime = { git = "https://github.com/PuKYC/ActorRuntime.git", branch = "main" }
+# 固定到 Cargo.lock 中的提交（E12）；升级时先改 rev，再更新 Cargo.lock 并跑构建、
+# 回归与确定性测试。
+actor_runtime = { git = "https://github.com/PuKYC/ActorRuntime.git", rev = "76f6adb63ae3fe45bfabdde9ca587b1116c2c3da" }
 bevy = { version = "0.19", default-features = false }
 fixed = { version = "1.31", features = ["serde"] }
 rand_pcg = "0.10"

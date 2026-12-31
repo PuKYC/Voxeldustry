@@ -90,7 +90,7 @@ bench_args() {
   local entry="$1"
   local pkg feats bench
   IFS=: read -r pkg feats bench <<< "$entry"
-  BENCH_CMD=(cargo bench -p "$pkg" --bench "$bench")
+  BENCH_CMD=(cargo bench --locked -p "$pkg" --bench "$bench")
   if [ "$feats" != "-" ]; then
     BENCH_CMD+=(--features "$feats")
   fi

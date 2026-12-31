@@ -358,9 +358,9 @@ jobs:
           echo "flag=${flag}" >> "$GITHUB_OUTPUT"
 
           rc=0
-          cargo bench -p game-core --bench terrain_inst -- "${flag}" 2>&1 \
+          cargo bench --locked -p game-core --bench terrain_inst -- "${flag}" 2>&1 \
             | tee target/perf-ir/terrain_inst.log || rc=$?
-          cargo bench -p game-engine --features voxel,physics --bench voxel_collider_inst -- "${flag}" 2>&1 \
+          cargo bench --locked -p game-engine --features voxel,physics --bench voxel_collider_inst -- "${flag}" 2>&1 \
             | tee target/perf-ir/voxel_collider_inst.log || rc=$?
 
           echo "instruction benchmarks exit code: ${rc}"
