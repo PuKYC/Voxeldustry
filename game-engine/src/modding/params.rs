@@ -739,6 +739,425 @@ mod tests {
 
         assert!(app.world().resource::<WorldParamsFrozen>().0);
     }
+
+    static BOUNDARY: ModManifest = ModManifest {
+        id: "test:boundary",
+        version: 1,
+        engine_api: 1,
+        load_after: &[],
+        load_after_optional: &[],
+        conflicts: &[],
+        exclusive_groups: &[],
+        params: &[
+            ParamSpec {
+                key: "speed",
+                ty: ParamType::Int {
+                    min: 0,
+                    max: 100,
+                    step: 5,
+                },
+                default: 50,
+                scope: ParamScope::World,
+                group: "move",
+                visible_if: None,
+            },
+            ParamSpec {
+                key: "flag",
+                ty: ParamType::Bool,
+                default: 0,
+                scope: ParamScope::World,
+                group: "",
+                visible_if: None,
+            },
+            ParamSpec {
+                key: "ratio",
+                ty: ParamType::Fixed {
+                    scale: 100,
+                    min: 100,
+                    max: 300,
+                    step: 10,
+                },
+                default: 150,
+                scope: ParamScope::World,
+                group: "",
+                visible_if: None,
+            },
+            ParamSpec {
+                key: "mode",
+                ty: ParamType::Enum {
+                    values: &["one", "two"],
+                },
+                default: 0,
+                scope: ParamScope::World,
+                group: "",
+                visible_if: None,
+            },
+            ParamSpec {
+                key: "debug",
+                ty: ParamType::Bool,
+                default: 0,
+                scope: ParamScope::Debug,
+                group: "",
+                visible_if: None,
+            },
+        ],
+        actions: &[],
+        presentation: &[],
+    };
+
+    fn boundary_record(key: &str, ty: u8, scale: u32, value: i64) -> ParamRecord {
+        ParamRecord {
+            key: key.to_string(),
+            ty,
+            scale,
+            value,
+        }
+    }
+
+    #[test]
+    fn resolve_and_set_validate_parameter_boundaries() {
+        // min/max 包含端点；step 只控制 UI 步进，不是覆盖值约束。
+        for (key, value) in [
+            ("test:boundary.speed", 0),
+            ("test:boundary.speed", 1),
+            ("test:boundary.speed", 25),
+            ("test:boundary.speed", 100),
+            ("test:boundary.flag", 0),
+            ("test:boundary.flag", 1),
+            ("test:boundary.ratio", 100),
+            ("test:boundary.ratio", 101),
+            ("test:boundary.ratio", 300),
+            ("test:boundary.mode", 0),
+            ("test:boundary.mode", 1),
+            ("test:boundary.debug", 1),
+        ] {
+            let overrides = BTreeMap::from([(key.to_string(), value)]);
+            let mut table = ParamTable::resolve(&[&BOUNDARY], &overrides)
+                .unwrap_or_else(|error| panic!("{key}={value} 应接受：{error}"));
+            assert_eq!(table.get(key).unwrap().value, value);
+            table.set(key, value, false).unwrap();
+        }
+
+        let invalid = [
+            (
+                "test:boundary.speed",
+                -1,
+                ParamError::OutOfRange {
+                    key: "test:boundary.speed".to_string(),
+                    value: -1,
+                },
+            ),
+            (
+                "test:boundary.speed",
+                101,
+                ParamError::OutOfRange {
+                    key: "test:boundary.speed".to_string(),
+                    value: 101,
+                },
+            ),
+            (
+                "test:boundary.flag",
+                -1,
+                ParamError::InvalidBool {
+                    key: "test:boundary.flag".to_string(),
+                    value: -1,
+                },
+            ),
+            (
+                "test:boundary.flag",
+                2,
+                ParamError::InvalidBool {
+                    key: "test:boundary.flag".to_string(),
+                    value: 2,
+                },
+            ),
+            (
+                "test:boundary.ratio",
+                99,
+                ParamError::OutOfRange {
+                    key: "test:boundary.ratio".to_string(),
+                    value: 99,
+                },
+            ),
+            (
+                "test:boundary.ratio",
+                301,
+                ParamError::OutOfRange {
+                    key: "test:boundary.ratio".to_string(),
+                    value: 301,
+                },
+            ),
+            (
+                "test:boundary.mode",
+                -1,
+                ParamError::InvalidEnum {
+                    key: "test:boundary.mode".to_string(),
+                    value: -1,
+                },
+            ),
+            (
+                "test:boundary.mode",
+                2,
+                ParamError::InvalidEnum {
+                    key: "test:boundary.mode".to_string(),
+                    value: 2,
+                },
+            ),
+            (
+                "test:boundary.nope",
+                1,
+                ParamError::UnknownKey {
+                    key: "test:boundary.nope".to_string(),
+                },
+            ),
+        ];
+        for (key, value, expected) in invalid {
+            let overrides = BTreeMap::from([(key.to_string(), value)]);
+            let error =
+                ParamTable::resolve(&[&BOUNDARY], &overrides).expect_err("非法覆盖必须拒绝");
+            assert_eq!(error, expected, "resolve {key}={value}");
+            let mut table = ParamTable::resolve(&[&BOUNDARY], &BTreeMap::new()).unwrap();
+            let set_error = table.set(key, value, false).expect_err("非法写入必须拒绝");
+            assert_eq!(set_error, expected, "set {key}={value}");
+        }
+    }
+
+    #[test]
+    fn saved_params_validate_boundaries_scope_type_scale_and_frozen() {
+        let baseline = ParamTable::resolve(&[&BOUNDARY], &BTreeMap::new()).unwrap();
+        let world_keys: Vec<String> = baseline
+            .world_values()
+            .into_iter()
+            .map(|record| record.key)
+            .collect();
+        assert_eq!(
+            world_keys,
+            vec![
+                "test:boundary.flag".to_string(),
+                "test:boundary.mode".to_string(),
+                "test:boundary.ratio".to_string(),
+                "test:boundary.speed".to_string(),
+            ],
+            "Debug 参数不落盘"
+        );
+
+        let invalid = [
+            (
+                boundary_record("test:boundary.speed", 3, 0, 50),
+                ParamError::TypeMismatch {
+                    key: "test:boundary.speed".to_string(),
+                    expected: 1,
+                    found: 3,
+                },
+            ),
+            (
+                boundary_record("test:boundary.ratio", 2, 10, 150),
+                ParamError::ScaleMismatch {
+                    key: "test:boundary.ratio".to_string(),
+                    expected: 100,
+                    found: 10,
+                },
+            ),
+            (
+                boundary_record("test:boundary.debug", 0, 0, 0),
+                ParamError::NotWorldScope {
+                    key: "test:boundary.debug".to_string(),
+                },
+            ),
+            (
+                boundary_record("test:boundary.nope", 0, 0, 1),
+                ParamError::UnknownKey {
+                    key: "test:boundary.nope".to_string(),
+                },
+            ),
+            (
+                boundary_record("test:boundary.speed", 1, 0, -1),
+                ParamError::OutOfRange {
+                    key: "test:boundary.speed".to_string(),
+                    value: -1,
+                },
+            ),
+            (
+                boundary_record("test:boundary.speed", 1, 0, 101),
+                ParamError::OutOfRange {
+                    key: "test:boundary.speed".to_string(),
+                    value: 101,
+                },
+            ),
+            (
+                boundary_record("test:boundary.flag", 0, 0, 2),
+                ParamError::InvalidBool {
+                    key: "test:boundary.flag".to_string(),
+                    value: 2,
+                },
+            ),
+            (
+                boundary_record("test:boundary.ratio", 2, 100, 99),
+                ParamError::OutOfRange {
+                    key: "test:boundary.ratio".to_string(),
+                    value: 99,
+                },
+            ),
+            (
+                boundary_record("test:boundary.ratio", 2, 100, 301),
+                ParamError::OutOfRange {
+                    key: "test:boundary.ratio".to_string(),
+                    value: 301,
+                },
+            ),
+            (
+                boundary_record("test:boundary.mode", 3, 0, -1),
+                ParamError::InvalidEnum {
+                    key: "test:boundary.mode".to_string(),
+                    value: -1,
+                },
+            ),
+            (
+                boundary_record("test:boundary.mode", 3, 0, 2),
+                ParamError::InvalidEnum {
+                    key: "test:boundary.mode".to_string(),
+                    value: 2,
+                },
+            ),
+        ];
+        for (record, expected) in invalid {
+            assert_eq!(
+                baseline.validate_saved(std::slice::from_ref(&record)),
+                Err(expected),
+                "{record:?}"
+            );
+        }
+
+        for record in [
+            boundary_record("test:boundary.speed", 1, 0, 0),
+            boundary_record("test:boundary.speed", 1, 0, 25),
+            boundary_record("test:boundary.speed", 1, 0, 100),
+            boundary_record("test:boundary.flag", 0, 0, 1),
+            boundary_record("test:boundary.ratio", 2, 100, 100),
+            boundary_record("test:boundary.ratio", 2, 100, 101),
+            boundary_record("test:boundary.ratio", 2, 100, 300),
+            boundary_record("test:boundary.mode", 3, 0, 1),
+        ] {
+            baseline
+                .validate_saved(std::slice::from_ref(&record))
+                .unwrap_or_else(|error| panic!("应接受 {record:?}：{error}"));
+        }
+
+        // 读档只替换记录中出现的 World 值；未提供的值保持当前值。
+        let mut applied = baseline.clone();
+        applied
+            .apply_saved(&[
+                boundary_record("test:boundary.speed", 1, 0, 0),
+                boundary_record("test:boundary.mode", 3, 0, 1),
+            ])
+            .unwrap();
+        assert_eq!(applied.get("test:boundary.speed").unwrap().value, 0);
+        assert_eq!(applied.get("test:boundary.mode").unwrap().value, 1);
+        assert_eq!(applied.get("test:boundary.flag").unwrap().value, 0);
+        assert_eq!(applied.get("test:boundary.ratio").unwrap().value, 150);
+        assert_eq!(applied.get("test:boundary.debug").unwrap().value, 0);
+
+        let mut sealed = baseline.clone();
+        sealed.seal_world();
+        let before = sealed.world_values();
+        let error = sealed
+            .apply_saved(&[boundary_record("test:boundary.speed", 1, 0, 25)])
+            .expect_err("冻结后的不同 World 值必须拒绝");
+        assert_eq!(
+            error,
+            ParamError::Frozen {
+                key: "test:boundary.speed".to_string(),
+            }
+        );
+        assert_eq!(sealed.world_values(), before, "拒绝时不得修改当前值");
+        assert!(sealed
+            .apply_saved(&[boundary_record("test:boundary.speed", 1, 0, 50)])
+            .is_ok());
+    }
+
+    #[test]
+    fn invalid_param_specs_and_defaults_are_rejected() {
+        let spec = |ty: ParamType, default: i64| ParamSpec {
+            key: "x",
+            ty,
+            default,
+            scope: ParamScope::World,
+            group: "",
+            visible_if: None,
+        };
+        for ty in [
+            ParamType::Int {
+                min: 1,
+                max: 0,
+                step: 1,
+            },
+            ParamType::Int {
+                min: 0,
+                max: 1,
+                step: 0,
+            },
+            ParamType::Fixed {
+                scale: 0,
+                min: 0,
+                max: 1,
+                step: 1,
+            },
+            ParamType::Fixed {
+                scale: 1,
+                min: 1,
+                max: 0,
+                step: 1,
+            },
+            ParamType::Fixed {
+                scale: 1,
+                min: 0,
+                max: 1,
+                step: 0,
+            },
+            ParamType::Enum { values: &[] },
+        ] {
+            let error = spec(ty, 0).validate("test:bad.x").unwrap_err();
+            assert!(
+                matches!(error, ParamError::InvalidSpec { ref key, .. } if key.as_str() == "test:bad.x"),
+                "{ty:?}: {error}"
+            );
+        }
+        for (ty, default) in [
+            (ParamType::Bool, 2),
+            (
+                ParamType::Int {
+                    min: 0,
+                    max: 10,
+                    step: 1,
+                },
+                11,
+            ),
+            (
+                ParamType::Fixed {
+                    scale: 10,
+                    min: 0,
+                    max: 100,
+                    step: 1,
+                },
+                -1,
+            ),
+            (
+                ParamType::Enum {
+                    values: &["a", "b"],
+                },
+                2,
+            ),
+        ] {
+            let error = spec(ty, default).validate("test:bad.x").unwrap_err();
+            assert_eq!(
+                error,
+                ParamError::InvalidDefault {
+                    key: "test:bad.x".to_string(),
+                    value: default,
+                }
+            );
+        }
+    }
 }
 
 /// 世界参数是否已经冻结（启动完成后为 `true`）。

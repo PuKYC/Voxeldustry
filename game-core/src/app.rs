@@ -347,6 +347,41 @@ mod tests {
     }
 
     #[test]
+    fn build_with_profile_validates_param_boundaries_before_install() {
+        let key = "test:param.width";
+        for value in [0, 1, 9, 10] {
+            let mut app = App::new();
+            let result = CoreGame.build_with_profile(
+                &mut app,
+                CoreMods::new().push(ParamMod),
+                &BTreeMap::from([(key.to_owned(), value)]),
+                &["world"],
+            );
+            if (1..=9).contains(&value) {
+                result.unwrap();
+                assert_eq!(
+                    app.world().resource::<ParamTable>().get(key).unwrap().value,
+                    value
+                );
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), "mod.param");
+                assert_eq!(
+                    error,
+                    WorldBuildError::Mod(ModError::Param(ParamError::OutOfRange {
+                        key: key.to_owned(),
+                        value,
+                    }))
+                );
+                assert!(!app.world().contains_resource::<ParamTable>());
+                assert!(!app
+                    .world()
+                    .contains_resource::<crate::world::IslandRegistry>());
+            }
+        }
+    }
+
+    #[test]
     fn core_game_applies_mod_params_and_freezes_world_scope() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);

@@ -152,39 +152,6 @@ fn package_with(dir: &Path, manifest_text: &str, data: &[(&str, &str)]) {
     }
 }
 
-#[test]
-fn world_selection_preserves_order_first_match_and_first_error() {
-    let dir = TempDir::new("select");
-    package_with(dir.path(), &manifest(""), &[]);
-    let fishing = load_package(dir.path()).unwrap();
-    let mut farming = fishing.clone();
-    farming.manifest.id = "farming".into();
-    let mut later = fishing.clone();
-    later.manifest.version += 1;
-    let installed = [fishing.clone(), farming.clone(), later];
-    let select = |ids: &[&str]| {
-        let ids: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
-        select_world_packages(&ids, &installed)
-    };
-    assert!(select(&[]).unwrap().is_empty());
-    assert_eq!(
-        select(&["package:farming", "package:fishing"]).unwrap(),
-        [farming, fishing]
-    );
-    assert_eq!(
-        select(&["package:fishing", "package:fishing", "bad"]),
-        Err(WorldPackageError::Duplicate("package:fishing".into()))
-    );
-    assert_eq!(
-        select(&["fishing", "package:cooking"]),
-        Err(WorldPackageError::Unknown("fishing".into()))
-    );
-    assert_eq!(
-        select(&["package:cooking", "bad"]),
-        Err(WorldPackageError::Missing("cooking".into()))
-    );
-}
-
 fn valid_patch() -> &'static str {
     r#"{
         // JSONC 注释也允许
@@ -506,50 +473,4 @@ fn rejects_invalid_presentation_fields() {
     );
     let error = load_package(dir.path()).expect_err("required 缺 bits 应拒绝");
     assert!(error.message().contains("required_bits"), "{}", error);
-}
-
-#[test]
-fn scans_root_and_rejects_duplicate_ids() {
-    let dir = TempDir::new("scan");
-    let one = dir.path().join("fishing_a");
-    let two = dir.path().join("fishing_b");
-    package_with(&one, &manifest(""), &[]);
-    package_with(&two, &manifest(""), &[]);
-    std::fs::create_dir_all(dir.path().join("assets_only")).expect("创建无关目录");
-
-    let errors = scan_package_root(dir.path()).expect_err("重复 id 应拒绝");
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].kind(), PackageErrorKind::Schema);
-    assert!(errors[0].message().contains("重复"), "{}", errors[0]);
-}
-
-#[test]
-fn scans_root_and_sorts_by_id() {
-    let dir = TempDir::new("sort");
-    package_with(
-        &dir.path().join("b"),
-        r#"{"id":"zebra","version":1,"engine_api":1}"#,
-        &[],
-    );
-    package_with(
-        &dir.path().join("a"),
-        r#"{"id":"alpha","version":1,"engine_api":1}"#,
-        &[],
-    );
-    std::fs::create_dir_all(dir.path().join("empty")).expect("创建无关目录");
-
-    let packages = scan_package_root(dir.path()).expect("扫描应成功");
-    assert_eq!(
-        packages.iter().map(|p| p.id()).collect::<Vec<_>>(),
-        vec!["alpha", "zebra"]
-    );
-}
-
-#[test]
-fn scans_single_package_root() {
-    let dir = TempDir::new("single");
-    package_with(dir.path(), &manifest(""), &[]);
-    let packages = scan_package_root(dir.path()).expect("根目录单包应成功");
-    assert_eq!(packages.len(), 1);
-    assert_eq!(packages[0].id(), "fishing");
 }

@@ -19,7 +19,6 @@
 //! | [`input`] | 动作表与能力通道 |
 //! | [`privacy`] | 隐私组件与 `CorePrivacyScope` |
 //! | `prediction` | 预测 / 回滚与权威校正 |
-//! | [`param_schema`] | 装配前参数 schema（编译期 mod + 目录包合并，供 Godot 面板） |
 //! | [`presentation`] | 表现通道（payload / synced_components / sync / semantics / event） |
 //! | [`static_data`] | 静态数据（prototype / item / voxel 数值 + WorldTables） |
 //! | `voxel` | 体素世界层（Body / 停靠 / LOD / 地形；GameVoxelPlugin + TerrainPlugin） |
@@ -44,10 +43,8 @@ pub mod input;
 /// 中立扩展字段袋（逻辑侧容器，见模块文档的分层说明）。
 pub mod logic_ext;
 pub mod mods;
-/// 目录式 mod 包解析与数据模型（旧目录包装配入口与 UI sidecar 已删除，保留解析/校验/测试）。
+/// 目录式 mod 包解析与数据模型（旧扫描/选择入口、装配 FFI 与 UI sidecar 已删除，保留解析/校验与旧规则测试）。
 pub mod package;
-/// 通用装配前参数 schema 数据模型（不绑定已删除的目录包扫描 FFI）。
-pub mod param_schema;
 mod prediction;
 pub mod presentation;
 pub mod privacy;

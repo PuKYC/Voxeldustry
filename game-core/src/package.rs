@@ -1,4 +1,5 @@
-//! 目录式 mod 包：从磁盘读到 `Mods` 集合的唯一入口。
+//! 目录式 mod 包：单包解析与数据模型。旧目录扫描/选择入口已随装配 FFI 删除，
+//! 当前仅保留 `load_package` 解析校验与旧规则/测试所需的模型。
 //!
 //! 包格式刻意保持「数据 + 声明」，不加载任何可执行代码：
 //!
@@ -297,47 +298,6 @@ impl LoadedPackage {
     }
 }
 
-/// 玩家建档时按输入顺序报告的第一个选择错误。
-#[derive(Debug, PartialEq, Eq)]
-pub enum WorldPackageError {
-    /// 重复选择的完整插件 ID。
-    Duplicate(String),
-    /// 不是目录包的完整插件 ID。
-    Unknown(String),
-    /// 本地没有安装的包名（不含前缀）。
-    Missing(String),
-}
-
-/// 仅接受已安装的目录包，保持请求顺序；空选择代表基础世界。
-pub fn select_world_packages(
-    ids: &[String],
-    installed: &[LoadedPackage],
-) -> Result<Vec<LoadedPackage>, WorldPackageError> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut by_name = std::collections::BTreeMap::new();
-    for package in installed {
-        // 与原来的顺序查找一致，同名时以第一个为准。
-        by_name.entry(package.id()).or_insert(package);
-    }
-    let mut packages = Vec::with_capacity(ids.len());
-    let mut seen = BTreeSet::new();
-    for id in ids {
-        if !seen.insert(id.as_str()) {
-            return Err(WorldPackageError::Duplicate(id.clone()));
-        }
-        let name = id
-            .strip_prefix("package:")
-            .ok_or_else(|| WorldPackageError::Unknown(id.clone()))?;
-        let &package = by_name
-            .get(name)
-            .ok_or_else(|| WorldPackageError::Missing(name.to_owned()))?;
-        packages.push(package.clone());
-    }
-    Ok(packages)
-}
-
 /// 目录式包转成的 native mod。
 pub struct PackageMod<S: GameSpec> {
     manifest: &'static ModManifest,
@@ -545,74 +505,6 @@ pub fn load_package(dir: &Path) -> Result<LoadedPackage, PackageError> {
         rules,
         scripts,
     })
-}
-
-/// 扫描一个 mods 根目录。
-///
-/// - 根目录本身有 `mod.json` → 当成单个包；
-/// - 否则把每个**子目录**当成包，没有 `mod.json` 的子目录跳过；
-/// - 任一包失败 → 整体失败（半套 mod 比缺 mod 更危险）。
-pub fn scan_package_root(root: &Path) -> Result<Vec<LoadedPackage>, Vec<PackageError>> {
-    if root.join(PACKAGE_MANIFEST_FILE).is_file() {
-        return load_package(root)
-            .map(|package| vec![package])
-            .map_err(|error| vec![error]);
-    }
-    let entries = std::fs::read_dir(root).map_err(|error| {
-        vec![PackageError::new(
-            root,
-            PackageErrorKind::Io,
-            format!("读不到 mods 目录：{error}"),
-        )]
-    })?;
-    let mut dirs = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            vec![PackageError::new(
-                root,
-                PackageErrorKind::Io,
-                format!("遍历 mods 目录失败：{error}"),
-            )]
-        })?;
-        let path = entry.path();
-        if path.is_dir() && path.join(PACKAGE_MANIFEST_FILE).is_file() {
-            dirs.push(path);
-        }
-    }
-    dirs.sort();
-    if dirs.len() > MAX_PACKAGES {
-        return Err(vec![PackageError::new(
-            root,
-            PackageErrorKind::Schema,
-            format!("mod 包数量 {} 超过上限 {MAX_PACKAGES}", dirs.len()),
-        )]);
-    }
-
-    let mut packages = Vec::with_capacity(dirs.len());
-    let mut errors = Vec::new();
-    for dir in dirs {
-        match load_package(&dir) {
-            Ok(package) => packages.push(package),
-            Err(error) => errors.push(error),
-        }
-    }
-    if !errors.is_empty() {
-        errors.sort_by(|a, b| a.path.cmp(&b.path));
-        return Err(errors);
-    }
-
-    packages.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
-    let mut seen = BTreeSet::new();
-    for package in &packages {
-        if !seen.insert(package.manifest.id.clone()) {
-            return Err(vec![PackageError::new(
-                &package.source,
-                PackageErrorKind::Schema,
-                format!("mod id \"{}\" 重复", package.manifest.id),
-            )]);
-        }
-    }
-    Ok(packages)
 }
 
 // ─────────────────────────── 反序列化模型 ───────────────────────────
