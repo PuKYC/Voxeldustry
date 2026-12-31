@@ -109,7 +109,7 @@ pub(super) struct ActionResult {
 #[cfg(test)]
 pub(super) use reference::evaluate_into;
 #[cfg(test)]
-pub use reference::{evaluate, evaluate_active, ActiveEvaluation, Evaluation};
+pub use reference::{evaluate, evaluate_active, ActiveEvaluation};
 
 #[cfg(test)]
 mod reference {
