@@ -11,8 +11,8 @@
 //! - 只接受包含 `gameplay`、`death`、`stable_id` 的非体素 profile；
 //! - 拒绝只读、副本、旧房间、旧 world/streaming 保存、旧执行器和已安装资源/插件；
 //! - 所有可在装配前发现的错误都在修改 `App` 之前返回，避免半装配和双权威；
-//! - 不安装旧规则执行器，也不安装任何旧写盘会话；生存初值仍通过
-//!   [`SurvivalDefaults`] 交给既有出生链路。
+//! - 不安装旧规则执行器、不把旧 [`PreparedRules`] 资源写入运行期 World，也不安装
+//!   任何旧写盘会话；生存初值仍通过 [`SurvivalDefaults`] 交给既有出生链路。
 
 use std::path::PathBuf;
 
@@ -303,7 +303,8 @@ impl PreparedGame {
         game_engine::simulation::prepare_backend(app, host.simulation())
             .map_err(|error| CompiledSurvivalInstallError::Backend(error.to_string()))?;
         // 先插入宿主资源，确保随后安装的 DeathPlugin 捕获新版宿主并跳过旧
-        // rules::install；再复用 PreparedGame.install 安装其余资源/插件。
+        // rules::install，且 PreparedGame::install 不再写入旧 PreparedRules 资源；
+        // 再复用 PreparedGame.install 安装其余资源/插件。
         app.insert_resource(host);
         if survival {
             app.init_resource::<SurvivalDefaults>();

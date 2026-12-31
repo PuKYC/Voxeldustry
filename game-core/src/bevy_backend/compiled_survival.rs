@@ -511,7 +511,7 @@ mod tests {
     use game_engine::simulation::SimulationState;
 
     use crate::privacy::PerceptionMask;
-    use crate::rules::{RuleFault, RuleSaveSession, RuleTick};
+    use crate::rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick};
     use crate::simulation_rules::frozen;
     use crate::simulation_rules::CompiledSurvivalHost;
     use crate::world::{ActivePlugins, SaveRoot, StreamingWorldPlugin, WorldPlugin, WorldSeed};
@@ -520,6 +520,7 @@ mod tests {
         let world = app.world();
         assert!(world.get_resource::<CompiledSurvivalHost>().is_some());
         assert!(world.get_resource::<SimulationState>().is_some());
+        assert!(world.get_resource::<PreparedRules>().is_none());
         assert!(world.get_resource::<RuleTick>().is_none());
         assert!(world.get_resource::<RuleFault>().is_none());
         assert!(world.get_resource::<RuleSaveSession>().is_none());
@@ -791,6 +792,7 @@ mod tests {
                 failure.code, failure.message
             );
         }
+        assert_no_legacy_runtime(&restored);
         let world = restored.world_mut();
         let player = single_local_player(world);
         assert_eq!(world.get::<StableEntityId>(player), Some(&source_id));

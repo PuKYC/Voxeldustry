@@ -90,10 +90,16 @@ fn real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory() 
     assert!(!active.contains(&"streaming"), "{active:?}");
     assert!(!active.contains(&"terrain"), "{active:?}");
 
-    // 新版宿主已选择；旧规则执行器、旧故障/时钟与旧写盘会话均未安装。
+    // 新版宿主已选择；旧规则执行器、旧规则定义资源、旧故障/时钟与旧写盘会话均未安装。
     assert!(world.get_resource::<CompiledSurvivalHost>().is_some());
     assert!(world.get_resource::<SimulationState>().is_some());
-    assert!(world.get_resource::<PreparedRules>().is_some());
+    assert!(world.get_resource::<PreparedRules>().is_none());
+    assert!(
+        world
+            .get_resource::<GameDefinition>()
+            .is_some_and(|definition| definition.rules().is_some()),
+        "冻结规则仍应保留在 GameDefinition 中作为定义来源"
+    );
     assert!(world.get_resource::<RuleTick>().is_none());
     assert!(world.get_resource::<RuleFault>().is_none());
     assert!(world.get_resource::<RuleSaveSession>().is_none());
@@ -176,6 +182,7 @@ fn input_profile_accepts_preinjected_bridge_input_staging_without_overwrite() {
 
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_some());
     assert!(app.world().get_resource::<SimulationState>().is_some());
+    assert!(app.world().get_resource::<PreparedRules>().is_none());
     assert!(app.world().get_resource::<RuleTick>().is_none());
 
     // 原桥句柄与 App 内资源必须仍共享同一个 InputStaging，不能被
@@ -208,6 +215,7 @@ fn with_packages_runs_host_survival_and_lab_package_in_same_fixed_world() {
     assert!(has_heat, "lab 普通包规则应进入冻结规则");
     assert!(has_starvation, "可信生存规则应保留在同一宿主");
     assert!(app.world().get_resource::<SurvivalDefaults>().is_some());
+    assert!(app.world().get_resource::<PreparedRules>().is_none());
     assert!(app.world().get_resource::<RuleTick>().is_none());
     assert!(app.world().get_resource::<RuleSaveSession>().is_none());
 
@@ -433,6 +441,19 @@ fn explicit_replica_read_only_and_conflicts_are_rejected_before_any_app_change()
     assert!(app.world().contains_resource::<SaveRoot>());
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
     assert_no_new_install_state(&app);
+
+    // 预装旧 PreparedRules 资源同样属于旧执行器混用，必须在写入前拒绝。
+    let mut app = base_app();
+    app.insert_resource(PreparedRules::builtin(true).unwrap());
+    let error = prepared_authority()
+        .install_compiled_survival(&mut app)
+        .expect_err("预装旧 PreparedRules 必须拒绝");
+    assert_eq!(error.code(), "compiled_survival.legacy_executor");
+    assert!(app.world().get_resource::<PreparedRules>().is_some());
+    assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
+    assert!(app.world().get_resource::<ActorRuntime>().is_none());
+    assert!(app.world().get_resource::<SimulationState>().is_none());
+    assert!(app.world().get_resource::<RuleTick>().is_none());
 
     // 已安装 Input 插件本身仍属于预装冲突（只放开单独桥接 InputStaging）。
     let input_prepared = CoreGameBuilder::default()

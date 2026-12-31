@@ -25,7 +25,9 @@ use game_engine::snapshot::{
 use super::checkpoint::{self, CheckpointError};
 use super::host::CompiledSurvivalHost;
 use crate::input::ReadOnlySession;
-use crate::rules::{RuleFault, RuleMetrics, RuleSaveSession, RuleTick, SimulationRole};
+use crate::rules::{
+    PreparedRules, RuleFault, RuleMetrics, RuleSaveSession, RuleTick, SimulationRole,
+};
 
 mod ownership;
 use ownership::{ownership_from_world, registry_from_world, restore_components};
@@ -173,6 +175,7 @@ fn validate_writable_world(world: &World) -> Result<(), SurvivalSlotError> {
         || world.contains_resource::<RuleMetrics>()
         || world.contains_resource::<RuleFault>()
         || world.contains_resource::<RuleSaveSession>()
+        || world.contains_resource::<PreparedRules>()
         || world.contains_resource::<SaveStore>()
     {
         return Err(SurvivalSlotError::OldRuntimeMix);
@@ -1333,6 +1336,43 @@ mod tests {
         );
         assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
         assert_eq!(disk_files(&valid_root), disk_before);
+
+        let mut create_prepared = live_host(None);
+        create_prepared
+            .world_mut()
+            .insert_resource(PreparedRules::builtin(false).unwrap());
+        let prepared_create_temp = temp_root("legacy-create-prepared");
+        let prepared_create_root = prepared_create_temp.0.clone();
+        let error = expect_err(
+            SurvivalSlot::create(&prepared_create_root, create_prepared.world_mut()),
+            "旧 PreparedRules 不得创建新槽位",
+        );
+        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
+        assert!(!prepared_create_root.exists());
+        assert!(!create_prepared
+            .world()
+            .contains_resource::<SurvivalSlotBinding>());
+
+        let mut open_prepared = candidate_host();
+        open_prepared
+            .world_mut()
+            .insert_resource(PreparedRules::builtin(false).unwrap());
+        let error = expect_err(
+            SurvivalSlot::open(&valid_root, open_prepared),
+            "旧 PreparedRules 不得打开新槽位",
+        );
+        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
+        assert_eq!(disk_files(&valid_root), disk_before);
+
+        live.world_mut()
+            .insert_resource(PreparedRules::builtin(false).unwrap());
+        let before = world_view(&mut live);
+        let error = slot.save(live.world_mut()).unwrap_err();
+        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
+        assert_eq!(world_view(&mut live), before);
+        assert_eq!(slot.expected_generation(), 1);
+        assert_eq!(disk_files(&valid_root), disk_before);
+        live.world_mut().remove_resource::<PreparedRules>();
 
         let mut open_store = candidate_host();
         open_store

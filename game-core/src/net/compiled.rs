@@ -49,7 +49,7 @@ use crate::presentation::{
     field_publish::install_field_publish,
     remote_projection::{RemoteProjectionPlugin, DEFAULT_SERVER_INTERPOLATION_DELAY_TICKS},
 };
-use crate::rules::{RuleFault, RuleSaveSession, RuleTick, SimulationRole};
+use crate::rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick, SimulationRole};
 use crate::simulation_rules::CompiledSurvivalHost;
 
 use super::{
@@ -340,7 +340,8 @@ fn preflight_common(app: &App, compiled: &CompiledSimulation, expected: Simulati
     assert!(
         !world.contains_resource::<RuleTick>()
             && !world.contains_resource::<RuleFault>()
-            && !world.contains_resource::<RuleSaveSession>(),
+            && !world.contains_resource::<RuleSaveSession>()
+            && !world.contains_resource::<PreparedRules>(),
         "编译 API4 网络装配拒绝与旧 RuleRoom/旧规则执行器混用"
     );
     let role = world

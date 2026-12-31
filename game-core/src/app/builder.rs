@@ -392,7 +392,12 @@ impl PreparedGame {
                     .clone(),
             );
         }
-        if let Some(rules) = self.definition.rules() {
+        // 编译生存宿主已插入时，冻结规则只作为准备期转换输入保留在
+        // GameDefinition，不再把旧 PreparedRules 资源写入运行期 World。
+        let compiled = app
+            .world()
+            .contains_resource::<crate::simulation_rules::CompiledSurvivalHost>();
+        if let (false, Some(rules)) = (compiled, self.definition.rules()) {
             app.insert_resource(rules.clone());
         }
         if let Some(packages) = self.packages {

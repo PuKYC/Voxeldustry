@@ -34,7 +34,7 @@ use crate::{
     gameplay::GameplaySet,
     prediction::NetPredictionPlugin,
     presentation::remote::RemotePresentationPlugin,
-    rules::{RuleFault, RuleSaveSession, RuleTick, SimulationRole},
+    rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick, SimulationRole},
     world::actor::ActorSpawnQueue,
 };
 
@@ -153,7 +153,8 @@ fn preflight_reject_legacy(app: &App) {
     assert!(
         !world.contains_resource::<RuleTick>()
             && !world.contains_resource::<RuleFault>()
-            && !world.contains_resource::<RuleSaveSession>(),
+            && !world.contains_resource::<RuleSaveSession>()
+            && !world.contains_resource::<PreparedRules>(),
         "编译 API4 运动装配拒绝与旧 RuleRoom/旧规则执行器混用"
     );
     assert!(

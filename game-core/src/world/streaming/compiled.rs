@@ -568,6 +568,7 @@ mod tests {
             assert!(!app.is_plugin_added::<WorldSavePlugin>());
             assert!(!world.contains_resource::<SaveStore>());
             assert!(!world.contains_resource::<crate::world::SaveRoot>());
+            assert!(!world.contains_resource::<crate::rules::PreparedRules>());
 
             let checkpoint = world.resource::<VoxelCheckpointConfig>();
             assert_eq!(
@@ -704,6 +705,7 @@ mod tests {
 
         let mut reopened = open(dir.path(), config()).expect("打开新槽位应成功");
         let world = reopened.world_mut();
+        assert!(!world.contains_resource::<crate::rules::PreparedRules>());
         let (restored_terrain, restored_stable) = only_terrain(world);
         assert_eq!(restored_stable, stable, "恢复必须复用原稳定地形 ID");
         let entities_after = {

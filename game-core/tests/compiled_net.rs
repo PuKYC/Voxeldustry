@@ -23,7 +23,7 @@ use game_core::{
     },
     presentation::FieldFrame,
     privacy::ExactHealth,
-    rules::{RuleTick, SimulationRole},
+    rules::{PreparedRules, RuleTick, SimulationRole},
     simulation_rules::{compile_survival_simulation, CompiledSurvivalHost},
     spec::ClientBridge,
 };
@@ -220,6 +220,7 @@ fn client_fixture_with_hz(compiled: &CompiledSimulation, hz: f64) -> ClientFixtu
         "副本不得绑定规则动态世界"
     );
     assert!(app.world().get_resource::<RuleTick>().is_none());
+    assert!(app.world().get_resource::<PreparedRules>().is_none());
     ClientFixture { app, bridge }
 }
 
@@ -1104,6 +1105,16 @@ fn legacy_core_net_and_rule_runtime_are_rejected_by_compiled_endpoints() {
         ));
     }));
     assert!(result.is_err(), "旧 RuleRoom/规则执行器资源必须被拒绝");
+
+    let mut app = replicon_app();
+    app.insert_resource(PreparedRules::builtin(true).unwrap());
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        app.add_plugins(CompiledNetReplicaPlugin::new(
+            compiled.clone(),
+            ClientBridge::new(1).field_frame_slot(),
+        ));
+    }));
+    assert!(result.is_err(), "旧 PreparedRules 资源必须被拒绝");
 
     let mut app = replicon_app();
     app.insert_resource(SimulationState::default());

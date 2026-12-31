@@ -27,7 +27,7 @@ use game_core::{
         OwnerHunger, OwnerInputAck, PlayerInput, ServerInputStats, Velocity,
     },
     privacy::{ExactHealth, InventoryContents, StealthDetail},
-    rules::{Hunger, SimulationRole},
+    rules::{Hunger, PreparedRules, SimulationRole},
     simulation_rules::compile_survival_simulation,
     spec::ClientBridge,
 };
@@ -470,6 +470,13 @@ fn motion_plugin_rejects_legacy_reversed_roles_and_duplicates() {
         app.add_plugins(CompiledMotionServerPlugin);
     }));
     assert!(result.is_err(), "旧 CoreNetSharedPlugin 必须被拒绝");
+
+    let mut app = base_app();
+    app.insert_resource(PreparedRules::builtin(true).unwrap());
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        app.add_plugins(CompiledMotionServerPlugin);
+    }));
+    assert!(result.is_err(), "旧 PreparedRules 资源必须被拒绝");
 
     let mut app = base_app();
     let dynamic = simulation::install(&mut app, compiled.clone(), Budget::default())
