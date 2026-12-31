@@ -52,9 +52,6 @@ mod prediction;
 pub mod presentation;
 pub mod privacy;
 pub mod rules;
-/// BMS 脚本层（feature = "scripting"）：Lua 脚本作为 ECS 附件。
-#[cfg(feature = "scripting")]
-pub mod scripting;
 /// 新版模拟规则：JSONC 声明、旧组件只读绑定、旧生存定义转换冻结与新版宿主。
 pub mod simulation_rules;
 pub mod spec;

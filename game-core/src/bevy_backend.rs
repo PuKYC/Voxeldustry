@@ -222,8 +222,6 @@ impl BevyBackendConfig {
             .try_prepare()
             .map_err(|error| module_error(error.code(), error.to_string()))?;
         self.insert_startup_resources(app);
-        #[cfg(feature = "scripting")]
-        insert_script_sources(app, &packages);
         prepared.install(app);
         self.publish_and_install_extras(app, &packages);
         Ok(())
@@ -257,22 +255,6 @@ impl BevyBackendConfig {
             let _ = tx.try_send(collect_active_mod_ui(packages));
         }
     }
-}
-
-#[cfg(feature = "scripting")]
-fn insert_script_sources(app: &mut App, packages: &[&LoadedPackage]) {
-    // mod 包里的 Lua 脚本：先转成内存源，ScriptingPlugin 在 Startup 载入。
-    // 插件没被选中时这个资源只是闲置，不会拉起 BMS。
-    let mut sources = crate::scripting::ScriptSources::default();
-    for package in packages {
-        for script in &package.scripts {
-            sources.push(
-                format!("{}/{}", package.id(), script.path),
-                script.source.clone(),
-            );
-        }
-    }
-    app.insert_resource(sources);
 }
 
 /// 后台 Bevy App 的主入口函数，由 godot-client-ext/src/bevy_runtime_node.rs 在新线程中调用。

@@ -276,7 +276,7 @@ pub struct LoadedPackage {
     pub manifest: PackageManifest,
     pub data: Vec<PackageData>,
     pub rules: Vec<PackageData>,
-    /// 已读取的 Lua 脚本，按清单顺序；装配时交给 `ScriptSources`。
+    /// 已读取的 Lua 脚本，按清单顺序；仅保留清单/校验与包哈希数据，不加载执行。
     pub scripts: Vec<PackageScript>,
 }
 

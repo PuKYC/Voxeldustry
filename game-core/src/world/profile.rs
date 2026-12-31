@@ -205,8 +205,6 @@ pub static PLUGIN_REGISTRY: &[PluginEntry] = &[
         PLAY_ROLES,
         build_prediction,
     ),
-    #[cfg(feature = "scripting")]
-    PluginEntry::host("scripting", NO_REQUIRES, false, ALL_ROLES, build_scripting),
     PluginEntry::host(
         "sync_register",
         REQUIRES_PRESENTATION,
@@ -224,11 +222,6 @@ fn build_input(app: &mut App) {
 
 fn build_presentation(app: &mut App) {
     app.add_plugins(PresentationPlugin);
-}
-
-#[cfg(feature = "scripting")]
-fn build_scripting(app: &mut App) {
-    app.add_plugins(crate::scripting::ScriptingPlugin);
 }
 
 fn build_stable_id(app: &mut App) {
@@ -604,18 +597,6 @@ mod tests {
         resolve_plugins(&readonly).expect("只读 profile 必须可解析");
     }
 
-    #[cfg(feature = "scripting")]
-    #[test]
-    fn scripting_entry_is_opt_in() {
-        assert!(
-            !default_plugin_selection().contains(&"scripting"),
-            "脚本层不能默认装配"
-        );
-        let resolved = resolve_plugins(&["scripting"]).expect("显式选择应可解析");
-        let ids: Vec<_> = resolved.iter().map(|entry| entry.id).collect();
-        assert_eq!(ids, vec!["scripting"]);
-    }
-
     #[test]
     fn default_selection_resolves_and_satisfies_dependencies() {
         let resolved =
@@ -851,9 +832,8 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "scripting"))]
     #[test]
-    fn disabled_scripting_feature_stays_unknown() {
+    fn removed_scripting_plugin_stays_unknown() {
         assert!(PLUGIN_REGISTRY.iter().all(|entry| entry.id != "scripting"));
         let error = resolve_plugins(&["scripting"]).unwrap_err();
         assert_eq!(

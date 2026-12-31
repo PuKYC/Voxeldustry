@@ -80,8 +80,12 @@ def check_manifests() -> list[str]:
         "game-core default must be physics",
     )
     require(
-        {"net", "physics", "scripting"} <= set(core_features),
+        {"net", "physics"} <= set(core_features),
         "game-core feature set changed",
+    )
+    require(
+        "scripting" not in core_features,
+        "game-core scripting feature must stay removed",
     )
     core_deps = core.get("dependencies", {})
     require("godot" not in core_deps, "game-core must not depend on godot")
@@ -92,10 +96,12 @@ def check_manifests() -> list[str]:
     )
     require(
         "bevy_replicon" in core_deps
-        and core_deps["bevy_replicon"].get("optional") is True
-        and "bevy_mod_scripting" in core_deps
-        and core_deps["bevy_mod_scripting"].get("optional") is True,
-        "game-core net/scripting dependencies must stay optional",
+        and core_deps["bevy_replicon"].get("optional") is True,
+        "game-core net dependency must stay optional",
+    )
+    require(
+        "bevy_mod_scripting" not in core_deps,
+        "game-core must not depend on bevy_mod_scripting",
     )
     messages.append("game-core feature/default/passthrough match matrix")
 
