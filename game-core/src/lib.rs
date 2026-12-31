@@ -52,7 +52,7 @@ mod prediction;
 pub mod presentation;
 pub mod privacy;
 pub mod rules;
-/// 新版模拟规则：JSONC 声明、旧组件只读绑定、旧生存定义转换冻结与新版宿主。
+/// 新版模拟规则：原生 API4 JSONC 声明/规则/视图、旧组件只读绑定与新版宿主。
 pub mod simulation_rules;
 pub mod spec;
 pub mod static_data;

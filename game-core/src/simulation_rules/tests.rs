@@ -586,25 +586,15 @@ fn trusted_core_rules_compile_starvation_and_death_as_host_requests() {
 }
 
 #[test]
-fn trusted_core_view_is_identical_across_builtin_prepared_packages_and_dynamic_paths() {
-    let prepared = crate::rules::PreparedRules::builtin(true).unwrap();
+fn trusted_core_view_is_identical_across_native_builtin_and_packages_paths() {
     let hosts = [
         (
             "builtin",
             CompiledSurvivalHost::builtin().expect("内置宿主"),
         ),
         (
-            "from_prepared",
-            CompiledSurvivalHost::from_prepared(&prepared, Budget::default()).expect("转换宿主"),
-        ),
-        (
             "from_packages",
             CompiledSurvivalHost::from_packages(&[], Budget::default()).expect("包装配宿主"),
-        ),
-        (
-            "from_packages_with_prepared",
-            CompiledSurvivalHost::from_packages_with_prepared(&prepared, &[], Budget::default())
-                .expect("包转换宿主"),
         ),
         (
             "dynamic_builtin",

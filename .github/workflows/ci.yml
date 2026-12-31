@@ -180,7 +180,7 @@ jobs:
           bash tools/spatial_free_host.sh
           cargo test --locked -p game-core --no-default-features \
             --test guide_acceptance --test survival_rules \
-            --test compiled_survival --test converted_survival \
+            --test compiled_survival \
             --test simulation_packages --test dynamic_survival \
             --test survival_storage_parity --test in_flight_death_exclusion \
             --test compiled_builder --test local_projection

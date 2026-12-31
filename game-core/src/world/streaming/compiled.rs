@@ -28,7 +28,6 @@ use game_engine::snapshot::SlotError;
 use crate::app::CoreGameBuilder;
 use crate::bevy_backend::compiled_survival::{COMPILED_SURVIVAL_HZ, COMPILED_SURVIVAL_PROFILE};
 use crate::mods::default_core_mods;
-use crate::rules::source::Options as RuleOptions;
 use crate::simulation_rules::slot::{SurvivalSlot, SurvivalSlotError};
 use crate::simulation_rules::{UnloadedVoxelEdits, VoxelCheckpointConfig};
 use crate::static_data::voxel::{BiomeId, DEFAULT_BIOME, DEFAULT_VOXEL_SIZE};
@@ -254,7 +253,6 @@ where
 
     let prepared = CoreGameBuilder::new(default_core_mods(), &BTreeMap::new())
         .profile(COMPILED_SURVIVAL_PROFILE)
-        .offline_rule_options(RuleOptions::survival(true))
         .try_prepare()
         .map_err(|error| CompiledStreamingError::Prepare(error.to_string()))?;
     prepared

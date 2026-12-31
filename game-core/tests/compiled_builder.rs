@@ -16,10 +16,10 @@ use game_core::{
     input::{control::InputSourceId, raw::RawInputFrame, staging::InputStaging},
     privacy::ExactHealth,
     rules::{
-        source::Options, DamageEvent, Deaths, EventDeath, Hunger, PreparedRules, RuleFault,
-        RuleSaveSession, RuleTick, SimulationRole, SurvivalDefaults,
+        DamageEvent, Deaths, EventDeath, Hunger, PreparedRules, RuleFault, RuleSaveSession,
+        RuleTick, SimulationRole, SurvivalDefaults,
     },
-    simulation_rules::{CompiledSurvivalHost, STARVATION_RULE_ID},
+    simulation_rules::{CompiledSurvivalHost, DEATH_RULE_ID, STARVATION_RULE_ID},
     world::{ActivePlugins, ModuleRole, ReadOnlySession, SaveRoot},
 };
 use game_engine::{
@@ -44,18 +44,9 @@ fn base_app() -> App {
     app
 }
 
-fn survival_options() -> Options {
-    Options {
-        interval_ticks: Some(2),
-        damage_amount: Some(1),
-        ..Options::survival(true)
-    }
-}
-
 fn prepared_authority() -> game_core::app::PreparedGame {
     CoreGameBuilder::default()
         .profile(&["gameplay", "death", "stable_id"])
-        .offline_rule_options(survival_options())
         .prepare()
         .expect("真实无体素 gameplay+death+stable_id profile 应准备成功")
 }
@@ -91,14 +82,22 @@ fn real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory() 
     assert!(!active.contains(&"terrain"), "{active:?}");
 
     // 新版宿主已选择；旧规则执行器、旧规则定义资源、旧故障/时钟与旧写盘会话均未安装。
-    assert!(world.get_resource::<CompiledSurvivalHost>().is_some());
+    let host = world
+        .get_resource::<CompiledSurvivalHost>()
+        .expect("编译生存宿主必须已安装");
     assert!(world.get_resource::<SimulationState>().is_some());
     assert!(world.get_resource::<PreparedRules>().is_none());
     assert!(
         world
             .get_resource::<GameDefinition>()
-            .is_some_and(|definition| definition.rules().is_some()),
-        "冻结规则仍应保留在 GameDefinition 中作为定义来源"
+            .is_some_and(|definition| definition.rules().is_none()),
+        "编译生存路径不准备旧 PreparedRules，原生规则由宿主持有"
+    );
+    assert!(host.simulation().rules().rule(STARVATION_RULE_ID).is_some());
+    assert!(host.simulation().rules().rule(DEATH_RULE_ID).is_some());
+    assert!(
+        host.frozen_packages().is_some(),
+        "原生 API4 包定义应随宿主冻结"
     );
     assert!(world.get_resource::<RuleTick>().is_none());
     assert!(world.get_resource::<RuleFault>().is_none());
@@ -128,7 +127,7 @@ fn real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory() 
     let mut damage_ticks = Vec::new();
     let mut death_ticks = Vec::new();
     let mut actor_die_ticks = Vec::new();
-    for tick in 1..=6u64 {
+    for tick in 1..=122u64 {
         app.world_mut().run_schedule(FixedUpdate);
         let state = sim_state(app.world()).expect("新版模拟状态");
         assert_eq!(state.tick(), tick);
@@ -152,14 +151,14 @@ fn real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory() 
         }
     }
 
-    assert_eq!(damage_ticks, vec![(3, 1), (5, 1)]);
-    assert_eq!(death_ticks, vec![5]);
-    assert_eq!(actor_die_ticks, vec![6]);
+    assert_eq!(damage_ticks, vec![(61, 1), (121, 1)]);
+    assert_eq!(death_ticks, vec![121]);
+    assert_eq!(actor_die_ticks, vec![122]);
     assert!(app.world().get_entity(entity).is_err());
     assert_eq!(app.world().resource::<Deaths>().count, 1);
     assert_eq!(
         simulation::state(app.world()).map(SimulationState::tick),
-        Some(6)
+        Some(122)
     );
     assert!(app.world().get_resource::<RuleTick>().is_none());
     assert!(app.world().get_resource::<RuleSaveSession>().is_none());
@@ -173,7 +172,6 @@ fn input_profile_accepts_preinjected_bridge_input_staging_without_overwrite() {
     app.insert_resource(bridge_input.clone());
     let prepared = CoreGameBuilder::default()
         .profile(&["input", "gameplay", "death", "stable_id"])
-        .offline_rule_options(survival_options())
         .prepare()
         .expect("含 input 的无体素 gameplay+death+stable_id profile 应准备成功");
     prepared
@@ -201,7 +199,7 @@ fn with_packages_runs_host_survival_and_lab_package_in_same_fixed_world() {
         .install_compiled_survival_with_packages(&mut app, &[lab_fixture()], Budget::default())
         .expect("可信生存与真实 lab API4 包应共同装配成功");
 
-    let (definition, has_thermal, has_heat, has_starvation) = {
+    let (definition, has_thermal, has_heat, has_starvation, frozen) = {
         let host = app.world().resource::<CompiledSurvivalHost>();
         let simulation = host.simulation();
         (
@@ -209,11 +207,17 @@ fn with_packages_runs_host_survival_and_lab_package_in_same_fixed_world() {
             simulation.definition().component("lab:thermal").is_some(),
             simulation.rules().rule("lab:heat").is_some(),
             simulation.rules().rule(STARVATION_RULE_ID).is_some(),
+            host.frozen_packages().is_some(),
         )
     };
     assert!(has_thermal, "lab 普通包声明应进入冻结定义");
     assert!(has_heat, "lab 普通包规则应进入冻结规则");
     assert!(has_starvation, "可信生存规则应保留在同一宿主");
+    assert!(frozen, "普通包装配的完整定义应随宿主冻结");
+    assert!(app
+        .world()
+        .get_resource::<GameDefinition>()
+        .is_some_and(|definition| definition.rules().is_none()));
     assert!(app.world().get_resource::<SurvivalDefaults>().is_some());
     assert!(app.world().get_resource::<PreparedRules>().is_none());
     assert!(app.world().get_resource::<RuleTick>().is_none());
@@ -240,7 +244,7 @@ fn with_packages_runs_host_survival_and_lab_package_in_same_fixed_world() {
     let mut damage_ticks = Vec::new();
     let mut death_ticks = Vec::new();
     let mut actor_die_ticks = Vec::new();
-    for tick in 1..=6u64 {
+    for tick in 1..=122u64 {
         app.world_mut().run_schedule(FixedUpdate);
         let state = sim_state(app.world()).expect("新版模拟状态");
         assert_eq!(state.tick(), tick);
@@ -264,20 +268,24 @@ fn with_packages_runs_host_survival_and_lab_package_in_same_fixed_world() {
         }
     }
 
-    assert_eq!(damage_ticks, vec![(3, 1), (5, 1)]);
-    assert_eq!(death_ticks, vec![5]);
-    assert_eq!(actor_die_ticks, vec![6]);
+    assert_eq!(damage_ticks, vec![(61, 1), (121, 1)]);
+    assert_eq!(death_ticks, vec![121]);
+    assert_eq!(actor_die_ticks, vec![122]);
     assert!(app.world().get_entity(player).is_err());
     assert_eq!(app.world().resource::<Deaths>().count, 1);
     assert_eq!(
         dynamic
             .read_field(app.world(), incubator, LAB_THERMAL, LAB_CURRENT)
             .expect("lab 温控字段应可读取"),
-        DynamicValue::I32(20_250)
+        DynamicValue::I32(20_500)
     );
     let state = sim_state(app.world()).expect("新版模拟状态");
-    assert_eq!(state.tick(), 6);
-    assert_eq!(state.due(incubator_id.0, "lab:heat"), Some(11));
+    assert_eq!(state.tick(), 122);
+    assert_eq!(
+        state.due(incubator_id.0, "lab:heat"),
+        None,
+        "温控到达目标后条件不再匹配，计时器应失活"
+    );
 }
 
 #[test]
@@ -364,7 +372,6 @@ fn explicit_replica_read_only_and_conflicts_are_rejected_before_any_app_change()
     let replica = CoreGameBuilder::default()
         .profile(&["gameplay", "death", "stable_id"])
         .role(ModuleRole::Replica)
-        .offline_rule_options(survival_options())
         .prepare()
         .expect("副本 profile 本身可准备");
     let mut app = base_app();
@@ -458,7 +465,6 @@ fn explicit_replica_read_only_and_conflicts_are_rejected_before_any_app_change()
     // 已安装 Input 插件本身仍属于预装冲突（只放开单独桥接 InputStaging）。
     let input_prepared = CoreGameBuilder::default()
         .profile(&["input", "gameplay", "death", "stable_id"])
-        .offline_rule_options(survival_options())
         .prepare()
         .expect("含 input profile 应准备成功");
     let mut app = base_app();
@@ -473,7 +479,6 @@ fn explicit_replica_read_only_and_conflicts_are_rejected_before_any_app_change()
     // 缺依赖 profile 在准备阶段可成功，安装期显式拒绝且不触碰 App。
     let missing_stable = CoreGameBuilder::default()
         .profile(&["gameplay", "death"])
-        .offline_rule_options(survival_options())
         .prepare()
         .expect("gameplay+death 缺 stable_id 仍可准备，由编译安装入口校验拒绝");
     let mut app = base_app();

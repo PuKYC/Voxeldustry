@@ -44,7 +44,6 @@ use crate::presentation::local_projection::{LocalProjection, LocalProjectionPlug
 use crate::presentation::payload::PresentationState;
 use crate::presentation::PresentedTransform;
 use crate::privacy::{CoreRequiredPerception, ExactHealth, PerceptionMask};
-use crate::rules::source::Options as RuleOptions;
 use crate::rules::{Hunger, SurvivalDefaults};
 use crate::simulation_rules::frozen::{self, CompiledWorldParams};
 use crate::simulation_rules::packages::compile_survival_from_frozen;
@@ -161,7 +160,6 @@ impl CompiledSurvivalModule {
             CompiledSurvivalLaunch::New(options) => {
                 let prepared = CoreGameBuilder::new(default_core_mods(), &BTreeMap::new())
                     .profile(COMPILED_SURVIVAL_PROFILE)
-                    .offline_rule_options(RuleOptions::survival(true))
                     .try_prepare()
                     .map_err(|error| ModuleBuildFailure {
                         code: error.code().to_owned(),
@@ -213,7 +211,7 @@ impl CompiledSurvivalModule {
                         message: format!("编译生存准备失败：{error}"),
                     })?;
                 prepared
-                    .install_compiled_survival_with_host(app, host, true)
+                    .install_compiled_survival_with_host(app, host)
                     .map_err(|error| ModuleBuildFailure {
                         code: error.code().to_owned(),
                         message: format!("编译生存装配失败：{error}"),
@@ -591,6 +589,63 @@ mod tests {
         );
         assert!(world.get::<ActorInstance>(player).is_some());
         assert!(world.get::<ControlledBy>(player).is_some());
+    }
+
+    #[test]
+    fn new_world_uses_and_freezes_native_core_package_without_legacy_rules() {
+        let (mut app, _) = build_compiled_app(77, None);
+        if let Some(failure) = app.world().get_resource::<ModuleBuildFailure>() {
+            panic!("编译生存模块装配失败 {}：{}", failure.code, failure.message);
+        }
+        assert_no_legacy_runtime(&app);
+        assert!(
+            app.world().resource::<GameDefinition>().rules().is_none(),
+            "正式新建不得准备旧 PreparedRules"
+        );
+        let host = app.world().resource::<CompiledSurvivalHost>();
+        assert!(host
+            .simulation()
+            .rules()
+            .rule(crate::simulation_rules::STARVATION_RULE_ID)
+            .is_some());
+        assert!(host
+            .simulation()
+            .rules()
+            .rule(crate::simulation_rules::DEATH_RULE_ID)
+            .is_some());
+
+        let save = capture_save(&mut app);
+        drop(app);
+        let mut packet = packet::Packet::decode(&save).unwrap();
+        let saved = frozen::take_from_snapshot(&mut packet.snapshot).unwrap();
+        let core = saved
+            .packages
+            .packages
+            .iter()
+            .find(|package| package.trusted == Some(game_engine::modding::TrustedPackageKind::Core))
+            .expect("冻结定义应包含宿主可信 core 包");
+        let rules = core
+            .files
+            .iter()
+            .find(|file| file.path == crate::simulation_rules::CORE_RULES_PATH)
+            .expect("冻结定义应包含可信 core 规则文件");
+        assert_eq!(
+            rules.source,
+            crate::simulation_rules::CORE_SURVIVAL_RULES,
+            "冻结定义必须保存原生 API4 core 规则原文"
+        );
+        let engine = saved
+            .packages
+            .packages
+            .iter()
+            .find(|package| {
+                package.trusted == Some(game_engine::modding::TrustedPackageKind::Engine)
+            })
+            .expect("冻结定义应包含宿主可信 engine 包");
+        assert!(engine
+            .files
+            .iter()
+            .any(|file| file.path == "data/identity.jsonc"));
     }
 
     #[test]

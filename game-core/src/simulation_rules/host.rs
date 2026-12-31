@@ -40,8 +40,6 @@ pub enum SurvivalCompileError {
     Native(NativeRegistrationError),
     /// 宿主请求能力注册失败。
     Capability(HostCapabilityError),
-    /// 旧生存定义无法可靠转换为可信 API4 输入。
-    Convert(Diagnostic),
     /// 声明/规则/视图编译失败。
     Compile(Diagnostic),
 }
@@ -52,7 +50,6 @@ impl std::fmt::Display for SurvivalCompileError {
             Self::Preflight(error) => write!(f, "{error}"),
             Self::Native(error) => write!(f, "{error}"),
             Self::Capability(error) => write!(f, "{error}"),
-            Self::Convert(error) => write!(f, "{error}"),
             Self::Compile(error) => write!(f, "{error}"),
         }
     }
@@ -165,23 +162,9 @@ impl CompiledSurvivalHost {
         self.frozen_packages.as_ref()
     }
 
-    /// 从内嵌可信 core 声明与 JSONC 规则构造宿主选择资源。
+    /// 从内嵌可信 core 原生 API4 声明与 JSONC 规则构造宿主选择资源。
     pub fn builtin() -> Result<Self, SurvivalCompileError> {
         Ok(Self::new(compile_survival_simulation()?, Budget::default()))
-    }
-
-    /// 装配时把已解析/打补丁的旧生存定义转换为可信 API4 输入并冻结。
-    ///
-    /// 只读取 [`crate::rules::PreparedRules`] 的最终程序，不安装旧执行器或迁移旧档；
-    /// 无法可靠表达的额外/非法规则会以诊断拒绝。
-    pub fn from_prepared(
-        prepared: &crate::rules::PreparedRules,
-        budget: Budget,
-    ) -> Result<Self, SurvivalCompileError> {
-        let converted =
-            super::convert::convert_prepared(prepared).map_err(SurvivalCompileError::Convert)?;
-        let simulation = compile_trusted_core(&converted.declarations, &converted.rules)?;
-        Ok(Self::new(simulation, budget))
     }
 
     /// 冻结模拟。

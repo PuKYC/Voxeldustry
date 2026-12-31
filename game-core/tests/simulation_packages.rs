@@ -1,8 +1,8 @@
 //! M9 生产内嵌包与普通包目录装配验收。
 //!
-//! 覆盖可信内嵌 `engine` 身份包 / `core` 生存包经 `PackageSet` 装配、旧规则转换
-//! 共存、与原生生存共用同一真实 World 的固定步与保存恢复、温控视图校验，以及
-//! 普通包冒充 `core` / `engine` 和越权调用保留宿主请求的拒绝。
+//! 覆盖可信内嵌 `engine` 身份包 / `core` 原生 API4 生存包经 `PackageSet` 装配、
+//! 与原生生存共用同一真实 World 的固定步与保存恢复、温控视图校验，以及普通包
+//! 冒充 `core` / `engine` 和越权调用保留宿主请求的拒绝。
 
 use std::fs;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use game_core::{
     app::CoreGameBuilder,
     privacy::ExactHealth,
-    rules::{DamageEvent, Deaths, EventDeath, Hunger, PreparedRules, RuleTick},
+    rules::{DamageEvent, Deaths, EventDeath, Hunger, RuleTick},
     simulation_rules::{
         checkpoint,
         packages::{load_survival_packages, SurvivalPackagesError, EMBEDDED_ENGINE_SOURCE},
@@ -268,53 +268,6 @@ fn packages_load_trusted_embedded_engine_core_and_ordinary_thermal_fixture() {
     );
     assert!(rules.rule("lab:heat").is_some());
     assert!(host.simulation().views().view("lab:thermal").is_some());
-}
-
-#[test]
-fn converted_prepared_rules_coexist_with_package_assembly_and_keep_identity() {
-    let packages = CompiledSurvivalHost::from_packages(&[], Budget::default()).unwrap();
-    let prepared = PreparedRules::builtin(true).unwrap();
-    let converted =
-        CompiledSurvivalHost::from_packages_with_prepared(&prepared, &[], Budget::default())
-            .unwrap();
-    assert_eq!(
-        converted.simulation().simulation_identity_bytes(),
-        packages.simulation().simulation_identity_bytes(),
-        "转换后的最终规则与内嵌规则应冻结为同一包装配身份"
-    );
-    assert_eq!(
-        converted.simulation().definition(),
-        packages.simulation().definition()
-    );
-    assert_eq!(
-        converted.simulation().rules().rules().collect::<Vec<_>>(),
-        packages.simulation().rules().rules().collect::<Vec<_>>()
-    );
-
-    let with_thermal = CompiledSurvivalHost::from_packages_with_prepared(
-        &prepared,
-        &[thermal_fixture()],
-        Budget::default(),
-    )
-    .unwrap();
-    assert!(with_thermal
-        .simulation()
-        .definition()
-        .component("lab:thermal")
-        .is_some());
-    assert!(with_thermal.simulation().rules().rule("lab:heat").is_some());
-    assert!(with_thermal
-        .simulation()
-        .views()
-        .view("lab:thermal")
-        .is_some());
-
-    let legacy = CompiledSurvivalHost::from_prepared(&prepared, Budget::default()).unwrap();
-    assert_eq!(
-        legacy.simulation().rules().rules().collect::<Vec<_>>(),
-        converted.simulation().rules().rules().collect::<Vec<_>>(),
-        "原有 from_prepared 转换入口应继续共存且规则计划一致"
-    );
 }
 
 #[test]

@@ -392,8 +392,8 @@ impl PreparedGame {
                     .clone(),
             );
         }
-        // 编译生存宿主已插入时，冻结规则只作为准备期转换输入保留在
-        // GameDefinition，不再把旧 PreparedRules 资源写入运行期 World。
+        // 编译生存路径直接持有原生 API4 宿主，不把旧 PreparedRules 资源写入
+        // 运行期 World；旧路径的冻结规则仍按原行为作为资源安装。
         let compiled = app
             .world()
             .contains_resource::<crate::simulation_rules::CompiledSurvivalHost>();

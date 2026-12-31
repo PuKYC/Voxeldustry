@@ -2,12 +2,11 @@
 //!
 //! 本模块与旧 `rules` 模块隔离：旧规则执行器、存储和结算路径均不由这里运行。
 //! 提供 `ExactHealth` / `Hunger` 的只读绑定、宿主原生字段注册与可信 `core`
-//! 声明，并在装配时把已解析/打补丁的旧生存定义转换为可信 API4 声明与规则后经
-//! `compile_simulation` 冻结，交由新版宿主安装；不写 World，也不迁移旧档。
+//! 原生 API4 声明/规则/视图，并在装配时直接经 `compile_simulation` 冻结，
+//! 交由新版宿主安装；不写 World，也不迁移旧档。
 
 mod binding;
 pub mod checkpoint;
-pub mod convert;
 pub(crate) mod frozen;
 pub(crate) mod gate;
 mod host;
@@ -22,7 +21,6 @@ pub use binding::{
     HUNGER_CURRENT_ID, HUNGER_MAX, HUNGER_MAX_ID,
 };
 pub use checkpoint::{UnloadedVoxelEdits, VoxelCheckpointConfig};
-pub use convert::{convert_prepared, ConvertedSurvival};
 pub use host::{
     compile_survival_simulation, survival_capabilities, trusted_core_rules_manifest,
     CompiledSurvivalHost, SurvivalCompileError, CORE_RULES_MANIFEST, CORE_RULES_PATH,

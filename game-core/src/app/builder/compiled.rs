@@ -2,17 +2,17 @@
 //!
 //! 默认 [`PreparedGame::install`](super::PreparedGame::install) 与 `CoreGame` 入口保持
 //! 完全不变；只有调用 [`PreparedGame::install_compiled_survival`] /
-//! [`PreparedGame::install_compiled_survival_with_packages`] 才会把已冻结的
-//! [`PreparedRules`] 经 [`CompiledSurvivalHost::from_prepared`] 或
-//! [`CompiledSurvivalHost::from_packages_with_prepared`] 转换为可信 API4 生存规则
-//! （后者同时装载普通 API4 目录包），并在安装 `DeathPlugin` 之前插入宿主资源。
+//! [`PreparedGame::install_compiled_survival_with_packages`] 才会用宿主内嵌的原生
+//! API4 `engine` / `core` 声明与规则（以及可选普通 API4 目录包）经
+//! [`CompiledSurvivalHost::from_packages`] 编译冻结宿主，并在安装 `DeathPlugin`
+//! 之前插入宿主资源。
 //!
 //! 该入口是独立、无体素、仅权威的世界装配：
 //! - 只接受包含 `gameplay`、`death`、`stable_id` 的非体素 profile；
 //! - 拒绝只读、副本、旧房间、旧 world/streaming 保存、旧执行器和已安装资源/插件；
 //! - 所有可在装配前发现的错误都在修改 `App` 之前返回，避免半装配和双权威；
-//! - 不安装旧规则执行器、不把旧 [`PreparedRules`] 资源写入运行期 World，也不安装
-//!   任何旧写盘会话；生存初值仍通过 [`SurvivalDefaults`] 交给既有出生链路。
+//! - 不准备或安装旧规则执行器、不把旧 [`PreparedRules`] 资源写入运行期 World，也不
+//!   安装任何旧写盘会话；生存初值仍通过 [`SurvivalDefaults`] 交给既有出生链路。
 
 use std::path::PathBuf;
 
@@ -40,9 +40,7 @@ use crate::{
     rules::{
         PreparedRules, RuleFault, RuleSaveSession, RuleTick, SimulationRole, SurvivalDefaults,
     },
-    simulation_rules::{
-        packages::SurvivalPackagesError, CompiledSurvivalHost, SurvivalCompileError,
-    },
+    simulation_rules::{packages::SurvivalPackagesError, CompiledSurvivalHost},
     static_data::{ObjectTables, ObjectTablesHandle},
     world::{
         ActivePlugins, IslandRegistry, ModuleRole, SaveBlocked, SaveRoot, StreamingWorldPlugin,
@@ -115,15 +113,11 @@ pub enum CompiledSurvivalInstallError {
         plugin: &'static str,
         conflict: &'static str,
     },
-    /// `PreparedGame` 没有冻结的 `PreparedRules`。
-    MissingFrozenRules,
     /// profile 包含 gameplay 却没有准备 Actor 运行时。
     MissingActorRuntime,
     /// 目标 `App` 缺少固定步时钟等运行依赖。
     MissingAppDependency(&'static str),
-    /// 冻结规则无法转换为可信编译生存规则。
-    Rules(SurvivalCompileError),
-    /// 冻结规则与普通 API4 包目录无法共同编译为可信编译生存宿主。
+    /// 宿主内嵌可信生存包与普通 API4 包目录无法共同编译为可信编译生存宿主。
     Packages(SurvivalPackagesError),
 }
 
@@ -148,10 +142,8 @@ impl CompiledSurvivalInstallError {
                 "compiled_survival.missing_dependency"
             }
             Self::ProfileConflict { .. } => "compiled_survival.profile_conflict",
-            Self::MissingFrozenRules => "compiled_survival.missing_rules",
             Self::MissingActorRuntime => "compiled_survival.missing_actor",
             Self::Backend(_) => "compiled_survival.backend",
-            Self::Rules(_) => "compiled_survival.unsupported_rules",
             Self::Packages(_) => "compiled_survival.packages",
         }
     }
@@ -197,9 +189,6 @@ impl std::fmt::Display for CompiledSurvivalInstallError {
             Self::ProfileConflict { plugin, conflict } => {
                 write!(f, "编译生存 profile 中 {plugin} 与 {conflict} 冲突")
             }
-            Self::MissingFrozenRules => {
-                write!(f, "PreparedGame 缺少已冻结 PreparedRules，无法显式编译生存")
-            }
             Self::MissingActorRuntime => {
                 write!(f, "gameplay profile 缺少已准备好的 ActorRuntime 依赖")
             }
@@ -207,7 +196,6 @@ impl std::fmt::Display for CompiledSurvivalInstallError {
                 write!(f, "目标 App 缺少编译生存运行依赖：{what}")
             }
             Self::Backend(error) => write!(f, "本地模拟后端不可用：{error}"),
-            Self::Rules(error) => write!(f, "冻结规则无法转换为可信编译生存规则：{error}"),
             Self::Packages(error) => {
                 write!(f, "可信生存与普通 API4 包无法编译为编译生存宿主：{error}")
             }
@@ -216,12 +204,6 @@ impl std::fmt::Display for CompiledSurvivalInstallError {
 }
 
 impl std::error::Error for CompiledSurvivalInstallError {}
-
-impl From<SurvivalCompileError> for CompiledSurvivalInstallError {
-    fn from(error: SurvivalCompileError) -> Self {
-        Self::Rules(error)
-    }
-}
 
 impl From<SurvivalPackagesError> for CompiledSurvivalInstallError {
     fn from(error: SurvivalPackagesError) -> Self {
@@ -233,8 +215,8 @@ impl PreparedGame {
     /// 显式选择新版编译生存宿主安装（默认预算）。
     ///
     /// 这是 opt-in 入口，不改变 [`PreparedGame::install`](super::PreparedGame::install)
-    /// 或任何默认 `CoreGame` 装配。准备阶段冻结的 [`PreparedRules`] 先经
-    /// [`CompiledSurvivalHost::from_prepared`] 校验转换；目标 `App` 的所有可预检冲突
+    /// 或任何默认 `CoreGame` 装配。宿主直接由内嵌原生 API4 `engine` / `core` 包经
+    /// [`CompiledSurvivalHost::from_packages`] 编译冻结；目标 `App` 的所有可预检冲突
     /// 在写入任何资源或插件之前拒绝。
     pub fn install_compiled_survival(
         self,
@@ -250,18 +232,13 @@ impl PreparedGame {
         budget: Budget,
     ) -> Result<u64, CompiledSurvivalInstallError> {
         self.preflight_compiled_survival(app)?;
-        let rules = self
-            .definition
-            .rules()
-            .ok_or(CompiledSurvivalInstallError::MissingFrozenRules)?;
-        let host = CompiledSurvivalHost::from_prepared(rules, budget)?;
-        let survival = rules.survival();
-        self.commit_compiled_survival(app, host, survival)
+        let host = CompiledSurvivalHost::from_packages(&[], budget)?;
+        self.commit_compiled_survival(app, host)
     }
 
-    /// 显式选择编译生存宿主，并同时装载可信生存包与普通 API4 包目录。
+    /// 显式选择编译生存宿主，并装载宿主原生 API4 生存包与普通 API4 包目录。
     ///
-    /// 转换与包编译在修改目标 `App` 之前完成；角色、profile 与目标 `App` 预检复用
+    /// 包编译在修改目标 `App` 之前完成；角色、profile 与目标 `App` 预检复用
     /// [`Self::install_compiled_survival`] 的同一条路径，失败时不写入任何资源或插件。
     pub fn install_compiled_survival_with_packages(
         self,
@@ -270,13 +247,8 @@ impl PreparedGame {
         budget: Budget,
     ) -> Result<u64, CompiledSurvivalInstallError> {
         self.preflight_compiled_survival(app)?;
-        let rules = self
-            .definition
-            .rules()
-            .ok_or(CompiledSurvivalInstallError::MissingFrozenRules)?;
-        let host = CompiledSurvivalHost::from_packages_with_prepared(rules, directories, budget)?;
-        let survival = rules.survival();
-        self.commit_compiled_survival(app, host, survival)
+        let host = CompiledSurvivalHost::from_packages(directories, budget)?;
+        self.commit_compiled_survival(app, host)
     }
 
     /// 使用调用方从存档冻结定义重新冻结得到的编译生存宿主安装。
@@ -287,10 +259,9 @@ impl PreparedGame {
         self,
         app: &mut App,
         host: CompiledSurvivalHost,
-        survival: bool,
     ) -> Result<u64, CompiledSurvivalInstallError> {
-        self.preflight_compiled_survival_without_rules(app)?;
-        self.commit_compiled_survival(app, host, survival)
+        self.preflight_compiled_survival(app)?;
+        self.commit_compiled_survival(app, host)
     }
 
     /// 预检与宿主编译全部成功后的一次性提交；失败路径不会走到这里。
@@ -298,7 +269,6 @@ impl PreparedGame {
         self,
         app: &mut App,
         host: CompiledSurvivalHost,
-        survival: bool,
     ) -> Result<u64, CompiledSurvivalInstallError> {
         game_engine::simulation::prepare_backend(app, host.simulation())
             .map_err(|error| CompiledSurvivalInstallError::Backend(error.to_string()))?;
@@ -306,9 +276,7 @@ impl PreparedGame {
         // rules::install，且 PreparedGame::install 不再写入旧 PreparedRules 资源；
         // 再复用 PreparedGame.install 安装其余资源/插件。
         app.insert_resource(host);
-        if survival {
-            app.init_resource::<SurvivalDefaults>();
-        }
+        app.init_resource::<SurvivalDefaults>();
         Ok(self.install(app))
     }
 
@@ -317,22 +285,7 @@ impl PreparedGame {
         preflight_compiled_app(app, self.definition.profile())
     }
 
-    fn preflight_compiled_survival_without_rules(
-        &self,
-        app: &App,
-    ) -> Result<(), CompiledSurvivalInstallError> {
-        self.preflight_compiled_profile_with_rules(false)?;
-        preflight_compiled_app(app, self.definition.profile())
-    }
-
     fn preflight_compiled_profile(&self) -> Result<(), CompiledSurvivalInstallError> {
-        self.preflight_compiled_profile_with_rules(true)
-    }
-
-    fn preflight_compiled_profile_with_rules(
-        &self,
-        require_rules: bool,
-    ) -> Result<(), CompiledSurvivalInstallError> {
         let role = self.role();
         if role != ModuleRole::Authority {
             return Err(CompiledSurvivalInstallError::RoleRejected(role));
@@ -373,9 +326,6 @@ impl PreparedGame {
         }
         if self.actor.is_none() {
             return Err(CompiledSurvivalInstallError::MissingActorRuntime);
-        }
-        if require_rules && self.definition.rules().is_none() {
-            return Err(CompiledSurvivalInstallError::MissingFrozenRules);
         }
         Ok(())
     }
