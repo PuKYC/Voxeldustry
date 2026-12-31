@@ -5,8 +5,15 @@ on:
   push:
     branches: [main]
     paths:
-      - 'game-core/src/rules/**'
-      - 'game-engine/src/rules/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - 'vendor/**'
+      - 'crates/**'
+      - 'game-core/**'
+      - 'game-engine/**'
       - 'tools/rule_matrix.py'
       - '.github/workflows/rule-matrix.yml'
 

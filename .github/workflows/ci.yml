@@ -30,10 +30,74 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # Scope：变更分类与轻量静态核查。所有触发都执行，纯文档变更也只运行此 job
+  # 和轻量检查；重作业用 job 级条件跳过，不使用 workflow 级 paths 过滤，
+  # 避免必需检查停留在 pending。共享依赖映射见 .github/scripts/ci_scope.py。
+  # ---------------------------------------------------------------------------
+  scope:
+    # 检查名沿用原 streaming_gate，避免破坏既有 required check。
+    name: Streaming probe gate
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      code: ${{ steps.classify.outputs.code }}
+      simulation: ${{ steps.classify.outputs.simulation }}
+      extension: ${{ steps.classify.outputs.extension }}
+      streaming: ${{ steps.classify.outputs.streaming }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # PR 用合并提交的第一父提交比较；push 需要 event.before 或回退完整运行。
+          fetch-depth: 2
+
+      - name: Static checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/ci_scope.py --self-test
+          python3 tools/support_matrix_check.py
+
+      - name: Classify changes
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          full=0
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            full=1
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            # PR 默认检出合并提交；与第一父提交（目标分支）比较实际合并的改动。
+            base="$(git rev-parse --verify HEAD^1)"
+            git -c core.quotepath=false diff --name-only --no-renames "$base" HEAD > "$tmp"
+          else
+            if [[ -n "${EVENT_BEFORE:-}" && ! "$EVENT_BEFORE" =~ ^0+$ ]] && \
+                git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+              # quotepath=false 保留中文路径；--no-renames 保留代码移入 docs 的删除侧。
+              git -c core.quotepath=false diff --name-only --no-renames "$EVENT_BEFORE" HEAD > "$tmp"
+            else
+              # 新分支/强推/历史不可得时按完整范围运行，避免误跳过检查。
+              full=1
+            fi
+          fi
+          if [[ "$full" == "1" || ! -s "$tmp" ]]; then
+            python3 .github/scripts/ci_scope.py --full >> "$GITHUB_OUTPUT"
+          else
+            python3 .github/scripts/ci_scope.py --paths-from "$tmp" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------------------------------------------------------------------
   # Lint：只跑一次（rustfmt / clippy 与平台无关），阻塞门禁。
+  # 纯文档变更跳过；普通开发分支 push（非 main/ci/*）额外执行基础 workspace check。
   # ---------------------------------------------------------------------------
   lint:
     name: Lint
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -55,11 +119,19 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --keep-going --workspace --all-targets -- -D warnings
 
+      - name: Basic workspace check (branch push)
+        if: github.event_name == 'push' && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/ci/')
+        run: cargo check --locked --workspace --all-targets --exclude godot-client-ext
+
   # ---------------------------------------------------------------------------
   # Test：平台矩阵，多 OS 并行跑单元测试。
   # ---------------------------------------------------------------------------
   test:
     name: Test (${{ matrix.name }})
+    needs: scope
+    if: >-
+      needs.scope.outputs.code == 'true' &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/'))
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -89,17 +161,17 @@ jobs:
         run: cargo test --locked --no-fail-fast --workspace --exclude godot-client-ext
 
       - name: Test game-core with all features
-        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: cargo test --no-fail-fast --locked -p game-core --all-features --lib --tests
 
       # net 与无 net 是不同特性组合，分别覆盖；net 只补 projection_loopback，
       # 避免重复跑 incubator 等已在无默认特性步骤覆盖的用例。
       - name: Test game-engine with explicit net and JIT
-        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: cargo test --locked -p game-engine --no-default-features --features net,jit --lib --test projection_loopback
 
       - name: Check game-core without default features
-        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: |
           cargo check --locked -p game-core --no-default-features
           cargo check --locked -p game-engine --no-default-features --all-targets
@@ -114,7 +186,7 @@ jobs:
             --test compiled_builder --test local_projection
 
       - name: Check API4 diagnostics, execution plans and schema
-        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: |
           fixture=game-engine/tests/fixtures/production/factory
           cargo run --locked -p game-engine --no-default-features --example check_simulation -- \
@@ -133,61 +205,27 @@ jobs:
           grep -F '诊断:' "$RUNNER_TEMP/rejected.txt"
 
       - name: Drill snapshot backup, rollback and comparison CLIs
-        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' }}
+        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: |
           cargo build --locked -p game-engine --no-default-features --features jit --example snapshot_backup --example snapshot_comparison
           cargo test --locked -p game-engine --no-default-features --features jit --test production_extension -- --ignored --exact snapshot_cli_release_drill --nocapture
 
       - name: Replay saved rules with 1, 2, 4 and 8 threads
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: cargo test --locked -p game-core --lib rules::tests::performance::replay_thread_counts -- --ignored --exact
 
   # ---------------------------------------------------------------------------
-  # 流式存档探针的准入：夜间默认分支必跑；PR 只在与运行时代码 / 构建相关时跑。
-  # 单独成 job 而不是 gdext 的矩阵输出：矩阵各 leg 写的是同一个 output 键，
-  # 下游可能读到空值（本仓库只在 Linux x86_64 leg 跑探针）。
-  # ---------------------------------------------------------------------------
-  streaming_gate:
-    name: Streaming probe gate
-    runs-on: ubuntu-22.04
-    outputs:
-      enabled: ${{ steps.select.outputs.enabled }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
-
-      - name: Select world streaming probe
-        id: select
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == pull_request ]]; then
-            # PR 默认检出合并提交；与第一父提交（目标分支）比较实际合并的改动。
-            base="$(git rev-parse --verify HEAD^1)"
-            if git diff --quiet "$base" HEAD -- \
-              Cargo.toml Cargo.lock .cargo/ rust-toolchain rust-toolchain.toml build.sh \
-              crates/ game-core/ game-engine/ godot-client-ext/ godot-project/ \
-              tools/ui_check.sh .github/workflows/ci.yml; then
-              echo "enabled=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            else
-              status=$?
-              [[ "$status" == 1 ]] || exit "$status"
-            fi
-          fi
-          echo "enabled=true" >> "$GITHUB_OUTPUT"
-
-  # ---------------------------------------------------------------------------
   # GDExtension：平台矩阵，每个平台并行构建 native 库。
+  # 纯文档跳过；PR/main/ci/* push 仅在扩展/共享依赖变更时执行；普通分支 push 不构建扩展。
   # artifact 命名统一为 gdext-debug-<name>，godot job 用 pattern 一次性拉取。
   # ---------------------------------------------------------------------------
   gdext:
     name: GDExtension debug (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
-    needs: streaming_gate
+    needs: scope
+    if: >-
+      needs.scope.outputs.extension == 'true' &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/'))
     strategy:
       fail-fast: false
       matrix:
@@ -305,7 +343,10 @@ jobs:
   godot:
     name: Godot debug export (${{ matrix.name }})
     runs-on: ubuntu-22.04
-    needs: gdext
+    needs: [scope, gdext]
+    if: >-
+      needs.scope.outputs.extension == 'true' &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/'))
     strategy:
       fail-fast: false
       matrix:
@@ -559,8 +600,10 @@ jobs:
   # ---------------------------------------------------------------------------
   streaming:
     name: In-memory world streaming check
-    needs: streaming_gate
-    if: needs.streaming_gate.outputs.enabled == 'true'
+    needs: scope
+    if: >-
+      needs.scope.outputs.streaming == 'true' &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/'))
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

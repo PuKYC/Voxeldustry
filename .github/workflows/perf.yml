@@ -16,6 +16,10 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain"
+      - "rust-toolchain.toml"
+      - "vendor/**"
       - "crates/**"
       - "game-core/**"
       - "game-engine/**"
@@ -27,6 +31,10 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain"
+      - "rust-toolchain.toml"
+      - "vendor/**"
       - "crates/**"
       - "game-core/**"
       - "game-engine/**"

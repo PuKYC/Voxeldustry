@@ -6,12 +6,15 @@
 
 | 工作流 | 触发 | 内容 |
 | --- | --- | --- |
-| [ci.yml](<../.github/workflows/ci.yml>) | 每次 push（任意分支）、PR、每日 03:17 UTC（默认分支） | Rust 测试及 Godot **debug** 构建、导出；相关 PR 或夜间运行流式存档探针 |
+| [ci.yml](<../.github/workflows/ci.yml>) | 每次 push（任意分支）、PR、每日 03:17 UTC（默认分支） | `scope` 先分类变更并跑轻量静态核查；按变更范围分层执行 Lint、测试、Godot **debug** 构建/导出与流式探针。纯文档跳过重作业 |
 | `.github/workflows/release.yml` | 推送 `v*` tag，或手动 `workflow_dispatch` | Rust **release** 构建 + Godot **release** 导出，汇总为 GitHub Release |
 | `.github/workflows/generate-android-keystore.yml` | 手动 `workflow_dispatch` | 一次性生成 Android release keystore，并（可选）自动写入 Secrets |
-| `.github/workflows/perf.yml` | 改动 `crates/**`、`game-core/**`、`game-engine/**` 的 PR / push 到 `main`，或手动触发 | 性能门禁：criterion 墙钟 A/B + gungraun 指令数 |
+| `.github/workflows/perf.yml` | 改动 Cargo/共享依赖（`Cargo.toml`、`Cargo.lock`、`.cargo/**`、`rust-toolchain*`、`vendor/**`）、`crates/**`、`game-core/**`、`game-engine/**`、`tools/simulation_report.py` 或工作流/脚本的 PR / push 到 `main`，或手动触发 | 性能门禁：criterion 墙钟 A/B + gungraun 指令数 |
+| `.github/workflows/rule-matrix.yml` | 改动共享依赖、`crates/**`、`game-core/**`、`game-engine/**`、`tools/rule_matrix.py` 或工作流的 push 到 `main`，或手动触发 | 旧规则固定步性能矩阵（`tools/rule_matrix.py`） |
 
-runner 镜像并不统一：`lint`、`perf`、`test` 的 Linux leg、`gdext` 的 Android leg、`release` 的 Linux arm64 / Windows / Android leg 用 `ubuntu-24.04`；`gdext` 的 Linux 两腿、`godot` 导出 job 与 `release` 的 Linux x86_64 leg 用 `ubuntu-22.04`；`test` 另有 `windows-2022` 与 `macos-latest`。Godot 由 `chickensoft-games/setup-godot` 安装到 runner。
+各构建配置的依赖、平台、命令与检查项见[支持矩阵](开发指南/支持矩阵.md)（任务 1.4 / E11、E14、E17）。
+
+runner 镜像并不统一：`scope`、`lint`、`perf`、`test` 的 Linux leg、`gdext` 的 Android leg、`release` 的 Linux arm64 / Windows / Android leg 用 `ubuntu-24.04`；`gdext` 的 Linux 两腿、`godot` 导出 job、`streaming` 与 `release` 的 Linux x86_64 leg 用 `ubuntu-22.04`；`test` 另有 `windows-2022` 与 `macos-latest`。Godot 由 `chickensoft-games/setup-godot` 安装到 runner。
 
 ## 2. 版本固定
 
@@ -56,21 +59,29 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 
 ## 4. CI（.github/workflows/ci.yml）
 
-六个 job（`lint`、`test`、`gdext`、`godot`、`streaming_gate`、`streaming`）：
+六个 job（`scope`、`lint`、`test`、`gdext`、`godot`、`streaming`）；`scope` 的检查名沿用原 `Streaming probe gate`，兼容既有 required checks。工作流保持在所有 push/PR/夜间触发，不使用 workflow 级 `paths` 过滤；`scope` 始终运行并输出变更分类，重作业用 job 级 `if` 跳过。纯文档变更（`docs/**` 或任意 `*.md`）只运行 `scope` 的静态核查，其余重作业跳过；由于没有 workflow 级路径过滤，必需检查不会被卡在 pending。`scope` 同时校验 `ci_scope.py` 自测与 `tools/support_matrix_check.py`（只读 Python 静态检查）。
 
-- `lint`（`ubuntu-24.04`，阻塞）：安装 Rust `1.95` + rustfmt/clippy，跑 `cargo fmt --all --check` 与
-  `cargo clippy --locked --workspace --all-targets -- -D warnings`。
+- `scope`（`ubuntu-24.04`，始终运行，检查名 `Streaming probe gate`）：检出 `fetch-depth: 2`，PR 比较 `HEAD^1..HEAD`，push 比较 `github.event.before..HEAD`（新分支、强推或无法取得变更列表时按完整范围运行），夜间视为完整范围。分类使用 `git -c core.quotepath=false diff --name-only --no-renames`：中文路径不被转义，重命名保留删除侧（例如代码移入 `docs/` 仍触发代码范围）。分类输出 `docs_only`、`code`、`simulation`、`extension`、`streaming`；共享依赖（`Cargo.toml`、`Cargo.lock`、`.cargo/**`、`rust-toolchain*`、`vendor/**`、`build.sh`、本工作流/校验脚本等）进入对应重作业范围，避免遗漏。
+- `lint`（`ubuntu-24.04`，阻塞）：仅在 `code == true` 时运行；安装 Rust `1.95` + rustfmt/clippy，跑 `cargo fmt --all --check` 与
+  `cargo clippy --locked --keep-going --workspace --all-targets -- -D warnings`。普通开发分支 push（非 `main`、非 `ci/*`）在本 job 内额外执行
+  `cargo check --locked --workspace --all-targets --exclude godot-client-ext` 作为基础编译；PR/main/`ci/*` 验收分支 push/夜间由测试矩阵覆盖。
 - `test`（矩阵：`linux-x86_64`/`ubuntu-24.04`、`windows-x86_64`/`windows-2022`、`macos-arm64`/`macos-latest`）：
-  每个平台保留 `cargo test --locked --workspace --exclude godot-client-ext`。仅 Linux x86_64 同一项内追加：
+  仅在非文档代码变更且为 PR、`main` push、`ci/*` 验收分支 push 或夜间时运行；普通开发分支 push 不跑测试矩阵。
+  每个平台保留 `cargo test --locked --no-fail-fast --workspace --exclude godot-client-ext`。Linux x86_64 同一项内在 `simulation` 变更或 `main`/夜间时追加：
   - `cargo test --locked -p game-core --all-features --lib --tests`（单元与集成测试，不跑基准）；
-  - `cargo check --locked -p game-core --no-default-features`（无默认 feature 的编译检查）。
-- `gdext`（矩阵）：
+  - `cargo test --locked -p game-engine --no-default-features --features net,jit --lib --test projection_loopback`；
+  - `cargo check --locked -p game-core --no-default-features`、`cargo check --locked -p game-engine --no-default-features --all-targets`、
+    `cargo test --locked -p game-engine --no-default-features --lib backend_contract`、
+    `cargo test --locked -p game-engine --no-default-features --features jit --lib`、`bash tools/spatial_free_host.sh` 及无默认特性子集测试；
+  - API4 诊断/执行计划/schema 检查、snapshot CLI 备份/回滚演练。
+  所有平台的 `Replay saved rules with 1, 2, 4 and 8 threads` 同样在 `simulation` 变更或 `main`/夜间运行。
+- `gdext`（矩阵，仅在 `extension` 变更且为 PR、`main` push、`ci/*` 验收分支 push 或夜间时运行；普通开发分支 push 不构建扩展）：
   - `linux-x86_64`、`linux-arm64`：`ubuntu-22.04`，前者 `cargo`，后者 `cross`；
   - `android`：`ubuntu-24.04`，`cargo-ndk` 依次编 `aarch64-linux-android` + `armv7-linux-androideabi`，
     额外装 JDK 17 与 NDK `r28b`；
   - 全部走 `bash ./build.sh`，产物 `godot-project/bin/debug/`，按 `gdext-debug-<name>` 上传 artifact。
   - Windows（MinGW）/ macOS 两腿在矩阵里是**注释掉的模板**，尚未启用。
-- `godot`（`ubuntu-22.04`，`needs: gdext`，矩阵）：先合并所有 `gdext-debug-*` artifact，
+- `godot`（`ubuntu-22.04`，`needs: [scope, gdext]`，矩阵，条件同 `gdext`）：先合并所有 `gdext-debug-*` artifact，
   装 Godot 4.7.2 + 导出模板，再按预设导出 debug 构建：
 
 | name | preset | 产物 |
@@ -80,12 +91,12 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 | `android-apk` | `Android arm64` | `build/android/game.apk`（export_format 0） |
 | `android-aab` | `Android arm64` | `build/android/game.aab`（export_format 1） |
 
-`linux-x86_64` 腿在导出前阻塞执行 `bash tools/ui_check.sh --mod-ui`：独立用户数据目录内验证 HUD、窄屏菜单、输入、世界启动器、[Godot 表现接收端的授权切换](<../godot-project/test/presentation_access_test.gd>)，以及已选 Mod 侧车的建档 / 读档与停止清理。
+导出前各腿执行 headless 检查：`gen_class_cache.gd`、`voxel_material_check.gd`、`voxel_shader_check.gd`、`voxel_binding_check.gd`；`linux-x86_64` 腿另执行 `compiled_survival_smoke.gd` 与 `bash tools/ui_check.sh --snapshot`（独立用户数据目录内跑静态 UI 检查、`rule_trace_check.gd` 与 `compiled_survival_snapshot_test.gd`）。各腿最后重跑材质 bake 并比对 `godot-project/bevy_client/voxel_material` 无差异。
 
-**流式存档门禁**是独立 job `streaming`（不挂在 debug 导出链路上）：
+**流式存档探针**是独立 job `streaming`（不挂在 debug 导出链路上）：
 
-- 先由 `streaming_gate` 决定是否运行：夜间在默认分支必跑；PR 比较合并提交与其第一父提交，改动 `crates/`、`game-core/`、`game-engine/`、`godot-client-ext/`、`godot-project/`，或 Cargo、工具链、构建脚本、UI 检查脚本、本工作流等路径时运行。普通 push 或仅文档 PR 不运行。
-- 准入结果用非矩阵 job 的输出传递：矩阵 job 的各 leg 共用同一个 output 键，下游可能读到空值。
+- 由 `scope` 输出的 `streaming` 决定是否运行：夜间必跑；PR、`main` push、`ci/*` 验收分支 push 在改动扩展/共享依赖路径（`crates/`、`game-core/`、`game-engine/`、`godot-client-ext/`、`godot-project/`、Cargo、`.cargo/`、工具链、`vendor/`、`build.sh`、`tools/ui_check.sh`、本工作流等）时运行；普通开发分支 push 不运行。原 `Streaming probe gate` 检查名由始终运行的 `scope` 保留。
+- 分类结果由非矩阵 job 的输出传递：矩阵 job 的各 leg 共用同一个 output 键，下游可能读到空值。
 - `streaming` job 自建 release 扩展（流式场景有阶段时限，debug 库会超时），在导入项目前把它放进编辑器实际读取的 `bin/debug` 槽位，再阻塞执行 `bash tools/ui_check.sh --streaming`（单步上限 10 分钟）。优化库只在探针 job 内使用，不混入 debug 导出产物。
 - [流式场景](<../godot-project/test/streaming_check.tscn>) 使用独立用户数据目录，覆盖流式加载、编辑后卸载回读和重启读档等流程。`--world` 仍是独立的建档 / 读档槽位探针，不由此门禁执行。这些 headless 检查不替代真机 GPU、触屏或真实网络验证。
 
@@ -202,6 +213,15 @@ python3 .github/scripts/configure_android_keystore.py
 
 > 本地复现需先自行安装 Godot 4.7.2 与对应导出模板；keystore 路径用仓库内的绝对路径即可。
 
+本地静态核查（不触发 Cargo/Godot/构建脚本）：
+
+```bash
+python3 .github/scripts/ci_scope.py --self-test
+python3 tools/support_matrix_check.py
+```
+
+自测覆盖中文文档路径、代码移入 `docs/` 的重命名删除侧、共享依赖映射与空变更回退；`support_matrix_check.py` 同时校验 `scope` 检查名、`ci/*` 触发条件与两个工作流脚本的静态契约。
+
 Linux 附加检查（流式示例以 x86_64 为例，Godot 项目已导入）：
 
 ```bash
@@ -218,16 +238,19 @@ bash tools/ui_check.sh --streaming
 
 ## 8. 已知注意事项 / 待办
 
-- **Android 已跑稳**：发布矩阵里两个 Android leg 已改成 `experimental: false`（强门禁），失败会阻断发布。
+- **Android 构建/导出已跑稳**：发布矩阵里两个 Android leg 已改成 `experimental: false`（强门禁），失败会阻断发布；但 Android ARM64 JIT、可执行内存和真机规则回放仍是缺口（E17/5.2），见[支持矩阵](开发指南/支持矩阵.md)。
 - **Windows 用 MinGW（`x86_64-pc-windows-gnu`）交叉编译**。若遇到加载兼容性问题，可改为
   `runs-on: windows-latest` + `x86_64-pc-windows-msvc`（`build.sh` 已支持该 triple）。
-- **macOS 暂未纳入发布矩阵**；`.gdextension` 里保留了 macos 条目，导出预设暂缺。
+- **macOS 暂未纳入发布矩阵**；`.gdextension` 里保留了 macos 条目，导出预设暂缺；CI 的 macOS 仅跑 Rust 测试（排除 `godot-client-ext`）。
+- **平台与配置支持范围**：见[支持矩阵](开发指南/支持矩阵.md)。Android 的 ARM64 JIT、真机规则回放和 ARMv7/`armeabi-v7a` 清理分别归 E17/5.2，当前不要按已支持处理。
 - `setup-rust-toolchain@v1` 默认 `RUSTFLAGS=-D warnings`；CI 显式设为 `rustflags: ""`，由阻塞的 clippy 步骤显式拒绝 warning。
 - Godot 版本升级时，同步修改各 workflow 的 `GODOT_VERSION` 与 `project.godot` 的 `config/features`。
 - Android 导出不再依赖 godot-ci 镜像，改为 runner 上的 `actions/setup-java`（temurin 17）+ `android-actions/setup-android`（显式安装 android-35 / build-tools 35.0.1 / NDK 28.1.13356709）+ 自建 debug keystore。
   Godot 升级时这三个版本要跟着 `platform/android/java/app/config.gradle` 一起改。
 
 ## 9. 性能基准（.github/workflows/perf.yml）
+
+性能工作流的路径过滤包含 Cargo/锁文件、`.cargo/**`、`rust-toolchain*`、`vendor/**` 等共享依赖，避免工具链或 vendor 补丁变化漏跑；`rule-matrix.yml` 同样覆盖共享依赖与 `crates/**`、`game-core/**`、`game-engine/**`。
 
 `crates/voxel`、`game-engine`、`game-core` 用 criterion 写了 4 个 bench target：
 
