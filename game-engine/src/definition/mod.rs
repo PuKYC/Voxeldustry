@@ -10,7 +10,7 @@
 //! 注册同组件 ID、类型号、版本、完整字段与持久恢复能力；编译结果不保留原生绑定。
 
 mod assembly;
-pub mod authoring;
+mod authoring;
 mod compiler;
 mod model;
 mod native;

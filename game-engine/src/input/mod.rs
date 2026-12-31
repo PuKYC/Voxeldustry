@@ -20,7 +20,7 @@ pub mod events;
 pub mod raw;
 pub mod snapshot;
 pub mod staging;
-pub mod systems;
+mod systems;
 
 use std::marker::PhantomData;
 

@@ -1,9 +1,10 @@
 //! 纯逻辑模拟求值与运行时装配。
 
-pub mod eval;
+pub(crate) mod eval;
 pub mod runtime;
 
 pub use eval::precompiled::{PrecompiledRule, RuleBackend, RuleBackendProvider, RuleKernel};
+pub use eval::{EvalError, FieldKey, HostRequestIntent, WriteIntent};
 pub use runtime::{
     column_commits, column_writes, install, jit_rule_count, pause, prepare_backend, requests,
     resume, state, Budget, HostRequestOutput, HostRequestRecord, InstallError, RuleTrace,

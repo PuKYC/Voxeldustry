@@ -57,7 +57,7 @@ game_engine::define_payloads! {
     // code 7 留空后的下一个可用位，只追加。
     InputCaps    = 11, "inputcaps",   payload: PresentedInputCaps;
     // mod 自定义表现载荷：一个实体、多个 sub_kind 分组的整包快照（见 payload/custom.rs）。
-    // sub_kind 由 mod 清单在装配期分配（game-engine modding::presentation），
+    // sub_kind 由 mod 清单在装配期分配（game-engine modding::ResolvedModPayloads），
     // 0 保留给核心；表不进存档。code 12 是 11 之后的下一个可用位，只追加。
     Custom       = 12, "custom",      payload: CustomPayload;
     VoxelTarget  = 13, "voxel_target", payload: VoxelTarget;

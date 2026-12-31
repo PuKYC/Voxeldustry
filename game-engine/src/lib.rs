@@ -3,17 +3,20 @@
 //! 分层：`godot-client-ext` → `game-core` → `game-engine`。
 //! 本 crate 只拥有「怎么做」的机制，不包含任何本游戏的字符串 / 数值 / 策略。
 //!
-//! ## 稳定 API（mod / 下游依赖的承诺面，只增不改）
+//! ## 开发期 API（E07：不承诺只增不改）
 //!
+//! 开发期间允许破坏性调整 Rust API；调用方、契约测试与文档随改动同步更新，
+//! 首次发布前再确定稳定 API 范围。跨 crate 只公开实际调用方需要的接口，
+//! 内部实现优先私有或 `pub(crate)`，子模块重导出的入口需保持可命名。
+//!
+//! 主要跨 crate 入口：
 //! - 类型绑定：GameSpec、DefaultSpec；
 //! - 调度锚点：EngineSet、InputSet；
 //! - 装配：InputPlugin、EnginePresentationPlugin、GameModule / GameModulePlugin / run_headless；
-//! - Mod：Mod / ModContext / Mods / ModManifest / Registry / EngineSet；
+//! - Mod：Mod / ModContext / Mods / ModManifest / Registry；
 //! - 表现：PayloadKindTrait / PresentationPayload / define_payloads!、
 //!   PresentationCommand / PresentationFrame / PresentationSlot、ClientBridge；
 //! - 数据：ids 分区工具、identity、math、spatial、aoi、perception。
-//!
-//! 其余模块可在标记为 `#[non_exhaustive]` 后自由演进。
 
 #[cfg(feature = "actor")]
 pub mod actor;

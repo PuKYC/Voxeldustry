@@ -14,8 +14,8 @@
 //!
 //! 编译门：整个模块由 `#[cfg(feature = "voxel")]` 门控（`ChunkKey` 来自可选依赖 `voxel`）。
 
-pub mod gen_table;
-pub mod types;
+mod gen_table;
+mod types;
 
 pub use gen_table::{GenError, GenState, GenTable, Slot, WorkState};
 pub use types::{

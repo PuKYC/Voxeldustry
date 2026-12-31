@@ -28,7 +28,7 @@ use bevy::prelude::*;
 use bevy_replicon::prelude::{FilterScope, VisibilityFilter};
 
 #[cfg(feature = "net")]
-pub mod net;
+pub(crate) mod net;
 
 /// 观察者能感知的位掩码。bit 含义由游戏自定义：
 /// - bit0：己方阵营

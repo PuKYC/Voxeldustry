@@ -1,6 +1,6 @@
 //! M9 §13.3：独立新槽备份、重新打开与回退演练集成测试。
 //!
-//! 全部通过公开的 `SnapshotSlotStore` 与 `snapshot::backup` 接口操作真实目录：
+//! 全部通过公开的 `SnapshotSlotStore` 与 `snapshot::{backup_*, rollback_*, reopen_backup}` 重导出接口操作真实目录：
 //! 覆盖源代次/规范字节/摘要校验、仅写空的新目标、错误保持原档与损坏拒绝。
 
 use std::fs;

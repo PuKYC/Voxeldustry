@@ -42,11 +42,11 @@ pub const MAX_RULE_ENTERED: usize = 4096;
 /// 规则名字节上限（包名 64 + 分隔冒号 + 规则名 64）。
 pub const MAX_RULE_NAME_BYTES: usize = 64 + 1 + 64;
 
-pub mod backup;
-pub mod comparison;
-pub mod inspection;
-pub mod ownership;
-pub mod slot;
+mod backup;
+mod comparison;
+mod inspection;
+mod ownership;
+mod slot;
 pub use backup::{
     backup_and_reopen, backup_slot, reopen_backup, rollback_drill, rollback_slot, snapshot_digest,
     BackupError, BackupKind, BackupMetadata, ReopenedBackup, BACKUP_METADATA_FILE,

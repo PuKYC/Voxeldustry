@@ -23,7 +23,7 @@
 //!
 //! ## sub_kind 从哪来
 //!
-//! 由 mod 清单在装配期分配（game-engine 的 `modding::presentation`）：按确定性
+//! 由 mod 清单在装配期分配（game-engine 的 `modding::ResolvedModPayloads`）：按确定性
 //! 拓扑序 + manifest 声明顺序从 1 递增，0 保留给核心。表本身**不进存档**：
 //! mod 清单已由存档冻结，sub_kind 是装配期派生的确定性结果，读档时重建即可。
 

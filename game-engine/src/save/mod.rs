@@ -37,10 +37,10 @@ mod codec;
 mod content;
 mod format;
 mod fs_atomic;
-pub mod persist;
-pub mod plugin;
+mod persist;
+mod plugin;
 mod snapshot;
-pub mod store;
+mod store;
 
 pub use codec::{
     decode_chunk_record, decode_component_table, decode_region, decode_world_meta,

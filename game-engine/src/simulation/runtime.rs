@@ -28,10 +28,10 @@ mod checkpoint;
 mod direct;
 #[cfg(test)]
 pub(crate) use direct::ReferenceWorld;
-pub mod execution_plan;
+mod execution_plan;
 #[cfg(test)]
 mod factory_tests;
-pub mod trace;
+mod trace;
 pub use checkpoint::{
     capture, restore, restore_candidate, restore_candidate_ordered,
     restore_candidate_ordered_with_host, restore_candidate_ordered_with_host_into,

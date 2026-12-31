@@ -137,19 +137,6 @@ impl TrustedPackage {
         self
     }
 
-    /// 批量追加宿主内存文件。
-    pub fn with_files<I, P, S>(mut self, files: I) -> Self
-    where
-        I: IntoIterator<Item = (P, S)>,
-        P: Into<String>,
-        S: Into<String>,
-    {
-        for (path, source) in files {
-            self.files.push(TrustedFile::new(path, source));
-        }
-        self
-    }
-
     /// 可信包种类。
     pub fn kind(&self) -> TrustedPackageKind {
         self.kind

@@ -92,38 +92,6 @@ pub struct RuleTraceRecord {
     pub committed: bool,
 }
 
-impl RuleTraceRecord {
-    /// 提交前若为 interval 规则，对应的到期步。
-    #[must_use]
-    pub fn due_before(&self) -> Option<u64> {
-        match self.trigger_before {
-            Some(Active::Due(due)) => Some(due),
-            Some(Active::Entered) | None => None,
-        }
-    }
-
-    /// 提交后若为 interval 规则，对应的到期步。
-    #[must_use]
-    pub fn due_after(&self) -> Option<u64> {
-        match self.trigger_after {
-            Some(Active::Due(due)) => Some(due),
-            Some(Active::Entered) | None => None,
-        }
-    }
-
-    /// 提交前是否处于 `on_enter` 已进入状态。
-    #[must_use]
-    pub fn entered_before(&self) -> bool {
-        matches!(self.trigger_before, Some(Active::Entered))
-    }
-
-    /// 提交后是否处于 `on_enter` 已进入状态。
-    #[must_use]
-    pub fn entered_after(&self) -> bool {
-        matches!(self.trigger_after, Some(Active::Entered))
-    }
-}
-
 /// 可选的有界规则追踪资源；默认关闭，记录满后丢弃新记录并累计溢出次数。
 #[derive(Resource, Clone, Debug, PartialEq, Eq)]
 pub struct RuleTrace {
@@ -159,16 +127,6 @@ impl RuleTrace {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            capacity: capacity.min(MAX_TRACE_RECORDS),
-            ..Self::default()
-        }
-    }
-
-    /// 构造已启用且预设容量的追踪资源。
-    #[must_use]
-    pub fn enabled_with_capacity(capacity: usize) -> Self {
-        Self {
-            enabled: true,
             capacity: capacity.min(MAX_TRACE_RECORDS),
             ..Self::default()
         }
