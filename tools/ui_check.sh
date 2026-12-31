@@ -2,7 +2,7 @@
 # UI 静态检查 / headless 冒烟（无需编辑器）。
 #
 # 用法:
-#   tools/ui_check.sh               # 静态 UI / Mod 功能检查（秒级）
+#   tools/ui_check.sh               # 静态 UI 检查（秒级）
 #   tools/ui_check.sh --gameplay    # 追加场景游玩探针（需已构建扩展）
 #   tools/ui_check.sh --streaming   # 追加纯内存流式 / 驻留 / 压力探针（需优化版扩展）
 #   tools/ui_check.sh --snapshot    # 追加规则跟踪 / 编译生存快照集成探针（需已构建扩展）
@@ -16,7 +16,6 @@
 #      - input_bindings_test.gd  语义绑定层 + 动作簇互斥排布
 #      - ui_settings_test.gd     UiState 设置落盘 / 左手 / 浮动摇杆 / 暂停菜单设置区
 #      - virtual_gameplay_input_test.gd  物理与虚拟输入来源 / 边沿 / 转场
-#      - mod_ui_test.gd          数据声明 / 宿主动作 / 窄屏面板
 #      - presentation_access_test.gd   接收端授权 / 撤权 / 重进和合并后清理
 set -euo pipefail
 
@@ -60,7 +59,6 @@ run_test ui_layout_test.gd
 run_test input_bindings_test.gd
 run_test ui_settings_test.gd
 run_test virtual_gameplay_input_test.gd
-run_test mod_ui_test.gd
 run_test presentation_access_test.gd
 run_test payload_codec_test.gd
 run_test voxel_group_test.gd

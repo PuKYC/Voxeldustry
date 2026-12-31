@@ -680,8 +680,8 @@
             "request_stop()，等待 Stopped；再调用 stop_bevy()"
           ],
           "expected": [
-            "暴露 start/restore/request_save_bytes/take_save_bytes/take_field_frame/get_action_table/request_stop/stop_bevy/is_bevy_running 与 bev_started/bev_stopped/bev_error",
-            "action table 含 jump 非零 bit；active mod UI 为空数组",
+            "暴露 start/restore/request_save_bytes/take_save_bytes/take_field_frame/get_action_table/request_stop/stop_bevy/is_bevy_running 与 bev_started/bev_stopped/bev_error；旧 start_bevy_compiled_survival/get_active_mod_ui 与扫描/预览入口不存在",
+            "action table 含 jump 非零 bit；mod payload 表为数组",
             "field frame 含 core:hunger aliases、无 core:health、catalog/batch 版本一致、observer=1、session>0、采样有限",
             "Stopped exit_code=0；is_bevy_running=false；stop_bevy 后通道清空；进程退出码 0"
           ]

@@ -18,9 +18,6 @@ bevy_replicon = { workspace = true, optional = true }
 rstar = { workspace = true }
 crossbeam-channel = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { workspace = true, features = ["android-game-activity"] }
 

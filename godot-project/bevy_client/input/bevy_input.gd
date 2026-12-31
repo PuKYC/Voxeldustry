@@ -81,14 +81,11 @@ var _virtual_owners := {} # action -> { source: strength }
 var _virtual_edges := {} # aggregate virtual press/release flags
 var _virtual_pulses := {}
 var _physical_edges := {} # native action edges since the last sample or gate transition
-var _last_physical_raw_held := {}
 var _last_physical_held := {}
 var _last_virtual_held := {}
 var _last_native_edge_frame := -1
-var _mod_action_modes := {}
 var _gameplay_enabled := true
 var _focused := true
-var _physical_blocked := false
 var _physical_wait_release := {}
 var _mouse_look_accum := Vector2.ZERO
 var _virtual_look_accum := Vector2.ZERO
@@ -129,29 +126,6 @@ func pulse_virtual_action(source: int, action: String) -> void:
 		_virtual_pulses[action] = source
 
 
-## 只接收后端已注册的非核心动作；不改动 InputMap 的物理绑定。
-func set_mod_action_modes(modes: Dictionary) -> void:
-	_mod_action_modes.clear()
-	for name in modes:
-		if not (name is String or name is StringName):
-			continue
-		var action := String(name)
-		if not _action_names.has(action) or DEFAULT_BINDING_BY_ACTION.has(action):
-			continue
-		var mode: Variant = modes[name]
-		if mode in ["hold", "toggle", "button", "pulse"]:
-			_mod_action_modes[action] = mode
-
-
-## 非暂停的 UI（例如 mod 抽屉）只屏蔽物理输入，仍提交虚拟输入。
-func set_physical_input_blocked(blocked: bool) -> void:
-	if _physical_blocked == blocked:
-		return
-	_physical_blocked = blocked
-	_mouse_look_accum = Vector2.ZERO
-	_wait_for_physical_release()
-
-
 func set_gameplay_input_enabled(enabled: bool) -> void:
 	if _gameplay_enabled != enabled:
 		_gameplay_enabled = enabled
@@ -188,7 +162,6 @@ func _accepts_input() -> bool:
 func _wait_for_physical_release() -> void:
 	_physical_wait_release.clear()
 	_physical_edges.clear()
-	_last_physical_raw_held.clear()
 	_last_native_edge_frame = Engine.get_process_frames()
 	for action in _action_names:
 		if Input.is_action_pressed(action):
@@ -198,7 +171,7 @@ func _wait_for_physical_release() -> void:
 ## Godot has updated InputMap before _input. Observe each event so an up + down
 ## between samples can re-arm the action without replaying events from behind a gate.
 func on_physical_input(event: InputEvent) -> void:
-	if _physical_blocked or not _accepts_input() or event.is_echo():
+	if not _accepts_input() or event.is_echo():
 		return
 	if not (event is InputEventKey or event is InputEventMouseButton or event is InputEventJoypadButton
 			or event is InputEventJoypadMotion or event is InputEventAction):
@@ -220,7 +193,7 @@ func on_physical_input(event: InputEvent) -> void:
 
 ## 由 BevyClient 在 _input 中转发。
 func on_mouse_motion(relative: Vector2) -> void:
-	if _accepts_input() and not _physical_blocked:
+	if _accepts_input():
 		_mouse_look_accum += relative
 
 
@@ -308,10 +281,7 @@ func _collect_actions() -> void:
 
 
 func _sample_physical(taps: Dictionary) -> Dictionary:
-	if _physical_blocked:
-		return {}
 	var held: Array = []
-	var raw_held := {}
 	var process_frame := Engine.get_process_frames()
 	var read_native := process_frame != _last_native_edge_frame
 	_last_native_edge_frame = process_frame
@@ -322,22 +292,14 @@ func _sample_physical(taps: Dictionary) -> Dictionary:
 				_physical_wait_release.erase(action)
 			continue
 		if down:
-			raw_held[action] = true
+			held.append(action)
 		var edges := int(_physical_edges.get(action, 0))
 		var tapped := (edges & EDGE_PRESS) != 0 and (not down or (edges & EDGE_RELEASE) != 0)
 		# Preserve sampling for callers that set Input directly without a routed event.
 		if edges == 0 and read_native:
 			tapped = Input.is_action_just_pressed(action) and (not down or Input.is_action_just_released(action))
-		var mode: String = _mod_action_modes.get(action, "hold")
-		if mode != "hold":
-			if tapped or (down and not _last_physical_raw_held.has(action)):
-				_add_tap(action)
-		else:
-			if down:
-				held.append(action)
-			if tapped:
-				taps[action] = true
-	_last_physical_raw_held = raw_held
+		if tapped:
+			taps[action] = true
 	return _action_set(_remap(held))
 
 
@@ -363,7 +325,7 @@ func _movement_axis() -> Vector2:
 
 func _movement_strength(action: String) -> float:
 	var strength := 0.0
-	if not _physical_blocked and not _physical_wait_release.has(action) and InputMap.has_action(action):
+	if not _physical_wait_release.has(action) and InputMap.has_action(action):
 		strength = Input.get_action_raw_strength(action)
 	var owners: Dictionary = _virtual_owners.get(action, {})
 	for amount: float in owners.values():

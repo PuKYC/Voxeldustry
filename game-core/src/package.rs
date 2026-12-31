@@ -33,9 +33,6 @@ use game_engine::spec::GameSpec;
 use crate::static_data::{strip_jsonc, ObjectTableKind};
 
 mod static_adapter;
-mod ui;
-pub(crate) use ui::collect_active_mod_ui;
-pub use ui::ActiveModUi;
 
 /// 清单文件名（相对包根目录）。
 pub const PACKAGE_MANIFEST_FILE: &str = "mod.json";

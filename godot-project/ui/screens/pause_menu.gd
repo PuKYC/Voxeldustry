@@ -23,7 +23,6 @@ extends Control
 signal resume_requested
 signal world_list_requested
 signal quit_requested
-signal mods_requested
 signal ui_scale_changed(value: float)
 signal debug_overlay_requested(enabled: bool)
 signal debug_scheme_requested(scheme: int)
@@ -55,7 +54,6 @@ const SETTINGS_SLIDER_HEIGHT := 64.0
 @onready var _main_panel: VBoxContainer = %MainPanel
 @onready var _resume_button: Button = %ResumeButton
 @onready var _settings_button: Button = %SettingsButton
-@onready var _mods_button: Button = %ModsButton
 @onready var _quit_button: Button = %QuitButton
 @onready var _settings_panel: VBoxContainer = %SettingsPanel
 @onready var _back_button: Button = %BackButton
@@ -109,7 +107,6 @@ func _ready() -> void:
 
 	_resume_button.pressed.connect(_on_resume_pressed)
 	_settings_button.pressed.connect(_on_settings_pressed)
-	_mods_button.pressed.connect(mods_requested.emit)
 	_quit_button.pressed.connect(_on_quit_pressed)
 	_back_button.pressed.connect(_on_back_pressed)
 	_scale_slider.value_changed.connect(_on_scale_value_changed)
@@ -558,16 +555,6 @@ func _on_settings_pressed() -> void:
 
 func _on_back_pressed() -> void:
 	_show_page(_main_panel, _resume_button, _settings_button)
-
-
-## 极窄 HUD 放不下独立入口时，仍可在暂停主页打开已装配的 Mod 面板。
-func set_mods_available(available: bool) -> void:
-	if _mods_button.visible == available:
-		return
-	if not available and _mods_button.has_focus():
-		_resume_button.grab_focus()
-	_mods_button.visible = available
-	_rebuild_focus_order()
 
 
 ## 只有真实的存档场景才提供此入口，其他演示场景保留原暂停菜单。

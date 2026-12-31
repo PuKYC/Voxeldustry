@@ -366,13 +366,6 @@ impl BevyAppManager {
         presentation_bridge::mod_payload_table_to_variant(self.session.tables())
     }
 
-    /// Local session descriptors: Array[Dictionary] rows { id, descriptor, actions }.
-    /// Empty before Started and once stopping; never fall back to removed legacy packages.
-    #[func]
-    fn get_active_mod_ui(&self) -> Array<VarDictionary> {
-        presentation_bridge::active_mod_ui_to_variant(self.session.active_ui())
-    }
-
     /// 输入通道表：`Array[{ key, mask, mode, actions }]`。
     ///
     /// 供 Godot 的 BevyInputContext 把 INPUTCAPS 的位掩码翻译成通道级

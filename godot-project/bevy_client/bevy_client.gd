@@ -89,8 +89,6 @@ signal entity_removed(entity: EntityData, reason: int)
 signal bevy_started
 signal bevy_error(code: String, message: String)
 signal bevy_stopped(exit_code: int)
-## 只发布当前已启动世界的 Mod UI 数据和对应的注册表。
-signal mod_ui_changed(snapshot: Dictionary)
 ## 本地控制对象切换（来源：INPUTCAPS 载荷的 local / 实体变化）。
 signal controlled_entity_changed(entity: EntityData)
 ## 输入能力位变化（present = 能力组件并集，available = 当前可用位）。
@@ -124,7 +122,6 @@ var render_alpha: float = 1.0
 var last_error: Dictionary = {}
 var _backend_started := false
 var _input_configured := false
-var _mod_ui_snapshot: Dictionary = {}
 ## 最近一次新建世界的参数，用于同种子/同内容包快速重建调试世界。
 var _last_new_world_options: Dictionary = {}
 var _debug_world := false
@@ -517,7 +514,7 @@ func listen_component(kind: int, callable: Callable) -> void:
 		dispatcher.listen(kind, callable)
 
 
-## 取消 listen_component 的订阅：mod UI 被拒 / 卸载时不能把回调留在 dispatcher 里，
+## 取消 listen_component 的订阅：外部元素被拒 / 卸载时不能把回调留在 dispatcher 里，
 ## 否则后续载荷会打到已经 queue_free 的实例上。
 func unlisten_component(kind: int, callable: Callable) -> void:
 	if dispatcher != null:
@@ -612,29 +609,6 @@ func _on_entity_released(e: EntityData, reason: int) -> void:
 	entity_removed.emit(e, reason)
 
 
-## 后创建的 HUD 读取同一份当前世界快照，不直接向管理节点扫描已安装包。
-func mod_ui_snapshot() -> Dictionary:
-	return _mod_ui_snapshot
-
-
-func _refresh_mod_ui_snapshot() -> void:
-	if not _mgr.has_method("get_active_mod_ui"):
-		return
-	var packages: Array = _mgr.get_active_mod_ui()
-	if packages.is_empty():
-		_set_mod_ui_snapshot({})
-		return
-	_set_mod_ui_snapshot({"packages": packages, "actions": _mgr.get_action_table(),
-		"payloads": _mgr.get_mod_payload_table()})
-
-
-func _set_mod_ui_snapshot(snapshot: Dictionary) -> void:
-	if _mod_ui_snapshot == snapshot:
-		return
-	_mod_ui_snapshot = snapshot
-	mod_ui_changed.emit(snapshot)
-
-
 ## 后端启动 = App 装配完成：此时 Rust 侧已发布全局动作表（含 mod 动作），
 ## 补注册一次，mod 动作才会进 Godot 的 InputMap。
 func _on_bevy_started() -> void:
@@ -648,7 +622,6 @@ func _on_bevy_started() -> void:
 	if enable_input:
 		input.refresh_actions()
 	_sync_gameplay_input_enabled()
-	_refresh_mod_ui_snapshot()
 	bevy_started.emit()
 
 
@@ -680,7 +653,6 @@ func _on_bevy_stopped(exit_code: int) -> void:
 	# 后端停止后不会再有 INPUTCAPS / 字段帧：先清空，再通知外部。
 	_reset_field_state()
 	input_context.reset()
-	_set_mod_ui_snapshot({})
 	bevy_stopped.emit(exit_code)
 
 

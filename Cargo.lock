@@ -2209,7 +2209,6 @@ dependencies = [
  "fixed",
  "game-engine",
  "gungraun",
- "libc",
  "rand_core",
  "rand_pcg",
  "rstar 0.13.0",

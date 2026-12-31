@@ -16,7 +16,6 @@ use game_engine::residency::MemorySoftLimitHandle;
 use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::dev::demo::DemoPlugin;
 use crate::mods::{default_core_mods, CoreMods};
-use crate::package::{collect_active_mod_ui, ActiveModUi};
 use crate::rules::RuleTraceHandle;
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::ObjectTablesHandle;
@@ -95,8 +94,6 @@ pub struct BevyBackendConfig {
     /// Some 时空列表表示「一个可选插件都不装」，不是「用默认」；未知 id 在启动阶段
     /// 结构化失败（ModuleBuildFailure + bev_error），不会 panic。
     pub plugins: Option<Vec<String>>,
-    /// Optional local UI snapshot sink. Consume only after this runner reports Started.
-    pub active_mod_ui_tx: Option<Sender<Vec<ActiveModUi>>>,
     /// 运行期规则诊断的控制/快照句柄（Godot 写、Bevy 在 `Last` 同步）。
     ///
     /// None 时默认关闭：不插入 `RuleTrace`、不记录任何诊断条目。
@@ -121,7 +118,6 @@ impl Default for BevyBackendConfig {
             object_tables: None,
             mods: default_core_mods(),
             plugins: None,
-            active_mod_ui_tx: None,
             rule_trace: None,
         }
     }
@@ -230,11 +226,6 @@ impl BevyBackendConfig {
             });
         } else if self.enable_demo {
             app.add_plugins(DemoPlugin);
-        }
-        if let Some(tx) = &self.active_mod_ui_tx {
-            // Directory mod assembly is gone, so legacy mode exposes no package UI rows.
-            // Only stage here. The first app update still has to accept/initialize the world.
-            let _ = tx.try_send(collect_active_mod_ui(&[]));
         }
     }
 }

@@ -47,7 +47,7 @@ func run() -> void:
 	for method in [
 		"start_bevy_compiled_survival_with_options", "restore_bevy_compiled_survival",
 		"request_save_bytes", "take_save_bytes", "take_field_frame",
-		"get_action_table", "get_mod_payload_table", "get_active_mod_ui",
+		"get_action_table", "get_mod_payload_table",
 		"request_stop", "stop_bevy", "is_bevy_running",
 	]:
 		_check(_manager.has_method(method), "native node exposes %s()" % method)
@@ -56,7 +56,7 @@ func run() -> void:
 	for removed_method in [
 		"scan_mod_packages", "verify_mod", "verify_mods", "get_param_schema",
 		"get_world_param_schema", "preview_bevy_survival",
-		"preview_bevy_survival_with_options",
+		"preview_bevy_survival_with_options", "get_active_mod_ui",
 	]:
 		_check(not _manager.has_method(removed_method),
 			"native node no longer exposes legacy %s()" % removed_method)
@@ -85,9 +85,6 @@ func run() -> void:
 		"session action table exposes core jump action with a nonzero bit")
 	_check(_manager.get_mod_payload_table() is Array,
 		"session mod payload table is an array")
-	var active_ui: Variant = _manager.get_active_mod_ui()
-	_check(active_ui is Array and (active_ui as Array).is_empty(),
-		"compiled survival does not expose legacy mod UI")
 
 	var field_frame := await _wait_field_frame()
 	if field_frame.is_empty():

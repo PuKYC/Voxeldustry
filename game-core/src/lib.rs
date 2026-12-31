@@ -44,7 +44,7 @@ pub mod input;
 /// 中立扩展字段袋（逻辑侧容器，见模块文档的分层说明）。
 pub mod logic_ext;
 pub mod mods;
-/// 目录式 mod 包解析与数据模型（旧目录包装配入口已删除，保留解析/校验/测试与共享 UI 数据）。
+/// 目录式 mod 包解析与数据模型（旧目录包装配入口与 UI sidecar 已删除，保留解析/校验/测试）。
 pub mod package;
 /// 通用装配前参数 schema 数据模型（不绑定已删除的目录包扫描 FFI）。
 pub mod param_schema;

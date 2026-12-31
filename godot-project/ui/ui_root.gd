@@ -62,7 +62,6 @@ const DEBUG_OVERLAY_SCRIPT := preload("res://ui/debug/hud_debug_overlay.gd")
 var client: Node = null
 var registry := HudRegistry.new()
 var action_host: ActionButtonHost = null
-var mod_ui: ModUiHost
 var pause_menu: Control = null
 var touch_controls: Control = null
 var debug_overlay: Control = null
@@ -99,7 +98,6 @@ func _ready() -> void:
 	_instantiate_optional()
 	_register_builtin_widgets()
 	_setup_action_buttons()
-	_setup_mod_ui()
 	_connect_viewport()
 	_sync_play_overlay()
 	_initialized = true
@@ -271,31 +269,6 @@ func _setup_action_buttons() -> void:
 			client.input_capabilities_changed.connect(_on_input_capabilities_changed)
 
 
-func _setup_mod_ui() -> void:
-	if client == null or not client.has_signal("mod_ui_changed") or not client.has_method("mod_ui_snapshot"):
-		return
-	mod_ui = ModUiHost.new()
-	mod_ui.name = "ModUiHost"
-	add_child(mod_ui)
-	mod_ui.open_changed.connect(_on_mod_drawer_changed)
-	if pause_menu != null:
-		mod_ui.availability_changed.connect(pause_menu.set_mods_available)
-		pause_menu.mods_requested.connect(_open_mods_from_pause)
-	mod_ui.setup(self, _root, registry, action_host, _slots["top_end"] as HudSlot, client)
-
-
-func _open_mods_from_pause() -> void:
-	if mod_ui.has_entries() and UiState.is_menu_open():
-		close_pause_menu()
-		mod_ui.open()
-
-
-func _on_mod_drawer_changed(open: bool) -> void:
-	if open and action_host != null:
-		action_host.release_all()
-	_sync_play_overlay()
-
-
 func _on_input_capabilities_changed(_present: int, _available: int) -> void:
 	if action_host != null:
 		action_host.refresh()
@@ -416,8 +389,6 @@ func _update_safe_area() -> void:
 	UiState.safe_insets = insets
 	if pause_menu != null:
 		pause_menu.set_safe_insets(insets)
-	if mod_ui != null:
-		mod_ui.refresh_insets()
 	if _safe == null:
 		return
 	# 边距看平台不看方案：平板接键盘时界面不该因为 scheme 抖动而跳变。
@@ -532,22 +503,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 		_handle_menu_back()
 		return
-	if mod_ui != null and _is_mods_shortcut(event) and mod_ui.toggle():
-		get_viewport().set_input_as_handled()
-		return
 	if event is InputEventKey:
 		var key_event := event as InputEventKey
 		if key_event.pressed and not key_event.echo and key_event.physical_keycode == KEY_F3:
 			_toggle_debug_overlay()
 			get_viewport().set_input_as_handled()
-
-
-func _is_mods_shortcut(event: InputEvent) -> bool:
-	if not event.is_pressed() or event.is_echo():
-		return false
-	if event is InputEventKey:
-		return event.physical_keycode == KEY_F4 or (event.physical_keycode == 0 and event.keycode == KEY_F4)
-	return event is InputEventJoypadButton and event.button_index == JOY_BUTTON_Y
 
 
 func _notification(what: int) -> void:
@@ -557,9 +517,6 @@ func _notification(what: int) -> void:
 
 ## Esc / 手柄取消 / Android 返回共用同一层级，先返回上页再恢复游戏。
 func _handle_menu_back() -> void:
-	if mod_ui != null and mod_ui.is_open():
-		mod_ui.close()
-		return
 	if not UiState.is_menu_open():
 		open_pause_menu()
 	elif pause_menu == null or not pause_menu.handle_back():
@@ -570,8 +527,6 @@ func open_pause_menu() -> void:
 	if UiState.is_menu_open():
 		return
 	UiState.set_menu_open(true)
-	if mod_ui != null:
-		mod_ui.close()
 	_discard_gameplay_input()
 	if not UiState.has_scheme(UiState.Scheme.TOUCH):
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -635,7 +590,7 @@ func _get_manager() -> Node:
 
 
 func _sync_play_overlay() -> void:
-	var obstructed := UiState.is_menu_open() or (is_instance_valid(mod_ui) and mod_ui.is_open())
+	var obstructed := UiState.is_menu_open()
 	var touch := UiState.has_scheme(UiState.Scheme.TOUCH)
 	if touch_controls != null:
 		touch_controls.visible = touch and not obstructed

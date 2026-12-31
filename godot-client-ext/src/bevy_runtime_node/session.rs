@@ -4,35 +4,11 @@ use game_core::bevy_backend::{
     run_bevy_backend, BevyBackendConfig, BevyControlMsg, BevyLifecycleMsg, CompiledSurvivalLaunch,
     FromBevy,
 };
-use game_core::package::ActiveModUi;
 use game_core::presentation::semantics::SemanticRegistry;
 use game_core::rules::RuleTraceHandle;
 use game_core::spec::{ClientBridge, SessionTables};
 use game_core::static_data::ObjectTablesHandle;
 use std::thread::{self, JoinHandle};
-
-#[derive(Default)]
-enum ModUiSession {
-    #[default]
-    Inactive,
-    Starting(Receiver<Vec<ActiveModUi>>),
-    Started(Vec<ActiveModUi>),
-}
-
-impl ModUiSession {
-    fn mark_started(&mut self) {
-        if let Self::Starting(rx) = self {
-            *self = Self::Started(rx.try_recv().unwrap_or_default());
-        }
-    }
-
-    fn rows(&self) -> &[ActiveModUi] {
-        match self {
-            Self::Started(rows) => rows,
-            Self::Inactive | Self::Starting(_) => &[],
-        }
-    }
-}
 
 #[derive(Default)]
 pub(super) struct BackendSession {
@@ -62,8 +38,6 @@ pub(super) struct BackendSession {
 
     /// 输入 / 表现通道（与后台线程共享同一组 `Arc` 句柄）。
     bridge: Option<ClientBridge>,
-
-    mod_ui: ModUiSession,
 }
 
 impl BackendSession {
@@ -86,13 +60,6 @@ impl BackendSession {
     // 发出停止请求不等于线程已回收。
     pub(super) fn is_running(&self) -> bool {
         self.worker.is_some()
-    }
-
-    pub(super) fn active_ui(&self) -> &[ActiveModUi] {
-        if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
-            return &[];
-        }
-        self.mod_ui.rows()
     }
 
     /// 候选会话只有启动成功后才能替换当前会话。
@@ -137,9 +104,6 @@ impl BackendSession {
             next.pending_objects = None;
             next.candidate_objects = Some(ObjectTablesHandle::default());
             config.object_tables = next.candidate_objects.clone();
-            let (ui_tx, ui_rx) = bounded(1);
-            config.active_mod_ui_tx = Some(ui_tx);
-            next.mod_ui = ModUiSession::Starting(ui_rx);
             thread::spawn(move || {
                 run_bevy_backend(control, life, id, config, bridge);
             })
@@ -156,7 +120,6 @@ impl BackendSession {
             let (objects_tx, objects_rx) = bounded(1);
             next.candidate_objects = None;
             next.pending_objects = Some(objects_rx);
-            next.mod_ui = ModUiSession::Inactive;
             thread::spawn(move || {
                 let _ = game_core::bevy_backend::run_bevy_backend_compiled_survival_with_tables_for_launch(
                     control, life, id, bridge, tables, objects_tx, launch,
@@ -216,7 +179,6 @@ impl BackendSession {
                 self.tables = tables.expect("checked above");
                 self.objects = objects.expect("checked above");
                 self.accepting_input = self.to_bevy.is_some();
-                self.mod_ui.mark_started();
             }
             BevyLifecycleMsg::Error { .. } => self.deactivate(),
             BevyLifecycleMsg::Stopped(_) => self.finish(),
@@ -268,7 +230,6 @@ impl BackendSession {
         self.save_reply = None;
         self.candidate_objects = None;
         self.accepting_input = false;
-        self.mod_ui = ModUiSession::Inactive;
     }
 
     pub(super) fn request_shutdown(&mut self) {
@@ -372,27 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn mod_ui_session_only_reveals_rows_after_started() {
-        let (tx, rx) = bounded(1);
-        let mut state = ModUiSession::Starting(rx);
-        tx.send(vec![ActiveModUi {
-            id: "fishing".into(),
-            descriptor: "{}".into(),
-            actions: vec!["cast_line".into()],
-        }])
-        .unwrap();
-        assert!(state.rows().is_empty(), "assembly alone does not expose UI");
-        state.mark_started();
-        assert_eq!(state.rows()[0].id, "fishing");
-        state = ModUiSession::Inactive;
-        state.mark_started();
-        assert!(
-            state.rows().is_empty(),
-            "stopped/failed/remote state has no UI"
-        );
-    }
-
-    #[test]
     fn request_once_then_join_preserves_queued_stop() {
         let (tx, rx) = unbounded();
         let (events, incoming) = unbounded();
@@ -422,7 +362,6 @@ mod tests {
             to_bevy: Some(tx),
             from_bevy: Some(incoming),
             bridge: None,
-            mod_ui: ModUiSession::Inactive,
             tables: Default::default(),
             pending: None,
             pending_objects: None,
@@ -451,7 +390,6 @@ mod tests {
             from_bevy: Some(incoming),
             bridge: Some(ClientBridge::with_semantics(1, SemanticRegistry::new())),
             to_bevy: None,
-            mod_ui: ModUiSession::Inactive,
             tables: Default::default(),
             pending: None,
             pending_objects: None,
@@ -504,7 +442,6 @@ mod tests {
             to_bevy: Some(unbounded().0),
             from_bevy: Some(incoming),
             bridge: Some(ClientBridge::with_semantics(3, SemanticRegistry::new())),
-            mod_ui: ModUiSession::Inactive,
             tables: Default::default(),
             pending: Some(tables_rx),
             pending_objects: Some(objects_rx),
@@ -517,10 +454,6 @@ mod tests {
         assert!(
             !session.objects.reload_enabled(),
             "必须复用后台回传的真实对象表句柄，不能伪造默认句柄"
-        );
-        assert!(
-            matches!(session.mod_ui, ModUiSession::Inactive),
-            "编译生存不暴露旧 mod UI"
         );
         session.shutdown_blocking();
     }
@@ -560,7 +493,6 @@ mod tests {
             to_bevy: Some(ctrl_tx),
             from_bevy: Some(incoming),
             bridge: Some(ClientBridge::with_semantics(9, SemanticRegistry::new())),
-            mod_ui: ModUiSession::Inactive,
             tables: Default::default(),
             pending: Some(tables_rx),
             pending_objects: Some(objects_rx),

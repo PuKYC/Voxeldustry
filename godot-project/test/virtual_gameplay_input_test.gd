@@ -13,7 +13,7 @@ class InputRecorder extends RefCounted:
 	func get_action_table() -> Array:
 		var table := []
 		for action: String in ["move_forward", "move_back", "move_left", "move_right", "sprint",
-				"attack", "break_block", "jump", "interact", "mod_test_button", "mod_test_hold"]:
+				"attack", "break_block", "jump", "interact"]:
 			table.append({"name": action})
 		return table
 
@@ -55,8 +55,6 @@ func _initialize() -> void:
 
 func _run() -> void:
 	UiState.reset()
-	_bind_action("mod_test_button", KEY_K)
-	_bind_action("mod_test_hold", KEY_J)
 	_input.setup(_recorder, SOURCE_ID)
 	_bind_action("move_forward", KEY_UP)
 	var client := StubClient.new()
@@ -67,7 +65,6 @@ func _run() -> void:
 	_test_virtual_owners()
 	_test_pulse()
 	_test_physical_context()
-	_test_physical_mod_modes()
 	_test_physical_rearm_multiple_bindings()
 	_test_physical_taps_after_gate()
 	await _test_menu()
@@ -196,50 +193,11 @@ func _test_physical_context() -> void:
 	_input.set_input_context(null)
 
 
-func _test_physical_mod_modes() -> void:
-	_input.set_mod_action_modes({"mod_test_button": "toggle", "mod_test_hold": "hold", "jump": "button"})
-	_key(KEY_K, true)
-	_key(KEY_J, true)
-	_key(KEY_SPACE, true)
-	_sample()
-	_action("mod_test_button", false, true, true, "physical mod toggle binding uses pulse")
-	_action("mod_test_hold", true, true, false, "physical mod hold binding remains held")
-	_action("jump", true, true, false, "mod mode cannot override core hold")
-	_input.on_mouse_motion(Vector2(8, 7))
-	_input.set_physical_input_blocked(true)
-	_input.on_mouse_motion(Vector2(6, 5))
-	_input.on_look_delta(Vector2(2, 3))
-	_input.pulse_virtual_action(11, "mod_test_button")
-	_sample()
-	_action("mod_test_button", false, true, true, "blocked physical input still accepts virtual mod pulse")
-	_action("mod_test_hold", false, false, true, "drawer releases physical mod hold")
-	_action("jump", false, false, true, "drawer releases physical core hold")
-	_check(_recorder.last.look == Vector2(2, 3), "drawer drops only physical look")
-	_input.set_physical_input_blocked(false)
-	_sample()
-	_action("mod_test_button", false, false, false, "closing drawer does not replay held toggle")
-	_action("jump", false, false, false, "closing drawer does not replay held physical jump")
-	_key(KEY_K, false)
-	_key(KEY_J, false)
-	_key(KEY_SPACE, false)
-	# Release and fresh down can arrive before the next sample.
-	_key(KEY_K, true)
-	_key(KEY_SPACE, true)
-	_sample()
-	_action("mod_test_button", false, true, true, "toggle works after real physical release and re-press")
-	_action("jump", true, true, false, "core hold works after real physical release and re-press")
-	_key(KEY_K, false)
-	_key(KEY_SPACE, false)
-	_sample()
-	_action("mod_test_button", false, false, false, "mod toggle physical release has no duplicate edges")
-	_input.set_mod_action_modes({})
-
-
 func _test_physical_rearm_multiple_bindings() -> void:
 	_key(KEY_W, true)
 	_key(KEY_UP, true)
-	_input.set_physical_input_blocked(true)
-	_input.set_physical_input_blocked(false)
+	_input.set_gameplay_input_enabled(false)
+	_input.set_gameplay_input_enabled(true)
 	_key(KEY_W, false)
 	_key(KEY_W, true)
 	_sample()
@@ -259,22 +217,20 @@ func _test_physical_rearm_multiple_bindings() -> void:
 
 
 func _test_physical_taps_after_gate() -> void:
-	_input.set_mod_action_modes({"mod_test_button": "button"})
-	_key(KEY_K, true)
-	_key(KEY_K, false)
-	_input.set_physical_input_blocked(true)
-	_key(KEY_K, true)
-	_key(KEY_K, false)
-	_input.set_physical_input_blocked(false)
+	_key(KEY_SPACE, true)
+	_key(KEY_SPACE, false)
+	_input.set_gameplay_input_enabled(false)
+	_key(KEY_SPACE, true)
+	_key(KEY_SPACE, false)
+	_input.set_gameplay_input_enabled(true)
 	_sample()
-	_action("mod_test_button", false, false, false, "discard native taps before and during the gate")
-	_key(KEY_K, true)
-	_key(KEY_K, false)
+	_action("jump", false, false, false, "discard native taps before and during the gate")
+	_key(KEY_SPACE, true)
+	_key(KEY_SPACE, false)
 	_sample()
-	_action("mod_test_button", false, true, true, "a fresh native tap in the same frame still pulses")
+	_action("jump", false, true, true, "a fresh native tap in the same frame still pulses")
 	_sample()
-	_action("mod_test_button", false, false, false, "fresh native tap does not replay at the next sample")
-	_input.set_mod_action_modes({})
+	_action("jump", false, false, false, "fresh native tap does not replay at the next sample")
 
 
 func _test_menu() -> void:
