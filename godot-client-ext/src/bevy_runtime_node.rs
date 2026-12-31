@@ -190,15 +190,49 @@ impl BevyAppManager {
     /// 默认入口（[`start_bevy`](Self::start_bevy) 等）保持不变。
     #[func]
     fn start_bevy_compiled_survival(&mut self) {
-        self.session
-            .launch_compiled_survival(self.semantics.clone(), None);
+        self.session.launch_compiled_survival(
+            self.semantics.clone(),
+            CompiledSurvivalLaunch::New(CompiledWorldOptions::default()),
+        );
     }
 
-    /// 恢复由 Godot 读取的快照。无效数据由候选后端拒绝，不会新建空世界。
+    /// 新建编译生存世界并提供 API4 内容包目录与种子。
+    ///
+    /// 负种子直接拒绝并通过 `bev_error` 报告；内容包由候选后端按 API4 严格校验，
+    /// 失败不会替换当前会话。
+    #[func]
+    fn start_bevy_compiled_survival_with_options(
+        &mut self,
+        packages: PackedStringArray,
+        world_seed: i64,
+    ) {
+        let Ok(seed) = u64::try_from(world_seed) else {
+            self.emit_error(
+                "compiled_survival.world_params".into(),
+                "世界种子必须是非负整数".to_string(),
+            );
+            return;
+        };
+        let content_packages: Vec<PathBuf> = presentation_bridge::packed_strings_to_vec(&packages)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        self.session.launch_compiled_survival(
+            self.semantics.clone(),
+            CompiledSurvivalLaunch::New(CompiledWorldOptions {
+                content_packages,
+                seed,
+            }),
+        );
+    }
+
+    /// 恢复由 Godot 读取的快照；冻结定义与参数全部来自存档，不读取当前内容包。
     #[func]
     fn restore_bevy_compiled_survival(&mut self, data: PackedByteArray) {
-        self.session
-            .launch_compiled_survival(self.semantics.clone(), Some(data.as_slice().to_vec()));
+        self.session.launch_compiled_survival(
+            self.semantics.clone(),
+            CompiledSurvivalLaunch::Restore(data.as_slice().to_vec()),
+        );
     }
 
     /// 每个会话最多一个未取走的快照，后台在帧间处理。

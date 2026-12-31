@@ -8,7 +8,7 @@ use game_engine::definition::{
     CompiledSimulation, DeclarationFile, Diagnostic, NativeRegistrationError, RuleCapabilities,
     RulePhase,
 };
-use game_engine::modding::{preflight_api4, Api4Error, ManifestInput};
+use game_engine::modding::{preflight_api4, Api4Error, FrozenPackageSet, ManifestInput};
 use game_engine::simulation::{Budget, HostRequestRecord};
 
 use super::native::{core_declaration_file, core_view_file, host_authorization};
@@ -138,13 +138,31 @@ pub fn compile_survival_simulation() -> Result<CompiledSimulation, SurvivalCompi
 pub struct CompiledSurvivalHost {
     simulation: CompiledSimulation,
     budget: Budget,
+    frozen_packages: Option<FrozenPackageSet>,
 }
 
 impl CompiledSurvivalHost {
     /// 使用给定冻结模拟和预算构造宿主选择资源。
     #[must_use]
     pub fn new(simulation: CompiledSimulation, budget: Budget) -> Self {
-        Self { simulation, budget }
+        Self {
+            simulation,
+            budget,
+            frozen_packages: None,
+        }
+    }
+
+    /// 附加可随存档冻结的完整 API4 包定义。
+    #[must_use]
+    pub fn with_frozen_packages(mut self, packages: FrozenPackageSet) -> Self {
+        self.frozen_packages = Some(packages);
+        self
+    }
+
+    /// 本次装配使用的完整冻结包定义（仅由包编译入口提供）。
+    #[must_use]
+    pub fn frozen_packages(&self) -> Option<&FrozenPackageSet> {
+        self.frozen_packages.as_ref()
     }
 
     /// 从内嵌可信 core 声明与 JSONC 规则构造宿主选择资源。

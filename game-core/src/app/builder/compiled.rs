@@ -279,6 +279,20 @@ impl PreparedGame {
         self.commit_compiled_survival(app, host, survival)
     }
 
+    /// 使用调用方从存档冻结定义重新冻结得到的编译生存宿主安装。
+    ///
+    /// 恢复路径不复用当前内容包或内置规则；仅复用同一 profile、Actor、对象表与
+    /// 目标 App 预检。宿主必须在写入前完成编译，失败不修改目标 `App`。
+    pub(crate) fn install_compiled_survival_with_host(
+        self,
+        app: &mut App,
+        host: CompiledSurvivalHost,
+        survival: bool,
+    ) -> Result<u64, CompiledSurvivalInstallError> {
+        self.preflight_compiled_survival_without_rules(app)?;
+        self.commit_compiled_survival(app, host, survival)
+    }
+
     /// 预检与宿主编译全部成功后的一次性提交；失败路径不会走到这里。
     fn commit_compiled_survival(
         self,
@@ -302,7 +316,22 @@ impl PreparedGame {
         preflight_compiled_app(app, self.definition.profile())
     }
 
+    fn preflight_compiled_survival_without_rules(
+        &self,
+        app: &App,
+    ) -> Result<(), CompiledSurvivalInstallError> {
+        self.preflight_compiled_profile_with_rules(false)?;
+        preflight_compiled_app(app, self.definition.profile())
+    }
+
     fn preflight_compiled_profile(&self) -> Result<(), CompiledSurvivalInstallError> {
+        self.preflight_compiled_profile_with_rules(true)
+    }
+
+    fn preflight_compiled_profile_with_rules(
+        &self,
+        require_rules: bool,
+    ) -> Result<(), CompiledSurvivalInstallError> {
         let role = self.role();
         if role != ModuleRole::Authority {
             return Err(CompiledSurvivalInstallError::RoleRejected(role));
@@ -344,7 +373,7 @@ impl PreparedGame {
         if self.actor.is_none() {
             return Err(CompiledSurvivalInstallError::MissingActorRuntime);
         }
-        if self.definition.rules().is_none() {
+        if require_rules && self.definition.rules().is_none() {
             return Err(CompiledSurvivalInstallError::MissingFrozenRules);
         }
         Ok(())

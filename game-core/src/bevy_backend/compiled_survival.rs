@@ -1,8 +1,8 @@
 //! 新版编译生存的独立后台启动入口（流式地形、离线权威，调用方负责快照文件）。
 //!
-//! 本入口先装配固定的非体素 profile，准备阶段在内存中冻结生存定义，
-//! 再由 [`PreparedGame::install_compiled_survival`] 转换为可信 API4 生存宿主，
-//! 再装配编译流式地形，不接旧存档或旧规则执行器。
+//! 本入口先装配固定的非体素 profile，新建时把 Godot 提供的内容包目录与种子
+//! 交给 API4 预检/依赖解析/能力约束并冻结完整模拟定义；恢复时只从存档冻结定义
+//! 重新冻结，不读取当前内容包。随后装配编译流式地形，不接旧存档或旧规则执行器。
 //!
 //! 启动时新建或恢复本地玩家（稳定 ID、Actor 实例、生存状态），并复用
 //! `PresentationPlugin` / `CoreRequiredPerception` 的既有权限门控发布可见字段；
@@ -10,6 +10,7 @@
 //! `install_field_publish` 发布到 `ClientBridge` 字段单槽。
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use bevy::prelude::*;
@@ -45,6 +46,8 @@ use crate::presentation::PresentedTransform;
 use crate::privacy::{CoreRequiredPerception, ExactHealth, PerceptionMask};
 use crate::rules::source::Options as RuleOptions;
 use crate::rules::{Hunger, SurvivalDefaults};
+use crate::simulation_rules::frozen::{self, CompiledWorldParams};
+use crate::simulation_rules::packages::compile_survival_from_frozen;
 use crate::simulation_rules::CompiledSurvivalHost;
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::prototype::{Prototype, PrototypeId, PROTOTYPE_PLAYER};
@@ -83,6 +86,40 @@ const LOCAL_PLAYER_PERCEPTION: u32 = 0b0001;
 /// 单机权威直通投影的固定本地观察者。
 const LOCAL_OBSERVER: ObserverId = ObserverId::new(1);
 
+/// 新建编译生存世界的输入：API4 内容包目录与世界生成参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledWorldOptions {
+    /// API4 内容包目录；只读包内普通文件，不加载脚本或可执行代码。
+    pub content_packages: Vec<PathBuf>,
+    /// 世界生成种子。
+    pub seed: u64,
+}
+
+impl Default for CompiledWorldOptions {
+    fn default() -> Self {
+        Self {
+            content_packages: Vec::new(),
+            seed: frozen::DEFAULT_WORLD_SEED,
+        }
+    }
+}
+
+impl CompiledWorldOptions {
+    fn params(&self) -> CompiledWorldParams {
+        CompiledWorldParams {
+            seed: self.seed,
+            ..CompiledWorldParams::default()
+        }
+    }
+}
+
+/// 编译生存启动模式：新建（带内容包/参数）或从完整存档恢复。
+#[derive(Clone, Debug)]
+pub enum CompiledSurvivalLaunch {
+    New(CompiledWorldOptions),
+    Restore(Vec<u8>),
+}
+
 struct CompiledSessionOutputs {
     tables_tx: Sender<SessionTables>,
     objects_tx: Sender<ObjectTablesHandle>,
@@ -91,7 +128,7 @@ struct CompiledSessionOutputs {
 struct CompiledSurvivalModule {
     field_slot: FieldFrameSlot,
     outputs: Option<CompiledSessionOutputs>,
-    save: Option<Vec<u8>>,
+    launch: CompiledSurvivalLaunch,
     install: InstallPlugins,
 }
 
@@ -120,20 +157,70 @@ impl CompiledSurvivalModule {
     fn assemble(&self, app: &mut App) -> Result<(), ModuleBuildFailure> {
         // 编译生存预检要求目标 App 已有固定步时钟；runner 之后会按同一 60 Hz 写入。
         app.insert_resource(Time::<Fixed>::from_hz(COMPILED_SURVIVAL_HZ));
-        let prepared = CoreGameBuilder::new(default_core_mods(), &BTreeMap::new())
-            .profile(COMPILED_SURVIVAL_PROFILE)
-            .offline_rule_options(RuleOptions::survival(true))
-            .try_prepare()
-            .map_err(|error| ModuleBuildFailure {
-                code: error.code().to_owned(),
-                message: format!("编译生存准备失败：{error}"),
-            })?;
-        prepared
-            .install_compiled_survival(app)
-            .map_err(|error| ModuleBuildFailure {
-                code: error.code().to_owned(),
-                message: format!("编译生存装配失败：{error}"),
-            })?;
+        let (params, mut restore_packet) = match &self.launch {
+            CompiledSurvivalLaunch::New(options) => {
+                let prepared = CoreGameBuilder::new(default_core_mods(), &BTreeMap::new())
+                    .profile(COMPILED_SURVIVAL_PROFILE)
+                    .offline_rule_options(RuleOptions::survival(true))
+                    .try_prepare()
+                    .map_err(|error| ModuleBuildFailure {
+                        code: error.code().to_owned(),
+                        message: format!("编译生存准备失败：{error}"),
+                    })?;
+                prepared
+                    .install_compiled_survival_with_packages(
+                        app,
+                        &options.content_packages,
+                        game_engine::simulation::Budget::default(),
+                    )
+                    .map_err(|error| ModuleBuildFailure {
+                        code: error.code().to_owned(),
+                        message: format!("编译生存装配失败：{error}"),
+                    })?;
+                (options.params(), None)
+            }
+            CompiledSurvivalLaunch::Restore(save) => {
+                let mut packet =
+                    packet::Packet::decode(save).map_err(|error| ModuleBuildFailure {
+                        code: "compiled_survival.save_decode".to_owned(),
+                        message: format!("编译生存快照解码失败：{error}"),
+                    })?;
+                let saved = frozen::take_from_snapshot(&mut packet.snapshot).map_err(|error| {
+                    ModuleBuildFailure {
+                        code: "compiled_survival.definition".to_owned(),
+                        message: format!("编译生存冻结模拟定义无效：{error}"),
+                    }
+                })?;
+                let host = compile_survival_from_frozen(
+                    &saved.packages,
+                    game_engine::simulation::Budget::default(),
+                )
+                .map_err(|error| ModuleBuildFailure {
+                    code: "compiled_survival.definition".to_owned(),
+                    message: format!("编译生存冻结模拟定义装配失败：{error}"),
+                })?;
+                if packet.snapshot.definition != host.simulation().simulation_identity_bytes() {
+                    return Err(ModuleBuildFailure {
+                        code: "compiled_survival.definition_mismatch".to_owned(),
+                        message: "存档冻结模拟定义与当前运行时不兼容（定义身份不匹配）".to_string(),
+                    });
+                }
+                let prepared = CoreGameBuilder::new(default_core_mods(), &BTreeMap::new())
+                    .profile(COMPILED_SURVIVAL_PROFILE)
+                    .try_prepare()
+                    .map_err(|error| ModuleBuildFailure {
+                        code: error.code().to_owned(),
+                        message: format!("编译生存准备失败：{error}"),
+                    })?;
+                prepared
+                    .install_compiled_survival_with_host(app, host, true)
+                    .map_err(|error| ModuleBuildFailure {
+                        code: error.code().to_owned(),
+                        message: format!("编译生存装配失败：{error}"),
+                    })?;
+                (saved.params, Some(packet))
+            }
+        };
         let simulation = app
             .world()
             .get_resource::<CompiledSurvivalHost>()
@@ -143,18 +230,15 @@ impl CompiledSurvivalModule {
             })?
             .simulation()
             .clone();
-        local_world::install(app)?;
+        let config = params.streaming_config();
+        local_world::install(app, config)?;
         (self.install)(app).map_err(|message| ModuleBuildFailure {
             code: "compiled_survival.plugin".into(),
             message,
         })?;
-        let (dynamic, player_id) = if let Some(save) = &self.save {
-            let packet = packet::Packet::decode(save).map_err(|error| ModuleBuildFailure {
-                code: "compiled_survival.save_decode".to_owned(),
-                message: format!("编译生存快照解码失败：{error}"),
-            })?;
+        let (dynamic, player_id) = if let Some(packet) = restore_packet.take() {
             let dynamic =
-                local_world::restore(app, packet).map_err(|error| ModuleBuildFailure {
+                local_world::restore(app, packet, config).map_err(|error| ModuleBuildFailure {
                     code: "compiled_survival.restore".to_owned(),
                     message: format!("编译生存快照恢复失败：{error}"),
                 })?;
@@ -172,7 +256,7 @@ impl CompiledSurvivalModule {
                         message: format!("编译生存动态字段绑定失败：{error}"),
                     }
                 })?;
-            let position = local_world::create(app.world_mut())?;
+            let position = local_world::create(app.world_mut(), config)?;
             let player_id =
                 spawn_compiled_player(app.world_mut(), position).map_err(|message| {
                     ModuleBuildFailure {
@@ -322,9 +406,16 @@ pub fn run_bevy_backend_compiled_survival_with_plugins(
         session,
         bridge,
         None,
-        save,
+        launch_from_save(save),
         Box::new(install),
     )
+}
+
+fn launch_from_save(save: Option<Vec<u8>>) -> CompiledSurvivalLaunch {
+    match save {
+        Some(bytes) => CompiledSurvivalLaunch::Restore(bytes),
+        None => CompiledSurvivalLaunch::New(CompiledWorldOptions::default()),
+    }
 }
 
 /// 与 [`run_bevy_backend_compiled_survival`] 相同，并在 `Started` 前回传真实会话表
@@ -342,6 +433,28 @@ pub fn run_bevy_backend_compiled_survival_with_tables(
     objects_tx: Sender<ObjectTablesHandle>,
     save: Option<Vec<u8>>,
 ) -> ExitCode {
+    run_bevy_backend_compiled_survival_with_tables_for_launch(
+        ctrl_rx,
+        life_tx,
+        session,
+        bridge,
+        tables_tx,
+        objects_tx,
+        launch_from_save(save),
+    )
+}
+
+/// 接受显式新建参数（API4 内容包与种子）或恢复存档的会话入口。
+#[allow(clippy::too_many_arguments)]
+pub fn run_bevy_backend_compiled_survival_with_tables_for_launch(
+    ctrl_rx: Receiver<BevyControlMsg>,
+    life_tx: Sender<FromBevy>,
+    session: u64,
+    bridge: ClientBridge,
+    tables_tx: Sender<SessionTables>,
+    objects_tx: Sender<ObjectTablesHandle>,
+    launch: CompiledSurvivalLaunch,
+) -> ExitCode {
     run_compiled_survival(
         ctrl_rx,
         life_tx,
@@ -351,7 +464,7 @@ pub fn run_bevy_backend_compiled_survival_with_tables(
             tables_tx,
             objects_tx,
         }),
-        save,
+        launch,
         Box::new(|_| Ok(())),
     )
 }
@@ -362,7 +475,7 @@ fn run_compiled_survival(
     session: u64,
     bridge: ClientBridge,
     outputs: Option<CompiledSessionOutputs>,
-    save: Option<Vec<u8>>,
+    launch: CompiledSurvivalLaunch,
     install: InstallPlugins,
 ) -> ExitCode {
     let field_slot = bridge.field_frame_slot();
@@ -374,7 +487,7 @@ fn run_compiled_survival(
         CompiledSurvivalModule {
             field_slot,
             outputs,
-            save,
+            launch,
             install,
         },
         bridge,
@@ -387,16 +500,21 @@ fn run_compiled_survival(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use game_engine::actor::ActorInstance;
     use game_engine::backend::BevyLifecycleMsg;
+    use game_engine::definition::FieldValue;
     use game_engine::simulation::SimulationState;
 
     use crate::privacy::PerceptionMask;
     use crate::rules::{RuleFault, RuleSaveSession, RuleTick};
+    use crate::simulation_rules::frozen;
     use crate::simulation_rules::CompiledSurvivalHost;
-    use crate::world::{ActivePlugins, SaveRoot, StreamingWorldPlugin, WorldPlugin};
+    use crate::world::{ActivePlugins, SaveRoot, StreamingWorldPlugin, WorldPlugin, WorldSeed};
 
     fn assert_no_legacy_runtime(app: &App) {
         let world = app.world();
@@ -594,6 +712,13 @@ mod tests {
     }
 
     fn build_compiled_app(session: u64, save: Option<Vec<u8>>) -> (App, ClientBridge) {
+        build_compiled_app_with_launch(session, launch_from_save(save))
+    }
+
+    fn build_compiled_app_with_launch(
+        session: u64,
+        launch: CompiledSurvivalLaunch,
+    ) -> (App, ClientBridge) {
         let bridge = ClientBridge::new(session);
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
@@ -607,7 +732,7 @@ mod tests {
         CompiledSurvivalModule {
             field_slot: bridge.field_frame_slot(),
             outputs: None,
-            save,
+            launch,
             install: Box::new(|_| Ok(())),
         }
         .build(&mut app);
@@ -843,5 +968,358 @@ mod tests {
             query.iter(world).count()
         };
         assert_eq!(count, 0, "恢复失败不得回退出生新玩家");
+    }
+
+    fn capture_save(app: &mut App) -> Vec<u8> {
+        let encode = app
+            .world()
+            .get_resource::<backend::SaveEncoder>()
+            .expect("编译生存必须注册 SaveEncoder")
+            .0;
+        encode(app.world_mut()).expect("导出编译生存快照")
+    }
+
+    fn local_player_count(app: &mut App) -> usize {
+        let world = app.world_mut();
+        let mut query = world.query_filtered::<Entity, With<LocalPlayer>>();
+        query.iter(world).count()
+    }
+
+    static TEMP_PACKAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TempLabPackage {
+        path: PathBuf,
+    }
+
+    impl TempLabPackage {
+        fn new(label: &str) -> Self {
+            let sequence = TEMP_PACKAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "voxeldustry-compiled-survival-{}-{label}-{nanos}-{sequence}",
+                std::process::id()
+            ));
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../game-engine/tests/fixtures/incubator/lab");
+            copy_dir_all(&fixture, &path).expect("复制 lab 夹具");
+            Self { path }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.path.clone()
+        }
+    }
+
+    impl Drop for TempLabPackage {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn copy_dir_all(source: &Path, target: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(target)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                copy_dir_all(&entry.path(), &target.join(entry.file_name()))?;
+            } else if kind.is_file() {
+                fs::copy(entry.path(), target.join(entry.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn definition_field_default(app: &App, component: &str, field: &str) -> Option<FieldValue> {
+        app.world()
+            .resource::<CompiledSurvivalHost>()
+            .simulation()
+            .definition()
+            .component(component)?
+            .field(field)?
+            .default
+    }
+
+    #[test]
+    fn frozen_definition_restores_after_content_package_removed_or_modified() {
+        let package = TempLabPackage::new("content");
+        let options = CompiledWorldOptions {
+            content_packages: vec![package.path()],
+            seed: 0x5EED,
+        };
+        let (mut source, _) =
+            build_compiled_app_with_launch(61, CompiledSurvivalLaunch::New(options));
+        assert!(source
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .is_none());
+        assert_eq!(source.world().resource::<WorldSeed>().0, 0x5EED);
+        assert!(source
+            .world()
+            .resource::<CompiledSurvivalHost>()
+            .simulation()
+            .definition()
+            .component("lab:thermal")
+            .is_some());
+        {
+            let world = source.world_mut();
+            let player = single_local_player(world);
+            world.entity_mut(player).insert(ExactHealth {
+                current: 23,
+                max: 100,
+            });
+        }
+        let save = capture_save(&mut source);
+        drop(source);
+
+        // 修改磁盘内容包后再恢复：旧存档必须继续使用冻结定义，新世界才使用新内容。
+        let components = package.path().join("data/components.jsonc");
+        let original = fs::read_to_string(&components).expect("读取夹具组件声明");
+        let modified = original.replace("\"default\": 20000", "\"default\": 12345");
+        assert_ne!(modified, original, "测试必须实际修改内容包");
+        fs::write(&components, modified).expect("写入修改后的内容包");
+
+        let (mut restored, _) = build_compiled_app(62, Some(save.clone()));
+        assert!(restored
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .is_none());
+        {
+            let host = restored.world().resource::<CompiledSurvivalHost>();
+            assert!(
+                host.simulation()
+                    .definition()
+                    .component("lab:thermal")
+                    .is_some(),
+                "恢复必须保留存档内的普通内容包定义"
+            );
+            assert!(
+                host.simulation().rules().rule("lab:heat").is_some(),
+                "恢复必须保留存档内的普通内容包规则"
+            );
+        }
+        assert_eq!(
+            definition_field_default(&restored, "lab:thermal", "current_mc"),
+            Some(FieldValue::I32(20_000)),
+            "修改内容包不得影响已有存档"
+        );
+        assert_eq!(restored.world().resource::<WorldSeed>().0, 0x5EED);
+        {
+            let world = restored.world_mut();
+            let player = single_local_player(world);
+            assert_eq!(
+                world.get::<ExactHealth>(player),
+                Some(&ExactHealth {
+                    current: 23,
+                    max: 100
+                })
+            );
+        }
+        drop(restored);
+
+        let (mut new_world, _) = build_compiled_app_with_launch(
+            63,
+            CompiledSurvivalLaunch::New(CompiledWorldOptions {
+                content_packages: vec![package.path()],
+                seed: 0x5EED,
+            }),
+        );
+        assert!(new_world
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .is_none());
+        assert_eq!(
+            definition_field_default(&new_world, "lab:thermal", "current_mc"),
+            Some(FieldValue::I32(12_345)),
+            "新世界应使用修改后的内容包"
+        );
+        drop(new_world);
+
+        // 移除原内容包后，存档仍能独立恢复。
+        fs::remove_dir_all(package.path()).expect("移除内容包目录");
+        let (mut restored_without_package, _) = build_compiled_app(64, Some(save));
+        assert!(restored_without_package
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .is_none());
+        assert!(
+            restored_without_package
+                .world()
+                .resource::<CompiledSurvivalHost>()
+                .simulation()
+                .definition()
+                .component("lab:thermal")
+                .is_some(),
+            "移除内容包后仍必须从存档定义恢复"
+        );
+        assert_eq!(
+            restored_without_package.world().resource::<WorldSeed>().0,
+            0x5EED
+        );
+    }
+
+    #[test]
+    fn different_world_seeds_persist_through_save_and_restore() {
+        let mut saves = Vec::new();
+        for (session, seed) in [(71, 0x1111), (72, 0x2222)] {
+            let (mut source, _) = build_compiled_app_with_launch(
+                session,
+                CompiledSurvivalLaunch::New(CompiledWorldOptions {
+                    content_packages: Vec::new(),
+                    seed,
+                }),
+            );
+            assert!(source
+                .world()
+                .get_resource::<ModuleBuildFailure>()
+                .is_none());
+            assert_eq!(source.world().resource::<WorldSeed>().0, seed);
+            let save = capture_save(&mut source);
+            let (mut restored, _) = build_compiled_app(session + 10, Some(save.clone()));
+            assert!(restored
+                .world()
+                .get_resource::<ModuleBuildFailure>()
+                .is_none());
+            assert_eq!(
+                restored.world().resource::<WorldSeed>().0,
+                seed,
+                "恢复必须保留每份存档自己的种子"
+            );
+            saves.push(save);
+        }
+        assert_ne!(saves[0], saves[1], "不同种子的存档不应相同");
+    }
+
+    #[test]
+    fn incompatible_or_tampered_frozen_definition_fails_without_player() {
+        let (mut source, _) = build_compiled_app(81, None);
+        let save = capture_save(&mut source);
+        drop(source);
+
+        // 缺少冻结定义模块。
+        let mut missing = packet::Packet::decode(&save).unwrap();
+        missing
+            .snapshot
+            .modules
+            .retain(|module| module.id != frozen::FROZEN_DEFINITION_MODULE_ID);
+        let missing = missing.encode().unwrap();
+        let (mut rejected, _) = build_compiled_app(82, Some(missing));
+        let failure = rejected
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .expect("缺少冻结定义必须拒绝");
+        assert_eq!(failure.code, "compiled_survival.definition");
+        assert_eq!(local_player_count(&mut rejected), 0);
+
+        // 篡改存档内可信 core 规则：不能凭存档可信标记通过，必须按宿主内置定义拒绝。
+        let mut changed_rule = packet::Packet::decode(&save).unwrap();
+        let module = changed_rule
+            .snapshot
+            .modules
+            .iter_mut()
+            .find(|module| module.id == frozen::FROZEN_DEFINITION_MODULE_ID)
+            .expect("冻结定义模块");
+        let mut saved = frozen::decode(&module.payload).unwrap();
+        let mut replaced = false;
+        for package in &mut saved.packages.packages {
+            if package.trusted.is_none() {
+                continue;
+            }
+            for file in &mut package.files {
+                if file.path == "rules/survival.jsonc" {
+                    let updated = file.source.replace("\"ticks\": 60", "\"ticks\": 59");
+                    if updated != file.source {
+                        file.source = updated;
+                        replaced = true;
+                    }
+                }
+            }
+        }
+        assert!(replaced, "必须实际修改冻结规则");
+        module.payload = frozen::encode(&saved.packages, saved.params).unwrap();
+        let changed_rule = changed_rule.encode().unwrap();
+        let (mut rejected, _) = build_compiled_app(83, Some(changed_rule));
+        let failure = rejected
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .expect("篡改可信内置定义必须拒绝");
+        assert_eq!(failure.code, "compiled_survival.definition");
+        assert!(
+            failure.message.contains("可信"),
+            "可信定义不匹配应明确说明：{}",
+            failure.message
+        );
+        assert_eq!(local_player_count(&mut rejected), 0);
+
+        // 篡改存档内普通内容包规则：信任边界放行冻结数据，但定义身份不匹配仍拒绝。
+        let package = TempLabPackage::new("definition-mismatch");
+        let (mut lab_source, _) = build_compiled_app_with_launch(
+            85,
+            CompiledSurvivalLaunch::New(CompiledWorldOptions {
+                content_packages: vec![package.path()],
+                seed: frozen::DEFAULT_WORLD_SEED,
+            }),
+        );
+        assert!(lab_source
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .is_none());
+        let lab_save = capture_save(&mut lab_source);
+        drop(lab_source);
+        let mut changed_lab = packet::Packet::decode(&lab_save).unwrap();
+        let module = changed_lab
+            .snapshot
+            .modules
+            .iter_mut()
+            .find(|module| module.id == frozen::FROZEN_DEFINITION_MODULE_ID)
+            .expect("冻结定义模块");
+        let mut saved = frozen::decode(&module.payload).unwrap();
+        let mut replaced = false;
+        for frozen_package in &mut saved.packages.packages {
+            if frozen_package.trusted.is_some() {
+                continue;
+            }
+            for file in &mut frozen_package.files {
+                if file.path == "rules/heat.jsonc" {
+                    let updated = file.source.replace("\"ticks\": 5", "\"ticks\": 4");
+                    if updated != file.source {
+                        file.source = updated;
+                        replaced = true;
+                    }
+                }
+            }
+        }
+        assert!(replaced, "必须实际修改普通内容包规则");
+        module.payload = frozen::encode(&saved.packages, saved.params).unwrap();
+        let changed_lab = changed_lab.encode().unwrap();
+        let (mut rejected, _) = build_compiled_app(86, Some(changed_lab));
+        let failure = rejected
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .expect("定义身份不匹配必须拒绝");
+        assert_eq!(failure.code, "compiled_survival.definition_mismatch");
+        assert_eq!(local_player_count(&mut rejected), 0);
+
+        // 存档注入越界文件路径：只作为标签校验，绝不可访问或当作可执行路径。
+        let mut bad_path = packet::Packet::decode(&save).unwrap();
+        let module = bad_path
+            .snapshot
+            .modules
+            .iter_mut()
+            .find(|module| module.id == frozen::FROZEN_DEFINITION_MODULE_ID)
+            .expect("冻结定义模块");
+        let mut saved = frozen::decode(&module.payload).unwrap();
+        saved.packages.packages[0].files[0].path = "../escape.jsonc".to_string();
+        module.payload = frozen::encode(&saved.packages, saved.params).unwrap();
+        let bad_path = bad_path.encode().unwrap();
+        let (mut rejected, _) = build_compiled_app(84, Some(bad_path));
+        let failure = rejected
+            .world()
+            .get_resource::<ModuleBuildFailure>()
+            .expect("越界路径必须拒绝");
+        assert_eq!(failure.code, "compiled_survival.definition");
+        assert_eq!(local_player_count(&mut rejected), 0);
     }
 }

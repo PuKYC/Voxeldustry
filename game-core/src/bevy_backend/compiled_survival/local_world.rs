@@ -3,19 +3,30 @@ use bevy::prelude::*;
 use game_engine::backend::ModuleBuildFailure;
 use game_engine::dynamic::DynamicWorld;
 use game_engine::save_modules::SaveModules;
+use game_engine::snapshot::ModuleSnapshot;
 
 use super::packet::Packet;
 use crate::gameplay::{spawn_camera_rig, BlockEditPlugin, CameraFlag};
 use crate::presentation::voxel_mesh::VoxelMeshRefreshPlugin;
+use crate::simulation_rules::frozen::{
+    self, CompiledWorldParams, FROZEN_DEFINITION_MODULE_ID, FROZEN_DEFINITION_MODULE_VERSION,
+};
+use crate::simulation_rules::CompiledSurvivalHost;
 use crate::static_data::voxel::DEFAULT_VOXEL_SIZE;
-use crate::voxel::{terrain::generation::WorldGenerator, VoxVolume};
+use crate::voxel::terrain::generation::WorldGenerator;
+use crate::voxel::VoxVolume;
 use crate::world::streaming::compiled::{self, CompiledStreamingConfig};
 use crate::world::WorldSeed;
 
-const CONFIG: CompiledStreamingConfig = CompiledStreamingConfig::new(0x00C0_FFEE, 1);
+#[derive(Resource, Clone, Copy)]
+struct ActiveWorldConfig(CompiledStreamingConfig);
 
-pub(super) fn install(app: &mut App) -> Result<(), ModuleBuildFailure> {
-    compiled::install_terrain_stream(app, CONFIG);
+pub(super) fn install(
+    app: &mut App,
+    config: CompiledStreamingConfig,
+) -> Result<(), ModuleBuildFailure> {
+    compiled::install_terrain_stream(app, config);
+    app.insert_resource(ActiveWorldConfig(config));
     crate::voxel::stream::install_memory_stream(app);
     app.add_plugins((BlockEditPlugin, VoxelMeshRefreshPlugin))
         .init_resource::<SaveModules>();
@@ -28,8 +39,11 @@ pub(super) fn install(app: &mut App) -> Result<(), ModuleBuildFailure> {
         })
 }
 
-pub(super) fn create(world: &mut World) -> Result<Vec3, ModuleBuildFailure> {
-    compiled::spawn_terrain_body(world, CONFIG).map_err(|error| ModuleBuildFailure {
+pub(super) fn create(
+    world: &mut World,
+    config: CompiledStreamingConfig,
+) -> Result<Vec3, ModuleBuildFailure> {
+    compiled::spawn_terrain_body(world, config).map_err(|error| ModuleBuildFailure {
         code: error.code().into(),
         message: error.to_string(),
     })?;
@@ -42,7 +56,7 @@ pub(super) fn create(world: &mut World) -> Result<Vec3, ModuleBuildFailure> {
         })?;
     world.entity_mut(terrain).insert(Transform::IDENTITY);
     spawn_camera_rig(world);
-    let surface = WorldGenerator::new(WorldSeed(CONFIG.seed), CONFIG.biome)
+    let surface = WorldGenerator::new(WorldSeed(config.seed), config.biome)
         .with_tables(world.get_resource())
         .column_surface(0, 0);
     let scale = DEFAULT_VOXEL_SIZE.to_num::<f32>();
@@ -55,10 +69,30 @@ pub(super) fn capture(world: &mut World) -> Result<Vec<u8>, String> {
     snapshot
         .modules
         .extend(world.resource::<SaveModules>().capture(world)?);
+    let host = world
+        .get_resource::<CompiledSurvivalHost>()
+        .ok_or_else(|| "保存编译生存世界缺少 CompiledSurvivalHost".to_string())?;
+    let frozen_packages = host
+        .frozen_packages()
+        .ok_or_else(|| "保存编译生存世界缺少冻结模拟定义".to_string())?;
+    let config = world.resource::<ActiveWorldConfig>().0;
+    let payload = frozen::encode(
+        frozen_packages,
+        CompiledWorldParams::from_streaming_config(config),
+    )?;
+    snapshot.modules.push(ModuleSnapshot {
+        id: FROZEN_DEFINITION_MODULE_ID.to_string(),
+        version: FROZEN_DEFINITION_MODULE_VERSION,
+        payload,
+    });
     Packet { snapshot, chunks }.encode()
 }
 
-pub(super) fn restore(app: &mut App, mut packet: Packet) -> Result<DynamicWorld, String> {
+pub(super) fn restore(
+    app: &mut App,
+    mut packet: Packet,
+    config: CompiledStreamingConfig,
+) -> Result<DynamicWorld, String> {
     let pending = app
         .world()
         .resource::<SaveModules>()
@@ -70,7 +104,7 @@ pub(super) fn restore(app: &mut App, mut packet: Packet) -> Result<DynamicWorld,
     )
     .map_err(|e| e.to_string())?;
     let world = app.world_mut();
-    compiled::reattach_terrain_body(world, CONFIG).map_err(|e| e.to_string())?;
+    compiled::reattach_terrain_body(world, config).map_err(|e| e.to_string())?;
     pending.restore(world)?;
     Ok(dynamic)
 }

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use game_engine::definition::rules::HostCapabilityError;
 use game_engine::definition::{DeclarationFile, Diagnostic, NativeRegistrationError};
-use game_engine::modding::{PackageSet, PackageSourceError, TrustedPackage};
+use game_engine::modding::{FrozenPackageSet, PackageSet, PackageSourceError, TrustedPackage};
 use game_engine::simulation::Budget;
 
 use super::convert::{convert_prepared, ConvertedSurvival};
@@ -89,7 +89,47 @@ fn compile_survival_package_set(
     let host = host_authorization()?;
     let capabilities = survival_capabilities()?;
     let simulation = set.compile_simulation(&host, &capabilities)?;
-    Ok(CompiledSurvivalHost::new(simulation, budget))
+    Ok(CompiledSurvivalHost::new(simulation, budget).with_frozen_packages(set.frozen()))
+}
+
+/// 从存档冻结的 API4 包集合重新校验、解析依赖并冻结生存宿主。
+///
+/// 不读取当前内容包目录；所有文件只作为内存数据经同一 API4 预检与编译器处理。
+/// 存档声称可信的 `engine` / `core` 必须与宿主内置内容（内嵌包或内置旧规则转换
+/// 得到的默认核心包）逐项一致，缺少可信包或定义不匹配时明确拒绝。
+pub fn compile_survival_from_frozen(
+    frozen: &FrozenPackageSet,
+    budget: Budget,
+) -> Result<CompiledSurvivalHost, SurvivalPackagesError> {
+    let trusted = trusted_frozen_survival_packages()?;
+    let set = PackageSet::load_frozen(frozen, &trusted).map_err(SurvivalPackagesError::Source)?;
+    if !set.preflight().trusted_engine_present() || !set.preflight().trusted_core_present() {
+        return Err(SurvivalPackagesError::Source(
+            PackageSourceError::SourceMismatch {
+                package: "frozen".to_string(),
+                message: "冻结定义缺少宿主可信 engine/core 包".to_string(),
+            },
+        ));
+    }
+    compile_survival_package_set(&set, budget)
+}
+
+/// 构造恢复时用于校验冻结可信包的宿主机内置内容集合。
+///
+/// 新世界既可能直接冻结内嵌 `core` 包，也可能冻结由内置旧生存规则转换得到的
+/// 默认 `core` 包；两者都由宿主确定性生成，作为同一份可信校验依据。
+fn trusted_frozen_survival_packages() -> Result<Vec<TrustedPackage>, SurvivalPackagesError> {
+    let mut packages = vec![embedded_engine_package(), embedded_core_package()];
+    let prepared = crate::rules::PreparedRules::builtin(true).map_err(|message| {
+        SurvivalPackagesError::Source(PackageSourceError::InvalidSource {
+            package: "core".to_string(),
+            path: CORE_RULES_PATH.to_string(),
+            message: format!("无法构造宿主内置生存规则：{message}"),
+        })
+    })?;
+    let converted = convert_prepared(&prepared).map_err(SurvivalPackagesError::Convert)?;
+    packages.push(core_package_from_converted(&converted)?);
+    Ok(packages)
 }
 
 /// 把内部转换得到的旧生存声明/规则装为可信 `core` 包。

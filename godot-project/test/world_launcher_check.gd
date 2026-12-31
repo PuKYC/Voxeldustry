@@ -12,14 +12,16 @@ var failures := PackedStringArray()
 
 class FakeClient extends Node:
 	var started: Array = []
+	var started_options: Array = []
 	var saves: Array = []
 	var save_parent_ready: Array = []
 	var start_ok := true
 	var save_error := OK
 	var next_save_data := PackedByteArray([7, 8, 9])
 
-	func start_world(data: PackedByteArray = PackedByteArray()) -> bool:
+	func start_world(data: PackedByteArray = PackedByteArray(), options: Dictionary = {}) -> bool:
 		started.append(data)
+		started_options.append(options)
 		return start_ok
 
 	func save_world(path: String) -> Error:
@@ -260,6 +262,11 @@ func _check_create(base: String) -> void:
 	ui._name_input.text = " New "
 	ui._confirm.pressed.emit()
 	check(client.started == [PackedByteArray()], "new world calls start_world with empty array")
+	var default_options: Dictionary = client.started_options[0]
+	var default_packages: PackedStringArray = default_options.get("packages", PackedStringArray())
+	check(int(default_options.get("seed", -1)) == 0x00C0FFEE
+		and default_packages.is_empty(),
+		"new world passes default seed and empty content packages")
 	check(accepted == [created_root.path_join("New.save")],
 		"new world derives its independent .save path")
 	check(DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(created_root)),
@@ -268,6 +275,29 @@ func _check_create(base: String) -> void:
 		"launcher does not write the save file itself")
 	ui._confirm.pressed.emit()
 	check(client.started.size() == 1 and accepted.size() == 1, "confirmation is single shot")
+	ui.free()
+	client.free()
+
+	client = FakeClient.new()
+	accepted.clear()
+	ui = _make_launcher(created_root.path_join("params"), client, accepted)
+	ui._new.pressed.emit()
+	ui._name_input.text = "Seeded"
+	for bad_seed in ["", "-1", "abc", "0xZZ", "0x", "9223372036854775808"]:
+		ui._seed_input.text = bad_seed
+		ui._confirm.pressed.emit()
+		check(client.started.is_empty() and ui._error.visible,
+			"invalid seed is rejected before start_world: %s" % bad_seed)
+	ui._seed_input.text = "0x2A"
+	ui._package_input.text = "user://pkg_a; user://pkg_b"
+	ui._confirm.pressed.emit()
+	check(client.started.size() == 1, "valid custom seed and packages start once")
+	if client.started.size() == 1:
+		var custom: Dictionary = client.started_options[0]
+		var packages: PackedStringArray = custom.get("packages", PackedStringArray())
+		check(int(custom.get("seed", -1)) == 0x2A
+			and packages == PackedStringArray(["user://pkg_a", "user://pkg_b"]),
+			"launcher forwards seed and content package dirs to client")
 	ui.free()
 	client.free()
 
@@ -652,6 +682,8 @@ func _check_mobile(base: String) -> void:
 	ui._name_input.text = "Base"
 	_tap(viewport, ui._confirm)
 	check(desktop_client.started == [PackedByteArray()]
+		and desktop_client.started_options.size() == 1
+		and int(desktop_client.started_options[0].get("seed", -1)) == 0x00C0FFEE
 		and desktop_accepted == [empty_root.path_join("Base.save")]
 		and DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(empty_root)),
 		"missing save directory still allows naming a new world and is created")

@@ -58,6 +58,42 @@ impl TrustedFile {
     }
 }
 
+/// 冻结定义中一份源文件的类别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FrozenSourceKind {
+    /// `declarations` 文件。
+    Declaration,
+    /// `rules` 文件。
+    Rule,
+    /// `views` 文件。
+    View,
+}
+
+/// 冻结定义中的一份内存源文件；`path` 只作为诊断与清单匹配标签，绝不用于文件系统访问。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenPackageFile {
+    pub kind: FrozenSourceKind,
+    pub path: String,
+    pub source: String,
+}
+
+/// 冻结定义中的一个 API4 包（清单原文与声明的源文件）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenPackage {
+    /// 宿主可信包类型；普通内容包为 `None`。
+    pub trusted: Option<TrustedPackageKind>,
+    /// 已通过预检的清单原文。
+    pub manifest: String,
+    /// 清单声明的全部内存文件。
+    pub files: Vec<FrozenPackageFile>,
+}
+
+/// 可随存档保存的冻结 API4 包集合；恢复时只作为数据重新预检与编译，不访问磁盘。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FrozenPackageSet {
+    pub packages: Vec<FrozenPackage>,
+}
+
 /// 宿主显式提供的可信 `engine` / `core` 包（清单与文件全部内嵌）。
 ///
 /// 该类型只能由宿主 Rust 代码构造；普通包目录读取接口永远不会产生它，因此
@@ -195,6 +231,8 @@ pub enum PackageSourceError {
     MissingFile { package: String, path: String },
     /// 来源标签或可信来源与清单不一致。
     SourceMismatch { package: String, message: String },
+    /// 冻结存档声称可信的内置包与宿主提供的内置内容不一致。
+    TrustedDefinitionMismatch { package: String, message: String },
     /// 内部映射辅助错误（预检已通过后仍无法取得 id）。
     InvalidSource {
         package: String,
@@ -314,6 +352,9 @@ impl std::fmt::Display for PackageSourceError {
             Self::SourceMismatch { package, message } => {
                 write!(formatter, "{package}: 包来源不能混用：{message}")
             }
+            Self::TrustedDefinitionMismatch { package, message } => {
+                write!(formatter, "{package}: 可信内置包定义不匹配：{message}")
+            }
             Self::InvalidSource {
                 package,
                 path,
@@ -339,6 +380,7 @@ pub struct PackageSet {
     rules: Vec<DeclarationFile>,
     views: Vec<DeclarationFile>,
     sources: BTreeMap<String, String>,
+    manifests: BTreeMap<String, String>,
 }
 
 impl PackageSet {
@@ -400,6 +442,7 @@ impl PackageSet {
         let mut rules = Vec::new();
         let mut views = Vec::new();
         let mut sources = BTreeMap::new();
+        let mut manifests = BTreeMap::new();
         for id in preflight.order() {
             let entry = by_id
                 .remove(id)
@@ -418,6 +461,7 @@ impl PackageSet {
                     })?;
             ensure_origin_trust(&entry.origin, manifest, id, trusted)?;
             sources.insert(id.clone(), entry.source.clone());
+            manifests.insert(id.clone(), entry.manifest_text.clone());
             let mut package_used = entry.manifest_bytes;
             match entry.origin {
                 Origin::Directory { root } => {
@@ -477,7 +521,235 @@ impl PackageSet {
             rules,
             views,
             sources,
+            manifests,
         })
+    }
+
+    /// 从存档中的冻结包集合恢复。所有路径只用于清单匹配与诊断，绝不访问文件系统。
+    ///
+    /// 存档中的 `trusted` 只是待校验声明：`trusted` 参数由宿主显式提供可信内置包
+    /// 内容，只有在清单原文与全套文件路径、类别和内容都与宿主内置包完全一致时，
+    /// 才把对应冻结包按可信来源送入预检；不匹配或宿主未提供时明确拒绝。普通冻结包
+    /// 不要求与当前磁盘内容一致，实际编译始终使用存档内的冻结数据。
+    pub fn load_frozen(
+        frozen: &FrozenPackageSet,
+        trusted: &[TrustedPackage],
+    ) -> Result<Self, PackageSourceError> {
+        let count = frozen.packages.len();
+        if count > MAX_API4_PACKAGES {
+            return Err(PackageSourceError::TooManyPackages {
+                count,
+                limit: MAX_API4_PACKAGES,
+            });
+        }
+        let mut load_used = 0usize;
+        let mut seen_sources = BTreeSet::new();
+        let mut manifest_inputs = Vec::with_capacity(count);
+        let mut pending = Vec::with_capacity(count);
+        let mut package_manifest_used = Vec::with_capacity(count);
+        for (index, package) in frozen.packages.iter().enumerate() {
+            let source = format!("frozen[{index}]");
+            if !seen_sources.insert(source.clone()) {
+                return Err(PackageSourceError::DuplicatePackage {
+                    package: String::new(),
+                    source,
+                });
+            }
+            if package.manifest.len() > MAX_MANIFEST_BYTES {
+                return Err(PackageSourceError::FileTooLarge {
+                    package: source,
+                    path: "mod.json".to_string(),
+                    size: package.manifest.len() as u64,
+                    limit: MAX_MANIFEST_BYTES,
+                });
+            }
+            let mut package_used = 0usize;
+            charge_budget(
+                &source,
+                "mod.json",
+                package.manifest.len(),
+                &mut package_used,
+                &mut load_used,
+            )?;
+            package_manifest_used.push(package_used);
+            verify_frozen_trusted_package(&source, package, trusted)?;
+            let input = match package.trusted {
+                None => ManifestInput::new(source.clone(), package.manifest.clone()),
+                Some(TrustedPackageKind::Engine) => {
+                    ManifestInput::trusted_engine(source.clone(), package.manifest.clone())
+                }
+                Some(TrustedPackageKind::Core) => {
+                    ManifestInput::trusted_core(source.clone(), package.manifest.clone())
+                }
+            };
+            manifest_inputs.push(input);
+            pending.push((source, package));
+        }
+
+        let preflight = preflight(&manifest_inputs).map_err(PackageSourceError::Preflight)?;
+
+        let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+        for (index, (source, package)) in pending.iter().enumerate() {
+            let value: serde_json::Value =
+                serde_json::from_str(&package.manifest).map_err(|error| {
+                    PackageSourceError::InvalidSource {
+                        package: source.clone(),
+                        path: "mod.json".to_string(),
+                        message: error.to_string(),
+                    }
+                })?;
+            let id = value
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| PackageSourceError::InvalidSource {
+                    package: source.clone(),
+                    path: "mod.json".to_string(),
+                    message: "清单缺少字符串 id".to_string(),
+                })?
+                .to_owned();
+            if by_id.insert(id.clone(), index).is_some() {
+                return Err(PackageSourceError::DuplicatePackage {
+                    package: id,
+                    source: "manifest id".to_string(),
+                });
+            }
+        }
+
+        let mut declarations = Vec::new();
+        let mut rules = Vec::new();
+        let mut views = Vec::new();
+        let mut sources = BTreeMap::new();
+        let mut manifests = BTreeMap::new();
+        for id in preflight.order() {
+            let &index = by_id
+                .get(id)
+                .ok_or_else(|| PackageSourceError::InvalidSource {
+                    package: id.clone(),
+                    path: "mod.json".to_string(),
+                    message: "预检清单与实际冻结输入无法一一对应".to_string(),
+                })?;
+            let (source_label, package) = &pending[index];
+            let package: &FrozenPackage = *package;
+            let manifest =
+                preflight
+                    .manifest(id)
+                    .ok_or_else(|| PackageSourceError::InvalidSource {
+                        package: id.clone(),
+                        path: "mod.json".to_string(),
+                        message: "预检清单缺少包".to_string(),
+                    })?;
+            match package.trusted {
+                None if !manifest.trusted_engine && !manifest.trusted_core => {}
+                Some(TrustedPackageKind::Engine)
+                    if manifest.trusted_engine && !manifest.trusted_core => {}
+                Some(TrustedPackageKind::Core)
+                    if manifest.trusted_core && !manifest.trusted_engine => {}
+                _ => {
+                    return Err(PackageSourceError::SourceMismatch {
+                        package: id.clone(),
+                        message: "冻结包来源与清单可信标记不一致".to_string(),
+                    })
+                }
+            }
+            sources.insert(id.clone(), source_label.to_string());
+            manifests.insert(id.clone(), package.manifest.clone());
+            let mut package_used = package_manifest_used[index];
+            let mut remaining =
+                prepare_frozen_files(id, package, &mut package_used, &mut load_used)?;
+            consume_frozen_group(
+                id,
+                FrozenSourceKind::Declaration,
+                &manifest.declarations,
+                &mut remaining,
+                &mut declarations,
+            )?;
+            consume_frozen_group(
+                id,
+                FrozenSourceKind::Rule,
+                &manifest.rules,
+                &mut remaining,
+                &mut rules,
+            )?;
+            consume_frozen_group(
+                id,
+                FrozenSourceKind::View,
+                &manifest.views,
+                &mut remaining,
+                &mut views,
+            )?;
+            if let Some((path, _)) = remaining.into_iter().next() {
+                return Err(PackageSourceError::UndeclaredFile {
+                    package: id.clone(),
+                    path,
+                });
+            }
+        }
+
+        Ok(Self {
+            preflight,
+            declarations,
+            rules,
+            views,
+            sources,
+            manifests,
+        })
+    }
+
+    /// 导出当前已校验的包集合为可随存档冻结的内存定义（不含目录路径）。
+    pub fn frozen(&self) -> FrozenPackageSet {
+        let mut files_by_path = BTreeMap::new();
+        for file in self
+            .declarations
+            .iter()
+            .chain(self.rules.iter())
+            .chain(self.views.iter())
+        {
+            files_by_path.insert(
+                (file.package.as_str(), file.file.as_str()),
+                file.source.as_str(),
+            );
+        }
+        let mut packages = Vec::with_capacity(self.preflight.order().len());
+        for id in self.preflight.order() {
+            let manifest = self
+                .preflight
+                .manifest(id)
+                .expect("preflight order contains manifest");
+            let trusted = if manifest.trusted_engine {
+                Some(TrustedPackageKind::Engine)
+            } else if manifest.trusted_core {
+                Some(TrustedPackageKind::Core)
+            } else {
+                None
+            };
+            let mut files = Vec::new();
+            for (kind, paths) in [
+                (FrozenSourceKind::Declaration, &manifest.declarations),
+                (FrozenSourceKind::Rule, &manifest.rules),
+                (FrozenSourceKind::View, &manifest.views),
+            ] {
+                for path in paths {
+                    let source = files_by_path
+                        .get(&(id.as_str(), path.as_str()))
+                        .expect("validated package source file");
+                    files.push(FrozenPackageFile {
+                        kind,
+                        path: path.clone(),
+                        source: (*source).to_owned(),
+                    });
+                }
+            }
+            packages.push(FrozenPackage {
+                trusted,
+                manifest: self
+                    .manifests
+                    .get(id)
+                    .expect("validated package manifest")
+                    .clone(),
+                files,
+            });
+        }
+        FrozenPackageSet { packages }
     }
 
     /// 预检结果。
@@ -699,6 +971,106 @@ fn ensure_origin_trust(
     }
 }
 
+fn verify_frozen_trusted_package(
+    source: &str,
+    frozen: &FrozenPackage,
+    trusted: &[TrustedPackage],
+) -> Result<(), PackageSourceError> {
+    let Some(kind) = frozen.trusted else {
+        return Ok(());
+    };
+    let mut found_kind = false;
+    let mut reasons = Vec::new();
+    for candidate in trusted.iter().filter(|candidate| candidate.kind == kind) {
+        found_kind = true;
+        match compare_trusted_package(frozen, candidate) {
+            Ok(()) => return Ok(()),
+            Err(reason) => reasons.push(format!("{}：{reason}", candidate.source_label())),
+        }
+    }
+    let message = if found_kind {
+        format!("冻结可信包与宿主内置内容不一致（{}）", reasons.join("；"))
+    } else {
+        format!("宿主未提供可信 {kind:?} 内置包")
+    };
+    Err(PackageSourceError::TrustedDefinitionMismatch {
+        package: source.to_string(),
+        message,
+    })
+}
+
+fn compare_trusted_package(
+    frozen: &FrozenPackage,
+    expected: &TrustedPackage,
+) -> Result<(), String> {
+    if frozen.manifest != expected.manifest {
+        return Err("清单原文不一致".to_string());
+    }
+    let expected_kinds = manifest_source_kinds(&expected.manifest)?;
+    let mut expected_files = BTreeMap::new();
+    for file in &expected.files {
+        if expected_files
+            .insert(file.path.as_str(), file.source.as_str())
+            .is_some()
+        {
+            return Err(format!("宿主内置包文件重复：{}", file.path));
+        }
+    }
+    let mut frozen_files = BTreeMap::new();
+    for file in &frozen.files {
+        if frozen_files.insert(file.path.as_str(), file).is_some() {
+            return Err(format!("冻结包文件重复：{}", file.path));
+        }
+    }
+    for (path, source) in &expected_files {
+        let Some(expected_kind) = expected_kinds.get(*path) else {
+            return Err(format!("宿主内置包包含清单未声明的文件 {path}"));
+        };
+        let Some(frozen_file) = frozen_files.get(*path) else {
+            return Err(format!("缺少宿主内置文件 {path}"));
+        };
+        if frozen_file.kind != *expected_kind {
+            return Err(format!("文件 {path} 类别不一致"));
+        }
+        if frozen_file.source.as_str() != *source {
+            return Err(format!("文件 {path} 内容不一致"));
+        }
+    }
+    for path in frozen_files.keys() {
+        if !expected_files.contains_key(*path) {
+            return Err(format!("冻结包多出宿主内置未提供的文件 {path}"));
+        }
+    }
+    for path in expected_kinds.keys() {
+        if !expected_files.contains_key(path.as_str()) {
+            return Err(format!("宿主内置包缺少清单声明的文件 {path}"));
+        }
+    }
+    Ok(())
+}
+
+fn manifest_source_kinds(manifest: &str) -> Result<BTreeMap<String, FrozenSourceKind>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(manifest).map_err(|_| "宿主内置清单不是合法 JSON".to_string())?;
+    let mut kinds = BTreeMap::new();
+    for (field, kind) in [
+        ("declarations", FrozenSourceKind::Declaration),
+        ("rules", FrozenSourceKind::Rule),
+        ("views", FrozenSourceKind::View),
+    ] {
+        let Some(items) = value.get(field).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let Some(path) = item.as_str() else {
+                return Err(format!("宿主内置清单 {field} 含非字符串路径"));
+            };
+            kinds.insert(path.to_string(), kind);
+        }
+    }
+    Ok(kinds)
+}
+
 fn validate_package_root(root: &Path) -> Result<PathBuf, PackageSourceError> {
     let label = root.display().to_string();
     let metadata = fs::symlink_metadata(root).map_err(|error| PackageSourceError::Io {
@@ -868,6 +1240,73 @@ fn load_directory_group(
             load_used,
         )?;
         output.push(DeclarationFile::new(package, path.clone(), text));
+    }
+    Ok(())
+}
+
+fn prepare_frozen_files<'a>(
+    package: &str,
+    frozen: &'a FrozenPackage,
+    package_used: &mut usize,
+    load_used: &mut usize,
+) -> Result<BTreeMap<String, (FrozenSourceKind, &'a str)>, PackageSourceError> {
+    let mut remaining = BTreeMap::new();
+    for file in &frozen.files {
+        validate_source_path(package, &file.path)?;
+        if remaining
+            .insert(file.path.clone(), (file.kind, file.source.as_str()))
+            .is_some()
+        {
+            return Err(PackageSourceError::DuplicateFile {
+                package: package.to_string(),
+                path: file.path.clone(),
+            });
+        }
+        if file.source.len() > MAX_SOURCE_FILE_BYTES {
+            return Err(PackageSourceError::FileTooLarge {
+                package: package.to_string(),
+                path: file.path.clone(),
+                size: file.source.len() as u64,
+                limit: MAX_SOURCE_FILE_BYTES,
+            });
+        }
+        charge_budget(
+            package,
+            &file.path,
+            file.source.len(),
+            package_used,
+            load_used,
+        )?;
+    }
+    Ok(remaining)
+}
+
+fn consume_frozen_group(
+    package: &str,
+    expected: FrozenSourceKind,
+    paths: &[String],
+    remaining: &mut BTreeMap<String, (FrozenSourceKind, &str)>,
+    output: &mut Vec<DeclarationFile>,
+) -> Result<(), PackageSourceError> {
+    for path in paths {
+        let Some((kind, source)) = remaining.remove(path.as_str()) else {
+            return Err(PackageSourceError::MissingFile {
+                package: package.to_string(),
+                path: path.clone(),
+            });
+        };
+        if kind != expected {
+            return Err(PackageSourceError::InvalidSource {
+                package: package.to_string(),
+                path: path.clone(),
+                message: "文件类别与清单声明不一致".to_string(),
+            });
+        }
+        output.push(DeclarationFile::new(
+            package,
+            path.clone(),
+            source.to_string(),
+        ));
     }
     Ok(())
 }
@@ -1044,6 +1483,133 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn frozen_package_set_roundtrips_and_rejects_tampering() {
+        let set = PackageSet::load(&[fixture_lab()], &[embedded_engine()]).unwrap();
+        let frozen = set.frozen();
+        let restored = PackageSet::load_frozen(&frozen, &[embedded_engine()]).unwrap();
+        let host = HostAuthorization::with_stable_entity_id();
+        let capabilities = RuleCapabilities::with_core_ops();
+        let original = set.compile_simulation(&host, &capabilities).unwrap();
+        let reloaded = restored.compile_simulation(&host, &capabilities).unwrap();
+        assert_eq!(
+            original.simulation_identity_bytes(),
+            reloaded.simulation_identity_bytes()
+        );
+        assert_eq!(
+            restored.declarations().len(),
+            set.declarations().len(),
+            "冻结定义的声明文件应完整往返"
+        );
+        assert_eq!(restored.rules().len(), set.rules().len());
+        assert_eq!(restored.views().len(), set.views().len());
+
+        let mut bad_path = frozen.clone();
+        let lab = bad_path
+            .packages
+            .iter_mut()
+            .find(|package| package.trusted.is_none())
+            .expect("普通夹具包");
+        lab.files[0].path = "../escape.jsonc".to_string();
+        assert!(matches!(
+            PackageSet::load_frozen(&bad_path, &[embedded_engine()]),
+            Err(PackageSourceError::UnsafePath { .. })
+        ));
+
+        let mut missing = frozen.clone();
+        let lab = missing
+            .packages
+            .iter_mut()
+            .find(|package| package.trusted.is_none())
+            .expect("普通夹具包");
+        lab.files.pop();
+        assert!(matches!(
+            PackageSet::load_frozen(&missing, &[embedded_engine()]),
+            Err(PackageSourceError::MissingFile { .. })
+        ));
+
+        let mut bad_trust = frozen.clone();
+        let lab = bad_trust
+            .packages
+            .iter_mut()
+            .find(|package| package.trusted.is_none())
+            .expect("普通夹具包");
+        lab.trusted = Some(TrustedPackageKind::Core);
+        assert!(matches!(
+            PackageSet::load_frozen(&bad_trust, &[embedded_engine()]),
+            Err(PackageSourceError::TrustedDefinitionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn frozen_trusted_packages_must_match_host_builtin_content() {
+        let set = PackageSet::load(&[fixture_lab()], &[embedded_engine()]).unwrap();
+        let frozen = set.frozen();
+        let trusted = [embedded_engine()];
+        let engine_index = frozen
+            .packages
+            .iter()
+            .position(|package| package.trusted == Some(TrustedPackageKind::Engine))
+            .expect("可信 engine 包");
+
+        let mut tampered_file = frozen.clone();
+        let identity = tampered_file.packages[engine_index]
+            .files
+            .iter_mut()
+            .find(|file| file.path == "data/identity.jsonc")
+            .expect("engine 声明文件");
+        identity.source.push('\n');
+        let error = PackageSet::load_frozen(&tampered_file, &trusted).unwrap_err();
+        assert!(matches!(
+            error,
+            PackageSourceError::TrustedDefinitionMismatch { .. }
+        ));
+        assert!(error.to_string().contains("可信内置包定义不匹配"));
+
+        let mut tampered_manifest = frozen.clone();
+        let manifest = &mut tampered_manifest.packages[engine_index].manifest;
+        let updated = manifest.replace("\"version\": 1", "\"version\": 2");
+        assert_ne!(updated.as_str(), manifest.as_str(), "测试必须实际修改清单");
+        *manifest = updated;
+        assert!(matches!(
+            PackageSet::load_frozen(&tampered_manifest, &trusted),
+            Err(PackageSourceError::TrustedDefinitionMismatch { .. })
+        ));
+
+        let mut tampered_kind = frozen.clone();
+        let identity = tampered_kind.packages[engine_index]
+            .files
+            .iter_mut()
+            .find(|file| file.path == "data/identity.jsonc")
+            .expect("engine 声明文件");
+        identity.kind = FrozenSourceKind::Rule;
+        assert!(matches!(
+            PackageSet::load_frozen(&tampered_kind, &trusted),
+            Err(PackageSourceError::TrustedDefinitionMismatch { .. })
+        ));
+
+        let altered_host = TrustedPackage::engine("embedded/engine/mod.json", ENGINE_MANIFEST)
+            .with_file("data/identity.jsonc", "{}");
+        assert!(matches!(
+            PackageSet::load_frozen(&frozen, &[altered_host]),
+            Err(PackageSourceError::TrustedDefinitionMismatch { .. })
+        ));
+        assert!(matches!(
+            PackageSet::load_frozen(&frozen, &[]),
+            Err(PackageSourceError::TrustedDefinitionMismatch { .. })
+        ));
+
+        let mut changed_external = frozen.clone();
+        let lab = changed_external
+            .packages
+            .iter_mut()
+            .find(|package| package.trusted.is_none())
+            .expect("普通夹具包");
+        lab.files[0].source.push('\n');
+        let restored = PackageSet::load_frozen(&changed_external, &trusted).unwrap();
+        assert_eq!(restored.declarations().len(), set.declarations().len());
     }
 
     #[test]

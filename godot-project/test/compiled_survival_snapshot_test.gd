@@ -19,6 +19,10 @@ const HUNGER_ALIASES := ["hunger_current", "hunger_max"]
 const SNAPSHOT_MAGIC := "VXSNAP01"
 const SNAPSHOT_VERSION := 3
 const SAVE_PATH := "user://compiled_survival_snapshot_test.save"
+const CONTENT_ROOT := "user://compiled_survival_content_test"
+const CONTENT_PACKAGE := "user://compiled_survival_content_test/probe"
+const CONTENT_SAVE_PATH := "user://compiled_survival_content_test.save"
+const CUSTOM_SEED := 0x5EED
 
 var _manager: Node
 var _client
@@ -75,8 +79,10 @@ func run() -> void:
 		and _client.has_method("save_world"),
 		"client exposes start_world/capture_save/save_world")
 	_remove_save_file()
+	_remove_content_fixture()
 
 	await _exercise_new_save_and_restore()
+	await _exercise_content_package_and_seed_roundtrip()
 	await _exercise_corrupt_restore()
 	_finish()
 
@@ -221,6 +227,108 @@ func _exercise_save_world(saved_tick: int, captured: PackedByteArray) -> void:
 				repair.close()
 			_check(bool(WORLD_SAVE.read_package(SAVE_PATH).get("ok", false)),
 				"restored chunk reads back intact")
+
+
+func _exercise_content_package_and_seed_roundtrip() -> void:
+	if not _write_content_package():
+		_fail("cannot write API4 content package fixture")
+		return
+	var package_path := ProjectSettings.globalize_path(CONTENT_PACKAGE)
+	_error_code = ""
+	_error_message = ""
+	var started_before := _started_count
+	_check(_client.start_world(PackedByteArray(), {
+		"seed": CUSTOM_SEED,
+		"packages": PackedStringArray([package_path]),
+	}), "new world accepts API4 content package and custom seed")
+	if not await _wait_started(started_before):
+		_fail("content package world did not start (error=%s: %s)" % [
+			_error_code, _error_message])
+		return
+	if not await _wait_client_started():
+		_fail("BevyClient did not observe content package world startup")
+		return
+	var initial_frame := await _wait_field_frame()
+	_validate_hunger_frame(initial_frame, "content package world")
+	var captured: PackedByteArray = await _capture_running_until_tick(MIN_SAVED_TICK)
+	if captured.is_empty():
+		await _stop_backend()
+		return
+	var saved_tick := _snapshot_tick(captured)
+	_check(await _client.save_world(CONTENT_SAVE_PATH) == OK,
+		"content package world saves through existing manifest storage")
+	var saved := _read_package(CONTENT_SAVE_PATH)
+	await _stop_backend()
+	if saved.is_empty():
+		return
+
+	# 创建后修改并移除原内容包；恢复只能使用存档内冻结定义与参数。
+	_write_content_package("{\"components\":[]}")
+	_remove_dir(ProjectSettings.globalize_path(CONTENT_PACKAGE))
+	_error_code = ""
+	_error_message = ""
+	var restore_before := _started_count
+	_check(_client.start_world(saved), "restore accepted after content package removed")
+	if not await _wait_started(restore_before):
+		_fail("saved world did not restore without content package (error=%s: %s)" % [
+			_error_code, _error_message])
+		return
+	if not await _wait_client_started():
+		_fail("BevyClient did not observe restore without content package")
+		return
+	var restored_frame := await _wait_field_frame()
+	_validate_hunger_frame(restored_frame, "restored content package world")
+	if await _pause():
+		var restored_bytes: PackedByteArray = await _client.capture_save()
+		if _valid_snapshot(restored_bytes, "restored content package snapshot"):
+			_check(_snapshot_tick(restored_bytes) >= saved_tick,
+				"restored content package world continues from tick %d" % saved_tick)
+	await _stop_backend()
+	_remove_content_fixture()
+
+
+func _write_content_package(overrides: String = "") -> bool:
+	_remove_dir(ProjectSettings.globalize_path(CONTENT_ROOT))
+	if DirAccess.make_dir_recursive_absolute(
+			ProjectSettings.globalize_path(CONTENT_PACKAGE.path_join("data"))) != OK:
+		return false
+	var manifest := FileAccess.open(CONTENT_PACKAGE.path_join("mod.json"), FileAccess.WRITE)
+	if manifest == null:
+		return false
+	manifest.store_string(
+		'{"id":"probe","version":1,"engine_api":4,"declarations":["data/components.jsonc"]}')
+	manifest.close()
+	var declaration := overrides
+	if declaration.is_empty():
+		declaration = '{"components":[{"id":"probe:marker","type_id":7401,"version":1,"persist":true,"fields":{"value":{"id":1,"type":"i32","default":7}}}]}'
+	var writer := FileAccess.open(CONTENT_PACKAGE.path_join("data/components.jsonc"), FileAccess.WRITE)
+	if writer == null:
+		return false
+	writer.store_string(declaration)
+	writer.close()
+	return true
+
+
+func _remove_content_fixture() -> void:
+	_remove_dir(ProjectSettings.globalize_path(CONTENT_ROOT))
+	var manifest := ProjectSettings.globalize_path(CONTENT_SAVE_PATH)
+	if FileAccess.file_exists(manifest):
+		DirAccess.remove_absolute(manifest)
+	var chunks := ProjectSettings.globalize_path(WORLD_SAVE.chunk_directory(CONTENT_SAVE_PATH))
+	if DirAccess.dir_exists_absolute(chunks):
+		for file in DirAccess.get_files_at(chunks):
+			DirAccess.remove_absolute(chunks.path_join(file))
+		DirAccess.remove_absolute(chunks)
+
+
+func _remove_dir(path: String) -> void:
+	if path.is_empty() or not DirAccess.dir_exists_absolute(path):
+		return
+	for file in DirAccess.get_files_at(path):
+		DirAccess.remove_absolute(path.path_join(file))
+	for folder in DirAccess.get_directories_at(path):
+		_remove_dir(path.path_join(folder))
+	DirAccess.remove_absolute(path)
 
 
 func _exercise_corrupt_restore() -> void:
@@ -443,6 +551,7 @@ func _finish() -> void:
 		_manager.free()
 		_manager = null
 	_remove_save_file()
+	_remove_content_fixture()
 	if _failures.is_empty():
 		print("[compiled_survival_snapshot_test] %d checks passed" % _checks)
 		quit(0)

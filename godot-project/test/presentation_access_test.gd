@@ -421,28 +421,40 @@ func _test_compiled_survival_mode() -> void:
 	_client._start_backend()
 	_check(_manager.compiled_starts == saved_compiled + 1,
 		"compiled survival: mode forwards to start_bevy_compiled_survival")
+	_check(_manager.compiled_options.back() == [PackedStringArray(), 0x00C0FFEE],
+		"compiled survival: default new world passes empty packages and default seed")
 	_check(_manager.entity_starts == saved_entity,
 		"compiled survival: mode does not fall back to old entity backend")
 	_check(_manager.scan_calls == saved_scans,
 		"compiled survival: mode bypasses old mod package preparation")
 	_check(_client.field_values([ENTITY_ID], ["hunger_current"]).is_empty(),
 		"compiled survival: start clears prior field values")
+	_check(_client.start_world(PackedByteArray(), {
+		"seed": 0x2A, "packages": PackedStringArray(["user://pkg_a", "user://pkg_b"]),
+	}), "compiled survival: explicit content packages and seed accepted")
+	_check(_manager.compiled_options.back() == [
+		PackedStringArray([ProjectSettings.globalize_path("user://pkg_a"),
+			ProjectSettings.globalize_path("user://pkg_b")]), 0x2A,
+	], "compiled survival: content packages and seed forwarded to extension")
+	_check(not _client.start_world(PackedByteArray(), {"seed": -1}),
+		"compiled survival: negative seed rejected before extension")
+	var compiled_before_reject := _manager.compiled_starts
 
 	# 拒绝旧 mod 包 / 非 60Hz；不能偷偷启动或扫描。
 	_client.mod_dir = "mods"
 	_client._start_backend()
-	_check(_manager.compiled_starts == saved_compiled + 1
+	_check(_manager.compiled_starts == compiled_before_reject
 		and _manager.scan_calls == saved_scans,
 		"compiled survival: rejects old mod_dir without scanning")
 	_client.mod_dir = ""
 	_client.fixed_hz = 30.0
 	_client._start_backend()
-	_check(_manager.compiled_starts == saved_compiled + 1,
+	_check(_manager.compiled_starts == compiled_before_reject,
 		"compiled survival: rejects non-60 fixed_hz")
 	_client.fixed_hz = 60.0
 	_client.runner_hz = 30.0
 	_client._start_backend()
-	_check(_manager.compiled_starts == saved_compiled + 1,
+	_check(_manager.compiled_starts == compiled_before_reject,
 		"compiled survival: rejects non-60 runner_hz")
 
 	# 旧扩展缺少 start_bevy_compiled_survival：报错且绝不回退旧入口。
@@ -487,6 +499,7 @@ class StreamFixture extends Node:
 	var next_frame: Dictionary
 	var next_field_frame: Dictionary = {}
 	var compiled_starts := 0
+	var compiled_options: Array = []
 	var entity_starts := 0
 	var scan_calls := 0
 
@@ -502,6 +515,11 @@ class StreamFixture extends Node:
 
 	func start_bevy_compiled_survival() -> void:
 		compiled_starts += 1
+		compiled_options.append([PackedStringArray(), 0x00C0FFEE])
+
+	func start_bevy_compiled_survival_with_options(packages: PackedStringArray, seed: int) -> void:
+		compiled_starts += 1
+		compiled_options.append([packages, seed])
 
 	func start_bevy_with_config(_fixed_hz: float, _runner_hz: float, _enable_demo: bool) -> void:
 		entity_starts += 1

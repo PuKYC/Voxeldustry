@@ -8,6 +8,7 @@
 mod binding;
 pub mod checkpoint;
 pub mod convert;
+pub(crate) mod frozen;
 pub(crate) mod gate;
 mod host;
 mod native;

@@ -26,7 +26,8 @@ pub use api4::{
     Api4Preflight, ManifestInput,
 };
 pub use package_source::{
-    load_packages, PackageSet, PackageSourceError, TrustedFile, TrustedPackage, TrustedPackageKind,
+    load_packages, FrozenPackage, FrozenPackageFile, FrozenPackageSet, FrozenSourceKind,
+    PackageSet, PackageSourceError, TrustedFile, TrustedPackage, TrustedPackageKind,
     MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_TOTAL_BYTES, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TOTAL_BYTES,
 };
 pub use params::{

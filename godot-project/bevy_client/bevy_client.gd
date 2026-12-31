@@ -36,6 +36,8 @@ enum Mode {
 ## mod 包根目录（绝对路径）：每个子目录一个 `mod.json` + `data/*.jsonc`。
 ## 空串 = 不装 mod。启动前自动扫描；任一包解析失败则本次启动取消（不装半套）。
 @export var mod_dir: String = ""
+## API4 内容包目录（每个目录直接包含 mod.json）；仅用于 COMPILED_SURVIVAL 新建世界。
+@export var content_package_dirs: PackedStringArray = PackedStringArray()
 ## 路径 B：AO 总强度（1.0 = 当前观感、默认开启；0.0 = 完全关闭）。启动时写入 VoxelMeshNode。
 @export_range(0.0, 1.0, 0.01) var voxel_ao_strength: float = 1.0
 ## 路径 B：AO 曲线指数（1.0 = 当前观感；>1 加深，<1 减淡）。
@@ -77,6 +79,7 @@ enum Mode {
 ## 路径 B：默认体素材质库（VoxelMaterialLibrary 资源）。
 const DEFAULT_MATERIAL_LIBRARY_PATH := "res://bevy_client/voxel_material/voxel_material_library.tres"
 const WORLD_SAVE := preload("res://bevy_client/world_save.gd")
+const DEFAULT_WORLD_SEED := 0x00C0FFEE
 
 signal entity_added(entity: EntityData)
 signal entity_state_changed(entity: EntityData)
@@ -257,8 +260,10 @@ func _start_backend() -> void:
 			_start_entity_backend()
 
 
-## 空数组新建，非空恢复。返回 true 表示已提交；后台校验失败发出 bevy_error。
-func start_world(data: PackedByteArray = PackedByteArray()) -> bool:
+## 空数组新建，非空恢复。新建时 options 可提供 seed 与 packages（API4 内容包目录）；
+## 恢复只消费存档内冻结定义与参数，忽略 content_package_dirs。
+## 返回 true 表示已提交；后台校验失败发出 bevy_error。
+func start_world(data: PackedByteArray = PackedByteArray(), options: Dictionary = {}) -> bool:
 	if mode != Mode.COMPILED_SURVIVAL or not is_instance_valid(_mgr):
 		return false
 	if not mod_dir.is_empty():
@@ -267,16 +272,51 @@ func start_world(data: PackedByteArray = PackedByteArray()) -> bool:
 	if not is_equal_approx(fixed_hz, 60.0) or not is_equal_approx(runner_hz, 60.0):
 		push_error("[BevyClient] COMPILED_SURVIVAL 仅支持固定 60 Hz（fixed_hz/runner_hz）")
 		return false
-	var method := &"start_bevy_compiled_survival" if data.is_empty() else &"restore_bevy_compiled_survival"
-	if not _mgr.has_method(method):
-		push_error("[BevyClient] 扩展缺少 %s()" % method)
-		return false
-	_reset_field_state()
 	if data.is_empty():
-		_mgr.start_bevy_compiled_survival()
+		var seed_value := int(options.get("seed", DEFAULT_WORLD_SEED))
+		if seed_value < 0:
+			push_error("[BevyClient] 世界种子必须是非负整数")
+			return false
+		var packages := _compiled_content_packages(options)
+		if _mgr.has_method("start_bevy_compiled_survival_with_options"):
+			_reset_field_state()
+			_mgr.start_bevy_compiled_survival_with_options(packages, seed_value)
+		elif packages.is_empty() and seed_value == DEFAULT_WORLD_SEED \
+				and _mgr.has_method("start_bevy_compiled_survival"):
+			_reset_field_state()
+			_mgr.start_bevy_compiled_survival()
+		else:
+			push_error("[BevyClient] 扩展缺少 start_bevy_compiled_survival_with_options()")
+			return false
 	else:
+		if not _mgr.has_method("restore_bevy_compiled_survival"):
+			push_error("[BevyClient] 扩展缺少 restore_bevy_compiled_survival()")
+			return false
+		_reset_field_state()
 		_mgr.restore_bevy_compiled_survival(data)
 	return true
+
+
+func _compiled_content_packages(options: Dictionary) -> PackedStringArray:
+	var raw: Variant = options.get("packages", content_package_dirs)
+	var out := PackedStringArray()
+	if raw is PackedStringArray:
+		var typed: PackedStringArray = raw
+		for item in typed:
+			var path := String(item).strip_edges()
+			if not path.is_empty():
+				out.append(path)
+	elif raw is Array:
+		var items: Array = raw
+		for item in items:
+			var path := String(item).strip_edges()
+			if not path.is_empty():
+				out.append(path)
+	# Rust 通过本机文件系统读取包，不能直接使用 Godot 虚拟路径。
+	for index in range(out.size()):
+		if out[index].begins_with("user://") or out[index].begins_with("res://"):
+			out[index] = ProjectSettings.globalize_path(out[index])
+	return out
 
 
 ## 编译生存快照。暂停时也可调用；切换世界或退出前须 await 完成。

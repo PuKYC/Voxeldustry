@@ -12,6 +12,10 @@ const WORLD_SAVE := preload("res://bevy_client/world_save.gd")
 const ROW_HEIGHT := 52.0
 const SAVE_ROOT := "user://worlds"
 const SAVE_EXT := ".save"
+const DEFAULT_WORLD_SEED := 0x00C0FFEE
+
+## 新建世界默认追加的 API4 内容包目录；每个目录直接包含 mod.json。
+@export var content_package_dirs: PackedStringArray = PackedStringArray()
 
 var client
 var save_root := SAVE_ROOT
@@ -23,6 +27,8 @@ var _columns := BoxContainer.new()
 var _form_pane := VBoxContainer.new()
 var _info_pane := VBoxContainer.new()
 var _name_input := TOUCH_LINE_EDIT.new()
+var _seed_input := TOUCH_LINE_EDIT.new()
+var _package_input := TOUCH_LINE_EDIT.new()
 var _new := Button.new()
 var _load := Button.new()
 var _confirm := Button.new()
@@ -69,6 +75,24 @@ func _ready() -> void:
 	_name_input.max_length = 64
 	_name_input.custom_minimum_size.y = ROW_HEIGHT
 	_form_pane.add_child(_name_input)
+	var seed_label := Label.new()
+	seed_label.text = "世界种子"
+	seed_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_form_pane.add_child(seed_label)
+	_seed_input.placeholder_text = "非负整数或 0x 十六进制"
+	_seed_input.max_length = 20
+	_seed_input.custom_minimum_size.y = ROW_HEIGHT
+	_seed_input.text = _default_seed_text()
+	_form_pane.add_child(_seed_input)
+	var package_label := Label.new()
+	package_label.text = "内容包目录（可选）"
+	package_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_form_pane.add_child(package_label)
+	_package_input.placeholder_text = "API4 包目录，多个用 ; 分隔"
+	_package_input.max_length = 4096
+	_package_input.custom_minimum_size.y = ROW_HEIGHT
+	_package_input.text = _default_package_text()
+	_form_pane.add_child(_package_input)
 	var hint := Label.new()
 	hint.text = "每个世界保存为独立的 .save 文件，不会覆盖已有存档。"
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -128,6 +152,8 @@ func _cancel() -> void:
 	_home.show()
 	_set_error("")
 	_name_input.clear()
+	_seed_input.text = _default_seed_text()
+	_package_input.text = _default_package_text()
 	_refresh_saves()
 	if return_focus:
 		_new.grab_focus()
@@ -169,11 +195,51 @@ func _ensure_save_root() -> bool:
 	return true
 
 
+func _default_seed_text() -> String:
+	return str(DEFAULT_WORLD_SEED)
+
+
+func _default_package_text() -> String:
+	return ";".join(content_package_dirs)
+
+
+func _parse_seed(text: String) -> Dictionary:
+	var raw := text.strip_edges()
+	if raw.is_empty():
+		return {"ok": false, "error": "请输入世界种子。"}
+	var value := -1
+	if raw.begins_with("0x") or raw.begins_with("0X"):
+		var digits := raw.substr(2)
+		if digits.is_empty() or digits.length() > 16 or not digits.is_valid_hex_number():
+			return {"ok": false, "error": "世界种子格式无效（使用非负十进制或 0x 十六进制）。"}
+		value = digits.hex_to_int()
+	else:
+		if raw.begins_with("-") or raw.begins_with("+") or not raw.is_valid_int() \
+				or raw.length() > 19 \
+				or (raw.length() == 19 and raw > "9223372036854775807"):
+			return {"ok": false, "error": "世界种子格式无效（使用非负十进制或 0x 十六进制）。"}
+		value = raw.to_int()
+	if value < 0:
+		return {"ok": false, "error": "世界种子必须是非负整数。"}
+	return {"ok": true, "value": value}
+
+
+func _content_packages() -> PackedStringArray:
+	var packages := PackedStringArray()
+	for part in _package_input.text.split(";", false):
+		var path := part.strip_edges()
+		if not path.is_empty():
+			packages.append(path)
+	return packages
+
+
 func _begin_create() -> void:
 	if _busy or not _home.visible:
 		return
 	_set_error("")
 	_name_input.clear()
+	_seed_input.text = _default_seed_text()
+	_package_input.text = _default_package_text()
 	_home.hide()
 	_draft.show()
 	_reset_scroll()
@@ -202,10 +268,18 @@ func _create_selected() -> void:
 	if FileAccess.file_exists(path) or DirAccess.dir_exists_absolute(path):
 		_set_error("名称已被使用；不会覆盖已有存档。")
 		return
+	var seed_parsed := _parse_seed(_seed_input.text)
+	if not bool(seed_parsed.get("ok", false)):
+		_set_error(String(seed_parsed.get("error", "世界种子无效。")))
+		return
 	if not _ensure_save_root():
 		return
 	_busy = true
-	if not client.start_world():
+	var options := {
+		"seed": int(seed_parsed.get("value", DEFAULT_WORLD_SEED)),
+		"packages": _content_packages(),
+	}
+	if not client.start_world(PackedByteArray(), options):
 		_busy = false
 		if _error.text.is_empty():
 			_set_error("无法创建世界。")

@@ -1,7 +1,8 @@
 //! 本地后台线程的唯一所有者。节点借用桥接数据，接收事件后发信号。
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use game_core::bevy_backend::{
-    run_bevy_backend, BevyBackendConfig, BevyControlMsg, BevyLifecycleMsg, FromBevy,
+    run_bevy_backend, BevyBackendConfig, BevyControlMsg, BevyLifecycleMsg, CompiledSurvivalLaunch,
+    FromBevy,
 };
 use game_core::package::ActiveModUi;
 use game_core::presentation::semantics::SemanticRegistry;
@@ -148,7 +149,7 @@ impl BackendSession {
     pub(super) fn launch_compiled_survival(
         &mut self,
         semantics: SemanticRegistry,
-        save: Option<Vec<u8>>,
+        launch: CompiledSurvivalLaunch,
     ) {
         self.launch_candidate(semantics, |next, control, life, bridge, tables| {
             let id = next.id;
@@ -157,8 +158,8 @@ impl BackendSession {
             next.pending_objects = Some(objects_rx);
             next.mod_ui = ModUiSession::Inactive;
             thread::spawn(move || {
-                let _ = game_core::bevy_backend::run_bevy_backend_compiled_survival_with_tables(
-                    control, life, id, bridge, tables, objects_tx, save,
+                let _ = game_core::bevy_backend::run_bevy_backend_compiled_survival_with_tables_for_launch(
+                    control, life, id, bridge, tables, objects_tx, launch,
                 );
             })
         });
