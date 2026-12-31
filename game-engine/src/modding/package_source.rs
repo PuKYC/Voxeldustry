@@ -629,7 +629,7 @@ impl PackageSet {
                     message: "预检清单与实际冻结输入无法一一对应".to_string(),
                 })?;
             let (source_label, package) = &pending[index];
-            let package: &FrozenPackage = *package;
+            let package: &FrozenPackage = package;
             let manifest =
                 preflight
                     .manifest(id)
