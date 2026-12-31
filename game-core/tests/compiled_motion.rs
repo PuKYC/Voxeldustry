@@ -501,7 +501,6 @@ fn motion_plugin_rejects_legacy_reversed_roles_and_duplicates() {
     assert!(result.is_err(), "同一运动插件不得重复安装");
 }
 
-#[cfg(feature = "physics")]
 #[test]
 fn streamed_player_admission_uses_incoming_and_installed_player_systems() {
     use game_core::{

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-game-engine = { path = "../game-engine", features = ["voxel", "actor"] }
+game-engine = { path = "../game-engine", features = ["physics", "voxel", "actor"] }
 bevy = { workspace = true, features = ["std", "multi_threaded", "bevy_log"] }
 fixed = { workspace = true }
 rand_pcg = { workspace = true }
@@ -25,12 +25,9 @@ libc = "0.2"
 bevy = { workspace = true, features = ["android-game-activity"] }
 
 [features]
-# 默认启用体素物理碰撞（avian3d）；不需要物理的构建可用 --no-default-features。
-default = ["physics"]
+# 体素物理碰撞固定启用（经 game-engine/physics），game-core 不再暴露 physics 开关。
 # 网络适配（replicon）——单人构建不需要，默认关闭。
 net = ["dep:bevy_replicon", "game-engine/net"]
-# 体素物理碰撞；透传 game-engine/physics（默认关）。
-physics = ["game-engine/physics"]
 
 [dev-dependencies]
 criterion = { workspace = true }

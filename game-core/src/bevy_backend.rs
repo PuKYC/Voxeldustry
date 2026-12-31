@@ -237,11 +237,9 @@ impl BevyBackendConfig {
         }
         if self.voxel_viewer {
             // 体素视图负责请求玩家出生。
-            #[cfg(feature = "physics")]
             app.add_plugins(crate::dev::voxel_viewer::VoxelViewerPlugin);
         } else if self.gameplay_test {
             // 测试场景自带平台 / 玩家 / 相机，不再叠加 demo 或性能实体。
-            #[cfg(feature = "physics")]
             app.add_plugins(crate::dev::gameplay_test::GameplayTestPlugin);
         } else if let Some(perf_entity_count) = self.perf_entity_count {
             app.add_plugins(crate::dev::perf::PerfDemoPlugin {

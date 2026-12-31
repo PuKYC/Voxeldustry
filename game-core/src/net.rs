@@ -2,7 +2,6 @@
 //! simulation first, then exactly one role plugin. Only Replicated entities opt in.
 mod compiled;
 mod compiled_motion;
-#[cfg(feature = "physics")]
 mod player;
 mod session;
 mod survival;
@@ -11,7 +10,6 @@ pub use compiled_motion::{CompiledMotionReplicaPlugin, CompiledMotionServerPlugi
 pub use survival::OwnerHunger;
 #[cfg(test)]
 mod session_tests;
-#[cfg(feature = "physics")]
 pub use player::queue_streamed_player;
 pub use session::RuleRoom;
 
@@ -242,12 +240,9 @@ impl Plugin for CoreNetServerPlugin {
                     .in_set(GameplaySet::Motion)
                     .run_if(not(resource_exists::<ActorSpawnQueue>)),
             );
-        #[cfg(feature = "physics")]
         if app.world().contains_resource::<ActorSpawnQueue>() {
             player::install(app);
         }
-        let capture = capture;
-        #[cfg(feature = "physics")]
         let capture = capture.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
         app.add_systems(FixedPostUpdate, capture.run_if(session::can_publish));
     }
@@ -420,14 +415,10 @@ fn capture(
     incoming: Res<Incoming>,
     players: Captured,
     streaming: Option<Res<ActorSpawnQueue>>,
-    #[cfg(feature = "physics")] capsules: Query<
-        (),
-        With<crate::gameplay::physics_player::PlayerCollider>,
-    >,
+    capsules: Query<(), With<crate::gameplay::physics_player::PlayerCollider>>,
 ) {
     for (entity, t, v, f, owner, previous, recipient, prior_ack) in &players {
         let server_only = streaming.is_some() && owner.is_some();
-        #[cfg(feature = "physics")]
         let server_only = server_only || capsules.contains(entity);
         let next = AuthoritativeSnapshot {
             tick: tick.0,

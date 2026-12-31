@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use bevy::prelude::*;
-#[cfg(feature = "physics")]
 use game_engine::voxel::{ChunkKey, VoxOpsRead, VoxelInterner, VoxelSolidity};
 use game_engine::{
     admission::{AdmissionId, AdmissionState, AdmissionTable, AdmissionTicket},
@@ -15,14 +14,11 @@ use crate::input::ReadOnlySession;
 use crate::rules::SimulationRole;
 use crate::world::modules::{module_role, module_role_from_world};
 
-#[cfg(feature = "physics")]
 use super::grid_floor;
 use super::{ActorFootprint, ActorTerrain, ChunkRange};
 
 // Search a bounded band around the generated surface; saved edits, not the heightmap, decide.
-#[cfg(feature = "physics")]
 const GROUND_SEARCH_VOXELS: i32 = 32;
-#[cfg(feature = "physics")]
 const SPAWN_GAP_VOXELS: f32 = 0.025;
 
 type SpawnActor = Box<dyn FnOnce(&mut World, Vec3) -> Option<Entity> + Send + Sync>;
@@ -44,7 +40,6 @@ pub struct ActorSpawnRequest {
     position: Vec3,
     spawn: SpawnActor,
     lifetime: Option<Entity>,
-    #[cfg(feature = "physics")]
     grounded: bool,
 }
 
@@ -73,28 +68,25 @@ impl ActorSpawnRequest {
             position,
             spawn: Box::new(spawn),
             lifetime: None,
-            #[cfg(feature = "physics")]
             grounded: false,
         }
     }
 
     /// Treat the position as a surface estimate for a feet-origin actor; wait for live support
     /// and free space near the estimate. Never fall back to the estimated (unverified) ground.
-    #[cfg(feature = "physics")]
     pub fn on_ground(mut self) -> Self {
         self.grounded = true;
         self
     }
 
     /// Drop the intent if its lifetime entity is despawned before admission.
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     pub(crate) fn while_alive(mut self, lifetime: Entity) -> Self {
         self.lifetime = Some(lifetime);
         self
     }
 
     pub(super) fn chunks(&self, volume: &VoxVolume) -> Option<ChunkRange> {
-        #[cfg(feature = "physics")]
         if self.grounded {
             let voxel = volume.voxel_size.to_num::<f32>();
             let below = Vec3::Y * (GROUND_SEARCH_VOXELS + 2) as f32 * voxel;
@@ -109,7 +101,7 @@ impl ActorSpawnRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ActorRequestKey {
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     Player(Entity),
     Ordinary(u64),
 }
@@ -149,7 +141,7 @@ impl ActorSpawnQueue {
             .insert(ticket.id, PendingActor { request, ticket });
     }
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     pub(crate) fn begin_player(
         &mut self,
         client: Entity,
@@ -160,7 +152,7 @@ impl ActorSpawnQueue {
             .ok()
     }
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     pub(crate) fn attach(&mut self, ticket: ActorAdmissionTicket, request: ActorSpawnRequest) {
         if self.admission.state(&ticket) != Some(AdmissionState::Pending) {
             return;
@@ -169,7 +161,7 @@ impl ActorSpawnQueue {
             .insert(ticket.id, PendingActor { request, ticket });
     }
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     pub(crate) fn cancel_player(&mut self, client: Entity) -> bool {
         let key = ActorRequestKey::Player(client);
         let Some(ticket) = self.admission.active_ticket(&key) else {
@@ -194,7 +186,7 @@ impl ActorSpawnQueue {
         self.requests.values().map(|pending| &pending.request)
     }
 
-    #[cfg(all(test, feature = "physics"))]
+    #[cfg(test)]
     pub(crate) fn pending_len(&self) -> usize {
         self.requests.len()
     }
@@ -222,14 +214,12 @@ pub(super) fn expire_actor_requests(
     queue.expire_requests();
 }
 
-#[cfg(feature = "physics")]
 struct Ground<'a> {
     volume: &'a VoxVolume,
     interner: &'a VoxelInterner,
     solidity: &'a VoxelSolidity,
 }
 
-#[cfg(feature = "physics")]
 impl Ground<'_> {
     fn free(&self, voxel: ChunkKey) -> Option<bool> {
         let axis = game_engine::voxel::chunk_voxels_per_axis();
@@ -280,7 +270,7 @@ impl Ground<'_> {
 fn admitted_position(
     request: &ActorSpawnRequest,
     terrain: &ActorTerrain,
-    #[cfg(feature = "physics")] interner: &VoxelInterner,
+    interner: &VoxelInterner,
 ) -> Option<Vec3> {
     let (root, volume) = terrain.volume(request.body)?;
     let ready = |position| {
@@ -289,7 +279,6 @@ fn admitted_position(
             .chunks(volume, position, position)
             .is_some_and(|range| terrain.ready(request.body, root, volume, range))
     };
-    #[cfg(feature = "physics")]
     if request.grounded {
         request.chunks(volume)?;
         return Ground {
@@ -309,7 +298,7 @@ pub(super) fn spawn_ready_actors(
     lifetimes: Query<()>,
     read_only: Option<Res<ReadOnlySession>>,
     role: Option<Res<SimulationRole>>,
-    #[cfg(feature = "physics")] interner: Res<VoxelInterner>,
+    interner: Res<VoxelInterner>,
 ) {
     if !authority_allowed(read_only.as_deref(), role.as_deref()) {
         return;
@@ -333,12 +322,7 @@ pub(super) fn spawn_ready_actors(
             queue.cleanup_terminal(ticket);
             continue;
         }
-        let Some(position) = admitted_position(
-            &pending.request,
-            &terrain,
-            #[cfg(feature = "physics")]
-            &interner,
-        ) else {
+        let Some(position) = admitted_position(&pending.request, &terrain, &interner) else {
             continue;
         };
         commands.queue(move |world: &mut World| {
@@ -422,10 +406,10 @@ pub(super) fn spawn_ready_actors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     use game_engine::identity::StableEntityId;
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     fn request() -> ActorSpawnRequest {
         ActorSpawnRequest::try_new(
             BodyKey::new(StableEntityId(1)),
@@ -440,7 +424,7 @@ mod tests {
         assert_eq!(ActorAdmissionConfig::default().player_timeout_ticks, None);
     }
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     #[test]
     fn ordinary_player_and_ordinary_commit_in_admission_id_order() {
         let mut world = World::new();
@@ -465,7 +449,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     #[test]
     fn reconnect_same_entity_increments_generation_and_rejects_stale_ticket() {
         let mut world = World::new();
@@ -494,7 +478,7 @@ mod tests {
         assert_eq!(queue.requests.len(), 1);
     }
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     #[test]
     fn stale_attach_after_cancel_is_ignored_and_readmission_is_clean() {
         let mut world = World::new();
@@ -515,7 +499,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     #[test]
     fn cancelling_many_players_removes_every_terminal_slot() {
         let mut world = World::new();
@@ -536,7 +520,7 @@ mod tests {
         assert_eq!(queue.admission.len(), 0);
     }
 
-    #[cfg(all(feature = "net", feature = "physics"))]
+    #[cfg(feature = "net")]
     #[test]
     fn unbounded_player_request_survives_ticks_until_explicit_timeout() {
         let mut world = World::new();

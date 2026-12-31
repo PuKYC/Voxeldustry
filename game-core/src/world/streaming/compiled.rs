@@ -301,7 +301,6 @@ pub(crate) fn spawn_terrain_body(
         ));
     }
     let volume = VoxVolume::new(DEFAULT_VOXEL_SIZE);
-    #[cfg(feature = "physics")]
     let entity = world
         .spawn((
             volume,
@@ -309,8 +308,6 @@ pub(crate) fn spawn_terrain_body(
             game_engine::voxel::RigidBody::Static,
         ))
         .id();
-    #[cfg(not(feature = "physics"))]
-    let entity = world.spawn(volume).id();
 
     let stable = attach_island_entity(world, entity, Vec3F::ZERO, true, config.biome);
     let registry = world.resource::<IslandRegistry>();
@@ -351,7 +348,6 @@ pub(crate) fn reattach_terrain_body(
             "恢复的地形稳定 ID 不能为 0".into(),
         ));
     }
-    #[cfg(feature = "physics")]
     world.entity_mut(entity).insert((
         game_engine::voxel::RigidBody::Static,
         game_engine::voxel::VoxelCollider,

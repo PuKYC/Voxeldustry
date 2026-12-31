@@ -68,11 +68,11 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 - `test`（矩阵：`linux-x86_64`/`ubuntu-24.04`、`windows-x86_64`/`windows-2022`、`macos-arm64`/`macos-latest`）：
   仅在非文档代码变更且为 PR、`main` push、`ci/*` 验收分支 push 或夜间时运行；普通开发分支 push 不跑测试矩阵。
   每个平台保留 `cargo test --locked --no-fail-fast --workspace --exclude godot-client-ext`。Linux x86_64 同一项内在 `simulation` 变更或 `main`/夜间时追加：
-  - `cargo test --locked -p game-core --all-features --lib --tests`（单元与集成测试，不跑基准）；
+  - `cargo test --locked -p game-core --all-features --lib --tests`（`game-core` 物理已固定，`--all-features` 只额外启用 `net`；单元与集成测试，不跑基准）；
   - `cargo test --locked -p game-engine --no-default-features --features net,jit --lib --test projection_loopback`；
-  - `cargo check --locked -p game-core --no-default-features`、`cargo check --locked -p game-engine --no-default-features --all-targets`、
+  - `cargo check --locked -p game-core --no-default-features`（只关闭可选 `net`，物理保持启用）、`cargo check --locked -p game-engine --no-default-features --all-targets`、
     `cargo test --locked -p game-engine --no-default-features --lib backend_contract`、
-    `cargo test --locked -p game-engine --no-default-features --features jit --lib`、`bash tools/spatial_free_host.sh` 及无默认特性子集测试；
+    `cargo test --locked -p game-engine --no-default-features --features jit --lib`、`bash tools/spatial_free_host.sh` 及 `game-core` 无可选特性子集测试；
   - API4 诊断/执行计划/schema 检查、snapshot CLI 备份/回滚演练。
   所有平台的 `Replay saved rules with 1, 2, 4 and 8 threads` 同样在 `simulation` 变更或 `main`/夜间运行。
 - `gdext`（矩阵，仅在 `extension` 变更且为 PR、`main` push、`ci/*` 验收分支 push 或夜间时运行；普通开发分支 push 不构建扩展）：
@@ -226,6 +226,7 @@ Linux 附加检查（流式示例以 x86_64 为例，Godot 项目已导入）：
 
 ```bash
 cargo test --locked -p game-core --all-features --lib --tests
+# game-core 固定启用物理；--no-default-features 只关闭可选 net。
 cargo check --locked -p game-core --no-default-features
 
 bash ./build.sh --release --target x86_64-unknown-linux-gnu

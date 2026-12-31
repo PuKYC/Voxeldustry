@@ -93,7 +93,6 @@ use game_engine::math::{FixedPoint, Vec3F};
 use game_engine::residency::{BodyRef, GameTickSet, LogicPos, Observer};
 use game_engine::save::{SaveError, SavePaths, SaveStore};
 
-#[cfg(feature = "physics")]
 use crate::gameplay::Velocity;
 use crate::input::control::LocalPlayer;
 use crate::input::ReadOnlySession;
@@ -104,7 +103,6 @@ use crate::voxel::stream::VoxelStreamConfig;
 use crate::voxel::terrain::{TerrainConfig, TerrainStats, VoxelLodHandle};
 use crate::voxel::{GameVoxelPlugin, VoxVolume};
 use crate::world::actor::grid_floor;
-#[cfg(feature = "physics")]
 use crate::world::actor::{ActorFootprint, ActorMotionGate};
 use crate::world::load::{
     load_world_with_mode, LoadMode, WorldLoadRejection, WorldLoadRejectionHandle,
@@ -147,7 +145,6 @@ pub struct ObserverDrivenStreamingPlayer;
 struct StreamingViewTarget(Option<Vec3>);
 
 /// A read-only view requests render chunks without creating a gameplay actor.
-#[cfg(feature = "physics")]
 #[derive(Component)]
 pub(crate) struct PassiveStreamingView;
 
@@ -344,14 +341,11 @@ fn bootstrap_streaming_world(world: &mut World) {
     }
     let volume = VoxVolume::new(DEFAULT_VOXEL_SIZE);
     // 地形根必须是静态刚体：派生的区块 Collider 作为它的子碰撞体参与求解。
-    #[cfg(feature = "physics")]
     world.spawn((
         volume,
         game_engine::voxel::VoxelCollider,
         game_engine::voxel::RigidBody::Static,
     ));
-    #[cfg(not(feature = "physics"))]
-    world.spawn(volume);
 }
 
 /// 在第一个模拟 tick 前提交新存档，成功后才确认启动。
@@ -697,10 +691,7 @@ fn sample_streaming_view_target(
         .filter(|pos| grid_floor(pos.as_dvec3(), span).is_some());
 }
 
-#[cfg(feature = "physics")]
 type StreamingView = Or<(With<LocalPlayer>, With<PassiveStreamingView>)>;
-#[cfg(not(feature = "physics"))]
-type StreamingView = With<LocalPlayer>;
 
 fn sync_streaming_view_anchors(
     target: Res<StreamingViewTarget>,
@@ -714,7 +705,6 @@ fn sync_streaming_view_anchors(
     }
 }
 
-#[cfg(feature = "physics")]
 type ObserverPlayers<'w, 's> = Query<
     'w,
     's,
@@ -729,7 +719,6 @@ type ObserverPlayers<'w, 's> = Query<
 >;
 
 /// 开发用瞬移没有中间路径；只允许放到已就绪的落点，不影响正式玩家。
-#[cfg(feature = "physics")]
 fn follow_observer_streaming_player(
     target: Res<StreamingViewTarget>,
     mut gate: ActorMotionGate,
@@ -907,26 +896,13 @@ mod tests {
 
         let view = {
             let world = app.world_mut();
-            #[cfg(feature = "physics")]
-            {
-                world
-                    .spawn((
-                        PassiveStreamingView,
-                        Transform::from_xyz(0.0, 0.0, 0.0),
-                        logic_pos_for_transform(Vec3::ZERO),
-                    ))
-                    .id()
-            }
-            #[cfg(not(feature = "physics"))]
-            {
-                world
-                    .spawn((
-                        LocalPlayer,
-                        Transform::from_xyz(0.0, 0.0, 0.0),
-                        logic_pos_for_transform(Vec3::ZERO),
-                    ))
-                    .id()
-            }
+            world
+                .spawn((
+                    PassiveStreamingView,
+                    Transform::from_xyz(0.0, 0.0, 0.0),
+                    logic_pos_for_transform(Vec3::ZERO),
+                ))
+                .id()
         };
         app.world_mut().run_schedule(FixedUpdate);
 

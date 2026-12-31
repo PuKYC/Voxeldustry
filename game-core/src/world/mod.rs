@@ -111,7 +111,7 @@ pub(crate) static WORLD_MODULES: &[HostModule] = &[
     HostModule::new(
         ACTOR_ADMISSION_PHYSICS_MODULE,
         ACTOR_ADMISSION_PHYSICS_REQUIRES,
-        cfg!(feature = "physics"),
+        true,
         ALL_HOST_ROLES,
         actor::install_admission_physics,
     ),
@@ -224,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn world_module_plan_resolves_actor_admission_and_cfg_physics() {
+    fn world_module_plan_resolves_actor_admission_and_physics() {
         let authority = actor_admission_module_selection(ModuleRole::Authority);
         assert!(authority.contains(&ACTOR_ADMISSION_MODULE));
         assert!(authority.contains(&ACTOR_ADMISSION_SPAWN_MODULE));
@@ -245,29 +245,16 @@ mod tests {
                 }
             );
         }
-        #[cfg(feature = "physics")]
-        {
-            assert!(authority.contains(&ACTOR_ADMISSION_PHYSICS_MODULE));
-            let plan = plan_world_modules(
-                &[ACTOR_ADMISSION_PHYSICS_MODULE],
-                Some(ModuleRole::ReadOnly),
-            )
-            .expect("物理开启时准入物理模块应可规划，且只读允许");
-            assert_eq!(
-                plan.iter().map(|module| module.id).collect::<Vec<_>>(),
-                [ACTOR_ADMISSION_MODULE, ACTOR_ADMISSION_PHYSICS_MODULE]
-            );
-        }
-        #[cfg(not(feature = "physics"))]
-        {
-            assert!(!authority.contains(&ACTOR_ADMISSION_PHYSICS_MODULE));
-            assert_eq!(
-                plan_world_modules(&[ACTOR_ADMISSION_PHYSICS_MODULE], None).unwrap_err(),
-                ModulePlanError::Unavailable {
-                    module: ACTOR_ADMISSION_PHYSICS_MODULE.to_string(),
-                }
-            );
-        }
+        assert!(authority.contains(&ACTOR_ADMISSION_PHYSICS_MODULE));
+        let plan = plan_world_modules(
+            &[ACTOR_ADMISSION_PHYSICS_MODULE],
+            Some(ModuleRole::ReadOnly),
+        )
+        .expect("准入物理模块应可规划，且只读允许");
+        assert_eq!(
+            plan.iter().map(|module| module.id).collect::<Vec<_>>(),
+            [ACTOR_ADMISSION_MODULE, ACTOR_ADMISSION_PHYSICS_MODULE]
+        );
     }
 
     #[test]

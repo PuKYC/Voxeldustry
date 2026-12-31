@@ -15,13 +15,10 @@ use game_engine::residency::{chunk_of, BodyRef, ChunkAnchor, LogicPos, Observer,
 use game_engine::snapshot::{ModuleSnapshot, MAX_MODULE_PAYLOAD_BYTES};
 use game_engine::voxel::{chunk_voxels_per_axis, ChunkKey, VoxVolume};
 
-#[cfg(feature = "physics")]
 use crate::gameplay::physics_player::{attach_player_capsule, PlayerCollider};
-#[cfg(feature = "physics")]
 use crate::gameplay::Velocity;
 use crate::simulation_rules::SurvivalSaveOwnership;
 use crate::world::actor::ActorFootprint;
-#[cfg(feature = "physics")]
 use game_engine::voxel::LinearVelocity;
 
 use super::{
@@ -78,15 +75,7 @@ fn transient_entity(world: &World, entity: Entity) -> bool {
 }
 
 fn has_player_capsule(world: &World, entity: Entity) -> bool {
-    #[cfg(feature = "physics")]
-    {
-        world.get::<PlayerCollider>(entity).is_some()
-    }
-    #[cfg(not(feature = "physics"))]
-    {
-        let _ = (world, entity);
-        false
-    }
+    world.get::<PlayerCollider>(entity).is_some()
 }
 
 fn has_residency_components(world: &World, entity: Entity) -> bool {
@@ -362,11 +351,6 @@ pub(super) fn restore_residency(
         if let Some(body) = entry.body_ref {
             validate_reference(body, &restored_volumes)?;
         }
-        if entry.capsule && !cfg!(feature = "physics") {
-            return Err(unsupported(
-                "physics player capsule requires the physics feature",
-            ));
-        }
         if (entry.anchor.is_some() && world.get::<ChunkAnchor>(entity).is_some())
             || (entry.body_ref.is_some() && world.get::<BodyRef>(entity).is_some())
             || (entry.logic_pos.is_some() && world.get::<LogicPos>(entity).is_some())
@@ -404,7 +388,6 @@ pub(super) fn restore_residency(
                 entity_mut.insert(ActorFootprint::new(min, max));
             }
         }
-        #[cfg(feature = "physics")]
         if entry.capsule {
             attach_player_capsule(world, entity);
             if let Some(linear) = world
@@ -1042,7 +1025,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "physics")]
     #[test]
     fn physics_capsule_is_marked_and_rebuilt_with_velocity_linear() {
         use crate::gameplay::physics_player::PlayerCollider;
@@ -1097,32 +1079,6 @@ mod tests {
             Some(Vec3::new(0.5, -1.0, 2.0)),
             "LinearVelocity 必须从 Velocity 还原"
         );
-    }
-
-    #[cfg(not(feature = "physics"))]
-    #[test]
-    fn capsule_snapshot_is_rejected_without_physics_feature() {
-        let mut live = live_host(true);
-        let body = BodyKey::new(StableEntityId(7));
-        live.world_mut()
-            .spawn((StableEntityId(7), VoxVolume::new(FixedPoint::from_num(1))));
-        live.world_mut()
-            .spawn((StableEntityId(8), ChunkAnchor::new(body, ChunkKey::ZERO)));
-        let snapshot = capture(live.world_mut()).expect("捕获");
-        let mut decoded =
-            decode_module(&residency_module(&snapshot).payload).expect("解码驻留模块");
-        decoded.entries[0].capsule = true;
-        let mut tampered = snapshot.clone();
-        tampered
-            .modules
-            .iter_mut()
-            .find(|module| module.id == RESIDENCY_MODULE_ID)
-            .expect("驻留模块")
-            .payload = decoded.encode().expect("重编码");
-        assert!(matches!(
-            restore(&tampered, candidate_host(true)),
-            Err(CheckpointError::ResidencyUnsupportedWorld { .. })
-        ));
     }
 
     #[test]

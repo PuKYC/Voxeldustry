@@ -1590,7 +1590,6 @@ fn spawn_body(world: &mut World, key: BodyKey, record: &BodyRecord) -> Result<En
                     volume,
                 ))
                 .id();
-            #[cfg(feature = "physics")]
             if anchored {
                 use game_engine::voxel::{RigidBody, VoxelCollider};
                 world

@@ -4,10 +4,9 @@
 //! enclose the collider in every allowed pose. Spawn callbacks run only after admission; they
 //! must spawn the actor at the accepted position rather than at the original request position.
 
-#[cfg(feature = "physics")]
 mod physics;
 mod placement;
-#[cfg(all(test, feature = "physics"))]
+#[cfg(test)]
 mod tests;
 
 use std::collections::BTreeSet;
@@ -20,7 +19,6 @@ use game_engine::residency::{
 };
 use game_engine::streaming::{GenState, GenTable};
 use game_engine::voxel::{chunk_voxels_per_axis, ChunkKey, VoxVolume, VoxelSet};
-#[cfg(feature = "physics")]
 use game_engine::voxel::{
     Collider, ColliderDisabled, ColliderOf, RigidBody, RigidBodyDisabled, VoxelCollider,
     VoxelCollisionReadiness, VoxelSolidity,
@@ -109,11 +107,9 @@ struct ActorTerrain<'w, 's> {
     unloading: Option<Res<'w, PendingUnloads>>,
     staged: Option<Res<'w, StagedChunks>>,
     volumes: Query<'w, 's, &'static VoxVolume>,
-    #[cfg(feature = "physics")]
     physics: TerrainPhysics<'w, 's>,
 }
 
-#[cfg(feature = "physics")]
 #[derive(SystemParam)]
 struct TerrainPhysics<'w, 's> {
     readiness: Option<Res<'w, VoxelCollisionReadiness>>,
@@ -155,12 +151,6 @@ impl ActorTerrain<'_, '_> {
         })
     }
 
-    #[cfg(not(feature = "physics"))]
-    fn collision_ready(&self, _root: Entity, _volume: &VoxVolume, _key: ChunkKey) -> bool {
-        true
-    }
-
-    #[cfg(feature = "physics")]
     fn collision_ready(&self, root: Entity, volume: &VoxVolume, key: ChunkKey) -> bool {
         matches!(self.physics.bodies.get(root), Ok(RigidBody::Static))
             && self
@@ -321,25 +311,19 @@ pub(super) fn install_admission_spawn(app: &mut App) {
     }
 }
 
-#[cfg(feature = "physics")]
 struct ActorAdmissionPhysicsPlugin;
 
-#[cfg(feature = "physics")]
 impl Plugin for ActorAdmissionPhysicsPlugin {
     fn build(&self, app: &mut App) {
         physics::install(app);
     }
 }
 
-#[cfg(feature = "physics")]
 pub(super) fn install_admission_physics(app: &mut App) {
     if !app.is_plugin_added::<ActorAdmissionPhysicsPlugin>() {
         app.add_plugins(ActorAdmissionPhysicsPlugin);
     }
 }
-
-#[cfg(not(feature = "physics"))]
-pub(super) fn install_admission_physics(_app: &mut App) {}
 
 #[cfg(test)]
 mod module_tests {
@@ -356,7 +340,6 @@ mod module_tests {
         assert!(app.world().contains_resource::<ActorSpawnQueue>());
         assert!(app.world().contains_resource::<ActorAdmissionConfig>());
         assert!(app.world().contains_resource::<MotionProbes>());
-        #[cfg(feature = "physics")]
         assert!(app.is_plugin_added::<ActorAdmissionPhysicsPlugin>());
     }
 
@@ -370,7 +353,6 @@ mod module_tests {
         assert!(app.is_plugin_added::<ActorAdmissionCorePlugin>());
         assert!(app.is_plugin_added::<ActorAdmissionSpawnPlugin>());
         assert!(app.world().contains_resource::<ActorSpawnQueue>());
-        #[cfg(feature = "physics")]
         assert!(app.is_plugin_added::<ActorAdmissionPhysicsPlugin>());
     }
 

@@ -250,7 +250,6 @@ pub(crate) fn install(app: &mut App) {
         .in_set(AuthorityGateInternal)
         .before(crate::input::adapter::update_actor_input_caps)
         .before(game_engine::rollback::RenderSampleSystems);
-    #[cfg(feature = "physics")]
     let begin_post = begin_post
         .before(game_engine::voxel::PhysicsSystems::First)
         .before(crate::gameplay::physics_player::PhysicsPlayerOutput);
@@ -259,9 +258,7 @@ pub(crate) fn install(app: &mut App) {
     let finish_post = finish_post
         .in_set(AuthorityGateInternal)
         .after(crate::input::adapter::update_actor_input_caps)
-        .after(game_engine::rollback::RenderSampleSystems);
-    #[cfg(feature = "physics")]
-    let finish_post = finish_post
+        .after(game_engine::rollback::RenderSampleSystems)
         .after(game_engine::voxel::PhysicsSystems::Last)
         .after(crate::gameplay::physics_player::PhysicsPlayerOutput);
     app.add_systems(FixedPostUpdate, finish_post);

@@ -76,12 +76,16 @@ def check_manifests() -> list[str]:
     core = load_toml("game-core/Cargo.toml")
     core_features = core.get("features", {})
     require(
-        core_features.get("default") == ["physics"],
-        "game-core default must be physics",
+        not core_features.get("default"),
+        "game-core must not define default features",
     )
     require(
-        {"net", "physics"} <= set(core_features),
-        "game-core feature set changed",
+        "physics" not in core_features,
+        "game-core physics must be fixed via game-engine/physics",
+    )
+    require(
+        set(core_features) == {"net"},
+        "game-core must keep only the optional net feature",
     )
     require(
         "scripting" not in core_features,
@@ -91,9 +95,15 @@ def check_manifests() -> list[str]:
     require("godot" not in core_deps, "game-core must not depend on godot")
     engine_dep = core_deps.get("game-engine", {})
     require(
-        {"voxel", "actor"} <= set(engine_dep.get("features", [])),
-        "game-core must keep voxel/actor engine features",
+        {"physics", "voxel", "actor"} <= set(engine_dep.get("features", [])),
+        "game-core must keep fixed physics plus voxel/actor engine features",
     )
+    for path in sorted((ROOT / "game-core").rglob("*.rs")):
+        text = path.read_text(encoding="utf-8")
+        require(
+            re.search(r'feature\s*=\s*"physics"', text) is None,
+            f"game-core must not branch on a physics feature: {path.relative_to(ROOT)}",
+        )
     require(
         "bevy_replicon" in core_deps
         and core_deps["bevy_replicon"].get("optional") is True,
@@ -103,7 +113,7 @@ def check_manifests() -> list[str]:
         "bevy_mod_scripting" not in core_deps,
         "game-core must not depend on bevy_mod_scripting",
     )
-    messages.append("game-core feature/default/passthrough match matrix")
+    messages.append("game-core fixed physics and optional net match matrix")
 
     ext = load_toml("godot-client-ext/Cargo.toml")
     ext_deps = ext.get("dependencies", {})

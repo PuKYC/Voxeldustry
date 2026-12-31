@@ -652,7 +652,7 @@ fn new_host_streaming_pause_resume_and_fault_freeze_residency_timers_and_sets() 
     }
 }
 
-#[cfg(all(feature = "net", feature = "physics"))]
+#[cfg(feature = "net")]
 #[test]
 fn new_host_streaming_actor_timeout_freezes_on_pause_and_fault() {
     use crate::world::actor::{ActorFootprint, ActorSpawnQueue, ActorSpawnRequest};
@@ -729,7 +729,6 @@ fn new_host_streaming_actor_timeout_freezes_on_pause_and_fault() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[cfg(feature = "physics")]
 #[test]
 fn fault_gates_physics_system_sets_in_fixed_post_update() {
     #[derive(Resource, Default)]

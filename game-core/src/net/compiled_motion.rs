@@ -94,16 +94,14 @@ impl Plugin for CompiledMotionServerPlugin {
                     .after(CompiledAuthorizationSync)
                     .before(ServerSystems::Send),
             );
-        #[cfg(feature = "physics")]
         if app.world().contains_resource::<ActorSpawnQueue>() {
             super::player::install(app);
         }
         let capture = capture
             .run_if(compiled_authority_active)
             .run_if(crate::simulation_rules::gate::healthy)
-            .run_if(not_mid_step);
-        #[cfg(feature = "physics")]
-        let capture = capture.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
+            .run_if(not_mid_step)
+            .after(crate::gameplay::physics_player::PhysicsPlayerOutput);
         app.add_systems(FixedPostUpdate, capture);
     }
 }

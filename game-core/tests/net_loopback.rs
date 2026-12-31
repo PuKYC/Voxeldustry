@@ -9,7 +9,6 @@ use game_core::{
 use game_engine::{backend::GameModule, identity::StableEntityId};
 use std::time::Duration;
 
-#[cfg(feature = "physics")]
 #[path = "net_loopback/streamed.rs"]
 mod streamed;
 

@@ -123,12 +123,9 @@ pub(crate) fn build_terrain(
 
     // 地形根实体：体素容器以组件形式挂载
     //（「一岛 / 一船 / 一结构 = 一个 VoxVolume 组件」）；生成完成后一次性 attach。
-    // physics：同时挂 VoxelCollider，让地形派生 avian 碰撞体（Transform 由
+    // 同时挂 VoxelCollider，让地形派生 avian 碰撞体（Transform 由
     // #[require(Transform)] 补为原点，正好等于 body 局部原点）。
-    #[cfg(feature = "physics")]
     commands.spawn((volume, game_engine::voxel::VoxelCollider));
-    #[cfg(not(feature = "physics"))]
-    commands.spawn(volume);
 
     info!(
         "terrain: chunks={} blocks={} lod={:?} seed={:#x}",

@@ -473,9 +473,8 @@ impl Plugin for PredictionPlugin {
     fn build(&self, app: &mut App) {
         let record = record_local_history
             .before(RenderSampleSystems)
-            .run_if(crate::simulation_rules::gate::healthy);
-        #[cfg(feature = "physics")]
-        let record = record.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
+            .run_if(crate::simulation_rules::gate::healthy)
+            .after(crate::gameplay::physics_player::PhysicsPlayerOutput);
         app.add_plugins(RollbackPlugin).add_systems(
             FixedPostUpdate,
             (

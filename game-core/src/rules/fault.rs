@@ -103,7 +103,6 @@ pub(crate) fn install_authority_gate<Pre, MP, Fixed, MF, Post, MS>(
     for set in [VoxelSet::Apply, VoxelSet::Collision, VoxelSet::Mesh] {
         app.configure_sets(FixedUpdate, set.run_if(fixed.clone()));
     }
-    #[cfg(feature = "physics")]
     for set in [
         game_engine::voxel::PhysicsSystems::First,
         game_engine::voxel::PhysicsSystems::Prepare,
@@ -113,8 +112,6 @@ pub(crate) fn install_authority_gate<Pre, MP, Fixed, MF, Post, MS>(
     ] {
         app.configure_sets(FixedPostUpdate, set.run_if(post.clone()));
     }
-    #[cfg(not(feature = "physics"))]
-    let _ = post;
 
     // `ActorRuntimePlugin` 的 `begin_tick` 只排在 `ActorSet::PreCollect` 之前，
     // 不属于任何集合；只给集合加条件仍会让它推进/清空 `ActorEffects`。

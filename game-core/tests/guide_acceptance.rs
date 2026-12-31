@@ -74,7 +74,6 @@ fn d02_profile_matrix_starts_and_ticks_with_only_selected_modules() {
     assert!(app.world().get_resource::<PreparedRules>().is_none());
     assert!(app.world().get_resource::<ActorRuntime>().is_none());
     assert!(app.world().get_resource::<RuleTick>().is_none());
-    #[cfg(feature = "physics")]
     assert!(app
         .world()
         .contains_resource::<game_engine::voxel::VoxelSolidity>());
@@ -132,39 +131,6 @@ fn d02_profile_matrix_starts_and_ticks_with_only_selected_modules() {
     assert!(active.contains(&"world"));
     assert!(active.contains(&"streaming"));
     run_frames(app, 3);
-}
-
-/// D02 的关闭物理分支：无 `physics` feature 的构建仍能启动各 profile 并跑帧。
-#[cfg(not(feature = "physics"))]
-#[test]
-fn d02_profiles_start_and_tick_without_physics_feature() {
-    for app in [
-        install_profile(&["world"], None),
-        install_profile(&["death"], Some(true)),
-        {
-            let mut app = base_app();
-            CoreGameBuilder::default()
-                .prepare()
-                .unwrap()
-                .install(&mut app);
-            app
-        },
-        {
-            let mut app = base_app();
-            CoreGameBuilder::default()
-                .read_only(true)
-                .prepare()
-                .unwrap()
-                .install(&mut app);
-            app
-        },
-    ] {
-        assert!(app
-            .world()
-            .get_resource::<RuleFault>()
-            .is_none_or(|fault| fault.0.is_none()));
-        run_frames(app, 3);
-    }
 }
 
 fn rule_package(id: &str, version: u32, file: &str, text: &str) -> LoadedPackage {

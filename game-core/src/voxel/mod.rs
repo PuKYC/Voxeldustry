@@ -68,7 +68,7 @@ pub(crate) static VOXEL_MODULES: &[HostModule] = &[
     HostModule::new(
         VOXEL_COLLISION_MODULE,
         VOXEL_COLLISION_REQUIRES,
-        cfg!(feature = "physics"),
+        true,
         ALL_HOST_ROLES,
         install_voxel_collision,
     ),
@@ -99,15 +99,11 @@ fn install_voxel_core(app: &mut App) {
     }
 }
 
-#[cfg(feature = "physics")]
 fn install_voxel_collision(app: &mut App) {
     if !app.is_plugin_added::<game_engine::voxel::VoxelCollisionPlugin>() {
         app.add_plugins(game_engine::voxel::VoxelCollisionPlugin::default());
     }
 }
-
-#[cfg(not(feature = "physics"))]
-fn install_voxel_collision(_app: &mut App) {}
 
 /// 本游戏的体素装配插件：由二级模块计划安装 LOD 策略与引擎体素机制。
 pub struct GameVoxelPlugin;
@@ -168,29 +164,16 @@ mod tests {
     }
 
     #[test]
-    fn voxel_plan_resolves_dependencies_and_cfg_availability() {
+    fn voxel_plan_resolves_dependencies_and_availability() {
         let selection = voxel_module_selection();
         assert!(selection.contains(&VOXEL_CORE_MODULE));
-        #[cfg(feature = "physics")]
-        {
-            let plan = plan_voxel_modules(&[VOXEL_COLLISION_MODULE], Some(ModuleRole::ReadOnly))
-                .expect("物理开启时碰撞模块应可规划，且只读允许");
-            assert_eq!(
-                plan.iter().map(|module| module.id).collect::<Vec<_>>(),
-                [VOXEL_CORE_MODULE, VOXEL_COLLISION_MODULE]
-            );
-            assert!(selection.contains(&VOXEL_COLLISION_MODULE));
-        }
-        #[cfg(not(feature = "physics"))]
-        {
-            assert_eq!(
-                plan_voxel_modules(&[VOXEL_COLLISION_MODULE], None).unwrap_err(),
-                ModulePlanError::Unavailable {
-                    module: VOXEL_COLLISION_MODULE.to_string(),
-                }
-            );
-            assert!(!selection.contains(&VOXEL_COLLISION_MODULE));
-        }
+        let plan = plan_voxel_modules(&[VOXEL_COLLISION_MODULE], Some(ModuleRole::ReadOnly))
+            .expect("碰撞模块应可规划，且只读允许");
+        assert_eq!(
+            plan.iter().map(|module| module.id).collect::<Vec<_>>(),
+            [VOXEL_CORE_MODULE, VOXEL_COLLISION_MODULE]
+        );
+        assert!(selection.contains(&VOXEL_COLLISION_MODULE));
     }
 
     #[test]
@@ -201,11 +184,9 @@ mod tests {
 
         assert!(app.world().contains_resource::<LodPolicy>());
         assert!(app.is_plugin_added::<VoxelPlugin>());
-        #[cfg(feature = "physics")]
         assert!(app.is_plugin_added::<game_engine::voxel::VoxelCollisionPlugin>());
     }
 
-    #[cfg(feature = "physics")]
     #[test]
     fn game_voxel_plugin_does_not_duplicate_existing_plugins() {
         let mut app = App::new();

@@ -1096,7 +1096,6 @@ pub(crate) fn install_frozen(app: &mut App, tables: ObjectTables) {
         .insert_resource(tables)
         .init_resource::<voxel::WorldTables>()
         .add_systems(Startup, (publish_frozen, sync_voxel_solidity));
-    #[cfg(feature = "physics")]
     app.init_resource::<game_engine::voxel::VoxelSolidity>();
 }
 
@@ -1111,7 +1110,6 @@ impl Plugin for StaticDataPlugin {
             .init_resource::<LastReloadError>()
             .init_resource::<ItemTagIndex>()
             .init_resource::<voxel::WorldTables>();
-        #[cfg(feature = "physics")]
         app.init_resource::<game_engine::voxel::VoxelSolidity>();
         app.add_systems(
             Startup,
@@ -1155,7 +1153,6 @@ fn init_object_tables(
 }
 
 /// 把方块 collision 字段同步到物理碰撞的 256 项 LUT。
-#[cfg(feature = "physics")]
 fn sync_voxel_solidity(
     tables: Res<ObjectTables>,
     mut solidity: ResMut<game_engine::voxel::VoxelSolidity>,
@@ -1171,10 +1168,6 @@ fn sync_voxel_solidity(
     }
     *solidity = game_engine::voxel::VoxelSolidity::from_flags(flags);
 }
-
-/// 非物理构建里保持系统元组形状一致，不产生任何行为。
-#[cfg(not(feature = "physics"))]
-fn sync_voxel_solidity() {}
 
 /// 从当前 ObjectTables 构建 ItemTagIndex（确定性：组内升序、去重）。
 fn build_item_tag_index(mut index: ResMut<ItemTagIndex>, tables: Res<ObjectTables>) {
@@ -1288,8 +1281,7 @@ mod tests {
         );
     }
 
-    /// physics 构建下，Startup 必须把方块的 collision 字段同步进碰撞 LUT。
-    #[cfg(feature = "physics")]
+    /// Startup 必须把方块的 collision 字段同步进碰撞 LUT。
     #[test]
     fn solidity_follows_the_blocks_collision_field() {
         let patch = r#"{"version":1,"table":"voxel_objects","patch":[{"name":"mymod:ghost","add":{"solid":true,"collision":false}}]}"#;
@@ -1712,7 +1704,6 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "physics")]
     fn solidity_snapshot(app: &App) -> Vec<bool> {
         let solidity = app.world().resource::<game_engine::voxel::VoxelSolidity>();
         (0u8..=255).map(|slot| solidity.is_solid(slot)).collect()
@@ -1778,7 +1769,6 @@ mod tests {
         let ui_before = handle.current().expect("冻结表必须已发布到句柄");
         assert_eq!(ui_before.generation(), generation_before);
         let tags_before = tag_snapshot(app.world().resource::<ItemTagIndex>());
-        #[cfg(feature = "physics")]
         let solidity_before = solidity_snapshot(&app);
         let fingerprint_before = app.world().resource::<PreparedRules>().fingerprint();
         let definition_before = app.world().resource::<GameDefinition>().fingerprint();
@@ -1828,7 +1818,6 @@ mod tests {
             tag_snapshot(app.world().resource::<ItemTagIndex>()),
             tags_before
         );
-        #[cfg(feature = "physics")]
         assert_eq!(solidity_snapshot(&app), solidity_before);
         assert_eq!(
             app.world().resource::<PreparedRules>().fingerprint(),
@@ -1868,7 +1857,6 @@ mod tests {
         let generation_before = tables_before.generation();
         let handle_generation_before = handle.generation();
         let tags_before = tag_snapshot(app.world().resource::<ItemTagIndex>());
-        #[cfg(feature = "physics")]
         let solidity_before = solidity_snapshot(&app);
 
         let request = ReloadObjectTables {
@@ -1906,7 +1894,6 @@ mod tests {
             tag_snapshot(app.world().resource::<ItemTagIndex>()),
             tags_before
         );
-        #[cfg(feature = "physics")]
         assert_eq!(solidity_snapshot(&app), solidity_before);
     }
 }

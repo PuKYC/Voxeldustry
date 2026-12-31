@@ -164,13 +164,13 @@ jobs:
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: cargo test --no-fail-fast --locked -p game-core --all-features --lib --tests
 
-      # net 与无 net 是不同特性组合，分别覆盖；net 只补 projection_loopback，
-      # 避免重复跑 incubator 等已在无默认特性步骤覆盖的用例。
+      # game-core 固定启用 physics，只保留可选 net；--no-default-features 验证
+      # 不启用可选特性（net 关闭），下列子集测试必须继续命中用例。
       - name: Test game-engine with explicit net and JIT
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: cargo test --locked -p game-engine --no-default-features --features net,jit --lib --test projection_loopback
 
-      - name: Check game-core without default features
+      - name: Check game-core without optional features
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: |
           cargo check --locked -p game-core --no-default-features

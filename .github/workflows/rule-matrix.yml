@@ -49,7 +49,7 @@ jobs:
             if [[ "$mode" == allocations ]]; then
               export RULE_COUNT_ALLOCS=1
             fi
-            binary=$(cargo test --locked --release --no-default-features -p game-core \
+            binary=$(cargo test --locked --release -p game-core \
               --lib --no-run --message-format=json-render-diagnostics |
               jq -r 'select(.reason=="compiler-artifact" and .target.name=="game_core" and .profile.test and .executable!=null) | .executable')
             test -x "$binary"

@@ -5,10 +5,8 @@
 //! - [`gameplay_test`]：游戏内容测试场景（带碰撞的体素平台 + 带碰撞的玩家）。
 
 pub mod demo;
-#[cfg(feature = "physics")]
 pub mod gameplay_test;
 pub mod perf;
 mod spawn;
-#[cfg(feature = "physics")]
 pub mod voxel_viewer;
 pub(crate) use spawn::spawn_local_player;

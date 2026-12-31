@@ -10,14 +10,10 @@ mod camera;
 pub(crate) mod death;
 mod interaction;
 mod movement;
-#[cfg(feature = "physics")]
 pub(crate) mod physics_player;
 pub mod survival;
 
-#[cfg(feature = "physics")]
 pub(crate) type WithoutPlayerCapsule = Without<physics_player::PlayerCollider>;
-#[cfg(not(feature = "physics"))]
-pub(crate) type WithoutPlayerCapsule = ();
 
 pub use attack::AttackExecuted;
 #[cfg(test)]

@@ -29,7 +29,6 @@ use crate::voxel::terrain::attach_terrain_body;
 use crate::voxel::{
     FeaturePlugin, TreeFeature, WorldFeature, WorldFeatureAppExt, WorldFeatureRegistry,
 };
-#[cfg(feature = "physics")]
 use crate::world::actor::ActorAdmissionSet;
 use crate::world::chunk::WorldChunkPlugin;
 #[cfg(test)]
@@ -42,7 +41,6 @@ use crate::world::streaming::{
     block_unsafe_unloads, bootstrap_streaming_world, configure_tick_sets, persist_new_slot,
     track_entity_chunks, StreamingPlayerConfig, StreamingViewTarget, WorldLoadReport,
 };
-#[cfg(feature = "physics")]
 use crate::world::streaming::{follow_observer_streaming_player, ObserverDrivenStreamingPlayer};
 #[cfg(test)]
 use game_engine::modules::ModulePlanError;
@@ -145,7 +143,7 @@ pub(crate) static STREAMING_MODULES: &[HostModule] = &[
     HostModule::new(
         STREAMING_VIEW_PHYSICS_MODULE,
         STREAMING_VIEW_PHYSICS_REQUIRES,
-        cfg!(feature = "physics"),
+        true,
         AUTHORITY_ONLY,
         install_streaming_view_physics,
     ),
@@ -223,7 +221,7 @@ pub(crate) static COMPILED_STREAMING_MODULES: &[HostModule] = &[
     HostModule::new(
         STREAMING_VIEW_PHYSICS_MODULE,
         &[STREAMING_VIEW_MODULE],
-        cfg!(feature = "physics"),
+        true,
         AUTHORITY_ONLY,
         install_streaming_view_physics,
     ),
@@ -355,7 +353,6 @@ fn install_streaming_view(app: &mut App) {
     );
 }
 
-#[cfg(feature = "physics")]
 fn follow_observer_authority(
     read_only: Option<Res<ReadOnlySession>>,
     simulation: Option<Res<crate::rules::SimulationRole>>,
@@ -365,7 +362,6 @@ fn follow_observer_authority(
 }
 
 fn install_streaming_view_physics(app: &mut App) {
-    #[cfg(feature = "physics")]
     app.add_systems(
         FixedUpdate,
         follow_observer_streaming_player
@@ -373,8 +369,6 @@ fn install_streaming_view_physics(app: &mut App) {
             .run_if(resource_exists::<ObserverDrivenStreamingPlayer>)
             .run_if(follow_observer_authority),
     );
-    #[cfg(not(feature = "physics"))]
-    let _ = app;
 }
 
 fn install_streaming_save(app: &mut App) {
@@ -467,9 +461,7 @@ mod tests {
                 "编译流式选择缺少模块 {required}"
             );
         }
-        if cfg!(feature = "physics") {
-            assert!(selection.contains(&STREAMING_VIEW_PHYSICS_MODULE));
-        }
+        assert!(selection.contains(&STREAMING_VIEW_PHYSICS_MODULE));
         let plan = plan_host_modules(
             COMPILED_STREAMING_MODULES,
             &selection,
@@ -521,7 +513,7 @@ mod tests {
                 STREAMING_ACTOR_ADMISSION_MODULE,
                 STREAMING_VIEW_MODULE,
             ];
-            if cfg!(feature = "physics") && role == ModuleRole::Authority {
+            if role == ModuleRole::Authority {
                 expected.push(STREAMING_VIEW_PHYSICS_MODULE);
             }
             expected.push(STREAMING_SAVE_MODULE);
@@ -583,48 +575,29 @@ mod tests {
             ]
         );
 
-        #[cfg(feature = "physics")]
-        {
-            let view_only = plan_streaming_modules(
-                &[STREAMING_VIEW_PHYSICS_MODULE],
-                Some(ModuleRole::Authority),
-            )
-            .expect("物理开启时权威角色应可规划视图物理模块");
+        let view_only = plan_streaming_modules(
+            &[STREAMING_VIEW_PHYSICS_MODULE],
+            Some(ModuleRole::Authority),
+        )
+        .expect("权威角色应可规划视图物理模块");
+        assert_eq!(
+            view_only.iter().map(|module| module.id).collect::<Vec<_>>(),
+            [
+                STREAMING_PERSIST_MODULE,
+                STREAMING_RESIDENCY_MODULE,
+                STREAMING_ACTOR_ADMISSION_MODULE,
+                STREAMING_VIEW_MODULE,
+                STREAMING_VIEW_PHYSICS_MODULE,
+            ]
+        );
+        for role in [ModuleRole::Replica, ModuleRole::ReadOnly] {
             assert_eq!(
-                view_only.iter().map(|module| module.id).collect::<Vec<_>>(),
-                [
-                    STREAMING_PERSIST_MODULE,
-                    STREAMING_RESIDENCY_MODULE,
-                    STREAMING_ACTOR_ADMISSION_MODULE,
-                    STREAMING_VIEW_MODULE,
-                    STREAMING_VIEW_PHYSICS_MODULE,
-                ]
-            );
-            for role in [ModuleRole::Replica, ModuleRole::ReadOnly] {
-                assert_eq!(
-                    plan_streaming_modules(&[STREAMING_VIEW_PHYSICS_MODULE], Some(role))
-                        .unwrap_err(),
-                    ModulePlanError::RoleDenied {
-                        module: STREAMING_VIEW_PHYSICS_MODULE.to_string(),
-                        role,
-                    }
-                );
-            }
-        }
-        #[cfg(not(feature = "physics"))]
-        {
-            assert_eq!(
-                plan_streaming_modules(
-                    &[STREAMING_VIEW_PHYSICS_MODULE],
-                    Some(ModuleRole::Authority),
-                )
-                .unwrap_err(),
-                ModulePlanError::Unavailable {
+                plan_streaming_modules(&[STREAMING_VIEW_PHYSICS_MODULE], Some(role)).unwrap_err(),
+                ModulePlanError::RoleDenied {
                     module: STREAMING_VIEW_PHYSICS_MODULE.to_string(),
+                    role,
                 }
             );
-            assert!(!streaming_module_selection(ModuleRole::Authority)
-                .contains(&STREAMING_VIEW_PHYSICS_MODULE));
         }
     }
 
@@ -733,7 +706,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "physics")]
     #[test]
     fn follow_observer_respects_runtime_role_switch() {
         use game_engine::body_key::BodyKey;
