@@ -293,7 +293,7 @@ func _field_frame(fields: Array, session: int, catalog_version: int,
 
 func _test_bridge_field_channel() -> void:
 	# 旧扩展没有 take_field_frame()：返回空字典，不影响现有通道。
-	var legacy := LegacyExtensionFixture.new()
+	var legacy := Node.new()
 	var old_bridge := BevyBridge.new(legacy)
 	_check(old_bridge.take_field_frame().is_empty(), "field bridge: old extension returns empty")
 	legacy.free()
@@ -406,7 +406,7 @@ func _test_compiled_survival_mode() -> void:
 	var saved_entity: int = _manager.entity_starts
 	var saved_scans: int = _manager.scan_calls
 
-	# 场景转发：显式模式调用 start_bevy_compiled_survival，且先清空旧字段值。
+	# 场景转发：显式模式调用 start_bevy_compiled_survival_with_options，且先清空旧字段值。
 	_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
 	_client.fixed_hz = 60.0
 	_client.runner_hz = 60.0
@@ -420,7 +420,7 @@ func _test_compiled_survival_mode() -> void:
 		"compiled survival: field values present before switch")
 	_client._start_backend()
 	_check(_manager.compiled_starts == saved_compiled + 1,
-		"compiled survival: mode forwards to start_bevy_compiled_survival")
+		"compiled survival: mode forwards to start_bevy_compiled_survival_with_options")
 	_check(_manager.compiled_options.back() == [PackedStringArray(), 0x00C0FFEE],
 		"compiled survival: default new world passes empty packages and default seed")
 	_check(_manager.entity_starts == saved_entity,
@@ -495,23 +495,65 @@ func _test_compiled_survival_mode() -> void:
 		"debug rebuild: restored formal world cannot quick-rebuild")
 	_client.set_development_mode(saved_development_mode)
 
-	# 旧扩展缺少 start_bevy_compiled_survival：报错且绝不回退旧入口。
+	# 旧扩展只有无参 start_bevy_compiled_survival、缺少 with_options：
+	# 明确报错且绝不回退旧入口或实体演示，也不提前清空已有会话字段。
 	var old_manager := LegacyExtensionFixture.new()
 	old_manager.name = "LegacyCompiledFixture"
+	old_manager.next_field_frame = _field_frame(
+		[_field_entry(1, "hunger_current")], 6, 21, 23,
+		[_field_sample(ENTITY_ID, 1, 9.0)])
 	root.add_child(old_manager)
 	var old_client := CLIENT.new()
 	old_client.manager_path = old_manager.get_path()
 	old_client.autostart = false
 	old_client.enable_input = false
+	old_client.channel = BevyEnums.Channel.PACKED_STREAMS
 	old_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
 	root.add_child(old_client)
 	old_client.set_process(false)
+	old_client._process(0.0)
+	_check(old_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
+		"compiled survival: existing session field values present before rejected start")
 	old_client._start_backend()
-	_check(old_manager.entity_starts == 0,
-		"compiled survival: missing extension method never falls back")
+	_check(old_manager.legacy_compiled_starts == 0 and old_manager.entity_starts == 0,
+		"compiled survival: missing with_options never falls back to old or entity entry")
+	_check(old_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
+		"compiled survival: rejected start preserves existing session field state")
 	old_client.free()
 	old_manager.free()
 
+	# 非 DEMO 模式缺少指定接口：不回退实体演示，不扫描 mod，也不清空已有字段。
+	for fallback_mode in [
+		CLIENT.Mode.VOXEL_DEMO, CLIENT.Mode.VOXEL_PERF,
+		CLIENT.Mode.GAMEPLAY_TEST, CLIENT.Mode.STREAMING,
+	]:
+		_client.mode = fallback_mode
+		_client.mod_dir = ""
+		_manager.next_field_frame = _field_frame(
+			[_field_entry(1, "hunger_current")], 7, 25, 27,
+			[_field_sample(ENTITY_ID, 1, 11.0)])
+		_client._process(0.0)
+		_manager.next_field_frame = {}
+		_check(_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
+			"mode %d: field values present before rejected start" % fallback_mode)
+		var entity_before := _manager.entity_starts
+		var scans_before := _manager.scan_calls
+		_client._start_backend()
+		_check(_manager.entity_starts == entity_before,
+			"mode %d: missing entry never falls back to entity demo" % fallback_mode)
+		_check(_manager.scan_calls == scans_before,
+			"mode %d: missing entry does not scan mod packages" % fallback_mode)
+		_check(_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
+			"mode %d: rejected start preserves existing field state" % fallback_mode)
+
+	# 显式选择 DEMO 本身仍走实体演示入口。
+	_client.mode = CLIENT.Mode.DEMO
+	_client.mod_dir = ""
+	_manager.next_field_frame = {}
+	var entity_before_demo := _manager.entity_starts
+	_client._start_backend()
+	_check(_manager.entity_starts == entity_before_demo + 1,
+		"demo mode: explicit DEMO still starts entity backend")
 	_client.mode = saved_mode
 	_client.fixed_hz = saved_fixed
 	_client.runner_hz = saved_runner
@@ -552,10 +594,6 @@ class StreamFixture extends Node:
 		next_field_frame = {}
 		return frame
 
-	func start_bevy_compiled_survival() -> void:
-		compiled_starts += 1
-		compiled_options.append([PackedStringArray(), 0x00C0FFEE])
-
 	func start_bevy_compiled_survival_with_options(packages: PackedStringArray, seed: int) -> void:
 		compiled_starts += 1
 		compiled_options.append([packages, seed])
@@ -590,13 +628,23 @@ class StreamFixture extends Node:
 
 
 class LegacyExtensionFixture extends Node:
-	var next_frame: Dictionary
+	var next_frame: Dictionary = {}
+	var next_field_frame: Dictionary = {}
 	var entity_starts := 0
+	var legacy_compiled_starts := 0
 
 	func take_packed_streams() -> Dictionary:
 		var frame := next_frame
 		next_frame = {}
 		return frame
+
+	func take_field_frame() -> Dictionary:
+		var frame := next_field_frame
+		next_field_frame = {}
+		return frame
+
+	func start_bevy_compiled_survival() -> void:
+		legacy_compiled_starts += 1
 
 	func start_bevy_with_config(_fixed_hz: float, _runner_hz: float, _enable_demo: bool) -> void:
 		entity_starts += 1

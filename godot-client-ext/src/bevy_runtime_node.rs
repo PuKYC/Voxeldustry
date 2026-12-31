@@ -185,19 +185,9 @@ impl BevyAppManager {
 
     /// 新建编译生存世界：离线权威、固定 60 Hz、单地形流式加载。
     ///
+    /// 默认种子为 `0x00C0FFEE`，`packages` 为空表示不加载外部内容包；
     /// 不读取已扫描 mod 包、参数覆盖、旧规则选项或存档目录，也不复用旧 mod UI；
     /// 仍复用节点的生命周期信号、会话隔离与暂停 / 停止 / 自定义控制通道。
-    /// 默认入口（[`start_bevy`](Self::start_bevy) 等）保持不变。
-    #[func]
-    fn start_bevy_compiled_survival(&mut self) {
-        self.session.launch_compiled_survival(
-            self.semantics.clone(),
-            CompiledSurvivalLaunch::New(CompiledWorldOptions::default()),
-        );
-    }
-
-    /// 新建编译生存世界并提供 API4 内容包目录与种子。
-    ///
     /// 负种子直接拒绝并通过 `bev_error` 报告；内容包由候选后端按 API4 严格校验，
     /// 失败不会替换当前会话。
     #[func]

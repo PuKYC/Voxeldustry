@@ -46,11 +46,9 @@ static var lod_fade_duration: float = 0.0
 ## per-model lod_skirts_enabled）。
 static var lod_skirts_enabled: bool = true
 ## RAWVOXELS：由 BevyClient 装配的 gdext mesher 桥（manager.mesh_voxel_halo）。
-## 无效时 set_raw_voxel_view 只告警，不做网格化。
+## 统一按四参数契约 (lod, blocks, skirt_mask, face_material_map) 调用；
+## 无效时 set_raw_voxel_view 告警，不做网格化。
 static var mesh_fn: Callable = Callable()
-## 扩展是否支持 mesh_voxel_halo 的第 4 参（face_material_map）。
-## BevyClient 用 get_voxel_table() 是否含 block_names 判断新旧扩展；旧扩展按 3 参调用。
-static var mesh_supports_face_map: bool = true
 ## 调试：为 true 时读回第一块纹理自检（会触发 GPU 同步，仅调试用）。
 static var debug_self_check: bool = false
 
@@ -160,8 +158,11 @@ static func apply_material_library(library: VoxelMaterialLibrary) -> bool:
 
 
 ## 设置 block→面材质表（256*6 字节，索引 block*6+face），传给 gdext mesher。
-## 空表 = Rust 侧 identity 降级（block id 当材质 id），只用于诊断。
+## 空表 = Rust 侧 identity 降级（block id 当材质 id）；显式清空不告警。
 static func set_face_material_map(map: PackedByteArray) -> void:
+	if map.is_empty():
+		face_material_map = PackedByteArray()
+		return
 	if map.size() != 256 * 6:
 		push_warning("[VoxelMeshNode] face_material_map 长度 %d，期望 %d；mesher 将 identity 降级" % [
 			map.size(), 256 * 6,
@@ -222,14 +223,9 @@ func set_raw_voxel_view(lod: int, blocks: PackedByteArray, skirt_mask: int) -> v
 		push_warning("[VoxelMeshNode] mesh_fn 未设置，无法网格化 RAWVOXELS halo")
 		return
 	var effective_mask := skirt_mask if lod_skirts_enabled else 0
-	# 第 4 个参数是 Godot 侧维护的 block→面材质表（256*6）；空表时 Rust 侧 identity 降级。
-	# 旧扩展（mesh_voxel_halo 只有 3 参）按 has_method 无法区分，用 BevyClient 探测的
-	# mesh_supports_face_map 决定，避免逐块报 “Invalid call”。
-	var words: PackedInt64Array
-	if mesh_supports_face_map:
-		words = mesh_fn.call(lod, blocks, effective_mask, face_material_map)
-	else:
-		words = mesh_fn.call(lod, blocks, effective_mask)
+	# 统一四参数契约：第 4 个参数是 Godot 侧维护的 block→面材质表（256*6）；
+	# 空表时 Rust 侧 identity 降级。旧三参数扩展不再兼容。
+	var words: PackedInt64Array = mesh_fn.call(lod, blocks, effective_mask, face_material_map)
 	set_mesh_view(lod, words)
 
 

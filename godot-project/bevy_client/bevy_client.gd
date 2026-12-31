@@ -6,6 +6,7 @@ extends Node
 ## 本脚本只做装配：输入采集、静态表、codec / view_layer 构造、信号转发、可选的事件自动表现。
 
 ## 启动模式（见下方 mode 导出）：决定 autostart 调哪个扩展入口。
+## 每个模式只接受对应的扩展入口；接口缺失时明确报错，不回退到其他模式。
 enum Mode {
 	DEMO,          ## 实体演示 / 生产：start_bevy_with_config
 	VOXEL_DEMO,    ## 路径 B 体素演示：start_bevy_voxel_demo
@@ -24,8 +25,8 @@ enum Mode {
 
 @export_group("Mode")
 ## 启动模式：demo=实体演示；voxel_demo=路径 B 体素演示；voxel_perf=体素性能场景。
-## 新入口带 has_method 前向兼容：扩展里没有该方法时回退到实体演示。
-## compiled_survival 离线 60Hz，缺扩展方法时报错且绝不回退。
+## 各模式要求扩展提供对应入口；缺失时明确报错且绝不回退到实体演示或其他模式。
+## compiled_survival 离线 60Hz，新建统一走 start_bevy_compiled_survival_with_options。
 @export_enum("demo", "voxel_demo", "voxel_perf", "gameplay_test", "streaming", "compiled_survival") var mode: int = Mode.DEMO
 ## voxel_perf：水平方向 mesh 块半径（块），传给 start_bevy_voxel_perf。
 @export_range(0, 16, 1) var voxel_radius_blocks: int = 2
@@ -229,43 +230,50 @@ func _ensure_mod_packages() -> bool:
 
 ## autostart 分派：按 mode 选择扩展入口。
 ##
-## 路径 B 的两个入口用 `has_method` 保护：扩展还没编译进这些方法时回退到实体
-## 演示，而不是让场景直接起不来（前向兼容）。
+## 只在显式选择 DEMO 时走实体演示；其他模式缺少指定接口时明确报错，
+## 不启动其他模式，也不在确认接口可用前清空已有会话的字段状态。
 func _start_backend() -> void:
 	if mode == Mode.COMPILED_SURVIVAL:
 		start_world()
 		return
-	_reset_field_state()
+	var entry_method := _mode_entry_method(mode)
+	if entry_method.is_empty():
+		push_error("[BevyClient] 未知启动模式：%d" % mode)
+		return
+	if not _mgr.has_method(entry_method):
+		push_error("[BevyClient] 扩展缺少 %s()，拒绝启动（不回退其他模式）" % entry_method)
+		return
 	if not _ensure_mod_packages():
 		return
+	_reset_field_state()
 	match mode:
+		Mode.DEMO:
+			_mgr.start_bevy_with_config(fixed_hz, runner_hz, enable_demo)
 		Mode.VOXEL_DEMO:
-			if _mgr.has_method("start_bevy_voxel_demo"):
-				_mgr.start_bevy_voxel_demo(fixed_hz, runner_hz)
-			else:
-				push_warning("[BevyClient] 扩展缺少 start_bevy_voxel_demo()，回退到实体演示")
-				_start_entity_backend()
+			_mgr.start_bevy_voxel_demo(fixed_hz, runner_hz)
 		Mode.VOXEL_PERF:
-			if _mgr.has_method("start_bevy_voxel_perf"):
-				set_voxel_lod_config(voxel_max_lod, voxel_lod_thresholds)
-				_mgr.start_bevy_voxel_perf(fixed_hz, runner_hz, voxel_radius_blocks, voxel_max_lod)
-			else:
-				push_warning("[BevyClient] 扩展缺少 start_bevy_voxel_perf()，回退到实体演示")
-				_start_entity_backend()
+			set_voxel_lod_config(voxel_max_lod, voxel_lod_thresholds)
+			_mgr.start_bevy_voxel_perf(fixed_hz, runner_hz, voxel_radius_blocks, voxel_max_lod)
 		Mode.GAMEPLAY_TEST:
-			if _mgr.has_method("start_bevy_gameplay_test"):
-				_mgr.start_bevy_gameplay_test(fixed_hz, runner_hz)
-			else:
-				push_warning("[BevyClient] 扩展缺少 start_bevy_gameplay_test()，回退到实体演示")
-				_start_entity_backend()
+			_mgr.start_bevy_gameplay_test(fixed_hz, runner_hz)
 		Mode.STREAMING:
-			if _mgr.has_method("start_bevy_streaming"):
-				_mgr.start_bevy_streaming(fixed_hz, runner_hz)
-			else:
-				push_warning("[BevyClient] 扩展缺少 start_bevy_streaming()，回退到实体演示")
-				_start_entity_backend()
+			_mgr.start_bevy_streaming(fixed_hz, runner_hz)
+
+
+func _mode_entry_method(selected: int) -> String:
+	match selected:
+		Mode.DEMO:
+			return "start_bevy_with_config"
+		Mode.VOXEL_DEMO:
+			return "start_bevy_voxel_demo"
+		Mode.VOXEL_PERF:
+			return "start_bevy_voxel_perf"
+		Mode.GAMEPLAY_TEST:
+			return "start_bevy_gameplay_test"
+		Mode.STREAMING:
+			return "start_bevy_streaming"
 		_:
-			_start_entity_backend()
+			return ""
 
 
 ## 空数组新建，非空恢复。新建时 options 可提供 seed 与 packages（API4 内容包目录）；
@@ -290,17 +298,12 @@ func start_world(data: PackedByteArray = PackedByteArray(), options: Dictionary 
 			push_error("[BevyClient] 世界种子必须是非负整数")
 			return false
 		var packages := _compiled_content_packages(options)
-		if _mgr.has_method("start_bevy_compiled_survival_with_options"):
-			if not _debug_rebuild_pending:
-				_reset_field_state()
-			_mgr.start_bevy_compiled_survival_with_options(packages, seed_value)
-		elif not is_debug and packages.is_empty() and seed_value == DEFAULT_WORLD_SEED \
-				and _mgr.has_method("start_bevy_compiled_survival"):
-			_reset_field_state()
-			_mgr.start_bevy_compiled_survival()
-		else:
+		if not _mgr.has_method("start_bevy_compiled_survival_with_options"):
 			push_error("[BevyClient] 扩展缺少 start_bevy_compiled_survival_with_options()")
 			return false
+		if not _debug_rebuild_pending:
+			_reset_field_state()
+		_mgr.start_bevy_compiled_survival_with_options(packages, seed_value)
 		_last_new_world_options = {
 			"seed": seed_value,
 			"packages": packages.duplicate(),
@@ -434,51 +437,54 @@ func _is_debug_save_path(path: String) -> bool:
 		and not path.get_file().is_empty()
 
 
-## 既有入口：实体演示 / 生产装配（start_bevy_with_config）。
-func _start_entity_backend() -> void:
-	if _mgr.has_method("start_bevy_with_config"):
-		_mgr.start_bevy_with_config(fixed_hz, runner_hz, enable_demo)
-
-
 ## 路径 B：拉一次体素绑定契约（voxel_size + block_names），加载 Godot 材质库并
 ## 构建共享 GPU 数据。外观完全由 Godot 资源接管，Rust 只提供方块名做对账。
-func _apply_voxel_table() -> void:
+## 返回空串表示已按四参数契约完成装配；失败时返回明确诊断，同时清空旧的静态绑定，
+## 避免上一扩展实例的 mesh_fn / face_material_map 残留。
+func _apply_voxel_table() -> String:
+	VoxelMeshNode.mesh_fn = Callable()
+	VoxelMeshNode.set_face_material_map(PackedByteArray())
+	var diagnostic := ""
 	if not _mgr.has_method("get_voxel_table"):
-		push_warning("[BevyClient] 扩展缺少 get_voxel_table()，跳过体素表装配")
-		return
+		diagnostic = "[BevyClient] 扩展缺少 get_voxel_table()，跳过体素表装配"
+		push_warning(diagnostic)
+		return diagnostic
 	var table: Variant = _mgr.get_voxel_table()
 	if not (table is Dictionary) or (table as Dictionary).is_empty():
-		push_warning("[BevyClient] get_voxel_table() 返回空表，跳过体素表装配")
-		return
+		diagnostic = "[BevyClient] get_voxel_table() 返回无效或空表，跳过体素表装配"
+		push_warning(diagnostic)
+		return diagnostic
 	var t := table as Dictionary
-	VoxelMeshNode.voxel_size = float(t.get("voxel_size", VoxelMeshNode.voxel_size))
-	# RAWVOXELS 载荷的 mesher 来自 gdext 扩展：交给 VoxelMeshNode 现算矩形流。
-	# 扩展没有该方法时保持 mesh_fn 无效，set_raw_voxel_view 会告警后跳过。
-	if _mgr.has_method("mesh_voxel_halo"):
-		VoxelMeshNode.mesh_fn = Callable(_mgr, "mesh_voxel_halo")
-
+	if not (t.get("block_names") is PackedStringArray):
+		diagnostic = "[BevyClient] 扩展缺少 get_voxel_table.block_names（需要四参数 mesh_voxel_halo 契约），拒绝体素材质绑定"
+		push_error(diagnostic)
+		return diagnostic
+	if not _mgr.has_method("mesh_voxel_halo"):
+		diagnostic = "[BevyClient] 扩展缺少四参数 mesh_voxel_halo()，拒绝体素网格化"
+		push_error(diagnostic)
+		return diagnostic
 	# Godot 是外观与 block→面材质绑定的真相源；Rust 只导出方块名用于对账。
-	# 新旧扩展握手：V2 的 get_voxel_table 才有 block_names；旧扩展仍在旧契约上，
-	# 其 mesher 只有 3 参，按 4 参调用会逐块报错、体素直接不渲染。
-	var block_names: PackedStringArray = t.get("block_names", PackedStringArray())
-	VoxelMeshNode.mesh_supports_face_map = t.has("block_names")
-	if not VoxelMeshNode.mesh_supports_face_map:
-		push_warning("[BevyClient] 扩展是旧版（get_voxel_table 无 block_names）：材质绑定沿用旧扩展逻辑，face_material_map 不启用")
-	elif block_names.is_empty():
+	var block_names: PackedStringArray = t["block_names"]
+	if block_names.is_empty():
 		push_warning("[BevyClient] block_names 为空：face_material_map 走 identity 降级")
 	var library := _resolve_material_library()
 	if library == null:
-		push_error("[BevyClient] 体素材质库加载失败：%s" % DEFAULT_MATERIAL_LIBRARY_PATH)
-		return
-	if VoxelMeshNode.mesh_supports_face_map:
-		for problem in library.validate_block_binding(block_names):
-			if problem.begins_with("ERROR"):
-				push_error("[BevyClient] 材质绑定：%s" % problem)
-			else:
-				push_warning("[BevyClient] 材质绑定：%s" % problem)
-		VoxelMeshNode.set_face_material_map(library.build_face_material_map(block_names))
+		diagnostic = "[BevyClient] 体素材质库加载失败：%s" % DEFAULT_MATERIAL_LIBRARY_PATH
+		push_error(diagnostic)
+		return diagnostic
+	for problem in library.validate_block_binding(block_names):
+		if problem.begins_with("ERROR"):
+			push_error("[BevyClient] 材质绑定：%s" % problem)
+		else:
+			push_warning("[BevyClient] 材质绑定：%s" % problem)
+	VoxelMeshNode.voxel_size = float(t.get("voxel_size", VoxelMeshNode.voxel_size))
 	if not VoxelMeshNode.apply_material_library(library):
-		push_error("[BevyClient] 体素材质库构建失败（检查 bake 产物）：%s" % library.describe())
+		diagnostic = "[BevyClient] 体素材质库构建失败（检查 bake 产物）：%s" % library.describe()
+		push_error(diagnostic)
+		return diagnostic
+	VoxelMeshNode.set_face_material_map(library.build_face_material_map(block_names))
+	VoxelMeshNode.mesh_fn = Callable(_mgr, "mesh_voxel_halo")
+	return ""
 
 
 ## 解析材质库：优先场景里配置的资源，否则加载默认 .tres。

@@ -57,11 +57,13 @@ func run() -> void:
 	_manager.connect("bev_stopped", _on_stopped)
 	_manager.connect("bev_error", _on_error)
 	for method in [
-		"start_bevy_compiled_survival", "restore_bevy_compiled_survival",
+		"start_bevy_compiled_survival_with_options", "restore_bevy_compiled_survival",
 		"request_save_bytes", "take_save_bytes", "take_field_frame",
 		"pause_bevy", "request_stop", "stop_bevy", "is_bevy_running",
 	]:
 		_check(_manager.has_method(method), "native node exposes %s()" % method)
+	_check(not _manager.has_method("start_bevy_compiled_survival"),
+		"native node no longer exposes legacy start_bevy_compiled_survival()")
 	if not _failures.is_empty():
 		_finish()
 		return

@@ -676,7 +676,7 @@
           "seed_note": "真实 COMPILED_SURVIVAL 默认配置；60Hz",
           "fixed_hz": 60,
           "inputs": [
-            "start_bevy_compiled_survival()，等待 Started 与首个授权字段帧",
+            "start_bevy_compiled_survival_with_options(PackedStringArray(), 0x00C0FFEE)，等待 Started 与首个授权字段帧",
             "request_stop()，等待 Stopped；再调用 stop_bevy()"
           ],
           "expected": [

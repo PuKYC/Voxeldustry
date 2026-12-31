@@ -1,9 +1,10 @@
 extends SceneTree
 ## 编译生存 GDExtension headless 冒烟（真实 BevyAppManager）。
 ##
-## 验证 start_bevy_compiled_survival() 能真实启动固定 60 Hz 编译生存会话
-## （含编译流式体素地形，不假设非体素），发布真实会话表与 owner 授权字段帧，
-## 并在 request_stop 后以退出码 0 正常停机。所有等待都有有限超时。
+## 验证 start_bevy_compiled_survival_with_options(packages, seed) 能真实启动固定
+## 60 Hz 编译生存会话（含编译流式体素地形，不假设非体素）：默认种子 + 无外部包、
+## 指定种子两种情况均发布真实会话表与 owner 授权字段帧，并在 request_stop 后以
+## 退出码 0 正常停机。所有等待都有有限超时。
 ##
 ## 运行（需 godot-project/bin/debug 下已构建 GDExtension）：
 ##   godot --headless --path godot-project --script res://test/compiled_survival_smoke.gd
@@ -14,6 +15,8 @@ const FIELD_TIMEOUT_MS := 45000
 const STOP_TIMEOUT_MS := 45000
 const LOCAL_OBSERVER := 1
 const HUNGER_ALIASES := ["hunger_current", "hunger_max"]
+const DEFAULT_WORLD_SEED := 0x00C0FFEE
+const SPECIFIED_WORLD_SEED := 0x2A
 
 var _manager: Node
 var _checks := 0
@@ -42,12 +45,14 @@ func run() -> void:
 	root.add_child(_manager)
 
 	for method in [
-		"start_bevy_compiled_survival", "restore_bevy_compiled_survival",
+		"start_bevy_compiled_survival_with_options", "restore_bevy_compiled_survival",
 		"request_save_bytes", "take_save_bytes", "take_field_frame",
 		"get_action_table", "get_mod_payload_table", "get_active_mod_ui",
 		"request_stop", "stop_bevy", "is_bevy_running",
 	]:
 		_check(_manager.has_method(method), "native node exposes %s()" % method)
+	_check(not _manager.has_method("start_bevy_compiled_survival"),
+		"native node no longer exposes legacy start_bevy_compiled_survival()")
 	for signal_name in ["bev_started", "bev_stopped", "bev_error"]:
 		_check(_manager.has_signal(signal_name),
 			"native node exposes %s signal" % signal_name)
@@ -59,7 +64,7 @@ func run() -> void:
 	_manager.connect("bev_stopped", _on_stopped)
 	_manager.connect("bev_error", _on_error)
 
-	_manager.start_bevy_compiled_survival()
+	_manager.start_bevy_compiled_survival_with_options(PackedStringArray(), DEFAULT_WORLD_SEED)
 	if not await _wait_started():
 		_fail("compiled survival did not start within %d ms (error=%s: %s)" % [
 			START_TIMEOUT_MS, _error_code, _error_message])
@@ -100,6 +105,31 @@ func run() -> void:
 	_check(not _manager.is_bevy_running(), "blocking stop releases backend handles")
 	_check(_manager.take_field_frame().is_empty(),
 		"blocking stop clears the field frame channel")
+
+	# 指定参数：自定义种子 + 无外部包，同样通过 with_options 正常启动和停机。
+	_started = false
+	_error_code = ""
+	_error_message = ""
+	_stop_codes.clear()
+	_manager.start_bevy_compiled_survival_with_options(
+		PackedStringArray(), SPECIFIED_WORLD_SEED)
+	if not await _wait_started():
+		_fail("specified-seed compiled survival did not start within %d ms (error=%s: %s)" % [
+			START_TIMEOUT_MS, _error_code, _error_message])
+		_finish()
+		return
+	_check(true, "specified-seed compiled survival emitted bev_started")
+	_manager.request_stop()
+	if not await _wait_stopped():
+		_fail("specified-seed compiled survival did not emit bev_stopped within %d ms" %
+			STOP_TIMEOUT_MS)
+		_finish()
+		return
+	_check(_stop_codes == [0],
+		"specified-seed shutdown reports exit code 0: %s" % [_stop_codes])
+	_manager.stop_bevy()
+	_check(not _manager.is_bevy_running(),
+		"specified-seed blocking stop releases backend handles")
 
 	_finish()
 
