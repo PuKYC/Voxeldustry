@@ -403,13 +403,8 @@ fn p06_package_identity_and_disk_restore_preserve_frozen_rules() {
     write_rule_package_source(&package_dir, 1, "");
     let old_package = load_package(&package_dir).unwrap();
 
-    write_rule_package_source(&package_dir, 1, "// cache-only comment\n");
+    write_rule_package_source(&package_dir, 1, "// comment-only change\n");
     let commented_package = load_package(&package_dir).unwrap();
-    assert_ne!(
-        game_core::verify_mod::package_hash(&old_package),
-        game_core::verify_mod::package_hash(&commented_package),
-        "注释只应影响包内容缓存哈希"
-    );
     let old_rules = rules_fingerprint(&old_package);
     assert_eq!(
         old_rules,

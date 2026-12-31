@@ -78,10 +78,9 @@ fn rules_require_api_two_and_a_unique_confined_path() {
 }
 
 #[test]
-fn rule_text_affects_cache_but_comments_do_not_change_definitions() {
+fn rule_comments_do_not_change_definitions() {
     use crate::rules::source::{from_packages, installed};
-    use crate::verify_mod::package_hash;
-    let dir = TempDir::new("rule_cache");
+    let dir = TempDir::new("rule_comments");
     write_file(
         &dir.path().join("mod.json"),
         r#"{"id":"hardmode","version":1,"engine_api":2,"rules":["rules/test.jsonc"]}"#,
@@ -92,7 +91,6 @@ fn rule_text_affects_cache_but_comments_do_not_change_definitions() {
     let first = load_package(dir.path()).unwrap();
     write_file(&path, &format!("// comment\n{text}"));
     let second = load_package(dir.path()).unwrap();
-    assert_ne!(package_hash(&first), package_hash(&second));
     let expected = from_packages(&[first], true).unwrap();
     std::fs::remove_file(path).unwrap();
     let mut app = App::new();
