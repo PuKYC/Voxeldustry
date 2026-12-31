@@ -16,7 +16,7 @@ use game_engine::residency::MemorySoftLimitHandle;
 use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::dev::demo::DemoPlugin;
 use crate::mods::{default_core_mods, CoreMods};
-use crate::package::{collect_active_mod_ui, ActiveModUi, LoadedPackage};
+use crate::package::{collect_active_mod_ui, ActiveModUi};
 use crate::rules::RuleTraceHandle;
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::ObjectTablesHandle;
@@ -91,18 +91,10 @@ pub struct BevyBackendConfig {
     /// 编译期 native mod 集合。默认 [`default_core_mods`]；Godot 入口无法从
     /// GDScript 构造 `dyn Mod`，需要注入 mod 时由 Rust 侧在启动前写入。
     pub mods: CoreMods,
-    /// 参数覆盖（全 key `<mod_id>.<key>`）。在 mod `install` 之前解析校验；
-    /// 世界参数随后在 `PostStartup` 冻结。默认空表。
-    pub param_overrides: BTreeMap<String, i64>,
     /// 世界插件选择（注册表 id）。None = 默认 profile（default_plugin_selection）。
     /// Some 时空列表表示「一个可选插件都不装」，不是「用默认」；未知 id 在启动阶段
     /// 结构化失败（ModuleBuildFailure + bev_error），不会 panic。
     pub plugins: Option<Vec<String>>,
-    /// 目录式 mod 包（已解析，见 [crate::package]）。
-    ///
-    /// 启动时按顺序转成 native mod 追加到 [Self::mods] 之后，参与同一套
-    /// 拓扑排序 / 冲突校验 / 动作与表现表解析。默认空。
-    pub packages: Vec<LoadedPackage>,
     /// Optional local UI snapshot sink. Consume only after this runner reports Started.
     pub active_mod_ui_tx: Option<Sender<Vec<ActiveModUi>>>,
     /// 运行期规则诊断的控制/快照句柄（Godot 写、Bevy 在 `Last` 同步）。
@@ -128,9 +120,7 @@ impl Default for BevyBackendConfig {
             memory_soft_limit: None,
             object_tables: None,
             mods: default_core_mods(),
-            param_overrides: BTreeMap::new(),
             plugins: None,
-            packages: Vec::new(),
             active_mod_ui_tx: None,
             rule_trace: None,
         }
@@ -210,24 +200,17 @@ impl BevyBackendConfig {
             Some(ids) => intern_plugin_selection(ids)
                 .map_err(|error| module_error(error.code(), error.to_string()))?,
         };
-        let packages: Vec<_> = self.packages.iter().collect();
-        // 目录式包追加在编译期 mod 之后：两者共享同一套拓扑排序与冲突校验。
-        // `to_mod` 会 leak 清单与补丁文本（启动一次，进程生命周期）。
-        let mut mods = self.mods.clone();
-        for package in &packages {
-            mods = mods.push(package.to_mod::<CoreSpec>());
-        }
-        let builder = CoreGameBuilder::new(mods, &self.param_overrides).profile(&selection);
+        let builder = CoreGameBuilder::new(self.mods.clone(), &BTreeMap::new()).profile(&selection);
         let prepared = builder
             .try_prepare()
             .map_err(|error| module_error(error.code(), error.to_string()))?;
         self.insert_startup_resources(app);
         prepared.install(app);
-        self.publish_and_install_extras(app, &packages);
+        self.publish_and_install_extras(app);
         Ok(())
     }
 
-    fn publish_and_install_extras(&self, app: &mut App, packages: &[&LoadedPackage]) {
+    fn publish_and_install_extras(&self, app: &mut App) {
         if let Some(tx) = &self.session_tables_tx {
             let _ = tx.try_send(app.world().resource::<GameDefinition>().tables().clone());
         }
@@ -249,8 +232,9 @@ impl BevyBackendConfig {
             app.add_plugins(DemoPlugin);
         }
         if let Some(tx) = &self.active_mod_ui_tx {
+            // Directory mod assembly is gone, so legacy mode exposes no package UI rows.
             // Only stage here. The first app update still has to accept/initialize the world.
-            let _ = tx.try_send(collect_active_mod_ui(packages));
+            let _ = tx.try_send(collect_active_mod_ui(&[]));
         }
     }
 }
@@ -344,10 +328,10 @@ mod tests {
         }
     }
 
-    /// 后端配置必须真的把 mod 集合与参数覆盖送进 CoreGame 装配，
+    /// 后端配置必须真的把编译期 mod 集合送进 CoreGame 装配，
     /// 而不是只把字段存下来。
     #[test]
-    fn backend_module_applies_mods_and_param_overrides() {
+    fn backend_module_applies_compiled_mods() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(Time::<Fixed>::from_hz(60.0));
@@ -357,9 +341,6 @@ mod tests {
 
         let mut module = module(TerrainMode::Eager);
         module.mods = CoreMods::new().push(BackendParamMod);
-        module
-            .param_overrides
-            .insert("test:backend.radius".to_string(), 9);
         module.build(&mut app);
 
         assert_eq!(
@@ -368,8 +349,8 @@ mod tests {
                 .get_mod("test:backend", "radius")
                 .unwrap()
                 .value,
-            9,
-            "BevyBackendConfig 的 mods / param_overrides 必须进入 ParamTable"
+            BACKEND_PARAM.params[0].default,
+            "BevyBackendConfig 的 mods 必须进入 ParamTable"
         );
     }
 
@@ -412,48 +393,6 @@ mod tests {
         assert!(!app.world().contains_resource::<PreparedRules>());
         assert!(!app.world().contains_resource::<RuleSaveSession>());
         assert!(app.world().contains_resource::<RuleTick>());
-    }
-
-    #[test]
-    fn active_mod_ui_uses_the_assembled_packages() {
-        let root = std::env::temp_dir().join(format!(
-            "active-mod-ui-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let fishing = ui_test_package(&root, "fishing");
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let mut module = module(TerrainMode::Eager);
-        module.active_mod_ui_tx = Some(tx);
-        module.packages = vec![fishing];
-        let mut app = assembly_app();
-        module.build(&mut app);
-        assert!(app.world().get_resource::<ModuleBuildFailure>().is_none());
-        let expected = ActiveModUi {
-            id: "fishing".into(),
-            descriptor: "{\"label\":\"fishing\"}".into(),
-            actions: vec!["fishing_first".into(), "fishing_second".into()],
-        };
-        assert_eq!(rx.try_recv().unwrap(), vec![expected]);
-        app.finish();
-        app.cleanup();
-        app.update();
-        drop(app);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    fn ui_test_package(root: &std::path::Path, id: &str) -> LoadedPackage {
-        let source = root.join(id);
-        std::fs::create_dir_all(&source).unwrap();
-        let manifest = format!(
-            r#"{{"id":"{id}","version":1,"engine_api":1,"actions":["{id}_second","{id}_first"]}}"#
-        );
-        std::fs::write(source.join(crate::package::PACKAGE_MANIFEST_FILE), manifest).unwrap();
-        std::fs::write(source.join("ui.json"), format!(r#"{{"label":"{id}"}}"#)).unwrap();
-        crate::package::load_package(&source).unwrap()
     }
 
     /// 静态表句柄复用：Godot 在起线程前持有 ObjectTablesHandle，

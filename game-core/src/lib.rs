@@ -44,9 +44,9 @@ pub mod input;
 /// 中立扩展字段袋（逻辑侧容器，见模块文档的分层说明）。
 pub mod logic_ext;
 pub mod mods;
-/// 目录式 mod 包解析（Godot 读盘 → Rust 解析 → Mods）。
+/// 目录式 mod 包解析与数据模型（旧目录包装配入口已删除，保留解析/校验/测试与共享 UI 数据）。
 pub mod package;
-/// 装配前参数 schema：编译期 mod 与目录包参数合并成只读表，供 UI 读取。
+/// 通用装配前参数 schema 数据模型（不绑定已删除的目录包扫描 FFI）。
 pub mod param_schema;
 mod prediction;
 pub mod presentation;
@@ -58,7 +58,7 @@ pub mod spec;
 pub mod static_data;
 /// 世界校验和：确定性验证与回滚等价。
 pub mod verify;
-/// 目录式 mod 包的导入验证（包哈希 / 无头双跑 / 回滚等价 / 缓存）。
+/// 目录式 mod 包的导入验证（旧规则执行器探针，保留至旧规则/目录包末批清理）。
 pub mod verify_mod;
 /// 体素世界层（游戏内容）：Body / 停靠 / LOD / 地形；装配 GameVoxelPlugin + TerrainPlugin。
 pub mod voxel;

@@ -401,16 +401,17 @@ func _test_compiled_survival_mode() -> void:
 	var saved_mode: int = _client.mode
 	var saved_fixed: float = _client.fixed_hz
 	var saved_runner: float = _client.runner_hz
-	var saved_mod_dir: String = _client.mod_dir
 	var saved_compiled: int = _manager.compiled_starts
 	var saved_entity: int = _manager.entity_starts
-	var saved_scans: int = _manager.scan_calls
 
+	_check(not _client.has_method("scan_mod_packages")
+		and not _client.has_method("get_param_schema")
+		and not _client.has_method("_ensure_mod_packages"),
+		"legacy mod assembly entry points removed from BevyClient")
 	# 场景转发：显式模式调用 start_bevy_compiled_survival_with_options，且先清空旧字段值。
 	_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
 	_client.fixed_hz = 60.0
 	_client.runner_hz = 60.0
-	_client.mod_dir = ""
 	_manager.next_frame = {}
 	_manager.next_field_frame = _field_frame(
 		[_field_entry(1, "hunger_current")], 5, 17, 19,
@@ -425,8 +426,6 @@ func _test_compiled_survival_mode() -> void:
 		"compiled survival: default new world passes empty packages and default seed")
 	_check(_manager.entity_starts == saved_entity,
 		"compiled survival: mode does not fall back to old entity backend")
-	_check(_manager.scan_calls == saved_scans,
-		"compiled survival: mode bypasses old mod package preparation")
 	_check(_client.field_values([ENTITY_ID], ["hunger_current"]).is_empty(),
 		"compiled survival: start clears prior field values")
 	_check(_client.start_world(PackedByteArray(), {
@@ -440,13 +439,7 @@ func _test_compiled_survival_mode() -> void:
 		"compiled survival: negative seed rejected before extension")
 	var compiled_before_reject := _manager.compiled_starts
 
-	# 拒绝旧 mod 包 / 非 60Hz；不能偷偷启动或扫描。
-	_client.mod_dir = "mods"
-	_client._start_backend()
-	_check(_manager.compiled_starts == compiled_before_reject
-		and _manager.scan_calls == saved_scans,
-		"compiled survival: rejects old mod_dir without scanning")
-	_client.mod_dir = ""
+	# 拒绝非 60Hz；不能偷偷启动或回退旧模式。
 	_client.fixed_hz = 30.0
 	_client._start_backend()
 	_check(_manager.compiled_starts == compiled_before_reject,
@@ -522,13 +515,12 @@ func _test_compiled_survival_mode() -> void:
 	old_client.free()
 	old_manager.free()
 
-	# 非 DEMO 模式缺少指定接口：不回退实体演示，不扫描 mod，也不清空已有字段。
+	# 非 DEMO 模式缺少指定接口：不回退实体演示，也不清空已有字段。
 	for fallback_mode in [
 		CLIENT.Mode.VOXEL_DEMO, CLIENT.Mode.VOXEL_PERF,
 		CLIENT.Mode.GAMEPLAY_TEST, CLIENT.Mode.STREAMING,
 	]:
 		_client.mode = fallback_mode
-		_client.mod_dir = ""
 		_manager.next_field_frame = _field_frame(
 			[_field_entry(1, "hunger_current")], 7, 25, 27,
 			[_field_sample(ENTITY_ID, 1, 11.0)])
@@ -537,18 +529,14 @@ func _test_compiled_survival_mode() -> void:
 		_check(_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
 			"mode %d: field values present before rejected start" % fallback_mode)
 		var entity_before := _manager.entity_starts
-		var scans_before := _manager.scan_calls
 		_client._start_backend()
 		_check(_manager.entity_starts == entity_before,
 			"mode %d: missing entry never falls back to entity demo" % fallback_mode)
-		_check(_manager.scan_calls == scans_before,
-			"mode %d: missing entry does not scan mod packages" % fallback_mode)
 		_check(_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
 			"mode %d: rejected start preserves existing field state" % fallback_mode)
 
 	# 显式选择 DEMO 本身仍走实体演示入口。
 	_client.mode = CLIENT.Mode.DEMO
-	_client.mod_dir = ""
 	_manager.next_field_frame = {}
 	var entity_before_demo := _manager.entity_starts
 	_client._start_backend()
@@ -557,7 +545,6 @@ func _test_compiled_survival_mode() -> void:
 	_client.mode = saved_mode
 	_client.fixed_hz = saved_fixed
 	_client.runner_hz = saved_runner
-	_client.mod_dir = saved_mod_dir
 
 
 func _check(condition: bool, message: String) -> bool:
@@ -582,7 +569,6 @@ class StreamFixture extends Node:
 	var compiled_options: Array = []
 	var restore_calls := 0
 	var entity_starts := 0
-	var scan_calls := 0
 
 	func take_packed_streams() -> Dictionary:
 		var frame := next_frame
@@ -603,10 +589,6 @@ class StreamFixture extends Node:
 
 	func start_bevy_with_config(_fixed_hz: float, _runner_hz: float, _enable_demo: bool) -> void:
 		entity_starts += 1
-
-	func scan_mod_packages(_root: String) -> Dictionary:
-		scan_calls += 1
-		return {"ok": true, "count": 0, "packages": [], "errors": []}
 
 	func get_prototype_table() -> Array:
 		return []
@@ -648,9 +630,6 @@ class LegacyExtensionFixture extends Node:
 
 	func start_bevy_with_config(_fixed_hz: float, _runner_hz: float, _enable_demo: bool) -> void:
 		entity_starts += 1
-
-	func scan_mod_packages(_root: String) -> Dictionary:
-		return {"ok": true, "count": 0, "packages": [], "errors": []}
 
 	func get_prototype_table() -> Array:
 		return []

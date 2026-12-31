@@ -53,6 +53,13 @@ func run() -> void:
 		_check(_manager.has_method(method), "native node exposes %s()" % method)
 	_check(not _manager.has_method("start_bevy_compiled_survival"),
 		"native node no longer exposes legacy start_bevy_compiled_survival()")
+	for removed_method in [
+		"scan_mod_packages", "verify_mod", "verify_mods", "get_param_schema",
+		"get_world_param_schema", "preview_bevy_survival",
+		"preview_bevy_survival_with_options",
+	]:
+		_check(not _manager.has_method(removed_method),
+			"native node no longer exposes legacy %s()" % removed_method)
 	for signal_name in ["bev_started", "bev_stopped", "bev_error"]:
 		_check(_manager.has_signal(signal_name),
 			"native node exposes %s signal" % signal_name)

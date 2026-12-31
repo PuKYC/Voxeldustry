@@ -34,9 +34,6 @@ enum Mode {
 @export_range(0, 3, 1) var voxel_max_lod: int = 0
 ## voxel_perf：LOD 距离阈值（米，x/y/z = 三档），运行期可调。
 @export var voxel_lod_thresholds: Vector3 = Vector3(32.0, 64.0, 128.0)
-## mod 包根目录（绝对路径）：每个子目录一个 `mod.json` + `data/*.jsonc`。
-## 空串 = 不装 mod。启动前自动扫描；任一包解析失败则本次启动取消（不装半套）。
-@export var mod_dir: String = ""
 ## API4 内容包目录（每个目录直接包含 mod.json）；仅用于 COMPILED_SURVIVAL 新建世界。
 @export var content_package_dirs: PackedStringArray = PackedStringArray()
 ## 路径 B：AO 总强度（1.0 = 当前观感、默认开启；0.0 = 完全关闭）。启动时写入 VoxelMeshNode。
@@ -201,33 +198,6 @@ func _ready() -> void:
 		_start_backend()
 
 
-## 扫描 mod 包目录并留在管理节点上；返回 { ok, count, packages, errors }。
-## 扩展没有 scan_mod_packages() 时报 ok=false（宁可不启动，也不静默丢 mod）。
-func scan_mod_packages(directory: String) -> Dictionary:
-	if _mgr == null or not _mgr.has_method("scan_mod_packages"):
-		return {"ok": false, "count": 0, "packages": [], "errors": [{"path": directory, "code": "mod.package.unsupported", "message": "扩展缺少 scan_mod_packages()"}]}
-	return _mgr.scan_mod_packages(directory)
-
-
-## 采集装配前参数 schema（薄代理，只搬运）；扩展缺少方法时 ok=false。
-func get_param_schema() -> Dictionary:
-	if _mgr == null or not _mgr.has_method("get_param_schema"):
-		return {"ok": false, "schema": [], "errors": [{"code": "param.unsupported", "message": "扩展缺少 get_param_schema()"}]}
-	return _mgr.get_param_schema()
-
-
-## 启动前确保 mod 包已扫描；返回 false 表示本次不应启动。
-func _ensure_mod_packages() -> bool:
-	if mod_dir.is_empty():
-		return true
-	var result := scan_mod_packages(mod_dir)
-	if bool(result.get("ok", false)):
-		return true
-	var errors: Array = result.get("errors", [])
-	var first: Dictionary = errors[0] if not errors.is_empty() else {}
-	push_error("[BevyClient] mod 包扫描失败（%s）：%s %s" % [mod_dir, first.get("code", "?"), first.get("message", "")])
-	return false
-
 ## autostart 分派：按 mode 选择扩展入口。
 ##
 ## 只在显式选择 DEMO 时走实体演示；其他模式缺少指定接口时明确报错，
@@ -242,8 +212,6 @@ func _start_backend() -> void:
 		return
 	if not _mgr.has_method(entry_method):
 		push_error("[BevyClient] 扩展缺少 %s()，拒绝启动（不回退其他模式）" % entry_method)
-		return
-	if not _ensure_mod_packages():
 		return
 	_reset_field_state()
 	match mode:
@@ -281,9 +249,6 @@ func _mode_entry_method(selected: int) -> String:
 ## 返回 true 表示已提交；后台校验失败发出 bevy_error。
 func start_world(data: PackedByteArray = PackedByteArray(), options: Dictionary = {}) -> bool:
 	if mode != Mode.COMPILED_SURVIVAL or not is_instance_valid(_mgr):
-		return false
-	if not mod_dir.is_empty():
-		push_error("[BevyClient] COMPILED_SURVIVAL 不准备旧 mod 包，拒绝 mod_dir")
 		return false
 	if not is_equal_approx(fixed_hz, 60.0) or not is_equal_approx(runner_hz, 60.0):
 		push_error("[BevyClient] COMPILED_SURVIVAL 仅支持固定 60 Hz（fixed_hz/runner_hz）")

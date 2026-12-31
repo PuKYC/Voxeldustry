@@ -54,7 +54,7 @@ func _ready() -> void:
 	_ensure_ui()
 
 
-## 接受 get_param_schema() 的返回。失败时显示错误并禁用 Apply。
+## 接受参数 schema 结构的返回。失败时显示错误并禁用 Apply。
 func load_schema(result: Dictionary, empty_message := "") -> void:
 	_ensure_ui()
 	_clear_schema()
