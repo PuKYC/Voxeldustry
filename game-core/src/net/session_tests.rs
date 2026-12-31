@@ -36,14 +36,11 @@ fn incompatible_or_absent_definitions_are_rejected_before_authorization() {
         CoreNetServerPlugin,
         Some(PreparedRules::builtin(false).unwrap()),
     );
-    let other = with_options(
-        &[],
-        Options {
-            survival: Some(false),
-            interval_ticks: Some(37),
-            ..default()
-        },
-    )
+    let other = with_options(Options {
+        survival: Some(false),
+        interval_ticks: Some(37),
+        ..default()
+    })
     .unwrap();
     for rules in [None, Some(PreparedRules::new(other.program, false))] {
         let mut client = endpoint(CoreNetClientPlugin, rules);

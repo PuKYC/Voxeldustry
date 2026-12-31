@@ -522,22 +522,22 @@
           ]
         },
         {
-          "name": "frozen_rule_package_disk_restore",
+          "name": "frozen_rule_disk_restore",
           "test": "game-core/tests/guide_acceptance.rs::p06_package_identity_and_disk_restore_preserve_frozen_rules",
           "command": "cargo test --locked -p game-core --test guide_acceptance p06_package_identity_and_disk_restore_preserve_frozen_rules -- --exact --nocapture",
           "seed": "0x5EED",
           "seed_note": "world_identity(rules_fingerprint, 0x5EED, 1)",
           "inputs": [
-            "临时规则包 hardmode v1：starve.jsonc damage=1；仅修改注释后重载",
-            "用旧包新建世界，实体 42 Health=5 Hunger=0/10，tick 61 后冻结 v3 档",
-            "用改 damage=2 的新包源码恢复旧档并 tick 60 步；新建新世界 tick 61",
-            "把包 manifest.version 改为 2 后尝试恢复旧档"
+            "建档选项 survival=true, interval_ticks=60, damage_amount=1 两次准备；再以 damage_amount=2 准备新选项",
+            "用 damage=1 新建世界，实体 42 Health=5 Hunger=0/10，tick 61 后冻结 v3 档",
+            "当前选项变化后用旧档恢复并 tick 60 步；新建 damage=2 新世界 tick 61",
+            "用不兼容 profile（death+camera）尝试恢复旧档"
           ],
           "expected": [
-            "注释变化不改变规则/定义指纹；damage 变化改变指纹与 world_identity",
+            "相同建档选项保持规则/定义指纹；damage 变化改变指纹与 world_identity",
             "旧档恢复保留旧定义指纹，继续按每次扣 1：tick 121 时 Health=3",
             "恢复/打开不修改原 world_meta 字节；新世界按每次扣 2：tick 61 时 Health=3",
-            "包版本不兼容恢复被拒绝，错误含定义/指纹不匹配，原档字节不变"
+            "定义不兼容恢复被拒绝，错误含定义/指纹不匹配，原档字节不变"
           ]
         },
         {

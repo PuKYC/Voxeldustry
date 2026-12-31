@@ -4,71 +4,55 @@ use crate::gameplay::{
     death::{DamageEvent, DeathPlugin, Deaths},
     GameplayPlugin,
 };
-use crate::package::{LoadedPackage, PackageData, PackageManifest};
 use crate::privacy::ExactHealth;
 use crate::rules::{
-    source, Hunger, PreparedRules, RuleCheckpoint, RuleMetrics, RuleSaveSession, SimulationRole,
+    Action, Attribute, Condition, Hunger, Phase, PreparedRules, Program, Rule, RuleCheckpoint,
+    RuleMetrics, RuleOrigin, RuleSaveSession, SimulationRole, Trigger,
 };
 use bevy::prelude::*;
 use game_engine::identity::StableEntityId;
-
-fn package(id: &str, path: &str, text: &str) -> LoadedPackage {
-    LoadedPackage {
-        source: id.into(),
-        manifest: PackageManifest {
-            id: id.into(),
-            version: 1,
-            engine_api: 2,
-            load_after: vec![],
-            load_after_optional: vec![],
-            conflicts: vec![],
-            exclusive_groups: vec![],
-            actions: vec![],
-            input_bindings: vec![],
-            params: vec![],
-            presentation: vec![],
-            data: vec![],
-            rules: vec![path.to_owned()],
-            scripts: vec![],
-        },
-        data: vec![],
-        rules: vec![PackageData {
-            path: path.to_owned(),
-            text: text.to_owned(),
-        }],
-        scripts: vec![],
-    }
-}
+use std::collections::BTreeMap;
 
 fn burn_rules() -> PreparedRules {
-    let text = r#"{
-        "schema": 1,
-        "definitions": [
-            {
-                "id": "modpack:burn_a",
-                "enabled": true,
-                "phase": "pre_combat",
-                "priority": 0,
-                "when": { "attribute": "core:hunger", "lte": 10 },
-                "trigger": { "type": "on_enter" },
-                "actions": [{ "type": "core:damage", "amount": 1 }]
-            },
-            {
-                "id": "modpack:burn_b",
-                "enabled": true,
-                "phase": "pre_combat",
-                "priority": 0,
-                "when": { "attribute": "core:hunger", "lte": 10 },
-                "trigger": { "type": "on_enter" },
-                "actions": [{ "type": "core:damage", "amount": 1 }]
-            }
-        ],
-        "overrides": []
-    }"#;
-    let packages = [package("modpack", "rules/probe.jsonc", text)];
-    source::with_options(&packages, source::Options::survival(false))
+    let burn = |id: &str| Rule {
+        id: id.into(),
+        enabled: true,
+        phase: Phase::PreCombat,
+        priority: 0,
+        when: Condition {
+            attribute: Attribute::Hunger,
+            lte: 10,
+        },
+        trigger: Trigger::OnEnter,
+        actions: vec![Action::Damage { amount: 1 }],
+    };
+    let mut rules = PreparedRules::builtin(false)
         .unwrap()
-        .into_prepared()
+        .program()
+        .rules()
+        .to_vec();
+    rules.push(burn("modpack:burn_a"));
+    rules.push(burn("modpack:burn_b"));
+    let program = Program::compile(rules).unwrap();
+    let origins = BTreeMap::from([
+        (
+            "modpack:burn_a".to_string(),
+            RuleOrigin {
+                package: "modpack".into(),
+                file: "rules/probe.jsonc".into(),
+                location: "modpack/rules/probe.jsonc: $.definitions[0]".into(),
+            },
+        ),
+        (
+            "modpack:burn_b".to_string(),
+            RuleOrigin {
+                package: "modpack".into(),
+                file: "rules/probe.jsonc".into(),
+                location: "modpack/rules/probe.jsonc: $.definitions[1]".into(),
+            },
+        ),
+    ]);
+    PreparedRules::new_with_origins(program, false, origins)
 }
 
 fn app(prepared: PreparedRules, budget: Option<usize>) -> App {

@@ -5,8 +5,8 @@ use bevy::prelude::*;
 use game_engine::{
     actor::ActorRuntime,
     modding::{
-        DataRegistry, ModError, ModParamsPlugin, ObjectLayers, ParamRecord, ParamTable,
-        PreparedMods, WorldParamsFrozen,
+        DataRegistry, ModError, ModParamsPlugin, ParamRecord, ParamTable, PreparedMods,
+        WorldParamsFrozen,
     },
 };
 
@@ -14,7 +14,6 @@ use super::{add_resolved_plugins, PrepareError, WorldBuildError};
 use crate::{
     input::InputBindingPlan,
     mods::CoreMods,
-    package::{PackageMod, RulePackages},
     rules::{identity::DefinitionModule, source, PreparedRules, RuleCheckpoint, SimulationRole},
     spec::{CoreSpec, SessionTables},
     static_data::{self, ObjectTableSources, ObjectTables},
@@ -251,34 +250,26 @@ impl CoreGameBuilder {
         let entries = resolve_plugins_for_role(&selection, role).map_err(PrepareError::Profile)?;
         let profile: Vec<_> = entries.iter().map(|entry| entry.id).collect();
         let manifests = self.mods.manifests();
-        let mut mods = self.mods.prepare().map_err(PrepareError::Mod)?;
+        let mods = self.mods.prepare().map_err(PrepareError::Mod)?;
         let mut params = ParamTable::resolve(&manifests, &self.overrides)
             .map_err(|error| PrepareError::Mod(ModError::from(error)))?;
         params.seal_world();
         let mut data = DataRegistry::new();
-        let mut packages = mods.take_data_only::<PackageMod<CoreSpec>>();
-        let mut layers = mods.declare(&mut data, &params);
-        if let Some(extra) = packages.world().get_resource::<ObjectLayers>() {
-            for layer in extra.iter() {
-                layers.add(*layer);
-            }
-        }
+        let layers = mods.declare(&mut data, &params);
         let objects = static_data::load_object_tables(&self.sources, &layers, 1)
             .map_err(|error| PrepareError::Mod(ModError::Definition(error)))?;
         let run_actor = !read_only && profile.contains(&"gameplay");
-        let actor = (run_actor
-            || packages
-                .world()
-                .contains_resource::<crate::package::InputPackages>())
-        .then(crate::actor::build_runtime)
-        .transpose()
-        .map_err(|error| PrepareError::Mod(ModError::Definition(format!("Actor: {error:?}"))))?;
+        let actor = run_actor
+            .then(crate::actor::build_runtime)
+            .transpose()
+            .map_err(|error| {
+                PrepareError::Mod(ModError::Definition(format!("Actor: {error:?}")))
+            })?;
         let bindings = actor
             .as_ref()
-            .map(|actor| InputBindingPlan::compile(&mods.actions, packages.world(), actor))
+            .map(|actor| InputBindingPlan::compile(&mods.actions, actor))
             .transpose()
             .map_err(|error| PrepareError::Mod(ModError::Definition(error)))?;
-        let actor = actor.filter(|_| run_actor);
         let rules = match (saved, self.offline_rules) {
             (Some(_), Some(_)) => {
                 return Err(PrepareError::Mod(ModError::Definition(
@@ -295,7 +286,7 @@ impl CoreGameBuilder {
                 Some(rules)
             }
             (None, Some(options)) => Some(
-                source::installed_with_options_for_profile(packages.world(), options, &profile)
+                source::with_options_for_profile(options, Some(profile.as_slice()))
                     .map_err(PrepareError::Diagnostics)?
                     .into_prepared(),
             ),
@@ -326,7 +317,6 @@ impl CoreGameBuilder {
             mods,
             params,
             actor,
-            packages: packages.world_mut().remove_resource::<RulePackages>(),
             role,
         })
     }
@@ -351,7 +341,6 @@ pub struct PreparedGame {
     mods: PreparedMods<CoreSpec>,
     params: ParamTable,
     actor: Option<ActorRuntime>,
-    packages: Option<RulePackages>,
     role: ModuleRole,
 }
 
@@ -399,9 +388,6 @@ impl PreparedGame {
             .contains_resource::<crate::simulation_rules::CompiledSurvivalHost>();
         if let (false, Some(rules)) = (compiled, self.definition.rules()) {
             app.insert_resource(rules.clone());
-        }
-        if let Some(packages) = self.packages {
-            app.insert_resource(packages);
         }
         static_data::install_frozen(app, self.definition.objects().clone());
         app.insert_resource(self.definition)

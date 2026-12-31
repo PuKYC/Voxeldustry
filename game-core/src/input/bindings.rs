@@ -1,6 +1,4 @@
 //! 在动作位冻结后解析一次 Actor 目标。运行期不再查动作名、事件名或状态路径。
-use std::collections::BTreeMap;
-
 use bevy::prelude::*;
 use game_engine::{
     actor::{ActorEvent, ActorInstance, ActorRuntime, ArchetypeId, CapabilityId, StateKey},
@@ -8,14 +6,11 @@ use game_engine::{
 };
 
 use super::actions::{ActionDef, ACTION_TABLE, MOVE_ACTIONS};
-use crate::{
-    actor::{abilities::action_capability, graph::ARCHETYPES},
-    package::{InputPackages, InputTrigger},
-};
+use crate::actor::{abilities::action_capability, graph::ARCHETYPES};
 
 #[derive(Clone, Debug)]
 enum Request {
-    Edge(InputTrigger, ActorEvent),
+    Press(ActorEvent),
     Hold(StateKey, ActorEvent, ActorEvent),
     Flight(StateKey),
 }
@@ -47,12 +42,8 @@ fn event(runtime: &ActorRuntime, name: &str) -> Result<ActorEvent, String> {
 }
 
 impl InputBindingPlan {
-    pub fn compile(
-        actions: &ResolvedActions,
-        packages: &World,
-        runtime: &ActorRuntime,
-    ) -> Result<Self, String> {
-        Self::from_table(actions.table(), packages, runtime)
+    pub fn compile(actions: &ResolvedActions, runtime: &ActorRuntime) -> Result<Self, String> {
+        Self::from_table(actions.table(), runtime)
     }
 
     /// 独立安装 CoreActorPlugin 的场景可以没有 Mods。
@@ -60,33 +51,14 @@ impl InputBindingPlan {
         let table = world
             .get_resource::<ResolvedActions>()
             .map_or(ACTION_TABLE, ResolvedActions::table);
-        Self::from_table(table, world, world.resource::<ActorRuntime>())
+        Self::from_table(table, world.resource::<ActorRuntime>())
     }
 
-    fn from_table(
-        table: &[ActionDef],
-        world: &World,
-        runtime: &ActorRuntime,
-    ) -> Result<Self, String> {
-        let mut custom = BTreeMap::new();
-        if let Some(packages) = world.get_resource::<InputPackages>() {
-            for (package, bindings) in &packages.0 {
-                for binding in bindings {
-                    let name = binding.action.as_str();
-                    if !package.actions.contains(&name) || !table.iter().any(|d| d.name == name) {
-                        return Err(format!("{}: input_bindings 未声明动作 {name}", package.id));
-                    }
-                    if custom.insert(name, binding).is_some() {
-                        return Err(format!("{}: input_bindings 重复动作 {name}", package.id));
-                    }
-                }
-            }
-        }
-        // 内置语义变化时提升版本。动作编号和名称已由 GameDefinition 单独覆盖。
-        let bytes = serde_json::to_vec(&("core-input-v1", &custom)).map_err(|e| e.to_string())?;
+    fn from_table(table: &[ActionDef], runtime: &ActorRuntime) -> Result<Self, String> {
         event(runtime, "move")?;
         let mut plan = Self {
-            fingerprint: *blake3::hash(&bytes).as_bytes(),
+            // 内置绑定的规范字节；动作编号和名称由 GameDefinition 单独覆盖。
+            fingerprint: *blake3::hash(br#"["core-input-v1",{}]"#).as_bytes(),
             movement: 0,
             control_loss: [
                 event(runtime, "stop")?,
@@ -126,13 +98,12 @@ impl InputBindingPlan {
                     event(runtime, off)?,
                 ))
             };
-            let mut capability = action_capability(name);
             let request = match name {
                 n if MOVE_ACTIONS.contains(&n) => {
                     plan.movement |= bit;
                     None
                 }
-                "jump" => Some(Request::Edge(InputTrigger::Pressed, event(runtime, name)?)),
+                "jump" => Some(Request::Press(event(runtime, name)?)),
                 "crouch" => Some(hold("actor.posture.crouch", "stand")?),
                 "sprint" => Some(hold("actor.pace.fast", "slow")?),
                 "glide" => Some(hold("actor.movement.glide", "drop")?),
@@ -142,27 +113,14 @@ impl InputBindingPlan {
                     Some(Request::Flight(state("actor.movement.fly")?))
                 }
                 "attack" | "break_block" | "place_block" | "interact" => {
-                    Some(Request::Edge(InputTrigger::Pressed, ability(name)?))
+                    Some(Request::Press(ability(name)?))
                 }
-                _ => {
-                    let Some(binding) = custom.get(name) else {
-                        continue;
-                    };
-                    capability = binding.capability.as_deref();
-                    let target = match (binding.event.as_deref(), binding.ability.as_deref()) {
-                        (Some(target), None) => {
-                            event(runtime, target).map_err(|e| format!("{name}: {e}"))?
-                        }
-                        (None, Some(target)) => ability(target)?,
-                        _ => return Err(format!("{name}: 必须指定 event 或 ability 其中之一")),
-                    };
-                    Some(Request::Edge(binding.trigger, target))
-                }
+                _ => continue,
             };
             if let Some(request) = request {
                 plan.requests.push((bit, request));
             }
-            if let Some(cap) = capability {
+            if let Some(cap) = action_capability(name) {
                 let id = runtime
                     .capability_id(cap)
                     .ok_or_else(|| format!("{name}: 未知 capability: {cap}"))?;
@@ -210,15 +168,7 @@ impl InputBindingPlan {
             let released = input.released & bit != 0;
             let held = input.held & bit != 0;
             match *request {
-                Request::Edge(trigger, event) => {
-                    if match trigger {
-                        InputTrigger::Pressed => pressed,
-                        InputTrigger::Released => released,
-                        InputTrigger::Held => held,
-                    } {
-                        emit(event);
-                    }
-                }
+                Request::Press(event) if pressed => emit(event),
                 Request::Hold(state, on, off) => {
                     let down = held || (pressed && !released);
                     if actor.is_active(runtime, state) != down {
@@ -232,8 +182,53 @@ impl InputBindingPlan {
                         ActorEvent::Fly
                     });
                 }
-                Request::Flight(_) => {}
+                Request::Press(_) | Request::Flight(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor::{archetype_for_player, attach_actor, runtime, CoreActorPlugin};
+    use crate::input::actions::move_mask;
+
+    #[test]
+    fn builtin_edges_use_assigned_bits_and_caps_are_only_hints() {
+        let actions = ResolvedActions::resolve(ACTION_TABLE, &[("demo", &["menu"])]).unwrap();
+        let runtime = runtime();
+        let plan = InputBindingPlan::compile(&actions, &runtime).unwrap();
+        let repeated = InputBindingPlan::compile(&actions, &crate::actor::runtime()).unwrap();
+        assert_eq!(plan.fingerprint(), repeated.fingerprint());
+        assert_eq!(plan.movement, move_mask());
+        let bit = |name: &str| 1u64 << actions.lookup(name).unwrap().channel_bit;
+        let player = archetype_for_player(&runtime);
+        let mut app = App::new();
+        app.insert_resource(runtime)
+            .insert_resource(plan.clone())
+            .add_plugins(CoreActorPlugin);
+        let world = app.world_mut();
+        let entity = world.spawn_empty().id();
+        attach_actor(world, entity, player).unwrap();
+        let actor = world.get::<ActorInstance>(entity).unwrap();
+        let runtime = world.resource::<ActorRuntime>();
+        assert_ne!(plan.present(actor) & bit("attack"), 0);
+        assert_ne!(plan.available(actor) & bit("attack"), 0);
+        assert_eq!(plan.present(actor) & bit("menu"), 0);
+        assert_eq!(plan.available(actor) & bit("menu"), 0);
+        let mut events = Vec::new();
+        let input = PlayerInput {
+            pressed: bit("move_forward") | bit("jump") | bit("attack") | bit("menu"),
+            ..PlayerInput::NONE
+        };
+        plan.emit(&input, actor, runtime, |event| events.push(event));
+        assert_eq!(
+            events,
+            [
+                runtime.custom_event("jump", 0).unwrap(),
+                runtime.request_ability("attack").unwrap(),
+            ]
+        );
     }
 }

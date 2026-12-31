@@ -9,14 +9,11 @@ use crate::{
 use game_engine::actor::spawn_actor;
 
 fn app() -> App {
-    let program = with_options(
-        &[],
-        Options {
-            survival: Some(true),
-            interval_ticks: Some(1),
-            damage_amount: Some(1),
-        },
-    )
+    let program = with_options(Options {
+        survival: Some(true),
+        interval_ticks: Some(1),
+        damage_amount: Some(1),
+    })
     .unwrap()
     .program;
     let mut app = App::new();

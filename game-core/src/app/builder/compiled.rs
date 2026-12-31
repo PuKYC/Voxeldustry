@@ -34,7 +34,6 @@ use crate::{
     app::GameDefinition,
     gameplay::{CameraPlugin, DeathPlugin, GameplayPlugin, MovementPlugin},
     input::{CoreActions, GameInputPlugin, InputBindingPlan, ReadOnlySession},
-    package::RulePackages,
     prediction::PredictionPlugin,
     presentation::{PresentationEvent, PresentationPlugin, SyncPayload},
     rules::{
@@ -441,7 +440,6 @@ fn preflight_compiled_app(
     reject_resource!(ActivePlugins, PreinstalledConflict, "ActivePlugins");
     reject_resource!(ActorRuntime, PreinstalledConflict, "ActorRuntime");
     reject_resource!(InputBindingPlan, PreinstalledConflict, "InputBindingPlan");
-    reject_resource!(RulePackages, PreinstalledConflict, "RulePackages");
     reject_resource!(SurvivalDefaults, PreinstalledConflict, "SurvivalDefaults");
     reject_resource!(ObjectTables, PreinstalledConflict, "ObjectTables");
     reject_resource!(

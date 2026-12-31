@@ -385,9 +385,19 @@ mod tests {
         include_str!("../../../tests/fixtures/incubator/lab/views/thermal.jsonc");
 
     fn compile(rules: &str, views: &str, reverse_declarations: bool) -> CompiledSimulation {
+        compile_with_paths(rules, views, reverse_declarations, "rules/heat.jsonc")
+    }
+
+    fn compile_with_paths(
+        rules: &str,
+        views: &str,
+        reverse_declarations: bool,
+        rules_path: &str,
+    ) -> CompiledSimulation {
+        let lab_manifest = LAB_MANIFEST.replace("rules/heat.jsonc", rules_path);
         let preflight = preflight_api4(&[
             ManifestInput::trusted_engine("engine/mod.json", ENGINE_MANIFEST),
-            ManifestInput::new("lab/mod.json", LAB_MANIFEST),
+            ManifestInput::new("lab/mod.json", lab_manifest),
         ])
         .expect("清单预检成功");
         let mut declarations = vec![
@@ -401,7 +411,7 @@ mod tests {
         preflight
             .compile_simulation(
                 &declarations,
-                &[DeclarationFile::new("lab", "rules/heat.jsonc", rules)],
+                &[DeclarationFile::new("lab", rules_path, rules)],
                 &[DeclarationFile::new("lab", "views/thermal.jsonc", views)],
                 &HostAuthorization::with_stable_entity_id(),
                 &RuleCapabilities::with_core_ops(),
@@ -426,8 +436,11 @@ mod tests {
         .simulation_identity_bytes();
         let changed_views = compile(LAB_RULES, &LAB_VIEWS.replace("0.001", "0.002"), false)
             .simulation_identity_bytes();
+        let renamed_path = compile_with_paths(LAB_RULES, LAB_VIEWS, false, "rules/renamed.jsonc")
+            .simulation_identity_bytes();
         assert_eq!(base, reordered, "声明文件顺序不影响规范身份");
         assert_eq!(base, formatted, "注释与空白格式不影响规范身份");
+        assert_eq!(base, renamed_path, "规则相对路径不影响规范身份");
         assert_eq!(base, changed_views, "视图变化不影响规范身份");
         assert_eq!(
             base,

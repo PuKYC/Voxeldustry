@@ -278,14 +278,11 @@ fn timeline_100_160_220_221() {
 
 #[test]
 fn cancel_on_due_tick_and_reenter_with_custom_interval() {
-    let program = source::with_options(
-        &[],
-        source::Options {
-            survival: Some(true),
-            interval_ticks: Some(30),
-            damage_amount: None,
-        },
-    )
+    let program = source::with_options(source::Options {
+        survival: Some(true),
+        interval_ticks: Some(30),
+        damage_amount: None,
+    })
     .unwrap()
     .program;
     let mut app = app(
@@ -474,14 +471,11 @@ fn r07_on_enter_does_not_refire_on_repeated_writes() {
 
 #[test]
 fn r07_interval_preserves_due_tick_on_repeated_writes() {
-    let resolved = source::with_options(
-        &[],
-        source::Options {
-            survival: Some(true),
-            interval_ticks: Some(5),
-            damage_amount: None,
-        },
-    )
+    let resolved = source::with_options(source::Options {
+        survival: Some(true),
+        interval_ticks: Some(5),
+        damage_amount: None,
+    })
     .unwrap();
     let mut sim = app(
         Some(resolved.into_prepared()),

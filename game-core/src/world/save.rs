@@ -248,7 +248,7 @@ pub struct WorldCapture {
 pub fn current_saved_with() -> SavedWith {
     SavedWith {
         game_version: crate::GAME_VERSION.to_string(),
-        engine_api: crate::package::CURRENT_ENGINE_API,
+        engine_api: game_engine::modding::api4::CURRENT_ENGINE_API,
     }
 }
 

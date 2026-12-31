@@ -1,30 +1,24 @@
-//! 收集本体和目录包的声明，在完整名字表上应用覆盖，最后冻结。
+//! 收集内嵌规则声明，在完整名字表上应用建档参数，最后冻结。
 mod file;
 mod identity;
 #[cfg(test)]
 mod tests;
 pub use identity::{rules_checksum_v1, rules_checksum_v2, world_identity};
 
-use crate::rules::{Action, Attribute, Program, Rule, Trigger, MAX_RULES};
+use crate::rules::{Action, Attribute, Program, Rule, Trigger};
 use game_engine::rules::{BuildDiagnostic, BuildErrors, DiagnosticCode, DiagnosticLocation};
 /// 规则模块的定义子指纹，使用调用者传入的实际调度图。
 pub fn fingerprint(program: &Program, plan: &crate::rules::Plan, survival: bool) -> [u8; 32] {
     identity::fingerprint(program, plan, survival)
 }
 
-use crate::package::{LoadedPackage, PackageData, RulePackage, RulePackages};
-use bevy::prelude::World;
 use file::{Fields, Override, SourcedOverride};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const DEATH: &str = include_str!("../static_data/data/rules/death.jsonc");
 const STARVATION: &str = include_str!("../static_data/data/rules/starvation.jsonc");
 
-pub(crate) fn validate_file_detailed(owner: &str, data: &PackageData) -> Result<(), BuildErrors> {
-    file::parse_document(owner, &data.path, &data.text, 0).map(drop)
-}
-
-/// 建档选择；未指定的字段保留包覆盖后的值。
+/// 建档选择；未指定的字段保留内置规则值。
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub survival: Option<bool>,
@@ -193,7 +187,7 @@ impl Resolved {
 }
 
 pub fn builtin(survival: bool) -> Result<Program, String> {
-    from_packages(&[], survival)
+    with_options(Options::survival(survival)).map(|r| r.program)
 }
 
 #[test]
@@ -210,7 +204,7 @@ fn preview_tracks_explicit_values_and_inherited_sources() {
         assert!(error.contains(key));
     }
     options.set_integer("interval_ticks", 29).unwrap();
-    let preview = with_options(&[], options).unwrap();
+    let preview = with_options(options).unwrap();
     let rows: Vec<_> = preview
         .fields()
         .filter(|f| f.rule == "core:starvation")
@@ -226,185 +220,21 @@ fn preview_tracks_explicit_values_and_inherited_sources() {
     );
 }
 
-/// 读取 Mods::apply 按拓扑顺序登记的目录包，避免重新打开源文件。
-pub fn installed(world: &World, survival: bool) -> Result<Program, String> {
-    installed_with_options(world, Options::survival(survival)).map(|r| r.program)
+/// 建档预览：收集内嵌规则并应用显式建档参数，保持来源与字段位置。
+pub fn with_options(options: Options) -> Result<Resolved, String> {
+    with_options_detailed(options).map_err(|errors| errors.to_string())
 }
 
-pub fn installed_with_options(world: &World, options: Options) -> Result<Resolved, String> {
-    installed_with_options_detailed(world, options).map_err(|errors| errors.to_string())
-}
-
-pub fn installed_with_options_detailed(
-    world: &World,
-    options: Options,
-) -> Result<Resolved, BuildErrors> {
-    let packages = world
-        .get_resource::<RulePackages>()
-        .map_or(&[][..], |p| &p.0);
-    resolve(
-        &packages.iter().map(clone_rule_package).collect::<Vec<_>>(),
-        options,
-        None,
-    )
+pub fn with_options_detailed(options: Options) -> Result<Resolved, BuildErrors> {
+    with_options_for_profile(options, None)
 }
 
 /// 带 profile 的预检入口，供装配失败时报告 R005 缺失绑定。
-pub(crate) fn installed_with_options_for_profile(
-    world: &World,
-    options: Options,
-    profile: &[&str],
-) -> Result<Resolved, BuildErrors> {
-    let packages = world
-        .get_resource::<RulePackages>()
-        .map_or(&[][..], |p| &p.0);
-    resolve(
-        &packages.iter().map(clone_rule_package).collect::<Vec<_>>(),
-        options,
-        Some(profile),
-    )
-}
-
-fn clone_rule_package(package: &RulePackage) -> RulePackage {
-    RulePackage {
-        id: package.id.clone(),
-        dependencies: package.dependencies.clone(),
-        files: package.files.clone(),
-    }
-}
-
-pub fn from_packages(packages: &[LoadedPackage], survival: bool) -> Result<Program, String> {
-    with_options(packages, Options::survival(survival)).map(|r| r.program)
-}
-
-pub fn from_packages_detailed(
-    packages: &[LoadedPackage],
-    survival: bool,
-) -> Result<Program, BuildErrors> {
-    with_options_detailed(packages, Options::survival(survival)).map(|r| r.program)
-}
-
-/// 建档预览。按与 Mod 装配相同的依赖和字典序收集；其它 Mod 冲突仍由 Mods::apply 检查。
-pub fn with_options(packages: &[LoadedPackage], options: Options) -> Result<Resolved, String> {
-    with_options_detailed(packages, options).map_err(|errors| errors.to_string())
-}
-
-pub fn with_options_detailed(
-    packages: &[LoadedPackage],
-    options: Options,
-) -> Result<Resolved, BuildErrors> {
-    with_options_for_profile(packages, options, None)
-}
-
 pub(crate) fn with_options_for_profile(
-    packages: &[LoadedPackage],
     options: Options,
     profile: Option<&[&str]>,
 ) -> Result<Resolved, BuildErrors> {
-    let ordered = order_packages(packages)?;
-    let rule_packages: Vec<_> = ordered.into_iter().map(RulePackage::from).collect();
-    resolve(&rule_packages, options, profile)
-}
-
-fn manifest_error(
-    package: &str,
-    pointer: &str,
-    message: impl Into<String>,
-    field: &str,
-    actual: Option<String>,
-) -> BuildDiagnostic {
-    let mut diagnostic = BuildDiagnostic::new(DiagnosticCode::InvalidRange, message)
-        .with_location(DiagnosticLocation::new(package, "mod.json", pointer))
-        .with_field(field);
-    if let Some(actual) = actual {
-        diagnostic = diagnostic.with_actual(actual);
-    }
-    diagnostic
-}
-
-fn order_packages(packages: &[LoadedPackage]) -> Result<Vec<&LoadedPackage>, BuildErrors> {
-    let mut errors = BuildErrors::new();
-    let mut pending = BTreeMap::new();
-    for package in packages {
-        if pending.insert(package.id(), package).is_some() {
-            errors.push(manifest_error(
-                package.id(),
-                "/id",
-                format!("重复包 {}", package.id()),
-                "id",
-                Some(package.id().to_string()),
-            ));
-        }
-    }
-    let mut groups = BTreeMap::new();
-    for (&id, package) in &pending {
-        for dep in &package.manifest.load_after {
-            if !pending.contains_key(dep.as_str()) {
-                errors.push(manifest_error(
-                    id,
-                    "/load_after",
-                    format!("缺少依赖 {dep}"),
-                    "load_after",
-                    Some(dep.clone()),
-                ));
-            }
-        }
-        for other in &package.manifest.conflicts {
-            if pending.contains_key(other.as_str()) {
-                errors.push(manifest_error(
-                    id,
-                    "/conflicts",
-                    format!("与 {other} 冲突"),
-                    "conflicts",
-                    Some(other.clone()),
-                ));
-            }
-        }
-        for group in &package.manifest.exclusive_groups {
-            if let Some(other) = groups.insert(group, id) {
-                errors.push(manifest_error(
-                    id,
-                    "/exclusive_groups",
-                    format!("与 {other} 同属互斥组 {group}"),
-                    "exclusive_groups",
-                    Some(group.clone()),
-                ));
-            }
-        }
-    }
-    let mut ordered = Vec::with_capacity(pending.len());
-    let mut done = BTreeSet::new();
-    while !pending.is_empty() {
-        let Some((&id, &package)) = pending.iter().find(|(_, p)| {
-            p.manifest
-                .load_after
-                .iter()
-                .all(|d| done.contains(d.as_str()))
-                && p.manifest
-                    .load_after_optional
-                    .iter()
-                    .all(|d| !pending.contains_key(d.as_str()))
-        }) else {
-            let remaining = pending.keys().copied().collect::<Vec<_>>().join(", ");
-            let first = *pending.keys().next().unwrap();
-            errors.push(manifest_error(
-                first,
-                "/load_after",
-                format!("缺少依赖或存在循环依赖：{remaining}"),
-                "load_after",
-                Some(remaining),
-            ));
-            break;
-        };
-        pending.remove(id);
-        done.insert(id);
-        ordered.push(package);
-    }
-    if errors.is_empty() {
-        Ok(ordered)
-    } else {
-        Err(errors)
-    }
+    resolve(options, profile)
 }
 
 /// 将内部 JSON pointer 转成旧来源字符串使用的 `$` 路径。
@@ -446,25 +276,17 @@ struct Builder {
     writer_locations: BTreeMap<(String, &'static str), DiagnosticLocation>,
     patches: Vec<PendingPatch>,
     errors: BuildErrors,
-    definition_counts: BTreeMap<String, usize>,
-    package_orders: BTreeMap<String, u32>,
-    total_definitions: usize,
 }
 
 impl Builder {
-    fn collect(&mut self, owner: &str, path: &str, text: &str, package_order: u32) {
-        self.package_orders
-            .entry(owner.to_string())
-            .or_insert(package_order);
-        let doc = match file::parse_document(owner, path, text, package_order) {
+    fn collect(&mut self, owner: &str, path: &str, text: &str) {
+        let doc = match file::parse_document(owner, path, text, 0) {
             Ok(doc) => doc,
             Err(errors) => {
                 self.errors.append(errors);
                 return;
             }
         };
-        *self.definition_counts.entry(owner.to_string()).or_default() += doc.definitions.len();
-        self.total_definitions += doc.definitions.len();
         for source in doc.definitions {
             let id = source.rule.id.clone();
             if self.rules.contains_key(&id) {
@@ -517,46 +339,6 @@ impl Builder {
                 patch,
             });
         }
-    }
-
-    fn check_budget(&mut self) {
-        if self.total_definitions <= MAX_RULES {
-            return;
-        }
-        let contributor = self
-            .definition_counts
-            .iter()
-            .max_by(|(a_pkg, a_count), (b_pkg, b_count)| {
-                a_count.cmp(b_count).then_with(|| b_pkg.cmp(a_pkg))
-            })
-            .map(|(package, count)| (package.clone(), *count));
-        let mut diagnostic = BuildDiagnostic::new(
-            DiagnosticCode::Budget,
-            format!("规则数量 {} 超过上限 {MAX_RULES}", self.total_definitions),
-        )
-        .with_field("definitions")
-        .with_expected(format!("<= {MAX_RULES}"))
-        .with_actual(self.total_definitions.to_string())
-        .with_context("limit", MAX_RULES.to_string())
-        .with_context("used", self.total_definitions.to_string());
-        if let Some((package, count)) = contributor {
-            let order = self.package_orders.get(&package).copied().unwrap_or(0);
-            diagnostic = diagnostic
-                .with_location(
-                    DiagnosticLocation::new(&package, "mod.json", "/definitions")
-                        .with_package_order(order),
-                )
-                .with_field("definitions")
-                .with_packages([package.clone()])
-                .with_context("contributor", package)
-                .with_context("contributor_count", count.to_string());
-        }
-        for (package, count) in &self.definition_counts {
-            diagnostic
-                .context
-                .insert(format!("count.{package}"), count.to_string());
-        }
-        self.errors.push(diagnostic);
     }
 
     fn write(
@@ -917,40 +699,13 @@ pub fn check_profile_bindings(
     errors
 }
 
-fn resolve(
-    packages: &[RulePackage],
-    options: Options,
-    profile: Option<&[&str]>,
-) -> Result<Resolved, BuildErrors> {
+fn resolve(options: Options, profile: Option<&[&str]>) -> Result<Resolved, BuildErrors> {
     let mut builder = Builder::default();
-    builder.collect("core", "rules/death.jsonc", DEATH, 0);
-    builder.collect("core", "rules/starvation.jsonc", STARVATION, 0);
-    let mut dependencies = BTreeMap::new();
-    for (package_order, package) in (1u32..).zip(packages) {
-        if package.id == "core" && !package.files.is_empty() {
-            builder.errors.push(
-                BuildDiagnostic::new(DiagnosticCode::ReservedOp, "core 为保留命名空间")
-                    .with_location(DiagnosticLocation::new(&package.id, "mod.json", "/id"))
-                    .with_packages([package.id.clone()])
-                    .with_context("owner", "core"),
-            );
-        }
-        builder
-            .package_orders
-            .insert(package.id.clone(), package_order);
-        dependencies.insert(package.id.clone(), package.dependencies.clone());
-        for file in &*package.files {
-            builder.collect(&package.id, &file.path, &file.text, package_order);
-        }
-    }
-    builder.check_budget();
+    builder.collect("core", "rules/death.jsonc", DEATH);
+    builder.collect("core", "rules/starvation.jsonc", STARVATION);
     let patches = std::mem::take(&mut builder.patches);
     for pending in patches {
-        let deps = dependencies
-            .get(&pending.owner)
-            .cloned()
-            .unwrap_or_default();
-        builder.apply(&pending.owner, Some(&deps), pending.patch);
+        builder.apply(&pending.owner, Some(&[]), pending.patch);
     }
     let set = Fields {
         enabled: options.survival,

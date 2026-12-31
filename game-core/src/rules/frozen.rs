@@ -522,7 +522,7 @@ fn diagnostics_roundtrip_preserves_rule_field_and_override_sources() {
         interval_ticks: Some(30),
         damage_amount: Some(2),
     };
-    let built = super::source::with_options(&[], options)
+    let built = super::source::with_options(options)
         .unwrap()
         .into_prepared();
     let origin = built.origin("core:starvation").unwrap().clone();
@@ -580,59 +580,26 @@ fn diagnostics_roundtrip_preserves_rule_field_and_override_sources() {
     assert_eq!(legacy.frozen_sections(), built.frozen_sections());
 }
 
-#[cfg(test)]
-fn source_package(path: &str, text: &str) -> crate::package::LoadedPackage {
-    use crate::package::{LoadedPackage, PackageData, PackageManifest};
-    let id = "extra";
-    LoadedPackage {
-        source: id.into(),
-        manifest: PackageManifest {
-            id: id.into(),
-            version: 1,
-            engine_api: 2,
-            load_after: vec![],
-            load_after_optional: vec![],
-            conflicts: vec![],
-            exclusive_groups: vec![],
-            actions: vec![],
-            input_bindings: vec![],
-            params: vec![],
-            presentation: vec![],
-            data: vec![],
-            rules: vec![path.to_owned()],
-            scripts: vec![],
-        },
-        data: vec![],
-        rules: vec![PackageData {
-            path: path.to_owned(),
-            text: text.to_owned(),
-        }],
-        scripts: vec![],
-    }
-}
-
 #[test]
 fn diagnostics_do_not_change_simulation_identity() {
-    let text = r#"{
-      "schema": 1,
-      "definitions": [{
-        "id": "extra:burn",
-        "enabled": true,
-        "phase": "pre_combat",
-        "priority": 0,
-        "when": { "attribute": "core:hunger", "lte": 0 },
-        "trigger": { "type": "interval", "ticks": 60 },
-        "actions": [{ "type": "core:damage", "amount": 1 }]
-      }],
-      "overrides": []
-    }"#;
-    let make = |path: &str| {
-        super::source::with_options(
-            &[source_package(path, text)],
-            super::source::Options::survival(true),
-        )
-        .unwrap()
-        .into_prepared()
+    let builtin = PreparedRules::builtin(true).unwrap();
+    let program = builtin.program().clone();
+    let make = |file: &str| {
+        let mut origins = BTreeMap::new();
+        origins.insert(
+            "core:starvation".to_string(),
+            RuleOrigin {
+                package: "core".into(),
+                file: file.into(),
+                location: format!("core/{file}: $.definitions[0]"),
+            },
+        );
+        let mut locations = BTreeMap::new();
+        locations.insert(
+            "core:starvation".to_string(),
+            DiagnosticLocation::new("core", file, "/definitions/0"),
+        );
+        PreparedRules::new_with_origins_and_locations(program.clone(), true, origins, locations)
     };
     let first = make("rules/first.jsonc");
     let second = make("rules/second.jsonc");
@@ -642,11 +609,11 @@ fn diagnostics_do_not_change_simulation_identity() {
     let right = second.frozen_diagnostics_section().unwrap();
     assert_ne!(left.payload, right.payload);
     assert_eq!(
-        first.origin("extra:burn").unwrap().file,
+        first.origin("core:starvation").unwrap().file,
         "rules/first.jsonc"
     );
     assert_eq!(
-        second.origin("extra:burn").unwrap().file,
+        second.origin("core:starvation").unwrap().file,
         "rules/second.jsonc"
     );
 }

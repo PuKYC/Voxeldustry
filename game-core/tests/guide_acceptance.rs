@@ -1,5 +1,5 @@
 //! Implementation-guide v1.1 acceptance assertions over public APIs:
-//! D02 profile matrix, B02 build diagnostics/rollback, P06 package/disk identity
+//! D02 profile matrix, B02 build diagnostics/rollback, P06 frozen-rule disk identity
 //! and B05 per-session action/input isolation.
 
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use game_core::{
-    app::{CoreGame, CoreGameBuilder, GameDefinition},
+    app::{CoreGameBuilder, GameDefinition},
     input::{
         control::{ControlledBy, ControlsEntity, InputSource, InputSourceId},
         raw::RawInputFrame,
@@ -18,12 +18,12 @@ use game_core::{
         staging::InputStaging,
     },
     mods::CoreMods,
-    package::{load_package, LoadedPackage, PackageData, PackageManifest},
     privacy::ExactHealth,
     rules::{
         source::{self, world_identity},
         Deaths, Hunger, PreparedRules, RuleCheckpoint, RuleFault, RuleTick,
     },
+    simulation_rules::{packages::SurvivalPackagesError, CompiledSurvivalHost},
     spec::{ClientBridge, CoreSpec},
     world::{readonly_excluded_plugins, resolve_plugins, ActivePlugins, ReadOnlySession},
 };
@@ -31,8 +31,9 @@ use game_engine::{
     actor::ActorRuntime,
     identity::{StableEntityId, StableEntityIndex},
     input::{events::InputActionPressed, ResolvedActions},
-    modding::{Mod, ModManifest},
+    modding::{Mod, ModManifest, PackageSourceError},
     save::{read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta},
+    simulation::{Budget, SimulationState},
 };
 
 fn base_app() -> App {
@@ -133,105 +134,52 @@ fn d02_profile_matrix_starts_and_ticks_with_only_selected_modules() {
     run_frames(app, 3);
 }
 
-fn rule_package(id: &str, version: u32, file: &str, text: &str) -> LoadedPackage {
-    LoadedPackage {
-        source: PathBuf::from(format!("/tmp/{id}")),
-        manifest: PackageManifest {
-            id: id.to_string(),
-            version,
-            engine_api: 2,
-            load_after: Vec::new(),
-            load_after_optional: Vec::new(),
-            conflicts: Vec::new(),
-            exclusive_groups: Vec::new(),
-            actions: Vec::new(),
-            input_bindings: Vec::new(),
-            params: Vec::new(),
-            presentation: Vec::new(),
-            data: Vec::new(),
-            rules: vec![file.to_string()],
-            scripts: Vec::new(),
-        },
-        data: Vec::new(),
-        rules: vec![PackageData {
-            path: file.to_string(),
-            text: text.to_string(),
-        }],
-        scripts: Vec::new(),
-    }
-}
-
-/// B02: 最后一个包引用不存在的规则属性时，构建在预检阶段失败且错误带包名、
-/// 文件名与字段路径；旧 App 原样保留，新 App 没有任何已安装系统/资源。
+/// B02: API4 包中的规则引用不存在的字段时，包编译在安装前失败且诊断带包名、
+/// 文件名与字段路径；失败不写入新 App，已有会话保持原样。
 #[test]
 fn b02_last_package_unknown_attribute_reports_location_and_installs_nothing() {
-    let first = rule_package(
-        "firstpkg",
-        1,
-        "rules/ok.jsonc",
-        r#"{"schema":1,"definitions":[],"overrides":[]}"#,
+    let package = TempDir::new("b02");
+    let package_path = package.path().to_path_buf();
+    package.write(
+        "mod.json",
+        r#"{"id":"lastpkg","version":1,"engine_api":4,"load_after":["core"],"rules":["rules/bad.jsonc"]}"#,
     );
-    let last = rule_package(
-        "lastpkg",
-        1,
+    package.write(
         "rules/bad.jsonc",
         r#"{
-            "schema": 1,
+            "schema": 2,
             "definitions": [{
                 "id": "lastpkg:bad",
-                "enabled": true,
-                "phase": "pre_combat",
+                "phase": "engine:simulate",
                 "priority": 0,
-                "when": { "attribute": "core:missing", "lte": 0 },
-                "trigger": { "type": "on_enter" },
-                "actions": [{ "type": "core:damage", "amount": 1 }]
+                "query": { "all": ["core:health"] },
+                "when": { "all": [{
+                    "op": "core:lte",
+                    "left": { "field": "core:health.missing" },
+                    "right": 0
+                }] },
+                "trigger": { "kind": "interval", "ticks": 1 },
+                "actions": [{ "op": "core:step_toward_i32", "write": "core:health.current", "target": 0, "step": 1 }]
             }],
             "overrides": []
         }"#,
     );
-    let bad_mods = || {
-        CoreMods::new()
-            .push(first.to_mod::<CoreSpec>())
-            .push(last.to_mod::<CoreSpec>())
+
+    let error =
+        CompiledSurvivalHost::from_packages(std::slice::from_ref(&package_path), Budget::default())
+            .expect_err("不存在的字段必须使 API4 包编译失败");
+    let diagnostic = match error {
+        SurvivalPackagesError::Source(PackageSourceError::Compile(diagnostic)) => diagnostic,
+        other => panic!("应返回 API4 编译诊断，实际为 {other:?}"),
     };
-    let check_message = |message: &str| {
-        assert!(message.contains("lastpkg"), "{message}");
-        assert!(message.contains("rules/bad.jsonc"), "{message}");
-        assert!(
-            message.contains("when.attribute") || message.contains("attribute"),
-            "{message}"
-        );
-    };
+    assert_eq!(diagnostic.package, "lastpkg");
+    assert_eq!(diagnostic.file, "rules/bad.jsonc");
+    assert_eq!(diagnostic.field, "definitions[0].when.all[0].left.field");
+    assert!(diagnostic.message.contains("missing"), "{diagnostic}");
+    assert!(diagnostic.message.contains("没有字段"), "{diagnostic}");
+    assert!(!diagnostic.to_string().contains("/home/"));
 
-    let error = CoreGameBuilder::new(bad_mods(), &BTreeMap::new())
-        .profile(&["death"])
-        .offline_rules(true)
-        .prepare()
-        .err()
-        .expect("不存在的属性必须使构建失败");
-    check_message(&error.to_string());
-
-    let detailed = CoreGameBuilder::new(bad_mods(), &BTreeMap::new())
-        .profile(&["death"])
-        .offline_rules(true)
-        .try_prepare()
-        .err()
-        .expect("完整诊断入口也必须失败");
-    assert_eq!(detailed.code(), "R001_UNKNOWN_FACT");
-    let diagnostic = detailed
-        .diagnostics()
-        .iter()
-        .find(|diagnostic| diagnostic.code.as_str() == "R001_UNKNOWN_FACT")
-        .expect("应保留 R001 结构化诊断");
-    let location = diagnostic.location.as_ref().expect("应带来源定位");
-    assert_eq!(location.package, "lastpkg");
-    assert_eq!(location.file, "rules/bad.jsonc");
-    assert_eq!(location.pointer, "/definitions/0/when/attribute");
-    assert!(location.line.is_some());
-    assert_eq!(diagnostic.candidates, ["core:health", "core:hunger"]);
-    assert_eq!(diagnostic.actual.as_deref(), Some("core:missing"));
-
-    // 已有会话不受影响：准备失败不触碰目标 App 的资源或系统。
+    // 已有会话不受失败安装影响。
     let mut existing = install_profile(&["death"], Some(true));
     existing.finish();
     existing.cleanup();
@@ -243,11 +191,19 @@ fn b02_last_package_unknown_attribute_reports_location_and_installs_nothing() {
         .resource::<GameDefinition>()
         .objects()
         .generation();
-    assert!(CoreGameBuilder::new(bad_mods(), &BTreeMap::new())
-        .profile(&["death"])
-        .offline_rules(true)
+    let entities_before = existing.world().entities().len();
+    let prepared = CoreGameBuilder::default()
+        .profile(&["gameplay", "death", "stable_id"])
         .prepare()
-        .is_err());
+        .unwrap();
+    let error = prepared
+        .install_compiled_survival_with_packages(
+            &mut existing,
+            std::slice::from_ref(&package_path),
+            Budget::default(),
+        )
+        .expect_err("已有旧执行器会话必须拒绝编译生存安装");
+    assert_eq!(error.code(), "compiled_survival.legacy_executor");
     assert_eq!(
         existing.world().resource::<ActivePlugins>().ids(),
         active_before
@@ -268,50 +224,22 @@ fn b02_last_package_unknown_attribute_reports_location_and_installs_nothing() {
             .generation(),
         objects_before
     );
-    assert!(existing.world().get_resource::<ActorRuntime>().is_some());
+    assert_eq!(existing.world().entities().len(), entities_before);
 
-    // 兼容入口 build_with_mods 的失败路径：最后一个包的动作名冲突在 prepare 阶段
-    // 拒绝；旧 App 不变，新 App 没有装规则/Actor/动作表/对象层/插件记录。
-    let mut first_conflict = first.clone();
-    first_conflict.manifest.actions = vec!["first_action".to_string()];
-    let mut last_conflict = last.clone();
-    last_conflict.manifest.actions = vec!["jump".to_string()];
-    let conflict_mods = || {
-        CoreMods::new()
-            .push(first_conflict.to_mod::<CoreSpec>())
-            .push(last_conflict.to_mod::<CoreSpec>())
-    };
-    let error = CoreGame
-        .build_with_mods(&mut existing, conflict_mods(), &BTreeMap::new())
-        .expect_err("失败构建不得写入旧会话");
-    assert!(error.to_string().contains("lastpkg"), "{error}");
-    assert_eq!(
-        existing.world().resource::<ActivePlugins>().ids(),
-        active_before
-    );
-    assert_eq!(
-        existing.world().resource::<PreparedRules>().fingerprint(),
-        rules_before
-    );
-    assert_eq!(
-        existing.world().resource::<GameDefinition>().fingerprint(),
-        definition_before
-    );
-    assert_eq!(
-        existing
-            .world()
-            .resource::<GameDefinition>()
-            .objects()
-            .generation(),
-        objects_before
-    );
-
-    let mut fresh = App::new();
-    fresh.add_plugins(MinimalPlugins);
-    let error = CoreGame
-        .build_with_mods(&mut fresh, conflict_mods(), &BTreeMap::new())
+    // 新 App 的编译失败不发布任何资源或插件。
+    let mut fresh = base_app();
+    let prepared = CoreGameBuilder::default()
+        .profile(&["gameplay", "death", "stable_id"])
+        .prepare()
+        .unwrap();
+    let error = prepared
+        .install_compiled_survival_with_packages(
+            &mut fresh,
+            std::slice::from_ref(&package_path),
+            Budget::default(),
+        )
         .expect_err("失败构建不得发布新会话");
-    assert!(error.to_string().contains("lastpkg"), "{error}");
+    assert_eq!(error.code(), "compiled_survival.packages");
     assert!(fresh.world().get_resource::<ActivePlugins>().is_none());
     assert!(fresh.world().get_resource::<PreparedRules>().is_none());
     assert!(fresh.world().get_resource::<ActorRuntime>().is_none());
@@ -319,8 +247,10 @@ fn b02_last_package_unknown_attribute_reports_location_and_installs_nothing() {
     assert!(fresh.world().get_resource::<GameDefinition>().is_none());
     assert!(fresh
         .world()
-        .get_resource::<game_engine::modding::ObjectLayers>()
+        .get_resource::<CompiledSurvivalHost>()
         .is_none());
+    assert!(fresh.world().get_resource::<SimulationState>().is_none());
+    assert!(!fresh.is_plugin_added::<game_engine::sim::EngineSetPlugin>());
 }
 
 struct TempDir {
@@ -346,6 +276,14 @@ impl TempDir {
     fn path(&self) -> &Path {
         &self.path
     }
+
+    fn write(&self, relative: &str, text: &str) {
+        let path = self.path.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(path, text).expect("write test file");
+    }
 }
 
 impl Drop for TempDir {
@@ -354,29 +292,17 @@ impl Drop for TempDir {
     }
 }
 
-fn write_rule_package_source(root: &Path, damage: i32, comment: &str) {
-    std::fs::create_dir_all(root.join("rules")).unwrap();
-    std::fs::write(
-        root.join("mod.json"),
-        r#"{"id":"hardmode","version":1,"engine_api":2,"rules":["rules/starve.jsonc"]}"#,
-    )
-    .unwrap();
-    let text = format!(
-        "{comment}{{\"schema\":1,\"definitions\":[],\"overrides\":[{{\"target\":\"core:starvation\",\"set\":{{\"damage_amount\":{damage}}}}}]}}\n"
-    );
-    std::fs::write(root.join("rules/starve.jsonc"), text).unwrap();
+fn rules_fingerprint(options: source::Options) -> [u8; 32] {
+    source::with_options(options)
+        .unwrap()
+        .into_prepared()
+        .fingerprint()
 }
 
-fn rules_fingerprint(package: &LoadedPackage) -> [u8; 32] {
-    let program = source::from_packages(std::slice::from_ref(package), true).unwrap();
-    PreparedRules::new(program, true).fingerprint()
-}
-
-fn rules_world(package: &LoadedPackage) -> (App, [u8; 32]) {
-    let mods = CoreMods::new().push(package.to_mod::<CoreSpec>());
-    let prepared = CoreGameBuilder::new(mods, &BTreeMap::new())
+fn rules_world(options: source::Options) -> (App, [u8; 32]) {
+    let prepared = CoreGameBuilder::default()
         .profile(&["death"])
-        .offline_rules(true)
+        .offline_rule_options(options)
         .prepare()
         .unwrap();
     let definition = prepared.definition().fingerprint();
@@ -394,31 +320,33 @@ fn tick(app: &mut App, count: usize) {
     }
 }
 
-/// P06: 规则源文件改注释不改变定义/规则指纹；改伤害数值后新世界身份改变。
-/// 旧 v3 档保留旧冻结程序与旧伤害值，包版本不兼容时正常恢复被拒绝。
+/// P06: 相同建档选项保持规则/定义指纹，改伤害数值后新世界身份改变。
+/// 旧 v3 档保留旧冻结程序与旧伤害值；定义不兼容时恢复被拒绝且原档字节不变。
+/// 注释/声明顺序/路径不改变规范身份的回归由正式 API4 定义身份测试覆盖。
 #[test]
 fn p06_package_identity_and_disk_restore_preserve_frozen_rules() {
     let dir = TempDir::new("p06");
-    let package_dir = dir.path().join("pkg");
-    write_rule_package_source(&package_dir, 1, "");
-    let old_package = load_package(&package_dir).unwrap();
-
-    write_rule_package_source(&package_dir, 1, "// comment-only change\n");
-    let commented_package = load_package(&package_dir).unwrap();
-    let old_rules = rules_fingerprint(&old_package);
+    let old_options = source::Options {
+        survival: Some(true),
+        interval_ticks: Some(60),
+        damage_amount: Some(1),
+    };
+    let new_options = source::Options {
+        damage_amount: Some(2),
+        ..old_options
+    };
+    let old_rules = rules_fingerprint(old_options);
     assert_eq!(
         old_rules,
-        rules_fingerprint(&commented_package),
-        "注释不能改变规则/定义指纹"
+        rules_fingerprint(old_options),
+        "相同建档选项不能改变规则/定义指纹"
     );
     assert_eq!(
         world_identity(old_rules, 0x5EED, 1),
-        world_identity(rules_fingerprint(&commented_package), 0x5EED, 1)
+        world_identity(rules_fingerprint(old_options), 0x5EED, 1)
     );
 
-    write_rule_package_source(&package_dir, 2, "// value change\n");
-    let new_package = load_package(&package_dir).unwrap();
-    let new_rules = rules_fingerprint(&new_package);
+    let new_rules = rules_fingerprint(new_options);
     assert_ne!(old_rules, new_rules, "扣血量改变必须改变规则指纹");
     assert_ne!(
         world_identity(old_rules, 0x5EED, 1),
@@ -426,7 +354,7 @@ fn p06_package_identity_and_disk_restore_preserve_frozen_rules() {
         "扣血量改变后新世界身份必须改变"
     );
 
-    let (mut old_world, old_definition) = rules_world(&old_package);
+    let (mut old_world, old_definition) = rules_world(old_options);
     let entity = old_world
         .world_mut()
         .spawn((
@@ -464,12 +392,11 @@ fn p06_package_identity_and_disk_restore_preserve_frozen_rules() {
     let stored = stored.expect("v3 archive must contain frozen simulation");
     assert_eq!(stored, frozen);
 
-    // 用新包源码运行恢复：必须复用旧档冻结程序（扣血仍为 1）。
-    let mods_new = CoreMods::new().push(new_package.to_mod::<CoreSpec>());
-    let mut restored = CoreGameBuilder::new(mods_new, &BTreeMap::new())
+    // 当前建档选项变化后恢复旧档：必须复用旧档冻结程序（扣血仍为 1）。
+    let mut restored = CoreGameBuilder::default()
         .profile(&["death"])
         .restore_simulation(&stored)
-        .expect("同一包版本即使规则源变更，旧档也应恢复旧冻结程序");
+        .expect("即使当前建档选项变化，旧档也应恢复旧冻结程序");
     restored.finish();
     restored.cleanup();
     assert_eq!(
@@ -503,8 +430,8 @@ fn p06_package_identity_and_disk_restore_preserve_frozen_rules() {
         "打开/恢复旧档不得改写原档字节"
     );
 
-    // 新世界采用新包定义：身份变化且每次扣 2。
-    let (mut new_world, new_definition) = rules_world(&new_package);
+    // 新世界采用新选项：身份变化且每次扣 2。
+    let (mut new_world, new_definition) = rules_world(new_options);
     assert_ne!(new_definition, old_definition);
     assert_ne!(
         world_identity(new_definition, 0x5EED, 1),
@@ -527,18 +454,15 @@ fn p06_package_identity_and_disk_restore_preserve_frozen_rules() {
             .unwrap()
             .current,
         3,
-        "新世界按新源码每次扣 2"
+        "新世界按新选项每次扣 2"
     );
 
-    // 包版本不兼容：正常可写打开/恢复必须拒绝，且原档字节不变。
-    let mut incompatible = new_package.clone();
-    incompatible.manifest.version = 2;
-    let mods_bad = CoreMods::new().push(incompatible.to_mod::<CoreSpec>());
-    let error = match CoreGameBuilder::new(mods_bad, &BTreeMap::new())
-        .profile(&["death"])
+    // 定义不兼容：正常可写打开/恢复必须拒绝，且原档字节不变。
+    let error = match CoreGameBuilder::default()
+        .profile(&["death", "camera"])
         .restore_simulation(&stored)
     {
-        Ok(_) => panic!("包版本不兼容必须拒绝正常恢复"),
+        Ok(_) => panic!("定义不兼容必须拒绝正常恢复"),
         Err(error) => error,
     };
     assert!(

@@ -1935,14 +1935,11 @@ fn readonly_v3_with_identity_reports_module_and_readable_rule_diffs() {
         "新 v3 存档必须带分模块身份段"
     );
     let files_before = sorted_file_list(dir.path());
-    let prepared = with_options(
-        &[],
-        Options {
-            survival: Some(true),
-            interval_ticks: Some(30),
-            damage_amount: None,
-        },
-    )
+    let prepared = with_options(Options {
+        survival: Some(true),
+        interval_ticks: Some(30),
+        damage_amount: None,
+    })
     .unwrap()
     .into_prepared();
     let mut world = readonly_test_world(1);
@@ -2010,14 +2007,11 @@ fn readonly_legacy_v3_without_identity_reports_explicit_fallback() {
     write_world_meta_with_frozen(&paths, &meta, Some(&legacy)).unwrap();
     let files_before = sorted_file_list(dir.path());
 
-    let prepared = with_options(
-        &[],
-        Options {
-            survival: Some(true),
-            interval_ticks: Some(30),
-            damage_amount: None,
-        },
-    )
+    let prepared = with_options(Options {
+        survival: Some(true),
+        interval_ticks: Some(30),
+        damage_amount: None,
+    })
     .unwrap()
     .into_prepared();
     let mut world = readonly_test_world(1);

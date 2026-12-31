@@ -74,7 +74,7 @@ pub struct PreparedRules {
 impl PreparedRules {
     /// 构建内嵌规则；关闭生存时仍保留死亡规则。
     pub fn builtin(survival: bool) -> Result<Self, String> {
-        Ok(source::with_options(&[], source::Options::survival(survival))?.into_prepared())
+        Ok(source::with_options(source::Options::survival(survival))?.into_prepared())
     }
 
     /// 仅在新建世界时规划。
