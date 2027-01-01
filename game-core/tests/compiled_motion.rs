@@ -16,6 +16,7 @@ use bevy_replicon::{
 use game_core::{
     actor::{CoreActorPlugin, LookDelta, MoveDirection},
     app::CoreGameBuilder,
+    gameplay::Hunger,
     input::{
         raw::RawInputFrame, staging::InputStaging, ActorInputCaps, CoreActions, ReadOnlySession,
     },
@@ -26,8 +27,7 @@ use game_core::{
         ServerInputStats, Snapshot, Velocity,
     },
     privacy::{ExactHealth, InventoryContents, StealthDetail},
-    rules::{Hunger, PreparedRules, SimulationRole},
-    simulation_rules::{compile_survival_simulation, CompiledSurvivalHost},
+    simulation_rules::{compile_survival_simulation, CompiledSurvivalHost, SimulationRole},
     spec::ClientBridge,
 };
 use game_engine::{
@@ -527,15 +527,8 @@ fn aoi_and_scope_gate_motion_without_fixed_step() {
 }
 
 #[test]
-fn motion_plugin_rejects_legacy_reversed_roles_and_duplicates() {
+fn motion_plugin_rejects_reversed_roles_and_duplicates() {
     let compiled = compile_survival_simulation().expect("可信生存模拟可编译");
-
-    let mut app = base_app();
-    app.insert_resource(PreparedRules::builtin(true).unwrap());
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        app.add_plugins(CompiledMotionServerPlugin);
-    }));
-    assert!(result.is_err(), "旧 PreparedRules 资源必须被拒绝");
 
     let mut app = base_app();
     let dynamic = simulation::install(&mut app, compiled.clone(), Budget::default())

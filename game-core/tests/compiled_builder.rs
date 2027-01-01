@@ -13,13 +13,10 @@ use std::{
 use bevy::prelude::*;
 use game_core::{
     app::{CoreGameBuilder, GameDefinition},
+    gameplay::{DamageEvent, Deaths, EventDeath, Hunger, SurvivalDefaults},
     input::{control::InputSourceId, raw::RawInputFrame, staging::InputStaging},
     privacy::ExactHealth,
-    rules::{
-        DamageEvent, Deaths, EventDeath, Hunger, PreparedRules, RuleFault, RuleSaveSession,
-        RuleTick, SimulationRole, SurvivalDefaults,
-    },
-    simulation_rules::{CompiledSurvivalHost, DEATH_RULE_ID, STARVATION_RULE_ID},
+    simulation_rules::{CompiledSurvivalHost, SimulationRole, DEATH_RULE_ID, STARVATION_RULE_ID},
     world::{streaming::SaveBlocked, ActivePlugins, ModuleRole, ReadOnlySession},
 };
 use game_engine::{
@@ -54,13 +51,11 @@ fn prepared_authority() -> game_core::app::PreparedGame {
 fn assert_no_new_install_state(app: &App) {
     let world = app.world();
     assert!(world.get_resource::<GameDefinition>().is_none());
-    assert!(world.get_resource::<PreparedRules>().is_none());
     assert!(world.get_resource::<ActorRuntime>().is_none());
     assert!(world.get_resource::<SimulationState>().is_none());
     assert!(world.get_resource::<SurvivalDefaults>().is_none());
     assert!(world.get_resource::<ActivePlugins>().is_none());
     assert!(world.get_resource::<Deaths>().is_none());
-    assert!(world.get_resource::<RuleTick>().is_none());
     assert!(!app.is_plugin_added::<game_engine::sim::EngineSetPlugin>());
     assert!(!app.is_plugin_added::<game_engine::identity::StableIdPlugin>());
 }
@@ -81,27 +76,17 @@ fn real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory() 
     assert!(!active.contains(&"streaming"), "{active:?}");
     assert!(!active.contains(&"terrain"), "{active:?}");
 
-    // 新版宿主已选择；旧规则执行器、旧规则定义资源、旧故障/时钟与旧写盘会话均未安装。
+    // 新版宿主已选择；旧规则执行器、旧故障/时钟与旧写盘会话均未安装。
     let host = world
         .get_resource::<CompiledSurvivalHost>()
         .expect("编译生存宿主必须已安装");
     assert!(world.get_resource::<SimulationState>().is_some());
-    assert!(world.get_resource::<PreparedRules>().is_none());
-    assert!(
-        world
-            .get_resource::<GameDefinition>()
-            .is_some_and(|definition| definition.rules().is_none()),
-        "编译生存路径不准备旧 PreparedRules，原生规则由宿主持有"
-    );
     assert!(host.simulation().rules().rule(STARVATION_RULE_ID).is_some());
     assert!(host.simulation().rules().rule(DEATH_RULE_ID).is_some());
     assert!(
         host.frozen_packages().is_some(),
         "原生 API4 包定义应随宿主冻结"
     );
-    assert!(world.get_resource::<RuleTick>().is_none());
-    assert!(world.get_resource::<RuleFault>().is_none());
-    assert!(world.get_resource::<RuleSaveSession>().is_none());
     assert!(world.get_resource::<ReadOnlySession>().is_none());
     assert_eq!(
         world.get_resource::<SimulationRole>().copied(),
@@ -160,8 +145,6 @@ fn real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory() 
         simulation::state(app.world()).map(SimulationState::tick),
         Some(122)
     );
-    assert!(app.world().get_resource::<RuleTick>().is_none());
-    assert!(app.world().get_resource::<RuleSaveSession>().is_none());
 }
 
 #[test]
@@ -180,8 +163,6 @@ fn input_profile_accepts_preinjected_bridge_input_staging_without_overwrite() {
 
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_some());
     assert!(app.world().get_resource::<SimulationState>().is_some());
-    assert!(app.world().get_resource::<PreparedRules>().is_none());
-    assert!(app.world().get_resource::<RuleTick>().is_none());
 
     // 原桥句柄与 App 内资源必须仍共享同一个 InputStaging，不能被
     // InputPlugin 的 init_resource 覆盖成新实例。
@@ -214,14 +195,7 @@ fn with_packages_runs_host_survival_and_lab_package_in_same_fixed_world() {
     assert!(has_heat, "lab 普通包规则应进入冻结规则");
     assert!(has_starvation, "可信生存规则应保留在同一宿主");
     assert!(frozen, "普通包装配的完整定义应随宿主冻结");
-    assert!(app
-        .world()
-        .get_resource::<GameDefinition>()
-        .is_some_and(|definition| definition.rules().is_none()));
     assert!(app.world().get_resource::<SurvivalDefaults>().is_some());
-    assert!(app.world().get_resource::<PreparedRules>().is_none());
-    assert!(app.world().get_resource::<RuleTick>().is_none());
-    assert!(app.world().get_resource::<RuleSaveSession>().is_none());
 
     let dynamic = DynamicWorld::bind(app.world_mut(), &definition)
         .expect("同一 World 应复用已安装的编译定义绑定");
@@ -436,17 +410,7 @@ fn explicit_replica_read_only_and_conflicts_are_rejected_before_any_app_change()
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
     assert_no_new_install_state(&app);
 
-    // 旧写盘会话/旧存档资源冲突必须在任何插件/资源写入前拒绝。
-    let mut app = base_app();
-    app.insert_resource(RuleSaveSession(None));
-    let error = prepared_authority()
-        .install_compiled_survival(&mut app)
-        .expect_err("旧写盘会话必须拒绝");
-    assert_eq!(error.code(), "compiled_survival.legacy_save");
-    assert!(app.world().contains_resource::<RuleSaveSession>());
-    assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
-    assert_no_new_install_state(&app);
-
+    // 旧存档/安全卸载资源冲突必须在任何插件/资源写入前拒绝。
     let mut app = base_app();
     app.insert_resource(SaveBlocked);
     let error = prepared_authority()
@@ -457,18 +421,21 @@ fn explicit_replica_read_only_and_conflicts_are_rejected_before_any_app_change()
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
     assert_no_new_install_state(&app);
 
-    // 预装旧 PreparedRules 资源同样属于旧执行器混用，必须在写入前拒绝。
+    // 预装模拟状态必须在写入前拒绝，避免出现第二套运行时。
     let mut app = base_app();
-    app.insert_resource(PreparedRules::builtin(true).unwrap());
+    app.insert_resource(SimulationState::default());
     let error = prepared_authority()
         .install_compiled_survival(&mut app)
-        .expect_err("预装旧 PreparedRules 必须拒绝");
-    assert_eq!(error.code(), "compiled_survival.legacy_executor");
-    assert!(app.world().get_resource::<PreparedRules>().is_some());
+        .expect_err("预装 SimulationState 必须拒绝");
+    assert_eq!(error.code(), "compiled_survival.conflict");
+    assert!(app.world().get_resource::<SimulationState>().is_some());
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
+    assert!(app.world().get_resource::<GameDefinition>().is_none());
     assert!(app.world().get_resource::<ActorRuntime>().is_none());
-    assert!(app.world().get_resource::<SimulationState>().is_none());
-    assert!(app.world().get_resource::<RuleTick>().is_none());
+    assert!(app.world().get_resource::<ActivePlugins>().is_none());
+    assert!(app.world().get_resource::<Deaths>().is_none());
+    assert!(!app.is_plugin_added::<game_engine::sim::EngineSetPlugin>());
+    assert!(!app.is_plugin_added::<game_engine::identity::StableIdPlugin>());
 
     // 已安装 Input 插件本身仍属于预装冲突（只放开单独桥接 InputStaging）。
     let input_prepared = CoreGameBuilder::default()

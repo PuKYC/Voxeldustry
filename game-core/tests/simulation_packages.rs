@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bevy::prelude::*;
 use game_core::{
     app::CoreGameBuilder,
+    gameplay::{DamageEvent, Deaths, EventDeath, Hunger},
     privacy::ExactHealth,
-    rules::{DamageEvent, Deaths, EventDeath, Hunger, RuleTick},
     simulation_rules::{
         checkpoint,
         packages::{load_survival_packages, SurvivalPackagesError, EMBEDDED_ENGINE_SOURCE},
@@ -277,7 +277,6 @@ fn thermal_package_and_native_survival_run_fixed_steps_and_restore_in_same_world
     let candidate_host = host.clone();
     let definition = host.simulation().definition().clone();
     let mut live = app_for_host(host);
-    assert!(live.world().get_resource::<RuleTick>().is_none());
     assert!(live.world().get_resource::<SimulationState>().is_some());
 
     let dynamic = DynamicWorld::bind(live.world_mut(), &definition).unwrap();

@@ -6,8 +6,8 @@
 
 use bevy::prelude::*;
 use game_core::app::CoreGameBuilder;
+use game_core::gameplay::Hunger;
 use game_core::privacy::ExactHealth;
-use game_core::rules::Hunger;
 use game_core::simulation_rules::storage::DynamicSurvivalStorage;
 use game_core::simulation_rules::{CompiledSurvivalHost, DEATH_RULE_ID, STARVATION_RULE_ID};
 use game_engine::actor::{spawn_actor, ActorMessage, ActorRuntime, ActorSet};

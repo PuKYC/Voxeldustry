@@ -12,7 +12,7 @@ use game_core::presentation::local_projection::{
     LocalProjection, LocalProjectionError, LocalProjectionPlugin,
 };
 use game_core::presentation::{FieldCatalog, FieldShortId, ObserverId, SampleResolution};
-use game_core::rules::SimulationRole;
+use game_core::simulation_rules::SimulationRole;
 
 use game_engine::definition::{
     CompiledSimulation, DeclarationFile, FieldId, FieldValue, HostAuthorization, RuleCapabilities,

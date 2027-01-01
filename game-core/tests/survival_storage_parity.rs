@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bevy::prelude::*;
 use game_core::{
     app::CoreGameBuilder,
+    gameplay::{DamageEvent, Deaths, EventDeath, Hunger},
     privacy::ExactHealth,
-    rules::{DamageEvent, Deaths, EventDeath, Hunger},
     simulation_rules::{
         slot::{SurvivalSlot, SurvivalSlotError},
         storage::DynamicSurvivalStorage,

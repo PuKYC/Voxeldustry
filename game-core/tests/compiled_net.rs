@@ -18,8 +18,7 @@ use game_core::{
     net::{CompiledNetReplicaPlugin, CompiledNetServerPlugin, CompiledServerScope, NetworkPlayer},
     presentation::FieldFrame,
     privacy::ExactHealth,
-    rules::{PreparedRules, RuleTick, SimulationRole},
-    simulation_rules::{compile_survival_simulation, CompiledSurvivalHost},
+    simulation_rules::{compile_survival_simulation, CompiledSurvivalHost, SimulationRole},
     spec::ClientBridge,
 };
 use game_engine::{
@@ -214,8 +213,6 @@ fn client_fixture_with_hz(compiled: &CompiledSimulation, hz: f64) -> ClientFixtu
         !DynamicWorld::has_binding(app.world()),
         "副本不得绑定规则动态世界"
     );
-    assert!(app.world().get_resource::<RuleTick>().is_none());
-    assert!(app.world().get_resource::<PreparedRules>().is_none());
     ClientFixture { app, bridge }
 }
 
@@ -1082,29 +1079,8 @@ fn preset_roles_host_identity_and_protocol_identity_are_checked() {
 }
 
 #[test]
-fn legacy_rule_runtime_is_rejected_by_compiled_endpoints() {
+fn authority_runtime_is_rejected_by_compiled_replica_endpoint() {
     let compiled = compiled_incubator();
-
-    let mut app = replicon_app();
-    app.insert_resource(RuleTick(0));
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        app.add_plugins(CompiledNetReplicaPlugin::new(
-            compiled.clone(),
-            ClientBridge::new(1).field_frame_slot(),
-        ));
-    }));
-    assert!(result.is_err(), "旧规则执行器资源必须被拒绝");
-
-    let mut app = replicon_app();
-    app.insert_resource(PreparedRules::builtin(true).unwrap());
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        app.add_plugins(CompiledNetReplicaPlugin::new(
-            compiled.clone(),
-            ClientBridge::new(1).field_frame_slot(),
-        ));
-    }));
-    assert!(result.is_err(), "旧 PreparedRules 资源必须被拒绝");
-
     let mut app = replicon_app();
     app.insert_resource(SimulationState::default());
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {

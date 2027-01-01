@@ -1,15 +1,13 @@
-//! 新版编译生存模拟与旧规则在独立 World 中逐步对照（M4 宿主联调）。
+//! 新版编译生存模拟的独立 World 逐步轨迹、暂停/故障/角色门控与恢复验收。
 
 use bevy::prelude::*;
 use game_core::{
     app::CoreGameBuilder,
+    gameplay::{DamageEvent, Deaths, EventDeath, Hunger},
     privacy::ExactHealth,
-    rules::{
-        source::Options, DamageEvent, Deaths, EventDeath, Hunger, RuleFault, RuleTick,
-        SimulationRole,
-    },
     simulation_rules::{
-        compile_survival_simulation, CompiledSurvivalHost, DEATH_RULE_ID, STARVATION_RULE_ID,
+        compile_survival_simulation, CompiledSurvivalHost, SimulationRole, DEATH_RULE_ID,
+        STARVATION_RULE_ID,
     },
 };
 use game_engine::{
@@ -18,42 +16,19 @@ use game_engine::{
     simulation::{self, state as sim_state, Budget, SimulationState},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    Old,
-    New,
-}
-
-fn app_for(mode: Mode, budget: Option<Budget>) -> App {
+fn app_for(budget: Option<Budget>) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins);
-    match mode {
-        Mode::Old => {
-            CoreGameBuilder::default()
-                .profile(&["death"])
-                .offline_rule_options(Options {
-                    interval_ticks: Some(60),
-                    ..Options::survival(true)
-                })
-                .prepare()
-                .unwrap()
-                .install(&mut app);
-        }
-        Mode::New => {
-            let host = match budget {
-                Some(budget) => {
-                    CompiledSurvivalHost::new(compile_survival_simulation().unwrap(), budget)
-                }
-                None => CompiledSurvivalHost::builtin().unwrap(),
-            };
-            app.insert_resource(host);
-            CoreGameBuilder::default()
-                .profile(&["death"])
-                .prepare()
-                .unwrap()
-                .install(&mut app);
-        }
-    }
+    let host = match budget {
+        Some(budget) => CompiledSurvivalHost::new(compile_survival_simulation().unwrap(), budget),
+        None => CompiledSurvivalHost::builtin().unwrap(),
+    };
+    app.insert_resource(host);
+    CoreGameBuilder::default()
+        .profile(&["death"])
+        .prepare()
+        .unwrap()
+        .install(&mut app);
     app
 }
 
@@ -72,29 +47,19 @@ fn spawn_target(app: &mut App, stable_id: u64, health: i32, hunger: i32) -> Enti
     entity
 }
 
-fn tick_of(app: &App, mode: Mode) -> u64 {
-    match mode {
-        Mode::Old => app.world().resource::<RuleTick>().0,
-        Mode::New => sim_state(app.world()).expect("new simulation state").tick(),
-    }
+fn tick_of(app: &App) -> u64 {
+    sim_state(app.world()).expect("new simulation state").tick()
 }
 
-fn step_checked(app: &mut App, mode: Mode, expected_tick: u64) {
+fn step_checked(app: &mut App, expected_tick: u64) {
     app.world_mut().run_schedule(FixedUpdate);
-    assert_eq!(tick_of(app, mode), expected_tick);
-    match mode {
-        Mode::Old => {
-            assert_eq!(app.world().resource::<RuleFault>().0, None);
-        }
-        Mode::New => {
-            let state = sim_state(app.world()).unwrap();
-            assert!(
-                state.fault().is_none(),
-                "new simulation faulted: {:?}",
-                state.fault()
-            );
-        }
-    }
+    assert_eq!(tick_of(app), expected_tick);
+    let state = sim_state(app.world()).unwrap();
+    assert!(
+        state.fault().is_none(),
+        "simulation faulted: {:?}",
+        state.fault()
+    );
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -137,14 +102,8 @@ fn drain_tick(app: &mut App, entity: Option<Entity>, tick: u64, trace: &mut Trac
     }
 }
 
-fn step_and_trace(
-    app: &mut App,
-    mode: Mode,
-    entity: &mut Option<Entity>,
-    tick: u64,
-    trace: &mut Trace,
-) {
-    step_checked(app, mode, tick);
+fn step_and_trace(app: &mut App, entity: &mut Option<Entity>, tick: u64, trace: &mut Trace) {
+    step_checked(app, tick);
     drain_tick(app, *entity, tick, trace);
     if let Some(target) = *entity {
         if app.world().get_entity(target).is_err() {
@@ -161,7 +120,6 @@ fn step_and_trace(
 
 fn run_until(
     app: &mut App,
-    mode: Mode,
     entity: &mut Option<Entity>,
     until: u64,
     hunger_changes: &[(u64, i32)],
@@ -188,7 +146,7 @@ fn run_until(
                 });
             }
         }
-        step_checked(app, mode, tick);
+        step_checked(app, tick);
         drain_tick(app, *entity, tick, &mut trace);
         if let Some(target) = *entity {
             if let Some(health) = app.world().get::<ExactHealth>(target) {
@@ -210,98 +168,63 @@ fn run_until(
 }
 
 #[test]
-fn new_host_is_selected_and_old_rules_are_not_installed() {
-    let old = app_for(Mode::Old, None);
-    assert!(old.world().get_resource::<RuleTick>().is_some());
-    assert!(old.world().get_resource::<SimulationState>().is_none());
-
-    let new = app_for(Mode::New, None);
-    assert!(new.world().get_resource::<RuleTick>().is_none());
-    assert!(new.world().get_resource::<SimulationState>().is_some());
-
+fn new_host_is_selected_and_installs_formal_runtime() {
+    let app = app_for(None);
+    assert!(app.world().get_resource::<CompiledSurvivalHost>().is_some());
+    assert!(app.world().get_resource::<SimulationState>().is_some());
     let compiled = compile_survival_simulation().unwrap();
     assert!(compiled.rules().rule(STARVATION_RULE_ID).is_some());
     assert!(compiled.rules().rule(DEATH_RULE_ID).is_some());
 }
 
 #[test]
-fn old_and_new_worlds_match_step_61_damage_death_and_step_62_actor_cleanup() {
-    let mut old_app = app_for(Mode::Old, None);
-    let mut new_app = app_for(Mode::New, None);
-    let mut old_entity = Some(spawn_target(&mut old_app, 42, 1, 0));
-    let mut new_entity = Some(spawn_target(&mut new_app, 42, 1, 0));
+fn fixed_step_timeline_damages_at_61_deaths_at_61_and_cleans_up_at_62() {
+    let mut app = app_for(None);
+    let mut entity = Some(spawn_target(&mut app, 42, 1, 0));
+    let (trace, deaths) = run_until(&mut app, &mut entity, 65, &[], &[]);
 
-    let (old_trace, old_deaths) = run_until(&mut old_app, Mode::Old, &mut old_entity, 65, &[], &[]);
-    let (new_trace, new_deaths) = run_until(&mut new_app, Mode::New, &mut new_entity, 65, &[], &[]);
-
-    assert_eq!(old_trace, new_trace, "新旧独立 World 应逐步一致");
-    assert_eq!(old_deaths, new_deaths);
-    assert_eq!(new_deaths, 1);
+    assert_eq!(deaths, 1);
+    assert_eq!(trace.damage, vec![(61, 1)], "第 61 步只应产生一次伤害请求");
+    assert_eq!(trace.death, vec![61], "第 61 步进入死亡一次");
+    assert_eq!(trace.actor_die, vec![62], "第 62 步 Actor 才收到 actor.die");
+    assert_eq!(trace.removed, vec![62], "第 62 步清理移除实体");
     assert_eq!(
-        new_trace.damage,
-        vec![(61, 1)],
-        "第 61 步只应产生一次伤害请求"
-    );
-    assert_eq!(new_trace.death, vec![61], "第 61 步进入死亡一次");
-    assert_eq!(
-        new_trace.actor_die,
-        vec![62],
-        "第 62 步 Actor 才收到 actor.die"
-    );
-    assert_eq!(new_trace.removed, vec![62], "第 62 步清理移除实体");
-    assert_eq!(
-        new_trace.health.iter().find(|&&(tick, _)| tick == 61),
+        trace.health.iter().find(|&&(tick, _)| tick == 61),
         Some(&(61, 0))
     );
-    assert_eq!(new_app.world().resource::<Deaths>().count, 1);
-    assert!(new_app.world().get_resource::<SimulationState>().is_some());
+    assert_eq!(app.world().resource::<Deaths>().count, 1);
+    assert!(app.world().get_resource::<SimulationState>().is_some());
 }
 
 #[test]
-fn restoring_and_restarting_hunger_matches_between_old_and_new_worlds() {
-    let mut old_app = app_for(Mode::Old, None);
-    let mut new_app = app_for(Mode::New, None);
-    let mut old_entity = Some(spawn_target(&mut old_app, 7, 1, 0));
-    let mut new_entity = Some(spawn_target(&mut new_app, 7, 1, 0));
+fn restoring_and_restarting_hunger_keeps_timeline() {
+    let mut app = app_for(None);
+    let mut entity = Some(spawn_target(&mut app, 7, 1, 0));
     let changes = [(5, 5), (10, 0)];
+    let (trace, deaths) = run_until(&mut app, &mut entity, 75, &changes, &[]);
 
-    let (old_trace, old_deaths) =
-        run_until(&mut old_app, Mode::Old, &mut old_entity, 75, &changes, &[]);
-    let (new_trace, new_deaths) =
-        run_until(&mut new_app, Mode::New, &mut new_entity, 75, &changes, &[]);
-
-    assert_eq!(old_trace, new_trace);
-    assert_eq!(old_deaths, new_deaths);
-    assert_eq!(new_deaths, 1);
-    assert_eq!(new_trace.damage, vec![(70, 1)]);
-    assert_eq!(new_trace.death, vec![70]);
-    assert_eq!(new_trace.actor_die, vec![71]);
-    assert_eq!(new_trace.removed, vec![71]);
-    assert!(!new_trace.damage.iter().any(|&(tick, _)| tick == 61));
+    assert_eq!(deaths, 1);
+    assert_eq!(trace.damage, vec![(70, 1)]);
+    assert_eq!(trace.death, vec![70]);
+    assert_eq!(trace.actor_die, vec![71]);
+    assert_eq!(trace.removed, vec![71]);
+    assert!(!trace.damage.iter().any(|&(tick, _)| tick == 61));
 }
 
 #[test]
 fn external_damage_uses_same_damage_death_and_actor_pipeline() {
-    let mut old_app = app_for(Mode::Old, None);
-    let mut new_app = app_for(Mode::New, None);
-    let mut old_entity = Some(spawn_target(&mut old_app, 9, 2, 5));
-    let mut new_entity = Some(spawn_target(&mut new_app, 9, 2, 5));
+    let mut app = app_for(None);
+    let mut entity = Some(spawn_target(&mut app, 9, 2, 5));
     let external = [(5, 1), (10, 1)];
+    let (trace, deaths) = run_until(&mut app, &mut entity, 15, &[], &external);
 
-    let (old_trace, old_deaths) =
-        run_until(&mut old_app, Mode::Old, &mut old_entity, 15, &[], &external);
-    let (new_trace, new_deaths) =
-        run_until(&mut new_app, Mode::New, &mut new_entity, 15, &[], &external);
-
-    assert_eq!(old_trace, new_trace);
-    assert_eq!(old_deaths, new_deaths);
-    assert_eq!(new_deaths, 1);
-    assert_eq!(new_trace.damage, vec![(5, 1), (10, 1)]);
-    assert_eq!(new_trace.death, vec![10]);
-    assert_eq!(new_trace.actor_die, vec![11]);
-    assert_eq!(new_trace.removed, vec![11]);
+    assert_eq!(deaths, 1);
+    assert_eq!(trace.damage, vec![(5, 1), (10, 1)]);
+    assert_eq!(trace.death, vec![10]);
+    assert_eq!(trace.actor_die, vec![11]);
+    assert_eq!(trace.removed, vec![11]);
     assert_eq!(
-        new_trace
+        trace
             .health
             .iter()
             .find(|&&(tick, _)| tick == 5)
@@ -309,7 +232,7 @@ fn external_damage_uses_same_damage_death_and_actor_pipeline() {
         Some(1)
     );
     assert_eq!(
-        new_trace
+        trace
             .health
             .iter()
             .find(|&&(tick, _)| tick == 10)
@@ -320,10 +243,10 @@ fn external_damage_uses_same_damage_death_and_actor_pipeline() {
 
 #[test]
 fn pause_freezes_new_host_and_resume_continues_without_double_settlement() {
-    let mut app = app_for(Mode::New, None);
+    let mut app = app_for(None);
     let entity = spawn_target(&mut app, 11, 1, 0);
     for tick in 1..=60 {
-        step_checked(&mut app, Mode::New, tick);
+        step_checked(&mut app, tick);
         let mut ignored = Trace::default();
         drain_tick(&mut app, Some(entity), tick, &mut ignored);
     }
@@ -332,7 +255,7 @@ fn pause_freezes_new_host_and_resume_continues_without_double_settlement() {
 
     for _ in 0..5 {
         app.world_mut().run_schedule(FixedUpdate);
-        assert_eq!(tick_of(&app, Mode::New), 60);
+        assert_eq!(tick_of(&app), 60);
     }
     assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 1);
     assert_eq!(app.world().resource::<Deaths>().count, 0);
@@ -343,7 +266,7 @@ fn pause_freezes_new_host_and_resume_continues_without_double_settlement() {
     assert!(paused_trace.actor_die.is_empty());
 
     assert!(simulation::resume(app.world_mut()));
-    step_checked(&mut app, Mode::New, 61);
+    step_checked(&mut app, 61);
     assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 0);
     let death_messages: Vec<EventDeath> = app
         .world_mut()
@@ -353,7 +276,7 @@ fn pause_freezes_new_host_and_resume_continues_without_double_settlement() {
     assert_eq!(death_messages.len(), 1);
     assert_eq!(death_messages[0].entity, entity);
 
-    step_checked(&mut app, Mode::New, 62);
+    step_checked(&mut app, 62);
     assert!(app.world().get_entity(entity).is_err());
     assert_eq!(app.world().resource::<Deaths>().count, 1);
 }
@@ -361,10 +284,10 @@ fn pause_freezes_new_host_and_resume_continues_without_double_settlement() {
 #[test]
 fn fault_freezes_new_host_without_emitting_damage_or_death() {
     let budget = Budget::new(usize::MAX, usize::MAX, 0);
-    let mut app = app_for(Mode::New, Some(budget));
+    let mut app = app_for(Some(budget));
     let entity = spawn_target(&mut app, 12, 1, 0);
     for tick in 1..=60 {
-        step_checked(&mut app, Mode::New, tick);
+        step_checked(&mut app, tick);
         let mut ignored = Trace::default();
         drain_tick(&mut app, Some(entity), tick, &mut ignored);
     }
@@ -388,7 +311,7 @@ fn fault_freezes_new_host_without_emitting_damage_or_death() {
 
 #[test]
 fn non_authority_role_does_not_settle_new_host_requests() {
-    let mut app = app_for(Mode::New, None);
+    let mut app = app_for(None);
     app.insert_resource(SimulationRole::ClientReplica);
     let entity = spawn_target(&mut app, 13, 1, 0);
     let mut trace = Trace::default();
@@ -408,11 +331,11 @@ fn non_authority_role_does_not_settle_new_host_requests() {
 #[test]
 fn non_authority_roles_freeze_new_host_tick_timers_activation_and_writes() {
     for role in [SimulationRole::ClientReplica, SimulationRole::ReadOnly] {
-        let mut app = app_for(Mode::New, None);
+        let mut app = app_for(None);
         let entity = spawn_target(&mut app, 21, 1, 0);
         let mut priming = Trace::default();
         let mut priming_entity = Some(entity);
-        step_and_trace(&mut app, Mode::New, &mut priming_entity, 1, &mut priming);
+        step_and_trace(&mut app, &mut priming_entity, 1, &mut priming);
         assert!(priming.damage.is_empty());
         let state_before = sim_state(app.world()).unwrap().clone();
         assert_eq!(state_before.tick(), 1);
@@ -451,101 +374,59 @@ fn non_authority_roles_freeze_new_host_tick_timers_activation_and_writes() {
 }
 
 #[test]
-fn authority_transfer_freezes_timers_and_matches_old_and_new_without_duplicates() {
-    let mut old_app = app_for(Mode::Old, None);
-    let mut new_app = app_for(Mode::New, None);
-    let mut old_entity = Some(spawn_target(&mut old_app, 42, 1, 0));
-    let mut new_entity = Some(spawn_target(&mut new_app, 42, 1, 0));
-    let mut old_trace = Trace::default();
-    let mut new_trace = Trace::default();
-    for tick in 1..=60 {
-        step_and_trace(
-            &mut old_app,
-            Mode::Old,
-            &mut old_entity,
-            tick,
-            &mut old_trace,
-        );
-        step_and_trace(
-            &mut new_app,
-            Mode::New,
-            &mut new_entity,
-            tick,
-            &mut new_trace,
-        );
-    }
-    let new_state_before = sim_state(new_app.world()).unwrap().clone();
-    old_app.insert_resource(SimulationRole::ClientReplica);
-    new_app.insert_resource(SimulationRole::ClientReplica);
-    for _ in 0..5 {
-        old_app.world_mut().run_schedule(FixedUpdate);
-        new_app.world_mut().run_schedule(FixedUpdate);
-    }
-    assert_eq!(tick_of(&old_app, Mode::Old), 60);
-    assert_eq!(tick_of(&new_app, Mode::New), 60);
-    assert_eq!(sim_state(new_app.world()).unwrap(), &new_state_before);
-    assert_eq!(
-        old_app
-            .world()
-            .get::<ExactHealth>(old_entity.unwrap())
-            .unwrap()
-            .current,
-        1
-    );
-    assert_eq!(
-        new_app
-            .world()
-            .get::<ExactHealth>(new_entity.unwrap())
-            .unwrap()
-            .current,
-        1
-    );
-    let mut old_paused = Trace::default();
-    let mut new_paused = Trace::default();
-    drain_tick(&mut old_app, old_entity, 60, &mut old_paused);
-    drain_tick(&mut new_app, new_entity, 60, &mut new_paused);
-    assert!(old_paused.damage.is_empty());
-    assert!(old_paused.death.is_empty());
-    assert!(old_paused.actor_die.is_empty());
-    assert!(new_paused.damage.is_empty());
-    assert!(new_paused.death.is_empty());
-    assert!(new_paused.actor_die.is_empty());
+fn authority_transfer_freezes_timers_and_matches_uninterrupted_without_duplicates() {
+    let mut baseline = app_for(None);
+    let mut baseline_entity = Some(spawn_target(&mut baseline, 42, 1, 0));
+    let (baseline_trace, baseline_deaths) =
+        run_until(&mut baseline, &mut baseline_entity, 65, &[], &[]);
 
-    old_app.insert_resource(SimulationRole::ServerAuthority);
-    new_app.insert_resource(SimulationRole::ServerAuthority);
-    for tick in 61..=65 {
-        step_and_trace(
-            &mut old_app,
-            Mode::Old,
-            &mut old_entity,
-            tick,
-            &mut old_trace,
-        );
-        step_and_trace(
-            &mut new_app,
-            Mode::New,
-            &mut new_entity,
-            tick,
-            &mut new_trace,
-        );
+    let mut app = app_for(None);
+    let mut entity = Some(spawn_target(&mut app, 42, 1, 0));
+    let mut trace = Trace::default();
+    for tick in 1..=60 {
+        step_and_trace(&mut app, &mut entity, tick, &mut trace);
     }
-    assert_eq!(old_trace, new_trace, "转权前后新旧独立 World 应逐步一致");
-    assert_eq!(old_app.world().resource::<Deaths>().count, 1);
-    assert_eq!(new_app.world().resource::<Deaths>().count, 1);
-    assert_eq!(new_trace.damage, vec![(61, 1)]);
-    assert_eq!(new_trace.death, vec![61]);
-    assert_eq!(new_trace.actor_die, vec![62]);
-    assert_eq!(new_trace.removed, vec![62]);
+    let state_before = sim_state(app.world()).unwrap().clone();
+    app.insert_resource(SimulationRole::ClientReplica);
+    for _ in 0..5 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    assert_eq!(tick_of(&app), 60);
+    assert_eq!(sim_state(app.world()).unwrap(), &state_before);
+    assert_eq!(
+        app.world()
+            .get::<ExactHealth>(entity.unwrap())
+            .unwrap()
+            .current,
+        1
+    );
+    let mut paused = Trace::default();
+    drain_tick(&mut app, entity, 60, &mut paused);
+    assert!(paused.damage.is_empty());
+    assert!(paused.death.is_empty());
+    assert!(paused.actor_die.is_empty());
+
+    app.insert_resource(SimulationRole::ServerAuthority);
+    for tick in 61..=65 {
+        step_and_trace(&mut app, &mut entity, tick, &mut trace);
+    }
+    assert_eq!(trace, baseline_trace, "转权前后应逐步一致");
+    assert_eq!(app.world().resource::<Deaths>().count, baseline_deaths);
+    assert_eq!(baseline_deaths, 1);
+    assert_eq!(trace.damage, vec![(61, 1)]);
+    assert_eq!(trace.death, vec![61]);
+    assert_eq!(trace.actor_die, vec![62]);
+    assert_eq!(trace.removed, vec![62]);
 }
 
 #[test]
-fn authority_transfer_does_not_replay_old_new_host_requests() {
-    let mut app = app_for(Mode::New, None);
+fn authority_transfer_does_not_replay_old_host_requests() {
+    let mut app = app_for(None);
     let target = spawn_target(&mut app, 42, 1, 0);
     let mut entity = Some(target);
     let mut trace = Trace::default();
     for tick in 1..=61 {
-        step_and_trace(&mut app, Mode::New, &mut entity, tick, &mut trace);
+        step_and_trace(&mut app, &mut entity, tick, &mut trace);
     }
     assert_eq!(entity, Some(target));
     assert_eq!(trace.damage, vec![(61, 1)]);
@@ -572,7 +453,7 @@ fn authority_transfer_does_not_replay_old_new_host_requests() {
     }
 
     app.insert_resource(SimulationRole::ServerAuthority);
-    step_and_trace(&mut app, Mode::New, &mut entity, 62, &mut trace);
+    step_and_trace(&mut app, &mut entity, 62, &mut trace);
     assert_eq!(entity, None);
     assert!(app.world().get_entity(target).is_err());
     assert_eq!(trace.damage, vec![(61, 1)], "旧伤害请求不得重放");

@@ -6,8 +6,8 @@
 
 use bevy::prelude::*;
 use game_core::app::CoreGameBuilder;
+use game_core::gameplay::{Hunger, SurvivalDefaults};
 use game_core::privacy::ExactHealth;
-use game_core::rules::{Hunger, SurvivalDefaults};
 use game_core::simulation_rules::storage::{
     compile_dynamic_survival_simulation, is_dynamic_survival_definition,
     is_dynamic_survival_simulation, DamageSettlement, DynamicSurvivalStorage, SurvivalField,
