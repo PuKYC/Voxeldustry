@@ -42,9 +42,8 @@ use crate::{
     simulation_rules::{packages::SurvivalPackagesError, CompiledSurvivalHost},
     static_data::{ObjectTables, ObjectTablesHandle},
     world::{
-        ActivePlugins, IslandRegistry, ModuleRole, SaveBlocked, SaveRoot, StreamingWorldPlugin,
-        WorldLoadRejection, WorldLoadRejectionHandle, WorldPlugin, WorldRng, WorldSaveConfig,
-        WorldSavePaths, WorldSavePlugin, WorldSaveStatus, WorldSeed,
+        ActivePlugins, IslandRegistry, ModuleRole, SaveBlocked, StreamingWorldPlugin,
+        WorldLoadRejection, WorldLoadRejectionHandle, WorldPlugin, WorldRng, WorldSeed,
     },
 };
 
@@ -345,12 +344,9 @@ fn preflight_compiled_app(
             "RuleSaveSession",
         ));
     }
-    if app.is_plugin_added::<SavePlugin>()
-        || app.is_plugin_added::<WorldSavePlugin>()
-        || app.is_plugin_added::<PersistPlugin>()
-    {
+    if app.is_plugin_added::<SavePlugin>() || app.is_plugin_added::<PersistPlugin>() {
         return Err(CompiledSurvivalInstallError::LegacySaveSession(
-            "旧 SavePlugin/WorldSavePlugin/PersistPlugin",
+            "旧 SavePlugin/PersistPlugin",
         ));
     }
     if app.is_plugin_added::<WorldPlugin>()
@@ -372,10 +368,6 @@ fn preflight_compiled_app(
     }
 
     // 旧写盘/旧世界资源：即使插件未登记为已添加，也拒绝带旧持久化配置的候选 App。
-    reject_resource!(SaveRoot, LegacySaveSession, "SaveRoot");
-    reject_resource!(WorldSaveConfig, LegacySaveSession, "WorldSaveConfig");
-    reject_resource!(WorldSavePaths, LegacySaveSession, "WorldSavePaths");
-    reject_resource!(WorldSaveStatus, LegacySaveSession, "WorldSaveStatus");
     reject_resource!(SaveConfig, LegacySaveSession, "SaveConfig");
     reject_resource!(SaveStore, LegacySaveSession, "SaveStore");
     reject_resource!(SaveBlocked, LegacySaveSession, "SaveBlocked");

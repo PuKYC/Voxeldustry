@@ -20,7 +20,7 @@ use game_core::{
         RuleTick, SimulationRole, SurvivalDefaults,
     },
     simulation_rules::{CompiledSurvivalHost, DEATH_RULE_ID, STARVATION_RULE_ID},
-    world::{ActivePlugins, ModuleRole, ReadOnlySession, SaveRoot},
+    world::{ActivePlugins, ModuleRole, ReadOnlySession, SaveBlocked},
 };
 use game_engine::{
     actor::{spawn_actor, ActorEvent, ActorMessage, ActorRuntime},
@@ -436,16 +436,24 @@ fn explicit_replica_read_only_and_conflicts_are_rejected_before_any_app_change()
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
     assert_no_new_install_state(&app);
 
-    // 旧写盘会话/旧世界保存冲突必须在任何插件/资源写入前拒绝。
+    // 旧写盘会话/旧存档资源冲突必须在任何插件/资源写入前拒绝。
     let mut app = base_app();
     app.insert_resource(RuleSaveSession(None));
-    app.insert_resource(SaveRoot(std::path::PathBuf::from("/tmp/never-written")));
     let error = prepared_authority()
         .install_compiled_survival(&mut app)
         .expect_err("旧写盘会话必须拒绝");
     assert_eq!(error.code(), "compiled_survival.legacy_save");
     assert!(app.world().contains_resource::<RuleSaveSession>());
-    assert!(app.world().contains_resource::<SaveRoot>());
+    assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
+    assert_no_new_install_state(&app);
+
+    let mut app = base_app();
+    app.insert_resource(SaveBlocked);
+    let error = prepared_authority()
+        .install_compiled_survival(&mut app)
+        .expect_err("旧存档阻挡资源必须拒绝");
+    assert_eq!(error.code(), "compiled_survival.legacy_save");
+    assert!(app.world().contains_resource::<SaveBlocked>());
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());
     assert_no_new_install_state(&app);
 

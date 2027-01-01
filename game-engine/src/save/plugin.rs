@@ -393,8 +393,8 @@ impl SaveStore {
     /// 还没交给后台的脏块数（写或删除）。
     ///
     /// [`SaveStore::quiesce`] 返回 `Ok` 后仍可能非 0：写失败会被
-    /// [`apply_write`] 重新标脏，留到下一 tick 的 `Flush` 重试。SaveNow 用它
-    /// 决定是否提示“本次快照已写入，但还有块没落盘”。
+    /// [`apply_write`] 重新标脏，留到下一 tick 的 `Flush` 重试。调用方可用它
+    /// 判断是否还有块没落盘。
     #[must_use]
     pub fn dirty_count(&self) -> usize {
         self.state().dirty.len()
@@ -634,10 +634,9 @@ impl SaveStore {
     /// 脏块留给下一 tick 的 `Flush` 重试。等待循环里刻意不再 `flush()`——磁盘
     /// 满、坏块这类永久失败如果每轮重投，会让屏障一直重试到超时。
     ///
-    /// 为什么需要：SaveNow 会整文件重写 region（见 game-core 的
-    /// `write_capture` 合并写）。后台写是“读旧 region -> 插入本块 -> 整文件
-    /// 覆盖”，若与本函数之后的 SaveNow 重叠，后台那条写可能在 SaveNow 之后
-    /// 落地、用旧内容覆盖它。屏障把两条写路径在时间上分开。
+    /// 为什么需要：直接整文件重写 region 的全量快照写入会与后台写
+    ///（“读旧 region -> 插入本块 -> 整文件覆盖”）竞争；若两者重叠，后台那条
+    /// 写可能在快照写入之后落地、用旧内容覆盖它。屏障把两条写路径在时间上分开。
     ///
     /// 不持锁睡眠：每轮只短暂加锁读一次进度，睡眠前 guard 已经释放。
     pub fn quiesce(&self, timeout: Duration) -> Result<(), QuiesceError> {
@@ -651,7 +650,7 @@ impl SaveStore {
                 return Err(QuiesceError::WorkerDead);
             }
             // 从未有过后台线程（离线 store / 测试替身）：屏障没有意义，是否
-            // 继续由调用方决定（SaveNow 在无 worker 时直接跳过屏障）。
+            // 继续由调用方决定（可在无 worker 时直接跳过屏障）。
             if !self.has_worker() {
                 return Err(QuiesceError::NoWorker);
             }
@@ -663,7 +662,7 @@ impl SaveStore {
         while self.flush() > 0 {}
 
         // 发送阶段就可能发现线程已经退出（jobs 通道关闭）：留下未投递的脏块
-        // 不能报 Ok，否则 SaveNow 会以为屏障成功。
+        // 不能报 Ok，否则调用方会以为屏障成功。
         if !self.worker_running() && self.dirty_count() > 0 {
             return Err(QuiesceError::WorkerDead);
         }

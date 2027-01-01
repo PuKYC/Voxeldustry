@@ -3,8 +3,8 @@
 //! 本模块只提供显式的 `create` / `open`：
 //! - 先用无体素编译生存 profile 安装可信 API4 宿主，再显式补装 `GameVoxelPlugin`、
 //!   世界语义资源与编译流式模块子集；
-//! - 不安装旧 `PersistPlugin` / `WorldSavePlugin` / `SavePlugin`，也不安装旧
-//!   `StreamingWorldPlugin`（其传统存档引导与落盘模块已删除）；
+//! - 不安装旧 `PersistPlugin` / `SavePlugin`，也不安装旧
+//!   `StreamingWorldPlugin`（其传统存档引导与落盘装配已删除）；
 //! - `create` 只创建唯一稳定地形体、绑定点新一代 `SurvivalSlot` 并完成首次保存；
 //! - `open` 只从已有新槽位恢复：缺失、损坏或旧格式目录一律拒绝，绝不自动回退建档；
 //! - `VoxelCheckpointConfig` 与 `TerrainConfig` / `WorldSeed` / `VoxelStreamConfig`
@@ -407,7 +407,7 @@ mod tests {
     use crate::voxel::stream::{
         CompiledStreamSlot, PendingUnload, PendingUnloads, StreamStats, VoxelStreamConfig,
     };
-    use crate::world::{StreamingWorldPlugin, WorldPlugin, WorldSavePlugin};
+    use crate::world::{StreamingWorldPlugin, WorldPlugin};
 
     const SEED: u64 = 0x51EE_D700_7007;
     const GENERATOR_VERSION: u32 = 7;
@@ -751,9 +751,8 @@ mod tests {
             assert!(!app.is_plugin_added::<WorldPlugin>());
             assert!(!app.is_plugin_added::<PersistPlugin>());
             assert!(!app.is_plugin_added::<SavePlugin>());
-            assert!(!app.is_plugin_added::<WorldSavePlugin>());
             assert!(!world.contains_resource::<SaveStore>());
-            assert!(!world.contains_resource::<crate::world::SaveRoot>());
+            assert!(!world.contains_resource::<game_engine::save::SaveConfig>());
             assert!(!world.contains_resource::<crate::rules::PreparedRules>());
 
             let checkpoint = world.resource::<VoxelCheckpointConfig>();

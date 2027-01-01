@@ -37,9 +37,9 @@ use game_engine::math::{FixedPoint, Vec3F};
 use game_engine::modding::{AppliedModSet, ParamRecord, ParamTable};
 use game_engine::residency::ChunkAnchor;
 use game_engine::save::{
-    install_chunk, read_region, read_world_meta, reclaim_orphans, region_of, regions_on_disk,
-    AttachTag, BodyKind, BodyRecord, FrozenWorld, OpaqueComponents, PersistRegistry, ReclaimStats,
-    RegionFile, SaveError, SaveErrorKind, SavePaths, SavedWith, WorldMeta, REGION_SIZE,
+    install_chunk, read_region, read_world_meta, region_of, regions_on_disk, AttachTag, BodyKind,
+    BodyRecord, FrozenWorld, OpaqueComponents, PersistRegistry, RegionFile, SaveError,
+    SaveErrorKind, SavePaths, SavedWith, WorldMeta, REGION_SIZE,
 };
 use game_engine::streaming::EntityRecord;
 use game_engine::voxel::{
@@ -593,21 +593,6 @@ fn log_saved_with(saved: &SavedWith) {
             saved.game_version, saved.engine_api, current.game_version, current.engine_api
         );
     }
-}
-
-/// 回收孤儿 region：删掉 `world.meta.bodies` 里没有的 body 目录。
-///
-/// 旧流式引导中的孤儿回收调用已随传统存档引导删除；保留给后续普通
-/// world/save 清理。仍只在读档成功之后按 [OrphanPolicy](crate::world::OrphanPolicy)
-/// 处理：坏档旁边可能还有可手工抢救的目录，不能做破坏性操作。
-///
-/// 这里重新读一次 world.meta（几十字节），换取 [load_world] 签名不变——
-/// 它的 14 个调用点没有理由为一个清理策略多传一个参数。
-pub fn reclaim_orphan_regions(paths: &SavePaths) -> Result<ReclaimStats, SaveError> {
-    let Some(meta) = read_world_meta(paths)? else {
-        return Ok(ReclaimStats::default());
-    };
-    reclaim_orphans(paths, &meta)
 }
 
 /// 阶段一的产物：全部已解码、已校验的数据。

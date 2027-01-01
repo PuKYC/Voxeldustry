@@ -51,13 +51,6 @@ use crate::simulation_rules::CompiledSurvivalHost;
 use crate::voxel::body::{Body, BodyKind};
 use crate::world::{IslandId, IslandRegistry, WorldSeed};
 
-/// 独立的流式存储调用方可指定严格创建或打开。未插入该资源时沿用自动模式。
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorldSlotMode {
-    Create,
-    Open,
-}
-
 fn has_frozen_header(paths: &SavePaths) -> bool {
     use std::io::Read;
     let main = paths.world_meta();
@@ -554,32 +547,7 @@ fn capture_actions(world: &World) -> Vec<ActionRecord> {
     }
 }
 
-pub(super) fn check_pending_writes(
-    world: &World,
-    store: &game_engine::save::SaveStore,
-) -> Result<(), SaveError> {
-    if store.config().read_only {
-        return Ok(());
-    }
-    if store.dirty_count() == 0 {
-        return check_save_health(world);
-    }
-    check_save_session(world)?;
-    if world
-        .get_resource::<game_engine::save::SaveConfig>()
-        .is_some_and(|c| c.read_only || c.root != store.config().root)
-    {
-        return Err(rule_error("只读会话或存档根目录不一致，已阻止后台写入"));
-    }
-    read_target(
-        &SavePaths::new(store.config().root.clone()),
-        SlotRevision::expected(world),
-        world.contains_resource::<RuleSaveSession>(),
-    )
-    .map(drop)
-}
-
-/// 屏障、后台卸载、直接写入共用只读预检。不能触发 .corrupt 备份。
+/// 直接写入前只读预检。不能触发 .corrupt 备份。
 fn read_target(
     paths: &SavePaths,
     expected: Option<SlotRevision>,
@@ -619,82 +587,6 @@ fn read_target(
     }
 }
 
-/// 初次创建发布前的只读回验：在临时槽上走正式只读解码路径，核对刚写入的
-/// 元数据摘要、完整 region 文件与 v3 冻结段；绝不修改/备份/回收任何文件。
-///
-/// `SavePaths::read_only` 保证读失败不会产生 `.corrupt` / `.recovered` /
-/// quarantine 落盘。冻结段先与 capture 逐字节比对（含定义版本和指纹），再用
-/// 现有规则预检接口验证必需段（旧七段、带 `core:identity` 的八段或含
-/// `core:diagnostics` 的新布局）、固定步配置与引用一致性。
-pub(super) fn validate_captured_slot(
-    paths: &SavePaths,
-    capture: &WorldCapture,
-    expected_step: Option<std::time::Duration>,
-) -> Result<(), SaveError> {
-    let readback = |detail: &str| {
-        SaveError::semantic(
-            "publish.initial.readback",
-            SaveErrorKind::Payload {
-                what: "initial slot readback",
-                detail: detail.to_string(),
-            },
-        )
-    };
-    let check = SavePaths::read_only(paths.root().to_path_buf());
-    let Some((meta, frozen)) = read_world_meta_with_frozen(&check)? else {
-        return Err(readback("world.meta missing after write"));
-    };
-    if meta != capture.meta {
-        return Err(readback("world.meta differs from capture"));
-    }
-    match (&frozen, &capture.frozen) {
-        (None, None) => {}
-        (Some(saved), Some(expected)) => {
-            check_identity(saved, expected)?;
-            if saved.sections != expected.sections {
-                return Err(rule_error(
-                    "initial slot frozen sections differ from capture",
-                ));
-            }
-            let mut checked = saved.clone();
-            // 初始检查点可能带未完成的观察者出生意图；移除后按规范段预检。
-            let _ = take_viewer_spawn(&mut checked)?;
-            crate::rules::RuleCheckpoint::preflight_read_only(
-                &checked,
-                meta.world_tick,
-                meta.next_stable_entity_id,
-            )
-            .map_err(|reason| rule_error(format!("initial slot frozen structure: {reason}")))?;
-            if let Some(expected_step) = expected_step {
-                let config =
-                    crate::rules::RuleCheckpoint::frozen_summary(&checked).map_err(|reason| {
-                        rule_error(format!("initial slot frozen config: {reason}"))
-                    })?;
-                if config.step != expected_step {
-                    return Err(rule_error(format!(
-                        "initial slot fixed step {:?} differs from running {:?}",
-                        config.step, expected_step
-                    )));
-                }
-            }
-        }
-        _ => {
-            return Err(rule_error(
-                "initial slot frozen presence differs from capture",
-            ))
-        }
-    }
-    for (&(body, region_key), expected) in &capture.regions {
-        let anchor = region_anchor_of(body, region_key, expected)?;
-        let actual = read_region(&check, body, anchor)?
-            .ok_or_else(|| readback("region missing after write"))?;
-        if actual != *expected {
-            return Err(readback("region differs from capture"));
-        }
-    }
-    Ok(())
-}
-
 impl WorldCapture {
     pub(super) fn check_target(&self, paths: &SavePaths) -> Result<(), SaveError> {
         let existing = read_target(paths, self.expected, self.frozen.is_some())?;
@@ -729,15 +621,16 @@ impl WorldCapture {
 /// 得到文件名。所以这里传该 region 里最小的块键（`region_of(块键) == 键`，文件名
 /// 恰好是 region 键）；直接传 region 键会被再除一次，region 索引 ≥ 2 时落错文件。
 ///
-/// **为什么必须合并写**：SaveNow 是「当前已加载块」的快照，而一个 region 文件里
-/// 还可能有更早卸载时由流式层写入的块（整块内容 + 实体都写进同一个文件）。如果
-/// 按 capture 整文件重写，那些已卸载块的记录就会被抹掉——静默丢失存档。所以写
+/// **为什么必须合并写**：全量快照是「当前已加载块」的采集结果，而一个 region
+/// 文件里还可能有更早卸载或旧写入留下的块（整块内容 + 实体都写进同一个文件）。
+/// 如果按 capture 整文件重写，那些块的记录就会被抹掉——静默丢失存档。所以写
 /// 每个 region 前先 `read_region`，把磁盘上已有、本次 capture 没覆盖的块原样保留
 ///（capture 里的块优先）；文件不存在时行为与以前一致。
 ///
-/// **并发前提**：调用方必须先做 `SaveStore::quiesce`（见 `world/save_plugin.rs`
-/// 的 `save_now_system`），否则在途的「读旧 region -> 整文件覆盖」写会与本函数
-/// 竞争：后台那条写可能在 SaveNow 之后落地，用旧内容盖掉这里刚写下的块。
+/// **并发前提**：若与后台 region 写并发，调用方必须先做 `SaveStore::quiesce`，
+/// 否则在途的「读旧 region -> 整文件覆盖」写会与本函数竞争：后台那条写可能在
+/// 本函数之后落地，用旧内容盖掉这里刚写下的块。原存档插件调用方已删除，
+/// 当前仅保留普通世界存档路径/测试使用。
 pub fn write_capture(paths: &SavePaths, capture: &WorldCapture) -> Result<(), SaveError> {
     capture.check_target(paths)?;
     // 删除也可能是该 region 唯一的变更。回滚和写入都要用块键，不能再除一次。

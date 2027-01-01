@@ -14,7 +14,6 @@ pub(crate) mod modules;
 pub mod profile;
 pub mod rng;
 pub mod save;
-pub mod save_plugin;
 pub mod seed;
 pub mod streaming;
 
@@ -37,10 +36,6 @@ pub use profile::{
 };
 pub use rng::WorldRng;
 pub use save::{capture_world, current_saved_with, write_capture, SaveBlocked, WorldCapture};
-pub use save_plugin::{
-    OrphanPolicy, SaveNow, SaveRoot, WorldSaveConfig, WorldSavePaths, WorldSavePlugin,
-    WorldSaveStatus,
-};
 pub use seed::WorldSeed;
 pub use streaming::StreamingWorldPlugin;
 // BiomeId 定义在 static_data（游戏数值），这里重导出以满足 world 语义入口。

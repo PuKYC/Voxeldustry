@@ -384,7 +384,7 @@ mod tests {
     /// 装配顺序回归：TerrainMode 必须赶在 CoreGame.build 之前进 App，
     /// 否则 TerrainPlugin 注册 Eager 那套系统且全程静默 —— 只能靠断言资源挡住。
     #[test]
-    fn streaming_config_installs_terrain_mode_without_save_root() {
+    fn streaming_config_installs_terrain_mode_without_legacy_save() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(Time::<Fixed>::from_hz(60.0));
@@ -400,10 +400,20 @@ mod tests {
             "TerrainMode 必须在 CoreGame.build 之前插入，否则地形按 Eager 装配"
         );
         assert!(
+            !app.is_plugin_added::<game_engine::save::SavePlugin>(),
+            "无盘 streaming 不得安装旧存档插件"
+        );
+        assert!(
             app.world()
-                .get_resource::<crate::world::SaveRoot>()
+                .get_resource::<game_engine::save::SaveConfig>()
                 .is_none(),
-            "无盘 streaming 不得接存档根目录"
+            "无盘 streaming 不得接存档配置"
+        );
+        assert!(
+            app.world()
+                .get_resource::<game_engine::save::SaveStore>()
+                .is_none(),
+            "无盘 streaming 不得接旧存档层"
         );
     }
 

@@ -512,7 +512,7 @@ mod tests {
     use crate::rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick};
     use crate::simulation_rules::frozen;
     use crate::simulation_rules::CompiledSurvivalHost;
-    use crate::world::{ActivePlugins, SaveRoot, StreamingWorldPlugin, WorldPlugin, WorldSeed};
+    use crate::world::{ActivePlugins, StreamingWorldPlugin, WorldPlugin, WorldSeed};
 
     fn assert_no_legacy_runtime(app: &App) {
         let world = app.world();
@@ -522,10 +522,14 @@ mod tests {
         assert!(world.get_resource::<RuleTick>().is_none());
         assert!(world.get_resource::<RuleFault>().is_none());
         assert!(world.get_resource::<RuleSaveSession>().is_none());
-        assert!(world.get_resource::<SaveRoot>().is_none());
+        assert!(world
+            .get_resource::<game_engine::save::SaveConfig>()
+            .is_none());
         assert!(world
             .get_resource::<game_engine::save::SaveStore>()
             .is_none());
+        assert!(!app.is_plugin_added::<game_engine::save::SavePlugin>());
+        assert!(!app.is_plugin_added::<game_engine::save::PersistPlugin>());
         assert!(!app.is_plugin_added::<WorldPlugin>());
         assert!(!app.is_plugin_added::<StreamingWorldPlugin>());
         assert!(app.is_plugin_added::<crate::voxel::GameVoxelPlugin>());

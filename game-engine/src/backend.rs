@@ -90,11 +90,11 @@ pub struct ModuleBuildFailure {
     pub message: String,
 }
 
-/// 退出存档标记：runner 收到 [`BevyControlMsg::Shutdown`] 后插入本资源，
-/// 再跑**最后一帧** `App::update()`，让世界层把「已装块」落盘。
+/// 退出收尾标记：runner 收到 [`BevyControlMsg::Shutdown`] 后插入本资源，
+/// 再跑**最后一帧** `App::update()`，供挂在 `Last` 或终帧边界的一次性收尾
+/// 系统消费（例如宿主保存实现）。
 ///
-/// runner 自己不存盘：存盘属于世界语义，由 game-core 的 WorldSavePlugin 在
-/// `Last` 里消费本资源并移除它（一次性触发，见 `save_on_shutdown`）。
+/// runner 自己不存盘，也不移除本标记；是否及如何消费由宿主世界层决定。
 #[derive(Resource, Debug, Clone, Copy, Default)]
 pub struct BackendShutdown;
 
@@ -202,7 +202,7 @@ fn capture_diagnostics<D: GameDiagnostics>(world: &mut World) {
 /// panic 或异常退出返回 [`ExitCode::FAILURE`]。
 ///
 /// 生命周期消息通过 `life_tx` 回送；runner 自身不存盘，只在退出前补跑一帧，
-/// 由世界层消费 [`BackendShutdown`] 落盘。
+/// 宿主世界层可消费 [`BackendShutdown`] 做一次性收尾。
 ///
 /// # 参数
 /// - `config`: 主循环与固定步长频率。
@@ -335,9 +335,9 @@ fn run_app_loop<S: GameSpec>(
         );
 
         if exit_requested {
-            // 退出前补跑一帧：世界层（game-core 的 WorldSavePlugin）只有在这一帧
-            // 的 Last 里才有机会把「已装块」落盘。FixedUpdate 依赖累计时间，
-            // 这一帧可能一步都不走，所以退出保存不能挂在 FixedUpdate 上。
+            // 退出前补跑一帧：需要一次性收尾的世界层只有在这一帧的 Last 里才有
+            // 机会运行。FixedUpdate 依赖累计时间，这一帧可能一步都不走，所以
+            // 退出收尾不能挂在 FixedUpdate 上。
             app.insert_resource(BackendShutdown);
             // 终帧只做收尾：清零时间输入，避免沿用上一帧 delta 多走固定步。
             {

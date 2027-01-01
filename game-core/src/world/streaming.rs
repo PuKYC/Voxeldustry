@@ -137,7 +137,7 @@ impl Plugin for StreamingWorldPlugin {
 
 /// Streaming 模式的无盘 Startup 引导：同步新世界种子并建空地形体。
 ///
-/// 传统 `SaveRoot` 读档、身份拒绝与首次落盘引导已删除；正式恢复走
+/// 传统存档读档、身份拒绝与首次落盘装配已删除；正式恢复走
 /// `CompiledStreaming::open` / `SurvivalSlot`。这里只建空 VoxVolume，块交给
 /// 驻留 / 流式管线按请求装，body 身份交给紧随其后的 `attach_terrain_body`。
 fn bootstrap_streaming_world(world: &mut World) {
@@ -376,7 +376,7 @@ mod tests {
     use game_engine::residency::{
         BodyRef, ChunkAnchor, ChunkReached, LogicPos, Observer, ResidencyTable,
     };
-    use game_engine::save::{PersistPlugin, SaveStore};
+    use game_engine::save::{PersistPlugin, SaveConfig, SavePlugin, SaveStore};
     use game_engine::streaming::{ChunkPersistence, GenTable, StoreLookup};
     use game_engine::voxel::{chunk_key, VoxVolume};
 
@@ -392,7 +392,7 @@ mod tests {
         FeaturePlugin, TreeFeature, WorldFeature, WorldFeatureAppExt, WorldFeatureRegistry,
     };
     use crate::world::chunk::RegionIndex;
-    use crate::world::{IslandRegistry, SaveRoot, WorldPlugin, WorldSavePlugin};
+    use crate::world::{IslandRegistry, WorldPlugin};
 
     /// 地形测试 App：半径 0 / max_lod 0（9 个基础子块），debug 下也足够便宜。
     ///
@@ -577,25 +577,17 @@ mod tests {
     }
 
     #[test]
-    fn streaming_world_plugin_ignores_legacy_save_root() {
-        let root = std::env::temp_dir().join(format!(
-            "voxeldustry-no-legacy-stream-save-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |delta| delta.as_nanos())
-        ));
+    fn streaming_world_plugin_does_not_install_legacy_save_layer() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.add_plugins(StableIdPlugin);
         app.add_plugins(GameVoxelPlugin);
-        app.insert_resource(SaveRoot(root.clone()));
         app.add_plugins(StreamingWorldPlugin);
 
-        assert!(!root.exists(), "无盘流式不得触碰 SaveRoot 目录");
         assert!(!app.world().contains_resource::<SaveStore>());
+        assert!(app.world().get_resource::<SaveConfig>().is_none());
         assert!(!app.is_plugin_added::<PersistPlugin>());
-        assert!(!app.is_plugin_added::<WorldSavePlugin>());
+        assert!(!app.is_plugin_added::<SavePlugin>());
         assert!(!app
             .world()
             .contains_resource::<crate::rules::RuleSaveSession>());
