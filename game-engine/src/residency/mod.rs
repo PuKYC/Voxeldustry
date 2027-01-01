@@ -23,7 +23,7 @@
 //!
 //! ## 门控（[`AwaitingChunks`]）
 //!
-//! `Gate` 集合只读 [`ResidencySlot::reached`]，不读同 tick 的流式消息。流式在
+//! `Gate` 集合只读 [`ResidencyTable::reached`]，不读同 tick 的流式消息。流式在
 //! `GameTickSet::Streaming`（排在 `GameTickSet::Residency` 之后）才写 `ChunkReached`，
 //! 所以门控天然滞后一个 tick。所有推进 `Real` 实体状态的系统都必须过滤 [`RealActive`]。
 //!
@@ -324,7 +324,7 @@ impl Ord for RequestSource {
 /// 底层直接复用通用 [`DemandSlot`]（`residency` 是体素提供者的薄适配），
 /// 字段私有：外部只能读；改档位只能通过本插件的系统、[`PinRequests`]、[`UnsavedEdit*`]
 /// 消息，从根上杜绝「谁都能改档位」。
-pub type ResidencySlot = DemandSlot<Residency, RequestSource>;
+pub(crate) type ResidencySlot = DemandSlot<Residency, RequestSource>;
 
 /// 驻留总表：所有 `(体, 块)` 的目标档位、请求与到达状态。
 ///
@@ -357,13 +357,9 @@ impl ResidencyTable {
 
     /// 某个区块的槽位（只读）。
     #[must_use]
-    pub fn slot(&self, body: BodyKey, chunk: ChunkKey) -> Option<&ResidencySlot> {
+    #[cfg(test)]
+    fn slot(&self, body: BodyKey, chunk: ChunkKey) -> Option<&ResidencySlot> {
         self.demand.slot(&(body, chunk))
-    }
-
-    /// 全部槽位，按 `(BodyKey, ChunkKey)` 升序。
-    pub fn iter(&self) -> impl Iterator<Item = (&(BodyKey, ChunkKey), &ResidencySlot)> + '_ {
-        self.demand.iter()
     }
 
     /// 槽位数量（含缓降级中的槽位）。

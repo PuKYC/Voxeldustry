@@ -23,13 +23,13 @@ use crate::definition::{
 };
 
 /// 布局报告结构版本。
-pub const REPORT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const REPORT_SCHEMA_VERSION: u32 = 1;
 
 /// 报告固定声明的执行模式；本模块永远不会应用布局优化。
-pub const EXECUTION_MODE: &str = "reference";
+pub(crate) const EXECUTION_MODE: &str = "reference";
 
 /// 未提供显式热度阈值时使用的默认阈值（总访问次数 >= 1 视为热字段）。
-pub const DEFAULT_HOT_THRESHOLD: u64 = 1;
+pub(crate) const DEFAULT_HOT_THRESHOLD: u64 = 1;
 
 /// 显式运行输入 JSON 的字节硬上限；CLI `--layout-input` 最多读取这么多样本，
 /// 超过即拒绝，避免无界读取耗尽内存。
@@ -38,7 +38,7 @@ pub const MAX_LAYOUT_INPUT_BYTES: u64 = 256 * 1024;
 /// 布局报告分析的硬上限。所有预估都使用 checked 运算；超限在枚举组件对/
 /// 原型/规则/访问表之前返回 [`LayoutReportError::WorkLimitExceeded`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LayoutReportLimits {
+pub(crate) struct LayoutReportLimits {
     /// 显式运行输入数组的总项数上限。
     pub max_input_items: u64,
     /// `--layout-input` 文件/字节流读取上限。
@@ -88,7 +88,7 @@ impl Default for LayoutReportLimits {
 
 /// 通过 checked 预估得到的确定性工作量。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LayoutWorkEstimate {
+pub(crate) struct LayoutWorkEstimate {
     pub input_items: u64,
     pub dynamic_components: u64,
     pub dynamic_fields: u64,
@@ -108,7 +108,7 @@ pub struct LayoutWorkEstimate {
 
 /// 报告声明的执行模式。默认且当前唯一模式为 [`ExecutionMode::Reference`]。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExecutionMode {
+pub(crate) enum ExecutionMode {
     /// 参考路径：保留逻辑组件一对一动态布局，仅输出报告。
     #[default]
     Reference,
@@ -134,22 +134,22 @@ impl ExecutionMode {
 #[serde(default, deny_unknown_fields)]
 pub struct LayoutRuntimeInput {
     /// 显式观察窗口的固定步数；未提供时为未知。
-    pub ticks_observed: Option<u64>,
+    pub(crate) ticks_observed: Option<u64>,
     /// 总访问次数达到该值视为热字段；必须 >= 1，缺省使用
     /// [`DEFAULT_HOT_THRESHOLD`]。
-    pub hot_threshold: Option<u64>,
+    pub(crate) hot_threshold: Option<u64>,
     /// 逐字段显式访问计数；缺失字段记为未知。
-    pub field_accesses: Vec<FieldAccessObservation>,
+    pub(crate) field_accesses: Vec<FieldAccessObservation>,
     /// 逐动态组件显式增删计数；缺失组件记为未知。
-    pub component_mutations: Vec<ComponentMutationObservation>,
+    pub(crate) component_mutations: Vec<ComponentMutationObservation>,
     /// 逐动态组件对显式同现/独立增删观测；缺失组件对记为未知。
-    pub component_pairs: Vec<ComponentPairObservation>,
+    pub(crate) component_pairs: Vec<ComponentPairObservation>,
 }
 
 /// 单字段的运行访问计数。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FieldAccessObservation {
+pub(crate) struct FieldAccessObservation {
     /// 逻辑组件 ID。
     pub component: String,
     /// 组件内字段名。
@@ -165,7 +165,7 @@ pub struct FieldAccessObservation {
 /// 单个动态组件的运行增删计数。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ComponentMutationObservation {
+pub(crate) struct ComponentMutationObservation {
     /// 逻辑组件 ID。
     pub component: String,
     /// 显式观测到的组件添加次数。
@@ -182,7 +182,7 @@ pub struct ComponentMutationObservation {
 /// `only_a`/`only_b` 与 `independent_*_a`/`independent_*_b`。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ComponentPairObservation {
+pub(crate) struct ComponentPairObservation {
     /// 第一个组件 ID。
     pub a: String,
     /// 第二个组件 ID。
@@ -281,7 +281,7 @@ impl std::error::Error for LayoutReportError {}
 
 /// 指向动态组件内某个字段的稳定引用。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FieldRef {
+pub(crate) struct FieldRef {
     pub component: String,
     pub field: String,
 }
@@ -305,7 +305,7 @@ impl fmt::Display for FieldRef {
 
 /// 字段冷热判断。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Hotness {
+pub(crate) enum Hotness {
     Hot,
     Cold,
     Unknown,
@@ -313,7 +313,7 @@ pub enum Hotness {
 
 /// 组件在参考动态布局中的存储形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ComponentStorageKind {
+pub(crate) enum ComponentStorageKind {
     Dynamic,
     NativeIdentity,
     Native,
@@ -321,7 +321,7 @@ pub enum ComponentStorageKind {
 
 /// 定义可知的字段消费者。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum FieldConsumer {
+pub(crate) enum FieldConsumer {
     Persist,
     Replication,
     Presentation,
@@ -329,7 +329,7 @@ pub enum FieldConsumer {
 
 /// 定义摘要。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DefinitionSummary {
+pub(crate) struct DefinitionSummary {
     pub components: usize,
     pub dynamic_components: usize,
     pub native_components: usize,
@@ -340,7 +340,7 @@ pub struct DefinitionSummary {
 
 /// 组件参考布局摘要。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComponentLayoutSummary {
+pub(crate) struct ComponentLayoutSummary {
     pub id: String,
     pub type_id: u32,
     pub version: u32,
@@ -354,7 +354,7 @@ pub struct ComponentLayoutSummary {
 
 /// 动态字段布局与访问剖面。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FieldLayoutProfile {
+pub(crate) struct FieldLayoutProfile {
     pub component: String,
     pub field: String,
     pub field_id: u32,
@@ -372,7 +372,7 @@ pub struct FieldLayoutProfile {
 
 /// 规则访问阶段：查询观察、纯求值、提交。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RuleAccessStage {
+pub(crate) enum RuleAccessStage {
     Observe,
     Evaluate,
     Commit,
@@ -380,7 +380,7 @@ pub enum RuleAccessStage {
 
 /// 规则访问种类；要求存在、只读、延迟写、直接写、结构变更与事件分开记录。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RuleAccessKind {
+pub(crate) enum RuleAccessKind {
     Required,
     Read,
     DeferredWrite,
@@ -391,7 +391,7 @@ pub enum RuleAccessKind {
 
 /// 规则阶段 × 逻辑字段/组件的访问表项。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RuleAccess {
+pub(crate) struct RuleAccess {
     pub phase: RulePhase,
     pub rule_id: String,
     pub stage: RuleAccessStage,
@@ -404,7 +404,7 @@ pub struct RuleAccess {
 
 /// 组件对的运行观测快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PairRuntimeReport {
+pub(crate) struct PairRuntimeReport {
     pub co_present: u64,
     pub only_a: u64,
     pub only_b: u64,
@@ -416,7 +416,7 @@ pub struct PairRuntimeReport {
 
 /// 动态组件对的同现/独立增删报告。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComponentPairReport {
+pub(crate) struct ComponentPairReport {
     pub a: String,
     pub b: String,
     pub prototypes_both: Vec<String>,
@@ -427,7 +427,7 @@ pub struct ComponentPairReport {
 
 /// 单个动态组件的运行增删观测报告。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComponentMutationReport {
+pub(crate) struct ComponentMutationReport {
     pub component: String,
     pub adds: Option<u64>,
     pub removes: Option<u64>,
@@ -435,7 +435,7 @@ pub struct ComponentMutationReport {
 
 /// 规则在物理组件上的访问模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RuleAccessMode {
+pub(crate) enum RuleAccessMode {
     Read,
     DeferredWrite,
     DirectWrite,
@@ -443,7 +443,7 @@ pub enum RuleAccessMode {
 
 /// 同一阶段同一物理组件上的规则读写冲突。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RuleConflict {
+pub(crate) struct RuleConflict {
     pub phase: RulePhase,
     pub physical_component: String,
     pub rule_a: String,
@@ -454,7 +454,7 @@ pub struct RuleConflict {
 
 /// 候选布局的字节/组件数量估算。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayoutSavings {
+pub(crate) struct LayoutSavings {
     pub reference_bytes: usize,
     pub candidate_bytes: usize,
     pub bytes_delta: i64,
@@ -467,7 +467,7 @@ pub struct LayoutSavings {
 
 /// 候选变化类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum LayoutCandidateKind {
+pub(crate) enum LayoutCandidateKind {
     FieldReorder,
     HotColdSplit,
     ComponentMerge,
@@ -486,7 +486,7 @@ impl LayoutCandidateKind {
 
 /// 候选决定：硬性拒绝，或通过分析但因 reference 模式未应用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CandidateDecision {
+pub(crate) enum CandidateDecision {
     Rejected,
     EligibleNotApplied,
 }
@@ -503,7 +503,7 @@ impl CandidateDecision {
 
 /// 单个布局候选的完整分析记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayoutCandidate {
+pub(crate) struct LayoutCandidate {
     pub id: String,
     pub kind: LayoutCandidateKind,
     pub components: Vec<String>,
@@ -523,51 +523,36 @@ pub struct LayoutCandidate {
 /// 确定性、可读的 M8 动态布局报告。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayoutReport {
-    pub schema_version: u32,
-    pub execution_mode: ExecutionMode,
-    pub runtime_layout_changed: bool,
-    pub limits: LayoutReportLimits,
-    pub work_estimate: LayoutWorkEstimate,
-    pub identity_bytes: usize,
-    pub ticks_observed: Option<u64>,
-    pub hot_threshold: u64,
-    pub hot_threshold_is_default: bool,
-    pub definition_summary: DefinitionSummary,
-    pub components: Vec<ComponentLayoutSummary>,
-    pub fields: Vec<FieldLayoutProfile>,
-    pub rule_accesses: Vec<RuleAccess>,
-    pub baseline_read_write_conflicts: Vec<RuleConflict>,
-    pub co_presence: Vec<ComponentPairReport>,
-    pub component_mutations: Vec<ComponentMutationReport>,
-    pub unknown_runtime_data: Vec<String>,
-    pub candidates: Vec<LayoutCandidate>,
+    pub(crate) schema_version: u32,
+    pub(crate) execution_mode: ExecutionMode,
+    pub(crate) runtime_layout_changed: bool,
+    pub(crate) limits: LayoutReportLimits,
+    pub(crate) work_estimate: LayoutWorkEstimate,
+    pub(crate) identity_bytes: usize,
+    pub(crate) ticks_observed: Option<u64>,
+    pub(crate) hot_threshold: u64,
+    pub(crate) hot_threshold_is_default: bool,
+    pub(crate) definition_summary: DefinitionSummary,
+    pub(crate) components: Vec<ComponentLayoutSummary>,
+    pub(crate) fields: Vec<FieldLayoutProfile>,
+    pub(crate) rule_accesses: Vec<RuleAccess>,
+    pub(crate) baseline_read_write_conflicts: Vec<RuleConflict>,
+    pub(crate) co_presence: Vec<ComponentPairReport>,
+    pub(crate) component_mutations: Vec<ComponentMutationReport>,
+    pub(crate) unknown_runtime_data: Vec<String>,
+    pub(crate) candidates: Vec<LayoutCandidate>,
 }
 
 impl LayoutReport {
-    /// 基于真实冻结模拟与显式运行输入构造报告。
-    pub fn build(
-        simulation: &CompiledSimulation,
-        input: &LayoutRuntimeInput,
-    ) -> Result<Self, LayoutReportError> {
-        build_layout_report(simulation, input)
-    }
-
-    /// 使用全未知运行输入构造报告；不修改模拟。
-    #[must_use]
-    pub fn from_simulation(simulation: &CompiledSimulation) -> Self {
-        build_layout_report(simulation, &LayoutRuntimeInput::default())
-            .expect("默认运行输入始终有效")
-    }
-
     /// 渲染确定性文本报告。
     #[must_use]
-    pub fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         render_layout_report(self)
     }
 
     /// 候选数量统计。
     #[must_use]
-    pub fn candidate_counts(&self) -> (usize, usize, usize) {
+    pub(crate) fn candidate_counts(&self) -> (usize, usize, usize) {
         let denied = self
             .candidates
             .iter()
@@ -593,7 +578,7 @@ pub fn build_layout_report(
 }
 
 /// 使用调用方给定的硬上限构造布局报告；适合边界测试或宿主收紧预算。
-pub fn build_layout_report_with_limits(
+pub(crate) fn build_layout_report_with_limits(
     simulation: &CompiledSimulation,
     input: &LayoutRuntimeInput,
     limits: &LayoutReportLimits,
@@ -674,7 +659,7 @@ pub fn build_layout_report_with_limits(
 ///
 /// 预估只遍历已冻结的组件/规则计划，不克隆字符串、不构造组件对/候选；任何
 /// 乘法/加法溢出或超过 [`LayoutReportLimits`] 都会返回结构化诊断。
-pub fn estimate_layout_work_checked(
+pub(crate) fn estimate_layout_work_checked(
     simulation: &CompiledSimulation,
     input: &LayoutRuntimeInput,
     limits: &LayoutReportLimits,
@@ -909,8 +894,13 @@ pub fn render_layout_report(report: &LayoutReport) -> String {
     let _ = writeln!(out, "布局报告 schema={}", report.schema_version);
     let _ = writeln!(
         out,
-        "执行模式: {}（仅报告；运行布局未更改，权威身份未更改）",
-        report.execution_mode.label()
+        "执行模式: {}（仅报告；运行布局{}，权威身份未更改）",
+        report.execution_mode.label(),
+        if report.runtime_layout_changed {
+            "已更改"
+        } else {
+            "未更改"
+        }
     );
     let _ = writeln!(out, "权威身份字节数: {}", report.identity_bytes);
     match report.ticks_observed {
@@ -2924,7 +2914,7 @@ mod tests {
           "overrides": []
         }"#;
         let simulation = load_incubator_with_rules(custom_rules);
-        let report = LayoutReport::from_simulation(&simulation);
+        let report = build_layout_report(&simulation, &LayoutRuntimeInput::default()).unwrap();
         assert!(report.baseline_read_write_conflicts.is_empty());
         let merge = report
             .candidates
