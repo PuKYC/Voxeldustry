@@ -171,6 +171,7 @@ jobs:
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: |
           cargo check --locked -p game-engine --no-default-features --all-targets
+          cargo test --locked -p game-engine --no-default-features --test streaming_nav_partitions
           cargo test --locked -p game-engine --no-default-features --lib backend_contract
           cargo test --locked -p game-engine --no-default-features --features jit --lib
           bash tools/spatial_free_host.sh
