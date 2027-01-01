@@ -10,7 +10,7 @@ use crate::save::format::{
     PROPOSAL_RECORD_LEN,
 };
 use crate::save::{SaveError, SaveErrorKind};
-use crate::streaming::ProposalRecord;
+use crate::streaming::voxel::ProposalRecord;
 use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------

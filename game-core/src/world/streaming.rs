@@ -419,7 +419,7 @@ mod tests {
         BodyRef, ChunkAnchor, ChunkReached, LogicPos, Observer, ResidencyTable,
     };
     use game_engine::save::{PersistPlugin, SaveConfig, SavePlugin, SaveStore};
-    use game_engine::streaming::{ChunkPersistence, GenTable, StoreLookup};
+    use game_engine::streaming::voxel::{ChunkPersistence, GenTable, StoreLookup};
     use game_engine::voxel::{chunk_key, VoxVolume};
 
     use crate::input::control::LocalPlayer;

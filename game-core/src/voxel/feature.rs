@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 
 use bevy::math::IVec3;
 use game_engine::save::splitmix64;
-use game_engine::streaming::{ProposalRecord, MAX_PROPOSAL_EXTENT};
+use game_engine::streaming::voxel::{ProposalRecord, MAX_PROPOSAL_EXTENT};
 use game_engine::voxel::{chunk_voxels_per_axis, ChunkKey, VoxInterner, VoxOpsWrite, VoxTree};
 
 /// 一条待框架盖章的提案：feature 只给几何与优先级，类型 ID / 序号 / tie_break 由框架填。

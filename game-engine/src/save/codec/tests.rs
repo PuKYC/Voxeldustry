@@ -11,7 +11,7 @@ use crate::save::format::{
     digest, ActionRecord, AttachTag, BodyKind, BodyRecord, ChunkRecord, ComponentRecord,
     EntityRecord, ModRecord, RegionFile, WorldMeta, BODY_RECORD_LEN,
 };
-use crate::streaming::ProposalRecord;
+use crate::streaming::voxel::ProposalRecord;
 use ::voxel::ChunkKey;
 use std::collections::BTreeMap;
 

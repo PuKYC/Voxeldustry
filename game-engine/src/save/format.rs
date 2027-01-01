@@ -10,7 +10,7 @@ use ::voxel::ChunkKey;
 use crate::body_key::BodyKey;
 use crate::modding::ParamRecord;
 
-pub use crate::streaming::{ChunkRecord, EntityRecord};
+pub use crate::streaming::voxel::{ChunkRecord, EntityRecord};
 
 /// world.meta 魔数：b"VXWORLD\0"（§2 偏移 0）。
 pub const WORLD_MAGIC: [u8; 8] = *b"VXWORLD\0";

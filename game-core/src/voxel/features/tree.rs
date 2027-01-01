@@ -18,7 +18,7 @@
 //! amplitude，树会浮起或埋进地里；等 trait 带上群系再收口。
 
 use game_engine::save::splitmix64;
-use game_engine::streaming::ProposalRecord;
+use game_engine::streaming::voxel::ProposalRecord;
 use game_engine::voxel::{chunk_voxels_per_axis, ChunkKey};
 
 use crate::voxel::feature::{ChunkSink, ProposalSpec, WorldFeature};

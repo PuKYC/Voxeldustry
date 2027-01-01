@@ -37,7 +37,6 @@ pub mod modules;
 /// 网络适配的 crate 根入口；具体机制在 `perception::net`。仅 feature = "net" 编译。
 #[cfg(feature = "net")]
 pub mod net;
-pub mod partition_demand;
 pub mod perception;
 pub mod presentation;
 pub mod projection;
@@ -55,7 +54,6 @@ pub mod snapshot;
 pub mod spatial;
 pub mod spec;
 pub mod strategy;
-#[cfg(feature = "voxel")]
 pub mod streaming;
 /// 体素世界层；仅 feature = "voxel" 编译。
 #[cfg(feature = "voxel")]

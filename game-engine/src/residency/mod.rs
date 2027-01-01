@@ -19,7 +19,7 @@
 //! - [`ResidencyChanged`] 的发射顺序由 `(BodyKey, ChunkKey)` 键序决定；
 //! - 块归属只用定点整数（[`chunk_of`]），**禁止 f32 参与**；
 //! - 请求聚合、持有引用、脏集与请求代次的唯一权威是通用
-//!   [`crate::partition_demand::PartitionDemand`]；本模块只做体素键适配、防抖与门控。
+//!   [`crate::streaming::PartitionDemand`]；本模块只做体素键适配、防抖与门控。
 //!
 //! ## 门控（[`AwaitingChunks`]）
 //!
@@ -46,10 +46,10 @@ use bevy::prelude::*;
 use crate::body_key::BodyKey;
 use crate::identity::StableEntityId;
 use crate::math::Vec3F;
-use crate::partition_demand::{DemandSlot, PartitionDemand};
+use crate::streaming::{DemandSlot, PartitionDemand};
 use crate::voxel::ChunkKey;
 
-pub use crate::partition_demand::RequestGeneration;
+pub use crate::streaming::RequestGeneration;
 
 mod plugin;
 #[cfg(test)]

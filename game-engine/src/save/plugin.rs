@@ -2,7 +2,7 @@
 //!
 //! 本模块把 [`super::store`] 的纯文件 IO 接入 Bevy：
 //!
-//! - [`SaveStore`] 是资源，实现 [`crate::streaming::ChunkStore`]；`lookup` **只查表、
+//! - [`SaveStore`] 是资源，实现 [`crate::streaming::voxel::ChunkStore`]；`lookup` **只查表、
 //!   不阻塞、不做 IO**，返回 `Hit` / `Miss` / `Pending` / `Failed`（§7）；
 //! - 真正的磁盘读写在**一条** `std::thread` 里（不是 `IoTaskPool`），请求/结果都走
 //!   `crossbeam_channel`；`stop` 通道 + `Drop` 里 join，退出时不留 detached 线程；
@@ -58,7 +58,7 @@ use super::store::{prune_empty_body_dir, read_region, remove_region, write_regio
 use super::RegionFile;
 use crate::body_key::BodyKey;
 use crate::residency::GameTickSet;
-use crate::streaming::{ChunkRecord, ChunkStore, RecordError, StoreLookup};
+use crate::streaming::voxel::{ChunkRecord, ChunkStore, RecordError, StoreLookup};
 
 /// 一个 chunk 的稳定标识（全局唯一：体 + 体局部块坐标）。
 type ChunkId = (BodyKey, ChunkKey);
@@ -1289,7 +1289,7 @@ mod tests {
     use crate::identity::StableEntityId;
     use crate::save::store::write_region as write_region_to_disk;
     use crate::save::{RegionFile, SavePaths};
-    use crate::streaming::StoreLookup;
+    use crate::streaming::voxel::StoreLookup;
 
     use super::*;
 

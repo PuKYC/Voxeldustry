@@ -17,7 +17,7 @@ use game_engine::identity::StableEntityIndex;
 use game_engine::residency::{
     BodyRef, GameTickSet, PinRequests, Residency, ResidencySet, ResidencyTable,
 };
-use game_engine::streaming::{GenState, GenTable};
+use game_engine::streaming::voxel::{GenState, GenTable};
 use game_engine::voxel::{chunk_voxels_per_axis, ChunkKey, VoxVolume, VoxelSet};
 use game_engine::voxel::{
     Collider, ColliderDisabled, ColliderOf, RigidBody, RigidBodyDisabled, VoxelCollider,

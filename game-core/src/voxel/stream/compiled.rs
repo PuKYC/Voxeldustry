@@ -512,7 +512,7 @@ mod tests {
     };
     use game_engine::save::export_chunk;
     use game_engine::snapshot::SnapshotSlotStore;
-    use game_engine::streaming::{
+    use game_engine::streaming::voxel::{
         ChunkPersistence, ChunkRecord, ChunkStore, EntityRecord, StoreLookup,
     };
     use game_engine::voxel::{

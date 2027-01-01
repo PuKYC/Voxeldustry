@@ -760,7 +760,7 @@ mod tests {
     use crate::identity::StableEntityId;
     use crate::save::codec::encode_region;
     use crate::save::{AttachTag, BodyKind, BodyRecord};
-    use crate::streaming::ChunkRecord;
+    use crate::streaming::voxel::ChunkRecord;
 
     use super::*;
 

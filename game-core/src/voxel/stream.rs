@@ -116,7 +116,9 @@ use game_engine::residency::{
 use game_engine::save::EntityRecord;
 use game_engine::simulation::SimulationState;
 use game_engine::spatial::Size;
-use game_engine::streaming::{ChunkPersistence, GenState, GenTable, ProposalRecord, StoreLookup};
+use game_engine::streaming::voxel::{
+    ChunkPersistence, GenState, GenTable, ProposalRecord, StoreLookup,
+};
 use game_engine::voxel::{
     dec_ref_recursive, ChunkKey, Lod, MeshBlock, Neighbourhood, VoxTree, VoxVolume, VoxelBox,
     VoxelDirtySet, VoxelInterner,
@@ -140,7 +142,7 @@ pub struct VoxelStreamConfig {
     /// 每 tick 最多结算多少个排队区块（`Pending` 也占一个名额，
     /// 避免队首被存档卡住时饿死后面的块）。
     pub max_resolve_per_tick: usize,
-    /// 生成器版本（按块记录在 [ChunkRecord](game_engine::streaming::ChunkRecord) 里）。
+    /// 生成器版本（按块记录在 [ChunkRecord](game_engine::streaming::voxel::ChunkRecord) 里）。
     ///
     /// 读路径用它做运行期过滤：`Hit` 且 `content = Some` 的记录版本与这里不一致时，
     /// 旧整块内容不再可信；此时转成显式 `Failed` 阻止生成与覆盖，并保留诊断，

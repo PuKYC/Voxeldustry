@@ -321,7 +321,7 @@ mod tests {
     use game_engine::identity::StableIdPlugin;
     use game_engine::modules::ModuleRole;
     use game_engine::residency::{ChunkReached, ResidencyTable};
-    use game_engine::streaming::{ChunkPersistence, GenTable};
+    use game_engine::streaming::voxel::{ChunkPersistence, GenTable};
     use game_engine::voxel::ChunkKey;
 
     use crate::voxel::stream::{ChunkEntities, ChunkWillUnload, PendingUnloads};
@@ -528,7 +528,7 @@ mod tests {
             game_engine::body_key::BodyKey::new(game_engine::identity::StableEntityId(1)),
             ChunkKey { x: 0, y: 0, z: 0 },
         );
-        assert_eq!(lookup, game_engine::streaming::StoreLookup::Miss);
+        assert_eq!(lookup, game_engine::streaming::voxel::StoreLookup::Miss);
         assert!(
             !world.contains_resource::<game_engine::save::SaveStore>(),
             "无盘模块计划不得安装旧存档层"

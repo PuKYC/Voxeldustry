@@ -7,7 +7,7 @@
 //! - world.meta：48 B 头 + body_count × 54 B body 记录 + 版本扩展 + 8 B 尾摘要；
 //!   旧接口读 v1/v2、写 v2。使用 `*_world_meta_with_frozen` 读写 v3，旧档返回 None 扩展。
 //! - <body>/region_x_y_z：32 B 头 + 记录区 + chunk_count × 32 B 索引 + 8 B 尾摘要（§3）；
-//! - 记录体：ChunkRecord（复用 crate::streaming::ChunkRecord）的线格式（§3.1–§3.3、§4）；
+//! - 记录体：ChunkRecord（复用 crate::streaming::voxel::ChunkRecord）的线格式（§3.1–§3.3、§4）；
 //! - 摘要：§1.1 的 splitmix64 / digest，逐字节照抄，不用 DefaultHasher。
 //!
 //! 文件 IO / 原子写 / fsync 在 `store`（§1 目录命名、§5 崩溃一致性），本模块只管字节。
@@ -61,7 +61,7 @@ pub use format::{
 };
 
 /// ChunkRecord 与 EntityRecord 直接复用流式模块的定义，不在这里重新定义（§3.1/§4.1）。
-pub use crate::streaming::{ChunkRecord, EntityRecord};
+pub use crate::streaming::voxel::{ChunkRecord, EntityRecord};
 
 /// 存档接线：后台 IO 线程 + `ChunkStore` 实现 + 每 tick 系统。
 pub use plugin::{
