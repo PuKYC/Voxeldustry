@@ -1008,11 +1008,6 @@ fn usize_to_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-/// `u64` → Godot `i64`：超过 `i64::MAX` 饱和到上限。
-fn u64_to_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
 /// 驻留字节上限的显式「不限制」哨兵：`max_residency_bytes == usize::MAX`。
 const RESIDENCY_UNLIMITED_SENTINEL: i64 = -1;
 
