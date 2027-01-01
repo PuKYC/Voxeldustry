@@ -956,17 +956,26 @@ pub fn packed_frame_to_dictionary(data: &PackedByteArray) -> VarDictionary {
 ///   stream:    { queued, pending, loaded_from_store, generated, proposed, unloaded,
 ///                pending_unloads, render_groups, staged, proposal_cache_bytes,
 ///                prefetch_admitted, prefetch_deferred, prefetch_deferred_bytes,
-///                prefetch_backpressure_total },
+///                prefetch_backpressure_total,
+///                residency_max_bytes, residency_used_bytes, residency_peak_used_bytes,
+///                residency_estimate_bytes, residency_admitted, residency_deferred,
+///                residency_limit_hits },
 ///   residency: { none_chunks, data_chunks, render_chunks, deferred_upgrades, awaiting_entities },
 ///   memory:    { used_nodes, capacity_nodes, fill_percent },
 /// }
 /// ```
 ///
+/// `residency_used_bytes` / `residency_peak_used_bytes` 是参与准入的确定性逻辑
+/// 载荷（当前值与历史峰值）；`residency_estimate_bytes` 是仅诊断的 interner
+/// 节点池估算，不是精确值/RSS，也不参与准入；`residency_admitted` /
+/// `residency_deferred` / `residency_limit_hits` 是准入、延后与触限计数。
+/// `residency_max_bytes == usize::MAX`（不限制）用显式哨兵 `-1` 透传。
+///
 /// 未装配的层给**空字典**而不是全 0 的字典：0 是合法统计值（例如刚启动时
 /// `render_groups == 0`），只有空字典才表示「这层没跑」。
 ///
 /// 数值语义见 `game_core::voxel::StreamStats` / `game_engine::residency::ResidencyStats`；
-/// 本函数只做机械搬运（u64 / usize 一律转 i64）。
+/// 本函数只做机械搬运：usize / u64 转 i64 时超过上限饱和，不按位截断成负数。
 pub fn streaming_diagnostics_to_dictionary(snapshot: &StreamingDiagnostics) -> VarDictionary {
     let mut out = VarDictionary::new();
     out.set(
@@ -984,7 +993,7 @@ pub fn streaming_diagnostics_to_dictionary(snapshot: &StreamingDiagnostics) -> V
     // 缺失时给 -1：0 是「没有任何编辑」的合法值，不能拿它表示「没装配」。
     out.set(
         "edited_chunks",
-        snapshot.edited_chunks.map_or(-1, |count| count as i64),
+        snapshot.edited_chunks.map_or(-1, usize_to_i64),
     );
     // u64 按位塞进 i64：Godot 只有 64 位有符号整数，比较时也按位比。
     out.set(
@@ -994,31 +1003,78 @@ pub fn streaming_diagnostics_to_dictionary(snapshot: &StreamingDiagnostics) -> V
     out
 }
 
+/// `usize` → Godot `i64`：超过 `i64::MAX` 饱和到上限，绝不按位截断成负数。
+fn usize_to_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// `u64` → Godot `i64`：超过 `i64::MAX` 饱和到上限。
+fn u64_to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// 驻留字节上限的显式「不限制」哨兵：`max_residency_bytes == usize::MAX`。
+const RESIDENCY_UNLIMITED_SENTINEL: i64 = -1;
+
+fn residency_max_bytes_to_i64(max_bytes: usize) -> i64 {
+    if max_bytes == usize::MAX {
+        RESIDENCY_UNLIMITED_SENTINEL
+    } else {
+        usize_to_i64(max_bytes)
+    }
+}
+
 fn stream_stats_to_dictionary(stats: Option<&StreamStats>) -> VarDictionary {
     let mut out = VarDictionary::new();
     let Some(stats) = stats else {
         return out;
     };
-    out.set("queued", stats.queued as i64);
-    out.set("pending", stats.pending as i64);
-    out.set("loaded_from_store", stats.loaded_from_store as i64);
-    out.set("generated", stats.generated as i64);
-    out.set("proposed", stats.proposed as i64);
-    out.set("unloaded", stats.unloaded as i64);
-    out.set("pending_unloads", stats.pending_unloads as i64);
-    out.set("render_groups", stats.render_groups as i64);
-    out.set("staged", stats.staged as i64);
-    out.set("proposal_cache_bytes", stats.proposal_cache_bytes as i64);
-    out.set("prefetch_admitted", stats.prefetch.admitted_items as i64);
-    out.set("prefetch_deferred", stats.prefetch.deferred_items as i64);
+    out.set("queued", usize_to_i64(stats.queued));
+    out.set("pending", usize_to_i64(stats.pending));
+    out.set("loaded_from_store", u64_to_i64(stats.loaded_from_store));
+    out.set("generated", u64_to_i64(stats.generated));
+    out.set("proposed", u64_to_i64(stats.proposed));
+    out.set("unloaded", u64_to_i64(stats.unloaded));
+    out.set("pending_unloads", usize_to_i64(stats.pending_unloads));
+    out.set("render_groups", usize_to_i64(stats.render_groups));
+    out.set("staged", usize_to_i64(stats.staged));
+    out.set(
+        "proposal_cache_bytes",
+        usize_to_i64(stats.proposal_cache_bytes),
+    );
+    out.set(
+        "prefetch_admitted",
+        usize_to_i64(stats.prefetch.admitted_items),
+    );
+    out.set(
+        "prefetch_deferred",
+        usize_to_i64(stats.prefetch.deferred_items),
+    );
     out.set(
         "prefetch_deferred_bytes",
-        i64::try_from(stats.prefetch.deferred_bytes).unwrap_or(i64::MAX),
+        usize_to_i64(stats.prefetch.deferred_bytes),
     );
     out.set(
         "prefetch_backpressure_total",
-        i64::try_from(stats.prefetch_backpressure_total).unwrap_or(i64::MAX),
+        u64_to_i64(stats.prefetch_backpressure_total),
     );
+    let residency = &stats.residency;
+    out.set(
+        "residency_max_bytes",
+        residency_max_bytes_to_i64(residency.max_bytes),
+    );
+    out.set("residency_used_bytes", usize_to_i64(residency.used_bytes));
+    out.set(
+        "residency_peak_used_bytes",
+        usize_to_i64(residency.peak_used_bytes),
+    );
+    out.set(
+        "residency_estimate_bytes",
+        usize_to_i64(residency.estimate_bytes),
+    );
+    out.set("residency_admitted", u64_to_i64(residency.admitted));
+    out.set("residency_deferred", u64_to_i64(residency.deferred));
+    out.set("residency_limit_hits", u64_to_i64(residency.limit_hits));
     out
 }
 
@@ -1040,8 +1096,8 @@ fn memory_pressure_to_dictionary(pressure: Option<&MemoryPressure>) -> VarDictio
     let Some(pressure) = pressure else {
         return out;
     };
-    out.set("used_nodes", pressure.used_nodes as i64);
-    out.set("capacity_nodes", pressure.capacity_nodes as i64);
+    out.set("used_nodes", u64_to_i64(pressure.used_nodes));
+    out.set("capacity_nodes", u64_to_i64(pressure.capacity_nodes));
     out.set("fill_percent", i64::from(pressure.fill_percent()));
     out
 }
@@ -1051,13 +1107,30 @@ mod tests {
     use super::{
         field_audience_code, field_batch_contract, field_catalog_contract, field_display_type_code,
         field_entry_contract, field_resolution_code, field_sample_code, field_value_type_code,
-        voxel_table_data, FieldCatalogEntryContract, VOXEL_TABLE_KEYS,
+        residency_max_bytes_to_i64, u64_to_i64, usize_to_i64, voxel_table_data,
+        FieldCatalogEntryContract, RESIDENCY_UNLIMITED_SENTINEL, VOXEL_TABLE_KEYS,
     };
     use game_core::presentation::FieldId;
     use game_core::presentation::{
         Audience, FieldBatch, FieldCatalog, FieldCatalogEntry, FieldShortId, ObserverId,
         SampleMethod, SampleResolution, StableTypeId, ValueType, ViewValueType,
     };
+
+    #[test]
+    fn residency_diagnostics_clamp_and_use_explicit_unlimited_sentinel() {
+        assert_eq!(usize_to_i64(0), 0);
+        let usize_max_i64 = i64::try_from(usize::MAX).unwrap_or(i64::MAX);
+        assert_eq!(usize_to_i64(usize::MAX), usize_max_i64);
+        assert!(usize_to_i64(usize::MAX) >= 0, "usize 不得按位截断成负数");
+        assert_eq!(u64_to_i64(u64::MAX), i64::MAX);
+        assert_eq!(
+            residency_max_bytes_to_i64(usize::MAX),
+            RESIDENCY_UNLIMITED_SENTINEL
+        );
+        assert_eq!(RESIDENCY_UNLIMITED_SENTINEL, -1);
+        assert_eq!(residency_max_bytes_to_i64(0), 0);
+        assert_eq!(residency_max_bytes_to_i64(1024 * 1024), 1024 * 1024);
+    }
 
     /// 导出契约的纯数据面：键集合恰为两项、block_names 长度 256、名字契约。
     ///

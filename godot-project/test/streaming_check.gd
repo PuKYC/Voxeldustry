@@ -64,6 +64,7 @@ var _last_deferred := -1
 var _stable_since_ms := 0
 
 var _last_generated: int = -1
+var _residency_budget_contract_checked: bool = false
 
 
 func _enter_tree() -> void:
@@ -120,6 +121,7 @@ func _tick_boot() -> void:
 	var stream := _dict(diag, "stream")
 	if stream.is_empty():
 		return
+	_check_residency_budget_contract(stream)
 	_boot = diag
 	var groups := _int(stream, "render_groups")
 	var elapsed := _now() - _started_ms
@@ -257,6 +259,36 @@ func _queues_empty(stream: Dictionary) -> bool:
 	return stream.get("queued") == 0 and stream.get("pending") == 0 and stream.get("staged") == 0
 
 
+## 驻留预算诊断契约：区分逻辑载荷 / 峰值 / 仅诊断估算 / 准入与延后计数，
+## 且默认 max_residency_bytes=usize::MAX 以显式哨兵 -1 透传（不得截断成随机负数）。
+func _check_residency_budget_contract(stream: Dictionary) -> void:
+	if _residency_budget_contract_checked:
+		return
+	_residency_budget_contract_checked = true
+	var keys := [
+		"residency_max_bytes", "residency_used_bytes", "residency_peak_used_bytes",
+		"residency_estimate_bytes", "residency_admitted", "residency_deferred",
+		"residency_limit_hits",
+	]
+	for key in keys:
+		if typeof(stream.get(key)) != TYPE_INT:
+			_fail("驻留预算诊断缺少整数值：%s" % key)
+			return
+	var max_bytes := _int(stream, "residency_max_bytes")
+	var used := _int(stream, "residency_used_bytes")
+	var peak := _int(stream, "residency_peak_used_bytes")
+	var estimate := _int(stream, "residency_estimate_bytes")
+	var admitted := _int(stream, "residency_admitted")
+	var deferred := _int(stream, "residency_deferred")
+	var hits := _int(stream, "residency_limit_hits")
+	_check(max_bytes == -1,
+		"驻留预算：默认 max_residency_bytes=usize::MAX 透传哨兵 -1（实际 %d）" % max_bytes)
+	_check(used >= 0 and peak >= used and estimate >= 0
+		and admitted >= 0 and deferred >= 0 and hits >= deferred,
+		"驻留预算：used=%d peak=%d estimate=%d admitted=%d deferred=%d hits=%d" % [
+			used, peak, estimate, admitted, deferred, hits])
+
+
 # ───────────────────────────── 工具 ─────────────────────────────
 
 func _enter(phase: int) -> void:
@@ -328,7 +360,7 @@ func _describe() -> String:
 		return "<无流式快照：扩展未启动或未装配流式层>"
 	var residency := _dict(diag, "residency")
 	var memory := _dict(diag, "memory")
-	return "q=%d p=%d st=%d gen=%d unload=%d groups=%d | chunks n/d/r=%d/%d/%d defer=%d | mem=%d%%(%d/%d) | nodes=%d ent=%d" % [
+	return "q=%d p=%d st=%d gen=%d unload=%d groups=%d | chunks n/d/r=%d/%d/%d defer=%d | mem=%d%%(%d/%d) | nodes=%d ent=%d | budget used/peak/est/max=%d/%d/%d/%d adm/def/hit=%d/%d/%d" % [
 		_int(stream, "queued"),
 		_int(stream, "pending"),
 		_int(stream, "staged"),
@@ -344,6 +376,13 @@ func _describe() -> String:
 		_int(memory, "capacity_nodes"),
 		_count_voxel_groups(self),
 		_entity_count(),
+		_int(stream, "residency_used_bytes"),
+		_int(stream, "residency_peak_used_bytes"),
+		_int(stream, "residency_estimate_bytes"),
+		_int(stream, "residency_max_bytes"),
+		_int(stream, "residency_admitted"),
+		_int(stream, "residency_deferred"),
+		_int(stream, "residency_limit_hits"),
 	]
 
 
