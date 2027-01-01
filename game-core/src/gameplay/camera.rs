@@ -225,18 +225,33 @@ pub fn spawn_camera_rig(world: &mut World) -> (Entity, StableEntityId) {
     ))
 }
 
+/// 权威运动和本地预测都要在移动前消费视角输入，无需创建相机。
+struct FacingPlugin;
+
+impl Plugin for FacingPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            FixedUpdate,
+            facing_system
+                .in_set(game_engine::actor::ActorSet::Simulate)
+                .before(GameplaySet::Motion),
+        );
+    }
+}
+
+pub(crate) fn ensure_facing_plugin(app: &mut App) {
+    if !app.is_plugin_added::<FacingPlugin>() {
+        app.add_plugins(FacingPlugin);
+    }
+}
+
 /// 朝向 + 相机装配。
 pub struct CameraPlugin;
 
 impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
+        ensure_facing_plugin(app);
         app.add_systems(Update, ensure_facing)
-            .add_systems(
-                FixedUpdate,
-                facing_system
-                    .in_set(game_engine::actor::ActorSet::Simulate)
-                    .before(GameplaySet::Motion),
-            )
             .add_systems(FixedUpdate, camera_system.in_set(GameplaySet::Reaction));
     }
 }

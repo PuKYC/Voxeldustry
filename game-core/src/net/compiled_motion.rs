@@ -56,6 +56,7 @@ pub struct CompiledMotionServerPlugin;
 impl Plugin for CompiledMotionServerPlugin {
     fn build(&self, app: &mut App) {
         preflight_server(app);
+        crate::gameplay::ensure_facing_plugin(app);
         bind_motion_protocol(app);
         register_motion_protocol(app);
         app.init_resource::<SimulationTick>()
@@ -114,6 +115,7 @@ pub struct CompiledMotionReplicaPlugin;
 impl Plugin for CompiledMotionReplicaPlugin {
     fn build(&self, app: &mut App) {
         preflight_replica(app);
+        crate::gameplay::ensure_facing_plugin(app);
         bind_motion_protocol(app);
         register_motion_protocol(app);
         app.init_resource::<SimulationTick>()
