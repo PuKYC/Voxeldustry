@@ -102,7 +102,7 @@
 //! [PendingUnloads] 落盘——内容还没定稿，没有可落盘的东西（文档 §8）。
 //! `VoxTree` 没有 `Drop`：每条失败/丢弃路径都必须 [release_tree]。
 
-use std::collections::{btree_map, BTreeMap};
+use std::collections::{btree_map, BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use bevy::ecs::system::SystemParam;
@@ -118,7 +118,9 @@ use game_engine::save::EntityRecord;
 use game_engine::simulation::SimulationState;
 use game_engine::spatial::Size;
 use game_engine::streaming::voxel::{ChunkPersistence, ChunkRecord, GenState, ProposalRecord};
-use game_engine::streaming::{DemandQueue, KeyedStateTable, LoadResult, StreamProvider};
+use game_engine::streaming::{
+    bounded_ordered_map, DemandQueue, KeyedStateTable, LoadResult, StreamProvider,
+};
 use game_engine::voxel::{
     dec_ref_recursive, ChunkKey, Lod, MeshBlock, Neighbourhood, VoxTree, VoxVolume, VoxelBox,
     VoxelDirtySet, VoxelInterner,
@@ -896,18 +898,26 @@ pub struct SettleParams<'w, 's> {
 /// 的提案都已存在」，本轮不排 tick 等待。
 pub fn settle_chunks(mut p: SettleParams) {
     // 先把所有暂存块标成「看见过」，再挑出上一次就已标记的来结算。
-    for pair in collect_ready(&mut p.io.staging.staged, p.config.max_resolve_per_tick) {
+    let ready = collect_ready(&mut p.io.staging.staged, p.config.max_resolve_per_tick);
+    let mut precomputed = precompute_missing_neighbours(
+        &ready,
+        &p.io.staging.cache,
+        p.io.index.as_deref(),
+        &p.io.volumes,
+        &p.world,
+    );
+    for pair in ready {
         let Some(staged_chunk) = p.io.staging.staged.0.remove(&pair) else {
             continue;
         };
         let StagedChunk {
             tree, proposals, ..
         } = staged_chunk;
-
         // 树放进 Option 槽：成功时被装进容器，失败时留给唯一出口 fail_staged。
         let mut tree = Some(tree);
         let settled = {
             let mut ctx = SettleCtx {
+                precomputed: &mut precomputed,
                 interner: &mut p.io.interner,
                 wanted: &p.io.wanted,
                 index: p.io.index.as_deref(),
@@ -962,6 +972,7 @@ fn abandon_settled(
 /// 独立的系统生命周期，塞进同一个结构体会让编译器要求它们相等，因此它们作为
 /// [settle_one] 的独立参数传入。
 struct SettleCtx<'a> {
+    precomputed: &'a mut NeighbourProposalMap,
     interner: &'a mut VoxelInterner,
     wanted: &'a DemandQueue<(BodyKey, ChunkKey), Residency>,
     index: Option<&'a StableEntityIndex>,
@@ -972,6 +983,13 @@ struct Settled {
     level: Residency,
     raw: Option<Vec<u8>>,
 }
+
+/// 并行预取的邻块提案表：键与 [ProposalCache] 相同，值只是纯 `propose_chunk` 结果。
+type NeighbourProposalMap =
+    BTreeMap<(BodyKey, ChunkKey), Result<Vec<ProposalRecord>, FeatureError>>;
+
+/// 每批最多同时在途的邻块提案计算任务数。
+const NEIGHBOUR_PROPOSAL_IN_FLIGHT: usize = 4;
 
 /// 结算单个暂存块：邻居门 → 全序裁决 → realize → 装容器 → 抽载荷。
 ///
@@ -994,7 +1012,7 @@ fn settle_one(
         return Err(SettleError::VolumeMissing { entity, key });
     };
 
-    let union = gather_neighbour_proposals(pair, proposals, staging, world)?;
+    let union = gather_neighbour_proposals(pair, proposals, staging, world, ctx.precomputed)?;
     arbitrate_and_realize(key, &union, tree, world, ctx.interner)?;
 
     let level = ctx.wanted.get(&pair).copied().unwrap_or(Residency::Data);
@@ -1003,12 +1021,65 @@ fn settle_one(
     Ok(Settled { level, raw })
 }
 
+/// 预取本步所有会进入邻居门的区块缺失的邻块提案。
+///
+/// 只并行纯计算的 `propose_chunk`：输入按「就绪块键序 × 邻键升序」去重收集，
+/// 结果按同一输入顺序回填到表里；实际结算仍按原邻键序遍历并在命中缓存或
+/// 遇到首个错误时立即停下，保持原缓存写入、错误顺序与失败时的副作用。
+/// 缺注册表 / 缺种子、或本步没有缺失邻块时不启动批处理，交给顺序路径。
+fn precompute_missing_neighbours(
+    pending: &[(BodyKey, ChunkKey)],
+    cache: &ProposalCache,
+    index: Option<&StableEntityIndex>,
+    volumes: &Query<&'static mut VoxVolume>,
+    world: &WorldInputs<'_>,
+) -> NeighbourProposalMap {
+    let (Some(registry), Some(seed)) = (world.registry.as_deref(), world.seed.as_deref()) else {
+        return NeighbourProposalMap::new();
+    };
+    let mut missing = Vec::new();
+    let mut queued = BTreeSet::new();
+    for pair in pending {
+        let Some(entity) = body_entity(index, pair.0) else {
+            continue;
+        };
+        if !volumes.contains(entity) {
+            continue;
+        }
+        let (body, key) = *pair;
+        for offset in NEIGHBOUR_OFFSETS {
+            let neighbour = ChunkKey::new(key.x + offset.x, key.y + offset.y, key.z + offset.z);
+            let neighbour_pair = (body, neighbour);
+            if cache.0.contains_key(&neighbour_pair) {
+                continue;
+            }
+            if queued.insert(neighbour_pair) {
+                missing.push(neighbour_pair);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return NeighbourProposalMap::new();
+    }
+    let seed = seed.0;
+    let computed = bounded_ordered_map(
+        &missing,
+        NEIGHBOUR_PROPOSAL_IN_FLIGHT,
+        |&(_body, neighbour)| registry.propose_chunk(seed, neighbour),
+    );
+    missing.into_iter().zip(computed).collect()
+}
+
 /// 邻居门：本块提案加上 26 个邻块的提案，缺失的邻块按 (registry, seed) 现算并缓存。
+///
+/// `precomputed` 里已有本步并行算好的缺失邻块时直接取用；若该键在预取后被
+/// 其它失败块清出缓存（或本来就没预取），则回退到原顺序现算路径。
 fn gather_neighbour_proposals(
     pair: (BodyKey, ChunkKey),
     proposals: Vec<ProposalRecord>,
     staging: &mut Staging<'_>,
     world: &WorldInputs<'_>,
+    precomputed: &mut NeighbourProposalMap,
 ) -> Result<Vec<ProposalRecord>, SettleError> {
     let (body, key) = pair;
     // 常量里就是 26 个邻块，按邻键升序排列（无自身）。
@@ -1017,7 +1088,13 @@ fn gather_neighbour_proposals(
         let neighbour = ChunkKey::new(key.x + offset.x, key.y + offset.y, key.z + offset.z);
         let neighbour_pair = (body, neighbour);
         if let btree_map::Entry::Vacant(slot) = staging.cache.0.entry(neighbour_pair) {
-            let computed =
+            let computed = if let Some(result) = precomputed.remove(&neighbour_pair) {
+                result.map_err(|error| SettleError::NeighbourProposal {
+                    key,
+                    neighbour,
+                    error,
+                })?
+            } else {
                 match (world.registry.as_deref(), world.seed.as_deref()) {
                     (Some(registry), Some(seed)) => registry
                         .propose_chunk(seed.0, neighbour)
@@ -1036,7 +1113,8 @@ fn gather_neighbour_proposals(
                     // 没有注册表 = 没有物体：邻块提案是空，
                     // cache 里也记成空，省掉后续重复判断。
                     (None, _) => Vec::new(),
-                };
+                }
+            };
             slot.insert(computed);
         }
         if let Some(cached) = staging.cache.0.get(&neighbour_pair) {
