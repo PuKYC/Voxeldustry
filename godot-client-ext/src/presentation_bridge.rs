@@ -954,7 +954,9 @@ pub fn packed_frame_to_dictionary(data: &PackedByteArray) -> VarDictionary {
 /// ```text
 /// {
 ///   stream:    { queued, pending, loaded_from_store, generated, proposed, unloaded,
-///                pending_unloads, render_groups, staged },
+///                pending_unloads, render_groups, staged, proposal_cache_bytes,
+///                prefetch_admitted, prefetch_deferred, prefetch_deferred_bytes,
+///                prefetch_backpressure_total },
 ///   residency: { none_chunks, data_chunks, render_chunks, deferred_upgrades, awaiting_entities },
 ///   memory:    { used_nodes, capacity_nodes, fill_percent },
 /// }
@@ -1006,6 +1008,17 @@ fn stream_stats_to_dictionary(stats: Option<&StreamStats>) -> VarDictionary {
     out.set("pending_unloads", stats.pending_unloads as i64);
     out.set("render_groups", stats.render_groups as i64);
     out.set("staged", stats.staged as i64);
+    out.set("proposal_cache_bytes", stats.proposal_cache_bytes as i64);
+    out.set("prefetch_admitted", stats.prefetch.admitted_items as i64);
+    out.set("prefetch_deferred", stats.prefetch.deferred_items as i64);
+    out.set(
+        "prefetch_deferred_bytes",
+        i64::try_from(stats.prefetch.deferred_bytes).unwrap_or(i64::MAX),
+    );
+    out.set(
+        "prefetch_backpressure_total",
+        i64::try_from(stats.prefetch_backpressure_total).unwrap_or(i64::MAX),
+    );
     out
 }
 

@@ -10,12 +10,14 @@
 pub mod demand;
 pub mod keyed_state;
 pub mod parallel;
+pub mod prefetch;
 pub mod provider;
 pub mod work_queue;
 
 pub use demand::{DemandRequest, DemandSlot, PartitionDemand, ProviderId, RequestGeneration};
 pub use keyed_state::{ContentState, KeyedStateTable, StateError, StateSlot, WorkState};
 pub use parallel::bounded_ordered_map;
+pub use prefetch::{PrefetchBudget, PrefetchDiagnostics, PrefetchLimits};
 pub use provider::{LoadResult, StreamProvider};
 pub use work_queue::DemandQueue;
 

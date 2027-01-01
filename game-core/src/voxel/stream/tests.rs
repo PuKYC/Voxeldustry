@@ -1569,6 +1569,113 @@ fn neighbour_offsets_match_the_sorted_vec() {
     );
 }
 
+/// 预取项硬上限与缓存字节预算同时触发时：结果、请求与顺序不变，
+/// 超额邻块在 gather 按原邻键序现算，缓存只保留预算内前缀，诊断可见。
+#[test]
+fn bounded_prefetch_defers_excess_without_changing_authoritative_result() {
+    let key = chunk_key(14, 0, 4);
+
+    let mut baseline_registry = WorldFeatureRegistry::default();
+    baseline_registry
+        .register::<TreeFeature>()
+        .expect("注册测试物体");
+    let mut baseline = harness_with_registry(vec![Answer::Miss], baseline_registry);
+    baseline.upgrade(key);
+    baseline.settle_all();
+    let baseline_hash = baseline.content_hash(&key);
+
+    let record_bytes = std::mem::size_of::<ProposalRecord>();
+    let budget_bytes = record_bytes * 6; // 自身 + 前 5 个邻块
+    let mut registry = WorldFeatureRegistry::default();
+    registry.register::<TreeFeature>().expect("注册测试物体");
+    let mut harness = harness_with_setup(vec![Answer::Miss], |app| {
+        let mut config = app.world().resource::<VoxelStreamConfig>().clone();
+        config.max_neighbour_prefetch_items = 4;
+        config.max_proposal_cache_bytes = budget_bytes;
+        app.insert_resource(config);
+    });
+    harness.app.insert_resource(registry);
+    harness.upgrade(key);
+    harness.settle_all();
+
+    assert!(harness.volume().contains_chunk(&key), "请求不得丢失");
+    assert_eq!(
+        harness.reached().len(),
+        1,
+        "预算只约束预取/缓存，结算仍一次完成"
+    );
+    assert_eq!(
+        harness.content_hash(&key),
+        baseline_hash,
+        "权威结果必须与未限预算时完全一致"
+    );
+
+    let body = harness.body;
+    let world = harness.app.world();
+    let cache = world.resource::<ProposalCache>();
+    assert_eq!(cache.0.len(), 6, "只保留预算内的自身 + 5 个邻块");
+    assert!(cache.0.contains_key(&(body, key)));
+    for offset in NEIGHBOUR_OFFSETS.iter().take(5) {
+        let neighbour = chunk_key(key.x + offset.x, key.y + offset.y, key.z + offset.z);
+        assert!(
+            cache.0.contains_key(&(body, neighbour)),
+            "预算内按原邻键序保留前缀：{neighbour:?}"
+        );
+    }
+    let retained_bytes: usize = cache.0.values().map(|v| v.len() * record_bytes).sum();
+    assert!(retained_bytes <= budget_bytes);
+    assert_eq!(harness.stats().proposal_cache_bytes, retained_bytes);
+
+    let diagnostics = harness.stats().prefetch;
+    assert_eq!(diagnostics.admitted_items, 4, "批内唯一预取项受硬上限");
+    assert_eq!(
+        diagnostics.deferred_items, 22,
+        "其余 22 项延后到 gather 现算"
+    );
+    assert!(diagnostics.byte_limit_hits > 0, "缓存字节预算触发背压");
+    assert!(diagnostics.deferred_results > 0);
+    assert!(harness.stats().prefetch_backpressure_total > 0);
+}
+
+/// 零预取预算也必须按需算完所有邻块，不丢请求、不改变权威结果。
+#[test]
+fn zero_prefetch_budget_falls_back_to_on_demand() {
+    let key = chunk_key(15, 0, 4);
+
+    let mut baseline_registry = WorldFeatureRegistry::default();
+    baseline_registry
+        .register::<TreeFeature>()
+        .expect("注册测试物体");
+    let mut baseline = harness_with_registry(vec![Answer::Miss], baseline_registry);
+    baseline.upgrade(key);
+    baseline.settle_all();
+    let baseline_hash = baseline.content_hash(&key);
+
+    let mut registry = WorldFeatureRegistry::default();
+    registry.register::<TreeFeature>().expect("注册测试物体");
+    let mut harness = harness_with_setup(vec![Answer::Miss], |app| {
+        let mut config = app.world().resource::<VoxelStreamConfig>().clone();
+        config.max_neighbour_prefetch_items = 0;
+        config.max_proposal_cache_bytes = 0;
+        app.insert_resource(config);
+    });
+    harness.app.insert_resource(registry);
+    harness.upgrade(key);
+    harness.settle_all();
+
+    assert!(harness.volume().contains_chunk(&key));
+    assert_eq!(harness.reached().len(), 1);
+    assert_eq!(harness.content_hash(&key), baseline_hash);
+    assert!(
+        harness.app.world().resource::<ProposalCache>().0.is_empty(),
+        "零字节预算下不保留缓存"
+    );
+    let diagnostics = harness.stats().prefetch;
+    assert_eq!(diagnostics.admitted_items, 0);
+    assert_eq!(diagnostics.deferred_items, 26);
+    assert_eq!(harness.stats().proposal_cache_bytes, 0);
+}
+
 #[test]
 fn unload_before_settle_releases_staged_tree() {
     let key = chunk_key(13, 0, 3);

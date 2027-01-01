@@ -82,6 +82,9 @@ mod tests {
             pending_unloads: 1,
             render_groups: 6,
             staged: 8,
+            prefetch: Default::default(),
+            proposal_cache_bytes: 0,
+            prefetch_backpressure_total: 0,
         });
         app.insert_resource(ResidencyStats {
             render_chunks: 9,

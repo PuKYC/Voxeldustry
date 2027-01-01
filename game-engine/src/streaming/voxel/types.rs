@@ -457,19 +457,23 @@ mod tests {
     /// 包装层必须原样转发给内部 store，记录的每个字段都要一致。
     #[test]
     fn chunk_persistence_forwards_to_inner_store() {
-        /// 测试用 store：不论查询哪个块都返回同一条记录。
-        struct FixedStore(ChunkRecord);
+        struct FixedStore(Option<ChunkRecord>);
 
         impl StreamProvider<(BodyKey, ChunkKey)> for FixedStore {
             type Output = ChunkRecord;
 
             fn load(&self, _key: (BodyKey, ChunkKey)) -> LoadResult<ChunkRecord> {
-                LoadResult::Hit(self.0.clone())
+                self.0.clone().map_or(LoadResult::Miss, LoadResult::Hit)
+            }
+
+            fn commit(&mut self, key: (BodyKey, ChunkKey)) {
+                assert_eq!(key, (body(), chunk()));
+                self.0 = None;
             }
         }
 
         let record = content_record();
-        let persistence = ChunkPersistence(Box::new(FixedStore(record.clone())));
+        let mut persistence = ChunkPersistence(Box::new(FixedStore(Some(record.clone()))));
         let found = persistence.load((body(), chunk()));
         assert_eq!(found, LoadResult::Hit(record.clone()));
         let found = found.record().expect("命中时必须有记录");
@@ -477,5 +481,8 @@ mod tests {
         assert_eq!(found.content, record.content);
         assert_eq!(found.proposals, record.proposals);
         assert_eq!(found.entities, record.entities);
+        assert_eq!(persistence.load((body(), chunk())), LoadResult::Hit(record));
+        persistence.commit((body(), chunk()));
+        assert_eq!(persistence.load((body(), chunk())), LoadResult::Miss);
     }
 }
