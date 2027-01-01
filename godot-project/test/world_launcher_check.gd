@@ -10,6 +10,24 @@ const WORLD_SAVE := preload("res://bevy_client/world_save.gd")
 var failures := PackedStringArray()
 
 
+func _constant(name: StringName) -> Variant:
+	if not ClassDB.class_exists(&"BevyAppManager") \
+			or not ClassDB.class_has_integer_constant(&"BevyAppManager", name):
+		return null
+	return ClassDB.class_get_integer_constant(&"BevyAppManager", name)
+
+
+func _int_constant(name: StringName) -> int:
+	return int(_constant(name))
+
+
+func _magic_bytes(name: StringName) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	bytes.resize(8)
+	bytes.encode_s64(0, _int_constant(name))
+	return bytes
+
+
 class FakeClient extends Node:
 	var started: Array = []
 	var started_options: Array = []
@@ -86,18 +104,22 @@ func _initialize() -> void:
 
 func _run() -> void:
 	var base := "user://launcher-check-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
-	var contract: Dictionary = WORLD_SAVE.get_contract()
-	if not bool(contract.get("ok", false)):
+	var missing := PackedStringArray()
+	for name in WORLD_SAVE.REQUIRED_CONSTANTS:
+		if typeof(_constant(name)) != TYPE_INT:
+			missing.append(String(name))
+	if not missing.is_empty():
 		check(not ClassDB.class_exists(&"BevyAppManager")
 			and OS.get_environment("VOX_REQUIRE_SAVE_CONTRACT") != "1",
-			"loaded extension must expose the save contract: %s" % contract.get("error", ""))
-		_check_contract_unavailable(contract)
+			"loaded extension must expose the save contract constants: %s"
+				% ", ".join(missing))
+		_check_contract_unavailable()
 		_check_main_entry()
 		_check_development_mode(base)
 		await _check_world_game(base)
 		_finish(base)
 		return
-	check(contract.is_read_only(), "save contract is immutable")
+	_check_save_constants()
 	var save_root := base.path_join("worlds")
 	var existing_package := _write_save(save_root.path_join("Existing.save"),
 		_snapshot_bytes(7), [PackedByteArray([10, 20, 30]), PackedByteArray([40, 50])])
@@ -129,10 +151,19 @@ func _finish(base: String) -> void:
 	quit(0 if failures.is_empty() else 1)
 
 
-func _check_contract_unavailable(contract: Dictionary) -> void:
-	check(not bool(contract.get("ok", true))
-		and int(contract.get("error_code", OK)) == ERR_UNAVAILABLE,
-		"missing extension contract reports ERR_UNAVAILABLE")
+func _check_save_constants() -> void:
+	for name in WORLD_SAVE.REQUIRED_CONSTANTS:
+		check(typeof(_constant(name)) == TYPE_INT,
+			"native BevyAppManager registers save constant %s" % name)
+	check(_int_constant(&"SNAPSHOT_VERSION") >= 0
+		and _int_constant(&"MAX_PACKET_BYTES") > 0
+		and _int_constant(&"MAX_CHUNKS") > 0
+		and _int_constant(&"MAX_CHUNK_BYTES") > 0
+		and _int_constant(&"MAX_GLOBAL_BYTES") > 0,
+		"native save constants are valid")
+
+
+func _check_contract_unavailable() -> void:
 	var path := "user://contract-unavailable.save"
 	for result in [
 		WORLD_SAVE.parse_package(PackedByteArray([1])),
@@ -160,12 +191,11 @@ func _write_file(path: String, data: PackedByteArray) -> bool:
 
 
 func _snapshot_bytes(tick: int, version: int = -1) -> PackedByteArray:
-	var contract := WORLD_SAVE.get_contract()
 	if version < 0:
-		version = int(contract["snapshot_version"])
+		version = _int_constant(&"SNAPSHOT_VERSION")
 	var bytes := PackedByteArray()
 	bytes.resize(18)
-	var magic := String(contract["snapshot_magic"]).to_ascii_buffer()
+	var magic := _magic_bytes(&"SNAPSHOT_MAGIC")
 	for index in 8:
 		bytes[index] = magic[index]
 	bytes[8] = version & 0xFF
@@ -184,7 +214,7 @@ func _append_u32_le(bytes: PackedByteArray, value: int) -> void:
 
 func _package_bytes(global_snapshot: PackedByteArray, chunks: Array) -> PackedByteArray:
 	var out := PackedByteArray()
-	out.append_array(String(WORLD_SAVE.get_contract()["package_magic"]).to_ascii_buffer())
+	out.append_array(_magic_bytes(&"PACKAGE_MAGIC"))
 	_append_u32_le(out, global_snapshot.size())
 	out.append_array(global_snapshot)
 	_append_u32_le(out, chunks.size())
@@ -560,18 +590,18 @@ func _check_world_save(base: String) -> void:
 		"truncated package is rejected")
 	check(not bool(WORLD_SAVE.parse_package(
 		_package_bytes(_snapshot_bytes(
-			1, int(WORLD_SAVE.get_contract()["snapshot_version"]) + 1), [chunk_a])).get("ok", false)),
+			1, _int_constant(&"SNAPSHOT_VERSION") + 1), [chunk_a])).get("ok", false)),
 		"non-current global snapshot is rejected")
 	var oversized_chunk := PackedByteArray()
-	oversized_chunk.resize(int(WORLD_SAVE.get_contract()["max_chunk_bytes"]) + 1)
+	oversized_chunk.resize(_int_constant(&"MAX_CHUNK_BYTES") + 1)
 	check(not bool(WORLD_SAVE.build_package(global_one, [oversized_chunk]).get("ok", false)),
-		"chunk over 1 MiB is rejected")
+		"chunk over native max chunk bytes is rejected")
 	check(not bool(WORLD_SAVE.build_package(global_one, [PackedByteArray()]).get("ok", false)),
 		"empty chunk is rejected")
 	var oversized_global := PackedByteArray()
-	oversized_global.resize(int(WORLD_SAVE.get_contract()["max_global_bytes"]) + 1)
+	oversized_global.resize(_int_constant(&"MAX_GLOBAL_BYTES") + 1)
 	check(not bool(WORLD_SAVE.build_package(oversized_global, []).get("ok", false)),
-		"global snapshot over 1 MiB is rejected")
+		"global snapshot over native max global bytes is rejected")
 	check(not bool(WORLD_SAVE.write_package("res://bad.save", package_two).get("ok", false))
 		and not bool(WORLD_SAVE.read_package("user://../bad.save").get("ok", false)),
 		"world_save rejects paths outside user://")

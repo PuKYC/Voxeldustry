@@ -111,6 +111,52 @@ impl INode for BevyAppManager {
     }
 }
 
+const fn save_limit(value: usize) -> i64 {
+    assert!(value > 0 && value <= i64::MAX as usize);
+    value as i64
+}
+
+// Godot 类常量仅支持整数。新增类型必须显式定义无损转换。
+macro_rules! save_constant {
+    ([u8; 8], $value:expr) => {
+        i64::from_le_bytes($value)
+    };
+    (u16, $value:expr) => {
+        $value as i64
+    };
+    (usize, $value:expr) => {
+        save_limit($value)
+    };
+}
+
+macro_rules! register_save_constants {
+    ($($name:ident: $ty:tt = $value:expr;)*) => {
+        #[godot_api(secondary)]
+        impl BevyAppManager {
+            $(
+                #[constant]
+                const $name: i64 = save_constant!($ty, game_core::bevy_backend::compiled_survival::packet::$name);
+            )*
+        }
+
+        #[test]
+        fn save_constants_round_trip() {
+            $(
+                let original = game_core::bevy_backend::compiled_survival::packet::$name;
+                let exported = BevyAppManager::$name;
+                register_save_constants!(@check $ty, exported, original);
+            )*
+        }
+    };
+    (@check [u8; 8], $exported:ident, $original:ident) => {
+        assert_eq!($exported.to_le_bytes(), $original);
+    };
+    (@check $ty:ty, $exported:ident, $original:ident) => {
+        assert_eq!(<$ty>::try_from($exported), Ok($original));
+    };
+}
+game_core::world_save_constants!(register_save_constants);
+
 #[godot_api]
 impl BevyAppManager {
     #[signal]
@@ -176,12 +222,6 @@ impl BevyAppManager {
                 seed,
             }),
         );
-    }
-
-    /// 编译生存存档包协议契约（包/快照魔数、版本与大小限额），Rust 为唯一来源。
-    #[func]
-    fn get_world_save_contract() -> VarDictionary {
-        presentation_bridge::world_save_contract_to_variant()
     }
 
     /// 恢复由 Godot 读取的快照；冻结定义与参数全部来自存档，不读取当前内容包。

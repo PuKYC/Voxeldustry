@@ -60,6 +60,9 @@ func run() -> void:
 		"pause_bevy", "request_stop", "stop_bevy", "is_bevy_running",
 	]:
 		_check(_manager.has_method(method), "native node exposes %s()" % method)
+	for constant in WORLD_SAVE.REQUIRED_CONSTANTS:
+		_check(ClassDB.class_has_integer_constant(&"BevyAppManager", constant),
+			"BevyAppManager registers native save constant %s" % constant)
 	_check(not _manager.has_method("start_bevy_compiled_survival"),
 		"native node no longer exposes legacy start_bevy_compiled_survival()")
 	if not _failures.is_empty():
@@ -523,17 +526,17 @@ func _valid_snapshot(bytes: PackedByteArray, label: String) -> bool:
 			label, parsed.get("error", "?")])
 	var global: PackedByteArray = parsed.get("global", PackedByteArray())
 	var magic_ok := global.size() >= 18 \
-		and global.slice(0, 8).get_string_from_ascii() == String(
-			WORLD_SAVE.get_contract()["snapshot_magic"])
+		and global.decode_s64(0) == ClassDB.class_get_integer_constant(
+			&"BevyAppManager", &"SNAPSHOT_MAGIC")
 	var version := -1
 	if global.size() >= 10:
 		version = int(global[8]) | (int(global[9]) << 8)
 	var chunks: Array = parsed.get("chunks", [])
-	return _check(magic_ok and version == int(
-			WORLD_SAVE.get_contract()["snapshot_version"]),
+	var snapshot_version := ClassDB.class_get_integer_constant(
+		&"BevyAppManager", &"SNAPSHOT_VERSION")
+	return _check(magic_ok and version == snapshot_version,
 		"%s is VXWORLD1 package with v%d snapshot (%d bytes, %d chunks)" % [
-			label, int(WORLD_SAVE.get_contract()["snapshot_version"]),
-			bytes.size(), chunks.size()])
+			label, snapshot_version, bytes.size(), chunks.size()])
 
 
 func _snapshot_tick(bytes: PackedByteArray) -> int:

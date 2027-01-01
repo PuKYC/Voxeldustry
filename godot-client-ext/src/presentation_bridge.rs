@@ -22,10 +22,6 @@ use godot::builtin::{
 };
 use godot::prelude::*;
 
-use game_core::bevy_backend::compiled_survival::packet::{
-    MAX_CHUNKS, MAX_CHUNK_BYTES, MAX_GLOBAL_BYTES, MAX_PACKET_BYTES, PACKAGE_MAGIC, SNAPSHOT_MAGIC,
-    SNAPSHOT_VERSION,
-};
 use game_core::diagnostics::{MemoryPressure, ResidencyStats, StreamingDiagnostics};
 use game_core::input::control::InputSourceId;
 use game_core::input::raw::RawInputFrame;
@@ -41,22 +37,6 @@ use game_core::spec::SessionTables;
 use game_core::static_data::item;
 use game_core::static_data::ObjectTables;
 use game_core::voxel::StreamStats;
-
-/// 编译生存存档包协议契约 → `Dictionary`，字段值全部来自 Rust 常量。
-pub fn world_save_contract_to_variant() -> VarDictionary {
-    let mut out = VarDictionary::new();
-    out.set("package_magic", PACKAGE_MAGIC);
-    out.set(
-        "snapshot_magic",
-        std::str::from_utf8(SNAPSHOT_MAGIC).unwrap_or_default(),
-    );
-    out.set("snapshot_version", i64::from(SNAPSHOT_VERSION));
-    out.set("max_package_bytes", MAX_PACKET_BYTES as i64);
-    out.set("max_chunks", MAX_CHUNKS as i64);
-    out.set("max_chunk_bytes", MAX_CHUNK_BYTES as i64);
-    out.set("max_global_bytes", MAX_GLOBAL_BYTES as i64);
-    out
-}
 
 /// 动作表 → `Array[Dictionary]`，每项 `{ name, bit, channel? }`。
 ///
