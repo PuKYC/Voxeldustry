@@ -1786,8 +1786,8 @@ fn body_entity(index: Option<&StableEntityIndex>, body: BodyKey) -> Option<Entit
 pub mod compiled;
 pub(crate) use compiled::install_memory_stream;
 pub use compiled::{
-    install_compiled_stream_slot, save_compiled_stream, CompiledStreamSaveStatus,
-    CompiledStreamSlot,
+    install_compiled_stream_slot, save_compiled_stream, CompiledStreamEditBudget,
+    CompiledStreamSaveStatus, CompiledStreamSlot,
 };
 
 #[cfg(test)]

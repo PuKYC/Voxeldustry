@@ -248,6 +248,14 @@ impl UnloadedVoxelEdits {
             .iter()
             .map(|(&key, bytes)| (key, bytes.as_slice()))
     }
+
+    /// 已保留编辑的实际载荷总字节数；溢出返回 `None`。
+    #[must_use]
+    pub fn checked_payload_bytes(&self) -> Option<usize> {
+        self.entries
+            .values()
+            .try_fold(0usize, |total, bytes| total.checked_add(bytes.len()))
+    }
 }
 
 fn corrupt(reason: impl Into<String>) -> CheckpointError {

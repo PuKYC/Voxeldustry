@@ -7,22 +7,24 @@
 //!   [`SurvivalSlot`]，卸载批次成功写入槽位后才转存编辑；
 //! - [`install_memory_stream`]：不绑定 `SurvivalSlot`，卸载成功仅把编辑保留在
 //!   [`UnloadedVoxelEdits`] 中，由宿主主动导出快照；内存模式不受单批
-//!   `MAX_MODULE_PAYLOAD_BYTES` 总字节上限约束。
+//!   `MAX_MODULE_PAYLOAD_BYTES` 总字节上限约束，但仍受索引载荷硬预算约束。
 //!
 //! 两者安装后共用同一个 `CompiledStreamSlot` 卸载/重载流程，由 `Last` 的独占
 //! 系统在完整步边界处理 [`PendingUnloads`] 以及正常退出自动保存：
 //!
 //! 1. 筛掉重新请求（`DemandQueue` / `ResidencyTable`）与驻留锁定（`resident_chunks`）
 //!    的区块，保留它们的 pending；
-//! 2. 预采集所有即将卸载活区块的编辑字节，并按 `MAX_MODULE_PAYLOAD_BYTES` 限额；
+//! 2. 预采集所有即将卸载活区块的编辑字节，并按
+//!    [`CompiledStreamEditBudget`]（默认引用世界传输包上限，按已保留与本批新增
+//!    实际载荷 checked 累计）限额；
 //! 3. 对整批（含同一帧的 BackendShutdown / AppExit::Success 自动保存）只调用一次
 //!    `slot.save(world)`（同代提交活区块）；
 //! 4. 保存成功后在同一独占系统里把编辑字节转存到 [`UnloadedVoxelEdits`] 并释放
 //!    对应体素；**不发**旧 `ChunkWillUnload` 消息，不销毁旧实体；同步维护
 //!    `RegionIndex` 计数/末块 `WorldChunkUnloading`，并通知驻留层 reached 降回 None；
 //! 5. 保存失败、运行时故障、只读/副本、World 未绑定、缺少
-//!    [`VoxelCheckpointConfig`] 或缺少 [`UnloadedVoxelEdits`] 索引时保留全部 pending
-//!    与活区块，并把错误写入 [`CompiledStreamSaveStatus`] 与日志。
+//!    [`VoxelCheckpointConfig`]、缺少 [`UnloadedVoxelEdits`] 索引或超出编辑预算时
+//!    保留全部 pending 与活区块，并把错误写入 [`CompiledStreamSaveStatus`] 与日志。
 //!
 //! 新版读路径只从 [`UnloadedVoxelEdits`] 安装（成功后才移除，失败阻止生成），
 //! 未命中索引只生成；完全不读取旧 `ChunkPersistence` 注入源，也不发送旧
@@ -42,6 +44,7 @@ use game_engine::snapshot::MAX_MODULE_PAYLOAD_BYTES;
 use game_engine::streaming::{DemandQueue, PendingUnloadCandidate, PendingUnloads};
 use game_engine::voxel::{ChunkKey, VoxVolume, VoxelDirtySet, VoxelInterner};
 
+use crate::bevy_backend::compiled_survival::packet::MAX_PACKET_BYTES;
 use crate::simulation_rules::checkpoint::{UnloadedVoxelEdits, VoxelCheckpointConfig};
 use crate::simulation_rules::slot::SurvivalSlot;
 use crate::world::chunk::{region_of, RegionIndex, WorldChunkConfig, WorldChunkUnloading};
@@ -61,6 +64,32 @@ pub struct CompiledStreamSlot {
 impl CompiledStreamSlot {
     fn is_memory(&self) -> bool {
         self.slot.is_none()
+    }
+}
+
+/// 已卸载编辑索引的硬预算（已保留条目与本批新增编辑的实际载荷字节总和）。
+///
+/// 默认复用世界传输包上限，不另写协议常量；可通过替换该资源调整并重试。
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompiledStreamEditBudget {
+    /// 允许保留在 [`UnloadedVoxelEdits`] 中的最大实际载荷字节数。
+    pub max_payload_bytes: usize,
+}
+
+impl CompiledStreamEditBudget {
+    /// 默认与现有世界传输包上限保持一致。
+    pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = MAX_PACKET_BYTES;
+
+    /// 构造显式预算。
+    #[must_use]
+    pub const fn new(max_payload_bytes: usize) -> Self {
+        Self { max_payload_bytes }
+    }
+}
+
+impl Default for CompiledStreamEditBudget {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_MAX_PAYLOAD_BYTES)
     }
 }
 
@@ -102,6 +131,7 @@ fn install_compiled_stream(app: &mut App, slot: Option<SurvivalSlot>) -> Result<
     }
     app.init_resource::<UnloadedVoxelEdits>()
         .init_resource::<CompiledStreamSaveStatus>()
+        .init_resource::<CompiledStreamEditBudget>()
         .insert_resource(CompiledStreamSlot { slot })
         .add_systems(Last, persist_compiled_unloads);
     Ok(())
@@ -358,8 +388,19 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
             };
             let index = world.get_resource::<StableEntityIndex>();
             let dirty = world.get_resource::<VoxelDirtySet>();
+            let edits_index = world.get_resource::<UnloadedVoxelEdits>();
+            let budget = world
+                .get_resource::<CompiledStreamEditBudget>()
+                .copied()
+                .unwrap_or_default();
+            let mut payload_total = match edits_index {
+                Some(edits) => edits
+                    .checked_payload_bytes()
+                    .ok_or_else(|| "已保留卸载编辑字节总量溢出".to_string())?,
+                None => 0,
+            };
             let mut collected = BTreeMap::new();
-            let mut edited_total = 0usize;
+            let mut batch_bytes = 0usize;
             for candidate in &eligible {
                 let pair = *candidate.key();
                 let (body, key) = pair;
@@ -376,14 +417,28 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
                 let bytes = if edited {
                     let bytes = export_chunk(volume, key, interner.inner())
                         .ok_or_else(|| "无法导出待卸载区块的编辑字节".to_string())?;
-                    edited_total = edited_total
-                        .checked_add(bytes.len())
-                        .ok_or_else(|| "待卸载编辑字节总量溢出".to_string())?;
-                    // 槽位模式受单个快照模块负载上限约束；内存模式由宿主分段导出，
-                    // 卸载批次不受该上限约束，避免超过 256 KiB 的编辑永远无法卸载。
-                    if !memory_stream && edited_total > MAX_MODULE_PAYLOAD_BYTES {
+                    // 槽位的单批快照上限独立于长期保留的卸载索引预算。
+                    if !memory_stream {
+                        batch_bytes = batch_bytes
+                            .checked_add(bytes.len())
+                            .ok_or_else(|| "待卸载编辑字节总量溢出".to_string())?;
+                        if batch_bytes > MAX_MODULE_PAYLOAD_BYTES {
+                            return Err(format!(
+                                "待卸载编辑字节总量 {batch_bytes} 超过上限 {MAX_MODULE_PAYLOAD_BYTES}"
+                            ));
+                        }
+                    }
+                    let replaced_len = edits_index
+                        .and_then(|edits| edits.get(body, key))
+                        .map_or(0, <[u8]>::len);
+                    payload_total = payload_total
+                        .checked_sub(replaced_len)
+                        .and_then(|total| total.checked_add(bytes.len()))
+                        .ok_or_else(|| "卸载编辑字节总量溢出".to_string())?;
+                    if payload_total > budget.max_payload_bytes {
                         return Err(format!(
-                            "待卸载编辑字节总量 {edited_total} 超过上限 {MAX_MODULE_PAYLOAD_BYTES}"
+                            "卸载编辑索引已保留与本批新增字节总量 {payload_total} 超过硬预算 {}",
+                            budget.max_payload_bytes
                         ));
                     }
                     Some(bytes)
@@ -391,6 +446,12 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
                     None
                 };
                 collected.insert(pair, bytes);
+            }
+            if payload_total > budget.max_payload_bytes {
+                return Err(format!(
+                    "卸载编辑索引已保留与本批新增字节总量 {payload_total} 超过硬预算 {}",
+                    budget.max_payload_bytes
+                ));
             }
             Ok(collected)
         })();
@@ -1526,6 +1587,105 @@ mod tests {
                 "退出保存失败不得报告成功"
             );
             assert_eq!(disk_generation(&root), None);
+        }
+    }
+
+    #[test]
+    fn compiled_edit_budget_rejects_transfer_and_retries_after_budget_raises() {
+        let temp = temp_root("edit-budget");
+        let root = temp.0.clone();
+        let first_key = ChunkKey::new(14, 0, 0);
+        let second_key = ChunkKey::new(15, 0, 0);
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, first_key, 31);
+        install_edit(&mut app, entity, body, second_key, 32);
+        let first = volume_export(&app, entity, first_key);
+        let second = volume_export(&app, entity, second_key);
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+
+        demote(&mut app, body, first_key);
+        last(&mut app);
+        assert_eq!(disk_generation(&root), Some(1));
+        assert_eq!(
+            app.world()
+                .resource::<UnloadedVoxelEdits>()
+                .get(body, first_key),
+            Some(first.as_slice())
+        );
+
+        let total = first.len() + second.len();
+        app.world_mut()
+            .insert_resource(CompiledStreamEditBudget::new(total - 1));
+        demote(&mut app, body, second_key);
+        last(&mut app);
+        assert_eq!(disk_generation(&root), Some(1), "超预算不得推进槽位代次");
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .contains_key(&(body, second_key)));
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&second_key));
+        {
+            let edits = app.world().resource::<UnloadedVoxelEdits>();
+            assert_eq!(
+                edits.get(body, first_key),
+                Some(first.as_slice()),
+                "既有已保留编辑不得在拒绝时丢失"
+            );
+            assert!(edits.get(body, second_key).is_none());
+            assert_eq!(edits.len(), 1);
+        }
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 1);
+        assert_eq!(app.world().resource::<StreamStats>().pending_unloads, 1);
+        assert!(will_unloads(&mut app).is_empty());
+        assert!(
+            game_engine::simulation::state(app.world())
+                .expect("SimulationState")
+                .fault()
+                .is_none(),
+            "预算拒绝必须可重试而不是永久故障"
+        );
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 1);
+            assert_eq!(status.last_generation, Some(1));
+            assert!(status
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("硬预算") && message.contains("超过")));
+        }
+
+        app.world_mut()
+            .insert_resource(CompiledStreamEditBudget::new(total));
+        last(&mut app);
+        assert_eq!(disk_generation(&root), Some(2));
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&second_key));
+        {
+            let edits = app.world().resource::<UnloadedVoxelEdits>();
+            assert_eq!(edits.get(body, first_key), Some(first.as_slice()));
+            assert_eq!(edits.get(body, second_key), Some(second.as_slice()));
+        }
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 2);
+        assert_eq!(app.world().resource::<StreamStats>().pending_unloads, 0);
+        assert!(will_unloads(&mut app).is_empty());
+        {
+            let status = app.world().resource::<CompiledStreamSaveStatus>();
+            assert_eq!(status.saves, 2);
+            assert_eq!(status.last_generation, Some(2));
+            assert!(status.last_error.is_none());
         }
     }
 
