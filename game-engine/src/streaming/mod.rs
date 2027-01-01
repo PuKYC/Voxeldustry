@@ -9,10 +9,12 @@
 
 pub mod demand;
 pub mod keyed_state;
+pub mod provider;
 pub mod work_queue;
 
 pub use demand::{DemandRequest, DemandSlot, PartitionDemand, ProviderId, RequestGeneration};
 pub use keyed_state::{ContentState, KeyedStateTable, StateError, StateSlot, WorkState};
+pub use provider::{LoadResult, StreamProvider};
 pub use work_queue::DemandQueue;
 
 /// 体素流式数据模型；仅 `feature = "voxel"` 时编译。

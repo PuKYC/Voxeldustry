@@ -419,8 +419,8 @@ mod tests {
         BodyRef, ChunkAnchor, ChunkReached, LogicPos, Observer, ResidencyTable,
     };
     use game_engine::save::{PersistPlugin, SaveConfig, SavePlugin, SaveStore};
-    use game_engine::streaming::voxel::{ChunkPersistence, GenState, StoreLookup};
-    use game_engine::streaming::KeyedStateTable;
+    use game_engine::streaming::voxel::{ChunkPersistence, GenState};
+    use game_engine::streaming::{KeyedStateTable, LoadResult, StreamProvider};
     use game_engine::voxel::{chunk_key, VoxVolume};
 
     use crate::input::control::LocalPlayer;
@@ -606,10 +606,10 @@ mod tests {
         );
         let lookup = world
             .resource::<ChunkPersistence>()
-            .lookup(BodyKey::new(StableEntityId(1)), chunk_key(0, 0, 0));
+            .load((BodyKey::new(StableEntityId(1)), chunk_key(0, 0, 0)));
         assert_eq!(
             lookup,
-            StoreLookup::Miss,
+            LoadResult::Miss,
             "默认 ChunkPersistence 必须是 Miss"
         );
 

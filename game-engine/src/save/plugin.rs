@@ -1,8 +1,8 @@
-//! 存档接线：后台 IO 线程 + `ChunkStore` 实现（《存档格式规格》§5.1、§7）。
+//! 存档接线：后台 IO 线程 + 通用 `StreamProvider` 实现（《存档格式规格》§5.1、§7）。
 //!
 //! 本模块把 [`super::store`] 的纯文件 IO 接入 Bevy：
 //!
-//! - [`SaveStore`] 是资源，实现 [`crate::streaming::voxel::ChunkStore`]；`lookup` **只查表、
+//! - [`SaveStore`] 是资源，实现 [`crate::streaming::StreamProvider`]；`lookup` **只查表、
 //!   不阻塞、不做 IO**，返回 `Hit` / `Miss` / `Pending` / `Failed`（§7）；
 //! - 真正的磁盘读写在**一条** `std::thread` 里（不是 `IoTaskPool`），请求/结果都走
 //!   `crossbeam_channel`；`stop` 通道 + `Drop` 里 join，退出时不留 detached 线程；
@@ -58,7 +58,8 @@ use super::store::{prune_empty_body_dir, read_region, remove_region, write_regio
 use super::RegionFile;
 use crate::body_key::BodyKey;
 use crate::residency::GameTickSet;
-use crate::streaming::voxel::{ChunkRecord, ChunkStore, RecordError, StoreLookup};
+use crate::streaming::voxel::{ChunkRecord, RecordError};
+use crate::streaming::{LoadResult, StreamProvider};
 
 /// 一个 chunk 的稳定标识（全局唯一：体 + 体局部块坐标）。
 type ChunkId = (BodyKey, ChunkKey);
@@ -251,7 +252,7 @@ impl std::error::Error for QuiesceError {}
 
 /// 存档资源：内存缓冲 + 在途状态 + 后台 IO 线程句柄。
 ///
-/// 作为 `Resource` 插入；[`ChunkStore`] 的 `lookup` 可以给流式层直接同步调用。
+/// 作为 `Resource` 插入；[`StreamProvider`] 的 `lookup` 可以给流式层直接同步调用。
 ///
 /// # 删除语义（墓碑）
 ///
@@ -491,36 +492,36 @@ impl SaveStore {
         Ok(version)
     }
 
-    /// `ChunkStore::lookup` 的实现（§7）。
+    /// `StreamProvider::load` 的实现（§7）。
     ///
     /// 只查内存、不阻塞：缓冲 → 墓碑 → 已回结果 → 已确认 Miss → 显式失败 → 在途 →
     /// 新请求。失败不会自动重试，调用 [`SaveStore::retry_read`] 后才重新发读请求。
-    pub fn lookup(&self, body: BodyKey, key: ChunkKey) -> StoreLookup {
+    pub fn lookup(&self, body: BodyKey, key: ChunkKey) -> LoadResult<ChunkRecord> {
         let id = (body, key);
         let mut state = self.state();
 
         if let Some(record) = state.buffer.get(&id) {
-            return StoreLookup::Hit(record.clone());
+            return LoadResult::Hit(record.clone());
         }
         // 墓碑优先于任何缓存：删除过、还没落盘的块也不能把旧内容交回去。
         if state.tombstones.contains(&id) {
-            return StoreLookup::Miss;
+            return LoadResult::Miss;
         }
         // 磁盘命中是一次性交付：记录交给调用方，不在内存里留副本。
         if let Some(record) = state.ready.remove(&id) {
-            return StoreLookup::Hit(record);
+            return LoadResult::Hit(record);
         }
         if state.misses.contains(&id) {
-            return StoreLookup::Miss;
+            return LoadResult::Miss;
         }
         if let Some(failure) = state.failed_reads.get(&id) {
-            return StoreLookup::Failed {
+            return LoadResult::Failed {
                 path: failure.path.clone(),
                 reason: failure.reason.clone(),
             };
         }
         if state.in_flight_reads.contains_key(&id) {
-            return StoreLookup::Pending;
+            return LoadResult::Pending;
         }
 
         // 真实后台线程已经退出：立刻显式失败，不能等超时后落成 Miss。
@@ -553,7 +554,7 @@ impl SaveStore {
                 return failed_lookup(&mut state, id, failure);
             }
         }
-        StoreLookup::Pending
+        LoadResult::Pending
     }
 
     /// 清除该块缓存的读取失败，让下一次 [`SaveStore::lookup`] 重新发起后台读。
@@ -727,8 +728,10 @@ impl SaveStore {
     }
 }
 
-impl ChunkStore for SaveStore {
-    fn lookup(&self, body: BodyKey, key: ChunkKey) -> StoreLookup {
+impl StreamProvider<(BodyKey, ChunkKey)> for SaveStore {
+    type Output = ChunkRecord;
+
+    fn load(&self, (body, key): (BodyKey, ChunkKey)) -> LoadResult<ChunkRecord> {
         SaveStore::lookup(self, body, key)
     }
 }
@@ -765,8 +768,12 @@ struct ReadFailure {
 }
 
 /// 把一块记成显式读取失败，并返回对应的 `lookup` 结果（不写入 `misses`）。
-fn failed_lookup(state: &mut StoreState, id: ChunkId, failure: ReadFailure) -> StoreLookup {
-    let lookup = StoreLookup::Failed {
+fn failed_lookup(
+    state: &mut StoreState,
+    id: ChunkId,
+    failure: ReadFailure,
+) -> LoadResult<ChunkRecord> {
+    let lookup = LoadResult::Failed {
         path: failure.path.clone(),
         reason: failure.reason.clone(),
     };
@@ -1289,7 +1296,7 @@ mod tests {
     use crate::identity::StableEntityId;
     use crate::save::store::write_region as write_region_to_disk;
     use crate::save::{RegionFile, SavePaths};
-    use crate::streaming::voxel::StoreLookup;
+    use crate::streaming::LoadResult;
 
     use super::*;
 
@@ -1411,9 +1418,9 @@ mod tests {
         let store = SaveStore::new(config(&dir));
 
         // 第一次问：还没读，必须 Pending（lookup 不做 IO）。
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         // 同 tick 再问：仍 Pending，不重复发请求。
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         assert_eq!(store.stats().in_flight_reads, 1);
 
         let report = pump(&store);
@@ -1421,7 +1428,7 @@ mod tests {
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(store.stats().in_flight_reads, 0);
 
-        assert_eq!(store.lookup(b, k), StoreLookup::Hit(record(7)));
+        assert_eq!(store.lookup(b, k), LoadResult::Hit(record(7)));
     }
 
     #[test]
@@ -1431,13 +1438,13 @@ mod tests {
         let b = body(1);
         let k = key(0, 0, 0);
 
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         let report = pump(&store);
         assert_eq!(report.applied, vec![(b, k)]);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
 
         // Miss 在本会话内缓存，不再发 IO（§7）。
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        assert_eq!(store.lookup(b, k), LoadResult::Miss);
         assert_eq!(store.stats().known_misses, 1);
         assert_eq!(store.stats().in_flight_reads, 0);
 
@@ -1453,7 +1460,7 @@ mod tests {
 
         // 写入同一块后 Miss 缓存失效，缓冲直接命中。
         store.write(b, k, record(3)).expect("写缓冲");
-        assert_eq!(store.lookup(b, k), StoreLookup::Hit(record(3)));
+        assert_eq!(store.lookup(b, k), LoadResult::Hit(record(3)));
     }
 
     #[test]
@@ -1469,7 +1476,7 @@ mod tests {
         store.write(b, k, record(2)).expect("写缓冲");
 
         // 缓冲命中：直接 Hit，不发 IO（旧档还在磁盘上）。
-        assert_eq!(store.lookup(b, k), StoreLookup::Hit(record(2)));
+        assert_eq!(store.lookup(b, k), LoadResult::Hit(record(2)));
         let on_disk = read_region(&SavePaths::new(dir.path()), b, k)
             .expect("读磁盘")
             .expect("旧档存在");
@@ -1483,9 +1490,9 @@ mod tests {
         assert_eq!(store.stats().buffered, 0);
 
         // 现在从磁盘读回新内容。
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         pump(&store);
-        assert_eq!(store.lookup(b, k), StoreLookup::Hit(record(2)));
+        assert_eq!(store.lookup(b, k), LoadResult::Hit(record(2)));
     }
 
     #[test]
@@ -1656,7 +1663,7 @@ mod tests {
         let b = body(1);
         let k = key(0, 0, 0);
 
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         for _ in 0..3 {
             store.on_tick();
         }
@@ -1674,7 +1681,7 @@ mod tests {
         assert!(report.failures[0].reason.contains("timeout"));
         // 超时是显式失败，不是确认不存在的 Miss。
         match store.lookup(b, k) {
-            StoreLookup::Failed { path, reason } => {
+            LoadResult::Failed { path, reason } => {
                 assert_eq!(path, SavePaths::new(dir.path()).region(b, k));
                 assert!(reason.contains("timeout"));
             }
@@ -1687,7 +1694,7 @@ mod tests {
         // 显式重试后才重新发读请求；offline 测试替身继续走 Pending。
         assert!(store.retry_read(b, k));
         assert_eq!(store.stats().failed_reads, 0);
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
     }
 
     #[test]
@@ -1700,7 +1707,7 @@ mod tests {
         let b = body(1);
         let k = key(0, 0, 0);
 
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         store.on_tick();
         assert_eq!(store.poll().timed_out, 1, "先超时，清掉在途登记");
 
@@ -1721,7 +1728,7 @@ mod tests {
 
         // 显式重试后旧代次仍被丢弃，新代次才生效。
         assert!(store.retry_read(b, k));
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         sender
             .send(WorkerResult::Read(ReadResult {
                 body: b,
@@ -1731,7 +1738,7 @@ mod tests {
             }))
             .expect("结果通道还开着");
         assert_eq!(store.poll().dropped, 1, "重试后旧 epoch 仍然迟到");
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
     }
 
     #[test]
@@ -1742,7 +1749,7 @@ mod tests {
         let k = key(0, 0, 0);
         let path = SavePaths::new(dir.path()).region(b, k);
 
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         sender
             .send(WorkerResult::Read(ReadResult {
                 body: b,
@@ -1763,7 +1770,7 @@ mod tests {
 
         assert_eq!(
             store.lookup(b, k),
-            StoreLookup::Failed {
+            LoadResult::Failed {
                 path: path.clone(),
                 reason: "corrupt region".to_string(),
             },
@@ -1775,7 +1782,7 @@ mod tests {
 
         assert!(store.retry_read(b, k));
         assert!(!store.retry_read(b, k), "没有失败记录时返回 false");
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending, "重试会重新发读");
+        assert_eq!(store.lookup(b, k), LoadResult::Pending, "重试会重新发读");
 
         sender
             .send(WorkerResult::Read(ReadResult {
@@ -1787,7 +1794,7 @@ mod tests {
             .expect("结果通道还开着");
         let report = store.poll();
         assert!(report.failures.is_empty(), "{:?}", report.failures);
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        assert_eq!(store.lookup(b, k), LoadResult::Miss);
         assert_eq!(store.stats().known_misses, 1);
         assert_eq!(store.stats().failed_reads, 0);
     }
@@ -1809,14 +1816,14 @@ mod tests {
         fs::write(&path, &damaged).expect("写坏主文件");
 
         let store = SaveStore::new(config(&dir));
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         let report = pump(&store);
         assert_eq!(report.failures.len(), 1, "损坏必须报 SaveFailed");
         assert_eq!(report.failures[0].chunk, Some((b, k)));
         assert_eq!(report.failures[0].path, path);
         assert!(!report.failures[0].reason.is_empty());
         match store.lookup(b, k) {
-            StoreLookup::Failed {
+            LoadResult::Failed {
                 path: error_path,
                 reason,
             } => {
@@ -1833,10 +1840,10 @@ mod tests {
         fs::write(&path, &good).expect("恢复主文件");
         assert!(store.lookup(b, k).is_failed(), "未重试前仍保持失败");
         assert!(store.retry_read(b, k));
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         let report = pump(&store);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
-        assert_eq!(store.lookup(b, k), StoreLookup::Hit(record(4)));
+        assert_eq!(store.lookup(b, k), LoadResult::Hit(record(4)));
     }
 
     #[test]
@@ -1890,7 +1897,7 @@ mod tests {
 
         // 请求顺序与键序相反。
         for k in [key(0, 0, 3), key(0, 0, 1), key(0, 0, 2)] {
-            assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+            assert_eq!(store.lookup(b, k), LoadResult::Pending);
         }
         // 结果到达顺序也打乱（epoch 与请求顺序对应）。
         for (epoch, k) in [(2u64, key(0, 0, 2)), (0, key(0, 0, 3)), (1, key(0, 0, 1))] {
@@ -1923,7 +1930,7 @@ mod tests {
         for index in 0..total {
             assert_eq!(
                 store.lookup(b, key(0, 0, index as i32)),
-                StoreLookup::Pending
+                LoadResult::Pending
             );
         }
         for epoch in 0..total {
@@ -1971,13 +1978,13 @@ mod tests {
 
         // 重启：同一目录上新的 SaveStore 必须读回刚写的两块。
         let store = SaveStore::new(config);
-        assert_eq!(store.lookup(b, first_key), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, first_key), LoadResult::Pending);
         pump(&store);
-        assert_eq!(store.lookup(b, first_key), StoreLookup::Hit(record(1)));
+        assert_eq!(store.lookup(b, first_key), LoadResult::Hit(record(1)));
 
-        assert_eq!(store.lookup(b, second_key), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, second_key), LoadResult::Pending);
         pump(&store);
-        assert_eq!(store.lookup(b, second_key), StoreLookup::Hit(record(2)));
+        assert_eq!(store.lookup(b, second_key), LoadResult::Hit(record(2)));
     }
 
     #[test]
@@ -1988,7 +1995,7 @@ mod tests {
         let store = SaveStore::new(config(&dir));
 
         store.write(b, k, record(1)).expect("写缓冲");
-        assert_eq!(store.lookup(b, k), StoreLookup::Hit(record(1)));
+        assert_eq!(store.lookup(b, k), LoadResult::Hit(record(1)));
 
         store.delete(b, k).expect("标删除");
         assert_eq!(store.stats().buffered, 0, "delete 必须把记录移出缓冲");
@@ -1996,7 +2003,7 @@ mod tests {
         assert_eq!(store.stats().dirty, 1, "删除要等 Flush 才落盘");
         assert_eq!(
             store.lookup(b, k),
-            StoreLookup::Miss,
+            LoadResult::Miss,
             "删除落盘前也不许交回旧内容"
         );
 
@@ -2006,7 +2013,7 @@ mod tests {
         assert_eq!(report.successes.len(), 1);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(store.stats().tombstones, 0, "成功后才清墓碑");
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        assert_eq!(store.lookup(b, k), LoadResult::Miss);
         assert!(
             !SavePaths::new(dir.path()).region(b, k).exists(),
             "no-op 删除不得创建 region 文件"
@@ -2022,7 +2029,7 @@ mod tests {
         let store = SaveStore::new(config(&dir));
 
         store.delete(b, k).expect("标删除");
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        assert_eq!(store.lookup(b, k), LoadResult::Miss);
         assert_eq!(store.flush(), 1);
         let report = pump(&store);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -2051,7 +2058,7 @@ mod tests {
         {
             let store = SaveStore::new(config.clone());
             store.delete(b, k).expect("标删除");
-            assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+            assert_eq!(store.lookup(b, k), LoadResult::Miss);
             assert_eq!(store.flush(), 1);
             let report = pump(&store);
             assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -2061,10 +2068,10 @@ mod tests {
 
         // 重启 store：新的会话不能再从磁盘读回旧记录。
         let store = SaveStore::new(config);
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending, "重启后要真的读盘");
+        assert_eq!(store.lookup(b, k), LoadResult::Pending, "重启后要真的读盘");
         let report = pump(&store);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss, "旧记录不得复活");
+        assert_eq!(store.lookup(b, k), LoadResult::Miss, "旧记录不得复活");
     }
 
     #[test]
@@ -2120,7 +2127,7 @@ mod tests {
         fs::write(&path, &bytes).expect("写坏主文件");
 
         store.delete(b, k).expect("标删除");
-        assert_eq!(store.lookup(b, k), StoreLookup::Miss);
+        assert_eq!(store.lookup(b, k), LoadResult::Miss);
         assert_eq!(store.flush(), 1);
         let report = pump(&store);
         assert_eq!(report.failures.len(), 1, "读失败必须报 SaveFailed");
@@ -2130,7 +2137,7 @@ mod tests {
         assert_eq!(store.stats().dirty, 1, "失败后重新标脏等重试");
         assert_eq!(
             store.lookup(b, k),
-            StoreLookup::Miss,
+            LoadResult::Miss,
             "读失败期间也不许交回旧内容"
         );
         assert!(path.is_file(), "删除没成功，文件不能被删");
@@ -2184,12 +2191,12 @@ mod tests {
 
         // 重启后 keep 仍在、drop 已 Miss。
         let store = SaveStore::new(config);
-        assert_eq!(store.lookup(b, keep), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, keep), LoadResult::Pending);
         pump(&store);
-        assert_eq!(store.lookup(b, keep), StoreLookup::Hit(record(1)));
-        assert_eq!(store.lookup(b, drop), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, keep), LoadResult::Hit(record(1)));
+        assert_eq!(store.lookup(b, drop), LoadResult::Pending);
         pump(&store);
-        assert_eq!(store.lookup(b, drop), StoreLookup::Miss);
+        assert_eq!(store.lookup(b, drop), LoadResult::Miss);
     }
 
     #[test]
@@ -2212,7 +2219,7 @@ mod tests {
         assert_eq!(store.stats().dirty, 1, "写失败要重新标脏，等重试");
         assert_eq!(
             store.lookup(b, k),
-            StoreLookup::Hit(record(5)),
+            LoadResult::Hit(record(5)),
             "写失败期间读仍拿到最新内容"
         );
 
@@ -2247,7 +2254,7 @@ mod tests {
         let alive = Arc::clone(&store.worker.as_ref().expect("默认就有后台线程").alive);
 
         // 在途读遇到 worker 退出：poll 立刻转显式失败，不等超时也不落成 Miss。
-        assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+        assert_eq!(store.lookup(b, k), LoadResult::Pending);
         store.shutdown_worker();
         assert!(!alive.load(Ordering::Acquire), "shutdown_worker 必须 join");
         assert!(!store.worker_running());
@@ -2259,7 +2266,7 @@ mod tests {
         assert_eq!(report.failures[0].chunk, Some((b, k)));
         assert!(report.failures[0].reason.contains("worker"));
         match store.lookup(b, k) {
-            StoreLookup::Failed { reason, .. } => assert!(reason.contains("worker")),
+            LoadResult::Failed { reason, .. } => assert!(reason.contains("worker")),
             other => panic!("worker 退出后必须是 Failed，得到 {other:?}"),
         }
         assert_eq!(store.stats().known_misses, 0);
@@ -2268,7 +2275,7 @@ mod tests {
         // worker 已退出后新发起读：直接显式失败，不能挂成 Pending 后超时。
         let k2 = key(1, 0, 0);
         match store.lookup(b, k2) {
-            StoreLookup::Failed { path, reason } => {
+            LoadResult::Failed { path, reason } => {
                 assert_eq!(path, SavePaths::new(dir.path()).region(b, k2));
                 assert!(reason.contains("worker"));
             }
@@ -2302,7 +2309,7 @@ mod tests {
         app.insert_resource(SaveStore::offline(config));
         {
             let store = app.world().resource::<SaveStore>();
-            assert_eq!(store.lookup(b, k), StoreLookup::Pending);
+            assert_eq!(store.lookup(b, k), LoadResult::Pending);
         }
 
         app.world_mut().run_schedule(FixedUpdate);

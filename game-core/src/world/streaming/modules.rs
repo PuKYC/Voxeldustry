@@ -322,7 +322,7 @@ mod tests {
     use game_engine::modules::ModuleRole;
     use game_engine::residency::{ChunkReached, ResidencyTable};
     use game_engine::streaming::voxel::{ChunkPersistence, GenState};
-    use game_engine::streaming::KeyedStateTable;
+    use game_engine::streaming::{KeyedStateTable, LoadResult, StreamProvider};
     use game_engine::voxel::ChunkKey;
 
     use crate::voxel::stream::{ChunkEntities, ChunkWillUnload, PendingUnloads};
@@ -528,11 +528,11 @@ mod tests {
         assert!(world
             .resource::<WorldFeatureRegistry>()
             .contains(TreeFeature::TYPE_ID));
-        let lookup = world.resource::<ChunkPersistence>().lookup(
+        let lookup = world.resource::<ChunkPersistence>().load((
             game_engine::body_key::BodyKey::new(game_engine::identity::StableEntityId(1)),
             ChunkKey { x: 0, y: 0, z: 0 },
-        );
-        assert_eq!(lookup, game_engine::streaming::voxel::StoreLookup::Miss);
+        ));
+        assert_eq!(lookup, LoadResult::Miss);
         assert!(
             !world.contains_resource::<game_engine::save::SaveStore>(),
             "无盘模块计划不得安装旧存档层"

@@ -5,7 +5,8 @@ use game_engine::identity::{StableIdPlugin, StableIdWorldExt};
 use game_engine::presentation::voxel::raw_halo_has_solid_interior;
 use game_engine::residency::ChunkAnchor;
 use game_engine::save::{export_chunk, EntityRecord, Persist, PersistComponent, StableTypeId};
-use game_engine::streaming::voxel::{ChunkRecord, ChunkStore, StoreLookup};
+use game_engine::streaming::voxel::{ChunkPersistence, ChunkRecord};
+use game_engine::streaming::{LoadResult, StreamProvider};
 use game_engine::voxel::{
     chunk_content_hash, chunk_key, MaxDepth, VoxOpsBulkWrite, VoxOpsRead, CHUNK_DEPTH,
 };
@@ -28,6 +29,8 @@ enum Answer {
     Record(ChunkRecord),
     /// 显式读取失败。
     Failed(String),
+    /// 损坏内容（同样不得回退生成）。
+    Corrupt(String),
 }
 
 /// 按调用顺序回答的假存档；脚本用尽后重复最后一条。
@@ -48,25 +51,31 @@ impl ScriptedStore {
     }
 }
 
-impl ChunkStore for ScriptedStore {
-    fn lookup(&self, _body: BodyKey, _key: ChunkKey) -> StoreLookup {
+impl StreamProvider<(BodyKey, ChunkKey)> for ScriptedStore {
+    type Output = ChunkRecord;
+
+    fn load(&self, _key: (BodyKey, ChunkKey)) -> LoadResult<ChunkRecord> {
         let mut state = self.state.lock().expect("scripted store 被毒化");
         if state.answers.is_empty() {
-            return StoreLookup::Miss;
+            return LoadResult::Miss;
         }
         let index = state.cursor.min(state.answers.len() - 1);
         state.cursor += 1;
         match &state.answers[index] {
-            Answer::Miss => StoreLookup::Miss,
-            Answer::Pending => StoreLookup::Pending,
-            Answer::Hit(content) => StoreLookup::Hit(ChunkRecord {
+            Answer::Miss => LoadResult::Miss,
+            Answer::Pending => LoadResult::Pending,
+            Answer::Hit(content) => LoadResult::Hit(ChunkRecord {
                 generator_version: 1,
                 content: content.clone(),
                 proposals: Vec::new(),
                 entities: Vec::new(),
             }),
-            Answer::Record(record) => StoreLookup::Hit(record.clone()),
-            Answer::Failed(reason) => StoreLookup::Failed {
+            Answer::Record(record) => LoadResult::Hit(record.clone()),
+            Answer::Failed(reason) => LoadResult::Failed {
+                path: PathBuf::from("scripted-region"),
+                reason: reason.clone(),
+            },
+            Answer::Corrupt(reason) => LoadResult::Corrupt {
                 path: PathBuf::from("scripted-region"),
                 reason: reason.clone(),
             },
@@ -1176,6 +1185,44 @@ fn read_failure_blocks_generation_and_can_retry() {
     harness.tick();
     assert_eq!(harness.stats().generated, 0);
     assert!(!harness.volume().contains_chunk(&key));
+
+    assert!(retry_chunk_read(harness.app.world_mut(), harness.body, key));
+    harness.tick();
+    assert!(harness.volume().contains_chunk(&key));
+    assert_eq!(harness.content_hash(&key), expected_hash);
+    assert_eq!(harness.stats().loaded_from_store, 1);
+    assert_eq!(harness.stats().generated, 0);
+}
+
+#[test]
+fn corrupt_load_blocks_generation_until_explicit_retry() {
+    let key = chunk_key(5, 3, 5);
+    let (bytes, expected_hash) = solid_bytes(181);
+    let record = ChunkRecord {
+        generator_version: 1,
+        content: Some(bytes),
+        proposals: Vec::new(),
+        entities: Vec::new(),
+    };
+    let mut harness = harness(vec![
+        Answer::Corrupt("bad digest".to_string()),
+        Answer::Record(record),
+    ]);
+
+    harness.upgrade(key);
+    harness.settle_all();
+    assert_eq!(harness.stats().generated, 0, "损坏不得回退生成");
+    assert!(!harness.volume().contains_chunk(&key));
+    assert!(harness.reached().is_empty());
+    let failure = harness
+        .app
+        .world()
+        .resource::<ReadFailures>()
+        .0
+        .get(&(harness.body, key))
+        .cloned()
+        .expect("损坏必须记录显式失败诊断");
+    assert_eq!(failure.reason, "bad digest");
 
     assert!(retry_chunk_read(harness.app.world_mut(), harness.body, key));
     harness.tick();

@@ -1,6 +1,6 @@
-//! 流式加载的存档数据模型：区块记录、查询结果与 `ChunkStore` 契约。
+//! 流式加载的存档数据模型：区块记录与体素读档适配。
 //!
-//! 字段与语义照《存档格式规格》§3（`ChunkRecord`/提案/实体）与 §7（`ChunkStore::lookup`），
+//! 字段与语义照《存档格式规格》§3（`ChunkRecord`/提案/实体）与 §7（通用 `StreamProvider::load`），
 //! 设计约束来自《体素流式_实现文档》§6 / §7。
 //!
 //! - 内存形态的字段顺序 = 存档规格 §3.1：`generator_version`、`content`、`proposals`、`entities`；
@@ -12,15 +12,14 @@
 //! 本文件只有类型，没有 IO：真正的字节编解码在存档层（`game-core/src/save`），
 //! 这里只描述“查表该返回什么、记录里有什么”。
 //!
-//! 流式层只经 `ChunkPersistence` 这个 `Resource` 包装访问 `ChunkStore`，
-//! 不直接持有 trait 对象；默认值 `NoStore` 保证脱离存档也能单独运行。
-
-use std::path::PathBuf;
+//! 流式层只经 `ChunkPersistence` 这个 `Resource` 包装访问通用
+//! [`StreamProvider`](crate::streaming::StreamProvider)，默认值 `NoStore` 保证脱离存档也能单独运行。
 
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
 
 use crate::body_key::BodyKey;
+use crate::streaming::{LoadResult, StreamProvider};
 use ::voxel::ChunkKey;
 
 /// 提案包围盒单轴跨度上限（体素）。
@@ -168,82 +167,21 @@ pub enum RecordError {
     },
 }
 
-/// `ChunkStore::lookup` 的查询结果（§7）。
-///
-/// 语义：
-///
-/// - `Hit` 且 `content = Some`：装树，直接标记 `Determined`，生成器零调用；
-/// - `Hit` 但 `content = None`：照常提案/裁决/生成，同时恢复记录里的实体；
-/// - `Miss`：**已确认**没有存档记录（不含损坏/读取失败），可以按生成器走；
-/// - `Pending`：后台 IO 还没读完，留在队列下一 tick 再问，**不阻塞**其他区块、
-///   不启动生成；
-/// - `Failed`：读取失败、超时、损坏、生成器版本不匹配等显式错误。调用方不得
-///   生成或覆盖该块，必须保留诊断并等待显式重试。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StoreLookup {
-    /// 命中：以存档为准（内容或实体）。
-    Hit(ChunkRecord),
-    /// 已确认不存在存档记录，按生成器走。
-    Miss,
-    /// 还在后台读取；调用方下一 tick 再问。
-    Pending,
-    /// 显式读取失败：保留路径与原因用于诊断，不得当作 `Miss` 重新生成。
-    Failed {
-        /// 失败涉及的 region 文件（版本不匹配等上层错误可为空路径）。
-        path: PathBuf,
-        /// 人类可读原因。
-        reason: String,
-    },
-}
-
-impl StoreLookup {
-    /// 是否还在等后台 IO。
-    #[must_use]
-    pub fn is_pending(&self) -> bool {
-        matches!(self, Self::Pending)
-    }
-
-    /// 是否是显式读取失败。
-    #[must_use]
-    pub fn is_failed(&self) -> bool {
-        matches!(self, Self::Failed { .. })
-    }
-
-    /// 命中时借出记录，其余返回 `None`。
-    #[must_use]
-    pub fn record(&self) -> Option<&ChunkRecord> {
-        match self {
-            Self::Hit(record) => Some(record),
-            Self::Miss | Self::Pending | Self::Failed { .. } => None,
-        }
-    }
-}
-
-/// 读档回调：流式加载器在入队时问一次存档层（§7 / 《存档格式规格》§7）。
-///
-/// 实现方约束：`lookup` **只查表、不阻塞、不做 IO**，可以在生成循环里同步调用。
-/// 后台读的结果通过内存缓冲返回；这一层只回答“现在有没有”。
-pub trait ChunkStore: Send + Sync {
-    /// 查询一个区块的存档记录。
-    ///
-    /// 优先级：内存未落盘缓冲 > `.recovered` > 主文件 > `Miss`；同一块已确认的
-    /// `Miss` 与显式读取失败分别缓存，直到该块被写入或显式重试为止。
-    fn lookup(&self, body: BodyKey, key: ChunkKey) -> StoreLookup;
-}
-
 /// 默认的空实现：永远 `Miss`（流式可以脱离存档单独运行）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoStore;
 
-impl ChunkStore for NoStore {
-    fn lookup(&self, _body: BodyKey, _key: ChunkKey) -> StoreLookup {
-        StoreLookup::Miss
+impl StreamProvider<(BodyKey, ChunkKey)> for NoStore {
+    type Output = ChunkRecord;
+
+    fn load(&self, _key: (BodyKey, ChunkKey)) -> LoadResult<ChunkRecord> {
+        LoadResult::Miss
     }
 }
 
-/// 读档查询的 Resource 包装：流式层只经它访问 `ChunkStore`。
+/// 读档查询的 Resource 包装：流式层只经它访问 [`StreamProvider`]。
 #[derive(Resource)]
-pub struct ChunkPersistence(pub Box<dyn ChunkStore>);
+pub struct ChunkPersistence(pub Box<dyn StreamProvider<(BodyKey, ChunkKey), Output = ChunkRecord>>);
 
 impl Default for ChunkPersistence {
     fn default() -> Self {
@@ -251,11 +189,15 @@ impl Default for ChunkPersistence {
     }
 }
 
-impl ChunkPersistence {
-    /// 转发给内部 `ChunkStore`；语义与 `ChunkStore::lookup` 完全一致。
-    #[must_use]
-    pub fn lookup(&self, body: BodyKey, key: ChunkKey) -> StoreLookup {
-        self.0.lookup(body, key)
+impl StreamProvider<(BodyKey, ChunkKey)> for ChunkPersistence {
+    type Output = ChunkRecord;
+
+    fn load(&self, key: (BodyKey, ChunkKey)) -> LoadResult<ChunkRecord> {
+        self.0.load(key)
+    }
+
+    fn commit(&mut self, key: (BodyKey, ChunkKey)) {
+        self.0.commit(key);
     }
 }
 
@@ -483,20 +425,20 @@ mod tests {
         );
     }
 
-    /// 默认空实现永远 `Miss`；`StoreLookup` 的判据对 `Hit` / `Pending` / `Failed` 成立。
+    /// 默认空实现永远 `Miss`；`LoadResult` 的判据对 `Hit` / `Pending` / `Failed` 成立。
     #[test]
     fn no_store_always_misses() {
-        assert_eq!(NoStore.lookup(body(), chunk()), StoreLookup::Miss);
+        assert_eq!(NoStore.load((body(), chunk())), LoadResult::Miss);
 
-        let mut lookup = StoreLookup::Miss;
+        let mut lookup = LoadResult::<ChunkRecord>::Miss;
         assert!(!lookup.is_pending());
         assert!(lookup.record().is_none());
 
-        lookup = StoreLookup::Pending;
+        lookup = LoadResult::Pending;
         assert!(lookup.is_pending());
         assert!(lookup.record().is_none());
 
-        lookup = StoreLookup::Hit(content_record());
+        lookup = LoadResult::Hit(content_record());
         assert!(!lookup.is_pending());
         assert_eq!(lookup.record(), Some(&content_record()));
     }
@@ -505,10 +447,10 @@ mod tests {
     #[test]
     fn chunk_persistence_defaults_to_miss() {
         let persistence = ChunkPersistence::default();
-        assert_eq!(persistence.lookup(body(), chunk()), StoreLookup::Miss);
+        assert_eq!(persistence.load((body(), chunk())), LoadResult::Miss);
         assert_eq!(
-            persistence.lookup(body(), ChunkKey::new(0, 0, 0)),
-            StoreLookup::Miss
+            persistence.load((body(), ChunkKey::new(0, 0, 0))),
+            LoadResult::Miss
         );
     }
 
@@ -518,16 +460,18 @@ mod tests {
         /// 测试用 store：不论查询哪个块都返回同一条记录。
         struct FixedStore(ChunkRecord);
 
-        impl ChunkStore for FixedStore {
-            fn lookup(&self, _body: BodyKey, _key: ChunkKey) -> StoreLookup {
-                StoreLookup::Hit(self.0.clone())
+        impl StreamProvider<(BodyKey, ChunkKey)> for FixedStore {
+            type Output = ChunkRecord;
+
+            fn load(&self, _key: (BodyKey, ChunkKey)) -> LoadResult<ChunkRecord> {
+                LoadResult::Hit(self.0.clone())
             }
         }
 
         let record = content_record();
         let persistence = ChunkPersistence(Box::new(FixedStore(record.clone())));
-        let found = persistence.lookup(body(), chunk());
-        assert_eq!(found, StoreLookup::Hit(record.clone()));
+        let found = persistence.load((body(), chunk()));
+        assert_eq!(found, LoadResult::Hit(record.clone()));
         let found = found.record().expect("命中时必须有记录");
         assert_eq!(found.generator_version, record.generator_version);
         assert_eq!(found.content, record.content);

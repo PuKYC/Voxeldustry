@@ -49,13 +49,14 @@
 //! 2. [release_pending_unloads]：无盘开发流式按驻留锁定复查后立即释放并发送
 //!    [ChunkWillUnload]；安装 `CompiledStreamSlot` 后此步跳过，由 `Last` 的
 //!    编译流式批次系统统一保存/释放。
-//! 3. [advance_proposals]（`Wanted` 键序，每 tick 最多
-//!    [VoxelStreamConfig::max_resolve_per_tick] 个）：按来源查询/生成：
-//!    编译流式只从 [UnloadedVoxelEdits] 安装（成功后才移除）；未安装适配器时
-//!    查询 [ChunkPersistence]（默认 NoStore）。`Hit` 且有整块内容且版本匹配 →
-//!    装树；`Hit` 无内容（仅实体记录）→ 恢复实体并真正跑 [WorldGenerator]；
-//!    已确认 `Miss` → 真正跑 [WorldGenerator]；`Pending` → 留在队列，下一 tick
-//!    再问；`Failed`（读失败/超时/损坏/有内容但版本不匹配）→ 留在队列并记入
+//! 3. [advance_proposals]（`DemandQueue` 键序，每 tick 最多
+//!    [VoxelStreamConfig::max_resolve_per_tick] 个）：调用方选定加载源后经统一
+//!    `StreamProvider` 接口查询/生成：编译流式只从 [UnloadedVoxelEdits] 取内容
+//!    （成功安装并 `commit` 后才移除）；未安装适配器时查询 [ChunkPersistence]
+//!    （默认 NoStore）。`Hit` 且有整块内容且版本匹配 → 装树；`Hit` 无内容
+//!    （仅实体记录）→ 恢复实体并真正跑 [WorldGenerator]；已确认 `Miss` →
+//!    真正跑 [WorldGenerator]；`Pending` → 留在队列，下一 tick 再问；
+//!    `Corrupt` / `Failed`（损坏、读失败/超时、版本不匹配）→ 留在队列并记入
 //!    [ReadFailures]，**阻止生成与覆盖**，直到显式调用 [retry_chunk_read]。
 //! 4. [settle_chunks]：邻提案门 → 全序裁决 → realize 落体素 → 装容器 → 定稿。
 //!
@@ -116,8 +117,8 @@ use game_engine::residency::{
 use game_engine::save::EntityRecord;
 use game_engine::simulation::SimulationState;
 use game_engine::spatial::Size;
-use game_engine::streaming::voxel::{ChunkPersistence, GenState, ProposalRecord, StoreLookup};
-use game_engine::streaming::{DemandQueue, KeyedStateTable};
+use game_engine::streaming::voxel::{ChunkPersistence, ChunkRecord, GenState, ProposalRecord};
+use game_engine::streaming::{DemandQueue, KeyedStateTable, LoadResult, StreamProvider};
 use game_engine::voxel::{
     dec_ref_recursive, ChunkKey, Lod, MeshBlock, Neighbourhood, VoxTree, VoxVolume, VoxelBox,
     VoxelDirtySet, VoxelInterner,
@@ -166,7 +167,7 @@ impl Default for VoxelStreamConfig {
 pub struct StreamStats {
     /// 当前等待结算的区块数（[`DemandQueue`] 长度）。
     pub queued: usize,
-    /// 其中本 tick 仍在等存档回包（`StoreLookup::Pending`）的数量。
+    /// 其中本 tick 仍在等加载回结果（[`LoadResult::Pending`]）的数量。
     pub pending: usize,
     /// 累计从存档装树的块数。
     pub loaded_from_store: u64,
@@ -522,7 +523,7 @@ pub fn intake_residency_changes(
 pub fn advance_proposals(
     config: Res<VoxelStreamConfig>,
     compiled: Option<Res<CompiledStreamSlot>>,
-    persistence: Res<ChunkPersistence>,
+    mut persistence: ResMut<ChunkPersistence>,
     mut unloaded_edits: Option<ResMut<UnloadedVoxelEdits>>,
     mut simulation: Option<ResMut<SimulationState>>,
     mut compiled_status: Option<ResMut<CompiledStreamSaveStatus>>,
@@ -539,9 +540,8 @@ pub fn advance_proposals(
     });
     let mut pending_count = 0usize;
 
-    // 新版适配器安装后走完全独立的 UnloadedVoxelEdits 路径：不读任何旧持久化
-    // 或 ChunkPersistence 注入源；未命中索引只生成，不发旧 ChunkEntities。
-    // 未安装适配器（开发无盘 / 测试）才查询 ChunkPersistence 注入点，默认 NoStore。
+    // 正式适配器安装后只使用 UnloadedVoxelEdits；索引缺失是显式故障门控，
+    // 绝不回退到注入源。未安装适配器（开发无盘 / 测试注入）才使用注入源。
     let compiled_active = compiled.is_some();
     if compiled_active && unloaded_edits.is_none() && !keys.is_empty() {
         let message = compiled::missing_index_message("加载");
@@ -553,21 +553,20 @@ pub fn advance_proposals(
             state.fail_host(message);
         }
     }
-    let lookup = |body: BodyKey, key: ChunkKey| {
-        filter_store_version(persistence.lookup(body, key), key, config.generator_version)
+    let mut source = if compiled_active {
+        VoxelSource::Compiled {
+            edits: unloaded_edits.as_deref_mut(),
+            generator_version: config.generator_version,
+        }
+    } else {
+        VoxelSource::Injected {
+            persistence: &mut persistence,
+            generator_version: config.generator_version,
+        }
     };
-    let mut compiled_edits = unloaded_edits.as_deref_mut();
 
     for (pair, level) in keys {
-        match resolve_request(
-            &mut io,
-            pair,
-            level,
-            compiled_active,
-            compiled_edits.as_deref_mut(),
-            lookup,
-            Some(&mut entities_out),
-        ) {
+        match resolve_request(&mut io, pair, level, &mut source, Some(&mut entities_out)) {
             Resolution::Pending => pending_count += 1,
             Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
             Resolution::Generate => stage_chunk(&mut io, pair, &world),
@@ -608,16 +607,75 @@ enum Resolution {
     Blocked { path: PathBuf, reason: String },
 }
 
+/// 调用方选定加载源后，`resolve_request` 只经这个统一接口读取。
+enum VoxelSource<'a> {
+    /// 正式适配器：只读卸载编辑索引；索引缺失保留显式失败门控。
+    Compiled {
+        edits: Option<&'a mut UnloadedVoxelEdits>,
+        generator_version: u32,
+    },
+    /// 开发无盘 / 测试注入的纯内存读取源。
+    Injected {
+        persistence: &'a mut ChunkPersistence,
+        generator_version: u32,
+    },
+}
+
+impl StreamProvider<(BodyKey, ChunkKey)> for VoxelSource<'_> {
+    type Output = ChunkRecord;
+
+    fn load(&self, (body, key): (BodyKey, ChunkKey)) -> LoadResult<ChunkRecord> {
+        match self {
+            Self::Compiled { edits: None, .. } => LoadResult::Failed {
+                path: PathBuf::new(),
+                reason: compiled::missing_index_message("加载"),
+            },
+            Self::Compiled {
+                edits: Some(edits),
+                generator_version,
+            } => match edits.get(body, key) {
+                None => LoadResult::Miss,
+                Some(bytes) => LoadResult::Hit(ChunkRecord {
+                    generator_version: *generator_version,
+                    content: Some(bytes.to_vec()),
+                    proposals: Vec::new(),
+                    entities: Vec::new(),
+                }),
+            },
+            Self::Injected {
+                persistence,
+                generator_version,
+            } => filter_store_version(persistence.load((body, key)), key, *generator_version),
+        }
+    }
+
+    fn commit(&mut self, (body, key): (BodyKey, ChunkKey)) {
+        match self {
+            Self::Compiled {
+                edits: Some(edits), ..
+            } => {
+                let _ = edits.take(body, key);
+            }
+            Self::Compiled { edits: None, .. } => {}
+            Self::Injected { persistence, .. } => persistence.commit((body, key)),
+        }
+    }
+}
+
 /// 有整块内容的记录版本不符时转成显式失败，阻止生成/覆盖并保留诊断。
 ///
 /// `content = None` 的仅实体记录没有可被覆盖的旧地形内容，不受版本过滤影响；
 /// 否则会把实体记录一起丢掉。真正不存在的记录（`Miss`）仍走生成。
-fn filter_store_version(result: StoreLookup, key: ChunkKey, generator_version: u32) -> StoreLookup {
+fn filter_store_version(
+    result: LoadResult<ChunkRecord>,
+    key: ChunkKey,
+    generator_version: u32,
+) -> LoadResult<ChunkRecord> {
     match result {
-        StoreLookup::Hit(record)
+        LoadResult::Hit(record)
             if record.content.is_some() && record.generator_version != generator_version =>
         {
-            StoreLookup::Failed {
+            LoadResult::Failed {
                 path: PathBuf::new(),
                 reason: format!(
                     "chunk {key:?} generator version mismatch: saved {}, current {} (blocked to avoid overwriting saved content)",
@@ -633,9 +691,7 @@ fn resolve_request(
     io: &mut StreamWriters,
     pair: (BodyKey, ChunkKey),
     level: Residency,
-    compiled_active: bool,
-    unloaded_edits: Option<&mut UnloadedVoxelEdits>,
-    lookup: impl FnOnce(BodyKey, ChunkKey) -> StoreLookup,
+    provider: &mut impl StreamProvider<(BodyKey, ChunkKey), Output = ChunkRecord>,
     entities_out: Option<&mut MessageWriter<ChunkEntities>>,
 ) -> Resolution {
     let (body, key) = pair;
@@ -653,39 +709,16 @@ fn resolve_request(
     if volume.contains_chunk(&key) {
         return Resolution::Resident(extract_block_raw(&volume, &io.interner, key, level));
     }
-    // 新版流式持久化：只从 UnloadedVoxelEdits 安装；索引缺失直接阻止，
-    // 安装成功后才移除条目，失败保留条目阻止生成；索引未命中只能生成，
-    // 不读任何替代注入源，也不发旧 ChunkEntities。
-    if compiled_active {
-        let Some(edits) = unloaded_edits else {
-            return Resolution::Blocked {
-                path: PathBuf::new(),
-                reason: compiled::missing_index_message("加载"),
-            };
-        };
-        match compiled::install_unloaded_edit(edits, &mut volume, &mut io.interner, body, key) {
-            compiled::UnloadedInstall::Absent => return Resolution::Generate,
-            compiled::UnloadedInstall::Installed => {
-                if let Some(dirty) = io.staging.dirty.as_mut() {
-                    dirty.mark_edited_for(Some(body), key, VoxelBox::FULL);
-                }
-                return Resolution::Loaded(extract_block_raw(&volume, &io.interner, key, level));
-            }
-            compiled::UnloadedInstall::Blocked { reason } => {
-                return Resolution::Blocked {
-                    path: PathBuf::new(),
-                    reason,
-                };
-            }
+    let record = match provider.load(pair) {
+        LoadResult::Pending => return Resolution::Pending,
+        LoadResult::Miss => return Resolution::Generate,
+        LoadResult::Corrupt { path, reason } | LoadResult::Failed { path, reason } => {
+            return Resolution::Blocked { path, reason };
         }
-    }
-    let record = match lookup(body, key) {
-        StoreLookup::Pending => return Resolution::Pending,
-        StoreLookup::Miss => return Resolution::Generate,
-        StoreLookup::Failed { path, reason } => return Resolution::Blocked { path, reason },
-        StoreLookup::Hit(record) => record,
+        LoadResult::Hit(record) => record,
     };
     let Some(bytes) = record.content else {
+        provider.commit(pair);
         // 仅实体记录（content = None）：地形按当前生成器生成，但实体记录必须恢复，
         // 不能在进生成路径时静默丢掉。
         if let Some(entities_out) = entities_out.filter(|_| !record.entities.is_empty()) {
@@ -701,12 +734,15 @@ fn resolve_request(
         match game_engine::save::install_chunk(&mut volume, key, &bytes, io.interner.inner_mut()) {
             Ok(old) => old,
             Err(error) => {
-                error!("stream: 存档内容装不进区块 {key:?}：{error}");
-                return Resolution::Drop;
+                return Resolution::Blocked {
+                    path: PathBuf::new(),
+                    reason: format!("区块 {key:?} 存档内容安装失败：{error}"),
+                };
             }
         };
     release_tree(&mut io.interner, old);
-    // 磁盘内容就是权威编辑结果：标成已编辑，下一次卸载
+    provider.commit(pair);
+    // 磁盘/卸载索引内容就是权威编辑结果：标成已编辑，下一次卸载
     // 必须继续写 content，不能当未编辑块删成墓碑。
     if let Some(dirty) = io.staging.dirty.as_mut() {
         dirty.mark_edited_for(Some(body), key, VoxelBox::FULL);

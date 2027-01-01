@@ -1,7 +1,7 @@
 //! 体素流式插件的核心类型与具体内容态。
 //!
 //! 本子模块只做**体素专用数据模型**：区块内容态（`GenState`）、
-//! 区块存档记录（`ChunkRecord`）、读档查询（`StoreLookup` / `ChunkStore`）。
+//! 区块存档记录（`ChunkRecord`）与体素读档适配（`ChunkPersistence` / `NoStore`）。
 //! 通用键控状态机（`KeyedStateTable` / `WorkState`）与空间 / 体素无关的
 //! 分区需求聚合在父模块 [`super::keyed_state`] / [`super::demand`] 中。
 //! 不做系统、不注册 `Plugin`、不碰渲染 / 网格 / 体素存储。
@@ -21,6 +21,6 @@ mod types;
 
 pub use gen_state::GenState;
 pub use types::{
-    ChunkPersistence, ChunkRecord, ChunkStore, EntityRecord, NoStore, ProposalRecord, RecordError,
-    StoreLookup, MAX_PROPOSAL_EXTENT,
+    ChunkPersistence, ChunkRecord, EntityRecord, NoStore, ProposalRecord, RecordError,
+    MAX_PROPOSAL_EXTENT,
 };

@@ -13,7 +13,7 @@
 //! 文件 IO / 原子写 / fsync 在 `store`（§1 目录命名、§5 崩溃一致性），本模块只管字节。
 //!
 //! **范围外**（下一步）：postcard 组件负载编解码（codec_id = 1 只做外层框）、
-//! SavePlugin、ChunkStore 实现、与 streaming::ChunkStore 的接线。
+//! SavePlugin、流式加载提供者实现、与 streaming::StreamProvider 的接线。
 //! 组件负载在这里是**不透明字节**，只做 u32 len + bytes 原样往返。
 //!
 //! # 确定性（§8）
@@ -63,7 +63,7 @@ pub use format::{
 /// ChunkRecord 与 EntityRecord 直接复用流式模块的定义，不在这里重新定义（§3.1/§4.1）。
 pub use crate::streaming::voxel::{ChunkRecord, EntityRecord};
 
-/// 存档接线：后台 IO 线程 + `ChunkStore` 实现 + 每 tick 系统。
+/// 存档接线：后台 IO 线程 + `StreamProvider` 实现 + 每 tick 系统。
 pub use plugin::{
     PollReport, QuiesceError, SaveConfig, SaveFailed, SavePlugin, SaveSet, SaveStats, SaveStore,
     SaveSucceeded, POLL_APPLY_BUDGET,

@@ -119,39 +119,6 @@ pub(super) fn missing_index_message(action: &str) -> String {
     format!("编译流式持久化缺少 UnloadedVoxelEdits 索引，禁止{action}")
 }
 
-/// 从 [`UnloadedVoxelEdits`] 安装单个区块的结果。
-pub(super) enum UnloadedInstall {
-    /// 索引里没有该区块，交给后续读源/生成路径。
-    Absent,
-    /// 已成功安装进容器并从索引移除。
-    Installed,
-    /// 安装失败：条目保留，调用方必须阻止生成并记录诊断。
-    Blocked { reason: String },
-}
-
-/// 尝试从卸载编辑索引安装一个区块；只有成功后才移除索引条目。
-pub(super) fn install_unloaded_edit(
-    edits: &mut UnloadedVoxelEdits,
-    volume: &mut VoxVolume,
-    interner: &mut VoxelInterner,
-    body: BodyKey,
-    key: ChunkKey,
-) -> UnloadedInstall {
-    let Some(bytes) = edits.get(body, key).map(<[u8]>::to_vec) else {
-        return UnloadedInstall::Absent;
-    };
-    match game_engine::save::install_chunk(volume, key, &bytes, interner.inner_mut()) {
-        Ok(old) => {
-            super::release_tree(interner, old);
-            edits.take(body, key);
-            UnloadedInstall::Installed
-        }
-        Err(error) => UnloadedInstall::Blocked {
-            reason: format!("卸载编辑索引中的区块 {key:?} 安装失败：{error}"),
-        },
-    }
-}
-
 fn record_save_failure(world: &mut World, message: impl Into<String>) {
     let message = message.into();
     error!("stream: {message}");
@@ -513,9 +480,8 @@ mod tests {
     };
     use game_engine::save::export_chunk;
     use game_engine::snapshot::SnapshotSlotStore;
-    use game_engine::streaming::voxel::{
-        ChunkPersistence, ChunkRecord, ChunkStore, EntityRecord, StoreLookup,
-    };
+    use game_engine::streaming::voxel::{ChunkPersistence, ChunkRecord, EntityRecord};
+    use game_engine::streaming::{LoadResult, StreamProvider};
     use game_engine::voxel::{
         MaxDepth, VoxInterner, VoxOpsBulkWrite, VoxOpsRead, VoxOpsWrite, VoxTree, VoxelBox,
         CHUNK_DEPTH,
@@ -767,10 +733,12 @@ mod tests {
         record: ChunkRecord,
     }
 
-    impl ChunkStore for CountingStore {
-        fn lookup(&self, _body: BodyKey, _key: ChunkKey) -> StoreLookup {
+    impl StreamProvider<(BodyKey, ChunkKey)> for CountingStore {
+        type Output = ChunkRecord;
+
+        fn load(&self, _key: (BodyKey, ChunkKey)) -> LoadResult<ChunkRecord> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            StoreLookup::Hit(self.record.clone())
+            LoadResult::Hit(self.record.clone())
         }
     }
 
