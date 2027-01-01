@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
 use game_engine::identity::{StableIdPlugin, StableIdWorldExt};
 use game_engine::presentation::voxel::raw_halo_has_solid_interior;
 use game_engine::residency::ChunkAnchor;
@@ -2284,4 +2285,114 @@ fn queue_pressure_mirrors_real_demand_queue_len() {
         0,
         "取消后压力随真实队列回落"
     );
+}
+
+fn replay_step(harness: &mut Harness, keys: &[ChunkKey]) -> String {
+    use std::fmt::Write as _;
+    let reached: Vec<_> = harness
+        .reached()
+        .into_iter()
+        .map(|message| (message.key, message.level))
+        .collect();
+    let unloaded: Vec<_> = harness
+        .will_unload()
+        .into_iter()
+        .map(|message| (message.key, message.from, message.to))
+        .collect();
+    let mut line = format!("reached={reached:?} unloaded={unloaded:?}");
+    for key in keys {
+        if harness.volume().contains_chunk(key) {
+            write!(line, " hash[{key:?}]={}", harness.content_hash(key)).unwrap();
+        } else {
+            write!(line, " absent[{key:?}]").unwrap();
+        }
+    }
+    line
+}
+
+fn stream_replay_trace() -> Vec<String> {
+    let keys = [chunk_key(0, 0, 0), chunk_key(1, 0, 0)];
+    let mut registry = WorldFeatureRegistry::default();
+    registry.register::<TreeFeature>().expect("注册测试物体");
+    registry.register::<CrossFeature>().expect("注册跨块物体");
+    let mut harness = harness_with_registry(vec![Answer::Miss], registry);
+
+    let mut trace = Vec::new();
+    for key in keys {
+        harness.upgrade(key);
+    }
+    harness.tick();
+    trace.push(replay_step(&mut harness, &keys));
+
+    harness.tick();
+    let prefetch = harness.stats().prefetch;
+    assert!(
+        prefetch.admitted_items > 4,
+        "需超过 4 个缺失邻块才能触发多任务预取：{prefetch:?}"
+    );
+    trace.push(replay_step(&mut harness, &keys));
+
+    assert!(keys.iter().all(|key| harness.volume().contains_chunk(key)));
+    harness.demote(keys[0]);
+    harness.tick();
+    assert!(!harness.volume().contains_chunk(&keys[0]));
+    trace.push(replay_step(&mut harness, &keys));
+
+    harness.upgrade(keys[0]);
+    harness.tick();
+    trace.push(replay_step(&mut harness, &keys));
+
+    harness.tick();
+    trace.push(replay_step(&mut harness, &keys));
+    assert!(harness.volume().contains_chunk(&keys[0]));
+    trace
+}
+
+#[test]
+fn streaming_proposal_replay_is_deterministic_across_thread_counts() {
+    const DIR: &str = "VOXELDUSTRY_STREAM_REPLAY_DIR";
+    const THREADS: &str = "VOXELDUSTRY_STREAM_REPLAY_THREADS";
+    if let Some(dir) = std::env::var_os(DIR) {
+        let dir = std::path::PathBuf::from(dir);
+        let threads: usize = std::env::var(THREADS).unwrap().parse().unwrap();
+        let pool =
+            ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(threads).build());
+        assert_eq!(pool.thread_num(), threads, "子进程必须独立初始化指定线程数");
+        let trace = stream_replay_trace();
+        let expected = std::fs::read_to_string(dir.join("expected")).unwrap();
+        let expected: Vec<&str> = expected.lines().collect();
+        assert_eq!(trace.len(), expected.len(), "threads={threads}");
+        for (step, (actual, expected)) in trace.iter().zip(expected).enumerate() {
+            assert_eq!(actual, expected, "threads={threads} step={step}");
+        }
+        std::fs::write(
+            dir.join(format!("passed-{threads}")),
+            format!("threads={threads} steps={}", trace.len()),
+        )
+        .unwrap();
+        return;
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("voxeldustry-stream-replay-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("expected"), stream_replay_trace().join("\n")).unwrap();
+    for threads in ["1", "4"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "voxel::stream::tests::streaming_proposal_replay_is_deterministic_across_thread_counts",
+            ])
+            .env(DIR, &dir)
+            .env(THREADS, threads)
+            .status()
+            .unwrap();
+        assert!(status.success(), "threads={threads}");
+        let marker = std::fs::read_to_string(dir.join(format!("passed-{threads}")));
+        assert!(
+            marker.is_ok_and(|marker| marker.starts_with(&format!("threads={threads} "))),
+            "子进程必须实际执行指定测试：threads={threads}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
