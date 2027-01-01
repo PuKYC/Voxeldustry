@@ -30,10 +30,11 @@
 //!
 //! ## 迟到结果
 //!
-//! `StateSlot` 带一个取消计数 `epoch`（见 [`KeyedStateTable::epoch`]）：
-//! 每次 `Queued` / `Running -> Cancelled` 加一。后台任务在入队 / 开始时记下
-//! epoch，回写结果前用 [`KeyedStateTable::is_stale`] 判定——epoch 不一致、该槽
-//! 已被取消或键不存在，结果必须丢弃。
+//! `StateSlot` 带一个同键单调递增的票号 `epoch`（见 [`KeyedStateTable::epoch`]）：
+//! `Queued` / `Running -> Cancelled` 必取新票；空闲槽被 [`KeyedStateTable::reclaim`]
+//! 回收后，同键重建会取更高的新票。后台任务在入队 / 开始时记下 epoch，回写结果前
+//! 用 [`KeyedStateTable::is_stale`] 判定——epoch 不一致、该槽已被取消或键不存在，
+//! 结果必须丢弃。旧票不会因回收后同键复用而重新有效。
 //!
 //! 本文件只做类型与状态机，不做系统、不注册 Plugin。
 
@@ -142,6 +143,8 @@ impl<C: Copy> StateSlot<C> {
 #[derive(Resource, Clone, Debug, PartialEq, Eq)]
 pub struct KeyedStateTable<K, C> {
     slots: BTreeMap<K, StateSlot<C>>,
+    /// 新槽的票号下限；只被回收推高，保证同键重建不会拿到旧票。
+    recycle_floor: u64,
 }
 
 impl<K, C> KeyedStateTable<K, C> {
@@ -150,6 +153,7 @@ impl<K, C> KeyedStateTable<K, C> {
     pub const fn new() -> Self {
         Self {
             slots: BTreeMap::new(),
+            recycle_floor: 0,
         }
     }
 }
@@ -172,14 +176,17 @@ where
     /// 返回 `Ok(true)` 表示状态变化，`Ok(false)` 表示已经是目标状态（幂等）；
     /// 反向迁移返回 `StateError::BackwardTransition` 且**不改变**状态。
     pub fn advance(&mut self, key: K, to: C) -> Result<bool, StateError<C>> {
-        let slot = self.slots.entry(key).or_default();
-        let from = slot.content;
+        let from = self
+            .slots
+            .get(&key)
+            .map_or_else(C::default, |slot| slot.content);
         if to.rank() < from.rank() {
             return Err(StateError::BackwardTransition { from, to });
         }
         if to == from {
             return Ok(false);
         }
+        let slot = self.slot_or_insert(key);
         slot.content = to;
         Ok(true)
     }
@@ -220,15 +227,15 @@ where
     ///
     /// 本方法**不**改内容态：回到 `Idle` / 初始内容态由调用方决定，见 `Self::reset`。
     pub fn cancel(&mut self, key: K) -> bool {
-        let slot = self.slots.entry(key).or_default();
-        match slot.work {
-            WorkState::Queued | WorkState::Running => {
-                slot.work = WorkState::Cancelled;
-                slot.epoch = slot.epoch.wrapping_add(1);
-                true
-            }
-            WorkState::Idle | WorkState::Cancelled => false,
+        let Some(slot) = self.slots.get_mut(&key) else {
+            return false;
+        };
+        if !matches!(slot.work, WorkState::Queued | WorkState::Running) {
+            return false;
         }
+        slot.epoch = slot.epoch.checked_add(1).expect("状态票号溢出");
+        slot.work = WorkState::Cancelled;
+        true
     }
 
     /// 取消后收敛：`Cancelled` / `Idle` -> `Idle`，并按 [`ContentState::rollback`]
@@ -238,7 +245,9 @@ where
     /// - `Queued` / `Running` 返回 `StateError::PendingWork`：必须先 `Self::cancel`；
     /// - `Idle` 且内容态没有可回退的步骤时返回 `Ok(false)`。
     pub fn reset(&mut self, key: K) -> Result<bool, StateError<C>> {
-        let slot = self.slots.entry(key).or_default();
+        let Some(slot) = self.slots.get_mut(&key) else {
+            return Ok(false);
+        };
         match slot.work {
             WorkState::Queued | WorkState::Running => {
                 return Err(StateError::PendingWork { work: slot.work });
@@ -258,22 +267,57 @@ where
     }
 
     /// 调度轴迁移的共用实现：同状态是 `Ok(false)`，不在 `allowed_from` 里则拒绝。
+    ///
+    /// 缺失键按默认 `Idle` 判断；被拒绝或同态的迁移不会创建空槽。
     fn transition_work(
         &mut self,
         key: K,
         allowed_from: &[WorkState],
         to: WorkState,
     ) -> Result<bool, StateError<C>> {
-        let slot = self.slots.entry(key).or_default();
-        let from = slot.work;
+        let from = self
+            .slots
+            .get(&key)
+            .map_or(WorkState::Idle, |slot| slot.work);
         if from == to {
             return Ok(false);
         }
         if !allowed_from.contains(&from) {
             return Err(StateError::IllegalWorkTransition { from, to });
         }
+        let slot = self.slot_or_insert(key);
         slot.work = to;
         Ok(true)
+    }
+
+    /// 安全回收一个槽：仅当调度为 `Idle` 且内容态已回到 [`ContentState`] 的默认值时移除。
+    ///
+    /// 排队 / 在跑 / 已取消的槽不会被回收；非默认内容态（例如已定稿、不可回退的
+    /// 内容）视为仍需保留，也不会被回收。回收会推高表内票号下限，之后同键重建
+    /// 使用更高的新 epoch，所有旧 epoch 继续失效。
+    pub fn reclaim(&mut self, key: K) -> bool {
+        let Some(slot) = self.slots.get(&key) else {
+            return false;
+        };
+        if slot.work != WorkState::Idle || slot.content != C::default() {
+            return false;
+        }
+        let next = slot
+            .epoch
+            .checked_add(1)
+            .expect("状态票号溢出，无法安全回收");
+        self.recycle_floor = self.recycle_floor.max(next);
+        self.slots.remove(&key);
+        true
+    }
+
+    /// 取一个槽；缺失时按当前回收票号下限创建，保持插入顺序无关的确定性。
+    fn slot_or_insert(&mut self, key: K) -> &mut StateSlot<C> {
+        let epoch = self.recycle_floor;
+        self.slots.entry(key).or_insert_with(|| StateSlot {
+            epoch,
+            ..StateSlot::default()
+        })
     }
 
     /// 读一个槽；未插入的键返回 `None`。
@@ -676,5 +720,73 @@ mod tests {
         );
         assert_eq!(shuffled.len(), keys.len());
         assert!(!shuffled.is_empty());
+    }
+
+    /// 大量非体素键循环：每次取消 / 复位后回收，表长不累积且旧票永远过期。
+    #[test]
+    fn reclaim_cycles_many_non_voxel_keys_without_history() {
+        let mut table = TestTable::new();
+        let mut retired = Vec::new();
+        for key in 0..2048u32 {
+            assert_eq!(table.enqueue(key), Ok(true));
+            let queued = table.epoch(key);
+            assert_eq!(table.begin(key), Ok(true));
+            assert_eq!(table.advance(key, TestContent::Undetermined), Ok(true));
+            assert!(table.cancel(key));
+            let cancelled = table.epoch(key);
+            assert_ne!(cancelled, queued);
+            assert_eq!(table.reset(key), Ok(true));
+            assert!(table.reclaim(key), "空闲且已回到默认内容后应可回收");
+            assert!(table.is_stale(key, queued));
+            assert!(table.is_stale(key, cancelled));
+            assert_eq!(table.len(), 0, "循环回收不得保留历史槽");
+            retired.push((key, queued, cancelled));
+        }
+
+        for (key, queued, cancelled) in retired {
+            assert_eq!(table.enqueue(key), Ok(true));
+            let reused = table.epoch(key);
+            assert_ne!(reused, queued, "回收后同键复用不得复用旧票");
+            assert_ne!(reused, cancelled, "回收后同键复用不得复用取消票");
+            assert!(!table.is_stale(key, reused));
+            assert!(table.is_stale(key, queued));
+            assert!(table.is_stale(key, cancelled));
+            assert!(table.cancel(key));
+            assert_eq!(table.reset(key), Ok(true));
+            assert!(table.reclaim(key));
+            assert_eq!(table.len(), 0);
+        }
+    }
+
+    /// 回收只接受完全空闲且无保留内容的槽；其他键的状态不受影响。
+    #[test]
+    fn reclaim_requires_idle_default_and_keeps_independent_keys() {
+        let mut table = TestTable::new();
+        assert_eq!(table.enqueue(1), Ok(true));
+        let other_epoch = table.epoch(2);
+        assert_eq!(table.enqueue(2), Ok(true));
+        assert!(!table.reclaim(1), "排队中的槽不能回收");
+        assert_eq!(table.work_state(2), WorkState::Queued);
+        assert_eq!(table.epoch(2), other_epoch);
+
+        assert_eq!(table.begin(1), Ok(true));
+        assert!(!table.reclaim(1), "运行中的槽不能回收");
+        assert!(table.cancel(1));
+        assert!(!table.reclaim(1), "已取消但未复位的槽不能回收");
+        assert_eq!(table.reset(1), Ok(true));
+        assert!(table.reclaim(1));
+        assert!(table.slot(1).is_none());
+
+        assert_eq!(table.work_state(2), WorkState::Queued);
+        assert_eq!(table.epoch(2), other_epoch, "回收键 1 不得改动键 2");
+
+        assert_eq!(table.advance(3, TestContent::Undetermined), Ok(true));
+        assert!(!table.reclaim(3), "非默认内容必须保留");
+        assert_eq!(table.reset(3), Ok(true));
+        assert!(table.reclaim(3));
+
+        assert_eq!(table.advance(4, TestContent::Determined), Ok(true));
+        assert!(!table.reclaim(4), "已定稿内容不可回收");
+        assert_eq!(table.content_state(4), TestContent::Determined);
     }
 }

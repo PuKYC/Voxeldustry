@@ -1461,9 +1461,9 @@ fn release_unloaded_chunk(world: &mut World, body: BodyKey, key: ChunkKey, from:
         // 正常的「排队中就被撤回」：没有树可释放，缓存已失效。
         debug!("stream: 区块 {key:?}（{from:?} -> None）卸载时容器里没有树（请求被撤回）");
     }
-    let _ = world
-        .resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
-        .reset((body, key));
+    let mut generation = world.resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
+    let _ = generation.reset((body, key));
+    generation.reclaim((body, key));
     world.resource_mut::<StreamStats>().unloaded += 1;
     // 块已离开内存，编辑标记不再需要；缺资源就跳过（下一次写入会重新标）。
     if let Some(mut dirty) = world.get_resource_mut::<VoxelDirtySet>() {
@@ -1767,6 +1767,7 @@ fn drop_request(
 ) {
     gen.cancel(pair);
     let _ = gen.reset(pair);
+    gen.reclaim(pair);
     wanted.remove(&pair);
 }
 
