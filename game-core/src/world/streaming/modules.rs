@@ -322,10 +322,10 @@ mod tests {
     use game_engine::modules::ModuleRole;
     use game_engine::residency::{ChunkReached, ResidencyTable};
     use game_engine::streaming::voxel::{ChunkPersistence, GenState};
-    use game_engine::streaming::{KeyedStateTable, LoadResult, StreamProvider};
+    use game_engine::streaming::{KeyedStateTable, LoadResult, PendingUnloads, StreamProvider};
     use game_engine::voxel::ChunkKey;
 
-    use crate::voxel::stream::{ChunkEntities, ChunkWillUnload, PendingUnloads};
+    use crate::voxel::stream::{ChunkEntities, ChunkWillUnload, PendingUnload};
     use crate::voxel::GameVoxelPlugin;
     use crate::world::chunk::RegionIndex;
 
@@ -521,7 +521,10 @@ mod tests {
             GenState,
         >>());
         assert!(world.contains_resource::<RegionIndex>());
-        assert!(world.contains_resource::<PendingUnloads>());
+        assert!(world.contains_resource::<PendingUnloads<
+            (game_engine::body_key::BodyKey, game_engine::voxel::ChunkKey),
+            PendingUnload,
+        >>());
         assert!(world.contains_resource::<StreamingPlayerConfig>());
         assert!(world.contains_resource::<StreamingViewTarget>());
         assert!(world.contains_resource::<crate::world::actor::ActorSpawnQueue>());

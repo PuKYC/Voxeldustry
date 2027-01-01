@@ -420,12 +420,12 @@ mod tests {
     };
     use game_engine::save::{PersistPlugin, SaveConfig, SavePlugin, SaveStore};
     use game_engine::streaming::voxel::{ChunkPersistence, GenState};
-    use game_engine::streaming::{KeyedStateTable, LoadResult, StreamProvider};
+    use game_engine::streaming::{KeyedStateTable, LoadResult, PendingUnloads, StreamProvider};
     use game_engine::voxel::{chunk_key, VoxVolume};
 
     use crate::input::control::LocalPlayer;
     use crate::voxel::stream::{
-        ChunkEntities, ChunkWillUnload, PendingUnloads, RenderGroups, StreamStats,
+        ChunkEntities, ChunkWillUnload, PendingUnload, RenderGroups, StreamStats,
     };
     use crate::voxel::terrain::{
         TerrainConfig, TerrainGroups, TerrainMode, TerrainPlugin, TerrainStats, VoxelLodHandle,
@@ -594,7 +594,10 @@ mod tests {
             GenState,
         >>());
         assert!(world.contains_resource::<RegionIndex>());
-        assert!(world.contains_resource::<PendingUnloads>());
+        assert!(world.contains_resource::<PendingUnloads<
+            (game_engine::body_key::BodyKey, game_engine::voxel::ChunkKey),
+            PendingUnload,
+        >>());
 
         assert!(
             !world.contains_resource::<SaveStore>(),

@@ -39,7 +39,7 @@ use game_engine::residency::{ChunkReached, Residency, ResidencyTable};
 use game_engine::save::export_chunk;
 use game_engine::simulation::SimulationState;
 use game_engine::snapshot::MAX_MODULE_PAYLOAD_BYTES;
-use game_engine::streaming::DemandQueue;
+use game_engine::streaming::{DemandQueue, PendingUnloadCandidate, PendingUnloads};
 use game_engine::voxel::{ChunkKey, VoxVolume, VoxelDirtySet, VoxelInterner};
 
 use crate::simulation_rules::checkpoint::{UnloadedVoxelEdits, VoxelCheckpointConfig};
@@ -47,7 +47,7 @@ use crate::simulation_rules::slot::SurvivalSlot;
 use crate::world::chunk::{region_of, RegionIndex, WorldChunkConfig, WorldChunkUnloading};
 use crate::world::streaming::{check_write_role, resident_chunks};
 
-use super::{body_entity, PendingUnloads, StreamStats};
+use super::{body_entity, PendingUnload, StreamStats};
 
 /// 已显式安装的新版流式持久化句柄资源。
 ///
@@ -283,8 +283,8 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
     }
 
     let has_pending = world
-        .get_resource::<PendingUnloads>()
-        .is_some_and(|pending| !pending.0.is_empty());
+        .get_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+        .is_some_and(|pending| !pending.is_empty());
     if !has_pending && !exit_save {
         update_pending_stat(world);
         return;
@@ -321,27 +321,27 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
     }
 
     let pinned = resident_chunks(world);
-    let mut eligible: Vec<((BodyKey, ChunkKey), Residency)> = Vec::new();
-    if has_pending {
-        let Some(pending) = world.get_resource::<PendingUnloads>() else {
+    let eligible: Vec<PendingUnloadCandidate<(BodyKey, ChunkKey)>> = if has_pending {
+        let Some(pending) =
+            world.get_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+        else {
             update_pending_stat(world);
             return;
         };
         let wanted = world.get_resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>();
         let residency = world.get_resource::<ResidencyTable>();
-        for (&pair, entry) in &pending.0 {
+        pending.select_ready(|&pair, _| {
             let (body, key) = pair;
             let re_requested = wanted.is_some_and(|wanted| wanted.contains_key(&pair))
                 || residency.is_some_and(|table| {
                     table.is_requested(body, key) || table.target(body, key) != Residency::None
                 });
-            if re_requested || pinned.contains(&pair) {
-                // 重新请求或仍被驻留锁定的区块留在 pending 里，本批不碰。
-                continue;
-            }
-            eligible.push((pair, entry.from));
-        }
-    }
+            // 重新请求或仍被驻留锁定的区块留在 pending 里，本批不碰。
+            !re_requested && !pinned.contains(&pair)
+        })
+    } else {
+        Vec::new()
+    };
     if eligible.is_empty() && !exit_save {
         update_pending_stat(world);
         return;
@@ -360,7 +360,8 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
             let dirty = world.get_resource::<VoxelDirtySet>();
             let mut collected = BTreeMap::new();
             let mut edited_total = 0usize;
-            for &(pair, _) in &eligible {
+            for candidate in &eligible {
+                let pair = *candidate.key();
                 let (body, key) = pair;
                 let Some(volume) =
                     body_entity(index, body).and_then(|entity| world.get::<VoxVolume>(entity))
@@ -434,30 +435,43 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
         }
     }
 
-    // 同一独占系统内立即转存编辑字节并释放体素；不发送旧 ChunkWillUnload。
+    // 同一独占系统内先成功移交编辑字节，再按代次确认提交并释放体素；不发送旧
+    // ChunkWillUnload。已重新请求撤销或重新登记的旧候选会被 commit_ready 跳过。
+    if collected.values().any(Option::is_some) && !world.contains_resource::<UnloadedVoxelEdits>() {
+        let _ = fail_missing_index(world, "移交卸载编辑");
+        if exit_save {
+            escalate_exit_failure(world);
+        }
+        update_pending_stat(world);
+        return;
+    }
     let mut collected = collected;
-    for (pair, from) in eligible {
-        let (body, key) = pair;
-        let bytes = collected.remove(&pair).flatten();
-        super::release_unloaded_chunk(world, body, key, from);
-        if let Some(bytes) = bytes {
-            if let Some(mut edits) = world.get_resource_mut::<UnloadedVoxelEdits>() {
-                edits.insert(body, key, bytes);
-            }
-        }
-        if let Some(mut pending) = world.get_resource_mut::<PendingUnloads>() {
-            pending.0.remove(&pair);
-        }
-        note_region_unloaded(world, body, key);
-        notify_chunk_released(world, body, key);
+    if !eligible.is_empty()
+        && world.contains_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+    {
+        world.resource_scope::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>, _>(
+            |world, mut pending| {
+                pending.commit_ready(eligible, |pair, entry| {
+                    let (body, key) = pair;
+                    if let Some(bytes) = collected.remove(&pair).flatten() {
+                        world
+                            .resource_mut::<UnloadedVoxelEdits>()
+                            .insert(body, key, bytes);
+                    }
+                    super::release_unloaded_chunk(world, body, key, entry.from);
+                    note_region_unloaded(world, body, key);
+                    notify_chunk_released(world, body, key);
+                });
+            },
+        );
     }
     update_pending_stat(world);
 }
 
 fn update_pending_stat(world: &mut World) {
     let remaining = world
-        .get_resource::<PendingUnloads>()
-        .map_or(0, |pending| pending.0.len());
+        .get_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+        .map_or(0, |pending| pending.len());
     if let Some(mut stats) = world.get_resource_mut::<StreamStats>() {
         stats.pending_unloads = remaining;
     }
@@ -757,8 +771,7 @@ mod tests {
         demote(&mut app, body, key);
         assert!(app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body, key)));
         assert!(app
             .world()
@@ -779,7 +792,10 @@ mod tests {
             .get::<VoxVolume>(entity)
             .expect("body volume")
             .contains_chunk(&key));
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert!(
             will_unloads(&mut app).is_empty(),
             "新版路径不得发旧卸载消息销毁实体"
@@ -938,7 +954,9 @@ mod tests {
         app.world_mut().spawn_stable(ChunkAnchor::new(body, locked));
 
         last(&mut app);
-        let pending = &app.world().resource::<PendingUnloads>().0;
+        let pending = app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>();
         assert!(pending.contains_key(&(body, re_requested)));
         assert!(pending.contains_key(&(body, locked)));
         assert!(!pending.contains_key(&(body, ready)));
@@ -978,7 +996,10 @@ mod tests {
             assert_eq!(status.last_generation, Some(1));
             assert!(status.last_error.is_none());
         }
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert!(app.world().resource::<UnloadedVoxelEdits>().is_empty());
         assert!(app
             .world()
@@ -997,7 +1018,10 @@ mod tests {
             assert_eq!(status.last_generation, Some(2));
             assert!(status.last_error.is_none());
         }
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert!(app
             .world()
             .get::<VoxVolume>(entity)
@@ -1008,8 +1032,7 @@ mod tests {
         demote(&mut app, body, key);
         assert!(app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body, key)));
         let _ = drain_reached(&mut app);
         app.world_mut().insert_resource(BackendShutdown);
@@ -1026,7 +1049,10 @@ mod tests {
             assert!(status.last_error.is_none());
         }
         assert!(!app.world().contains_resource::<BackendShutdown>());
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert!(!app
             .world()
             .get::<VoxVolume>(entity)
@@ -1081,7 +1107,10 @@ mod tests {
             assert_eq!(status.last_generation, Some(2));
             assert!(status.last_error.is_none());
         }
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert!(!app
             .world()
             .get::<VoxVolume>(entity)
@@ -1109,16 +1138,14 @@ mod tests {
         demote(&mut error_app, body2, key2);
         assert!(error_app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body2, key2)));
         error_app.world_mut().write_message(AppExit::error());
         last(&mut error_app);
         assert_eq!(disk_generation(&root2), Some(1), "错误退出不得覆盖上一代");
         assert!(error_app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body2, key2)));
         assert!(error_app
             .world()
@@ -1279,14 +1306,12 @@ mod tests {
             .insert_resource(SimulationRole::ClientReplica);
         assert!(app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body, key)));
         last(&mut app);
         assert!(app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body, key)));
         assert!(app
             .world()
@@ -1309,7 +1334,10 @@ mod tests {
         // 清除故障角色后重试成功：减计数、末块发 WorldChunkUnloading、通知 reached=None。
         let _ = app.world_mut().remove_resource::<SimulationRole>();
         last(&mut app);
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert!(!app
             .world()
             .get::<VoxVolume>(entity)
@@ -1390,8 +1418,7 @@ mod tests {
     fn assert_retained(app: &mut App, entity: Entity, body: BodyKey, key: ChunkKey) {
         assert!(app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body, key)));
         assert!(app
             .world()
@@ -1551,8 +1578,7 @@ mod tests {
     fn assert_memory_retained(app: &mut App, entity: Entity, body: BodyKey, key: ChunkKey) {
         assert!(app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body, key)));
         assert!(app
             .world()
@@ -1583,8 +1609,7 @@ mod tests {
         demote(&mut app, body, key);
         assert!(app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .contains_key(&(body, key)));
         assert!(app.world().resource::<UnloadedVoxelEdits>().is_empty());
         last(&mut app);
@@ -1598,7 +1623,10 @@ mod tests {
             .get::<VoxVolume>(entity)
             .expect("body volume")
             .contains_chunk(&key));
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert_eq!(app.world().resource::<StreamStats>().unloaded, 1);
         assert_eq!(app.world().resource::<StreamStats>().pending_unloads, 0);
         assert!(will_unloads(&mut app).is_empty());
@@ -1633,7 +1661,10 @@ mod tests {
         app.world_mut().insert_resource(BackendShutdown);
         last(&mut app);
         assert!(!app.world().contains_resource::<BackendShutdown>());
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert!(!app
             .world()
             .get::<VoxVolume>(entity)
@@ -1677,7 +1708,10 @@ mod tests {
             demote(&mut app, body, key);
         }
         last(&mut app);
-        assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
         assert_eq!(
             app.world().resource::<StreamStats>().unloaded,
             keys.len() as u64
@@ -1722,7 +1756,10 @@ mod tests {
             assert_memory_retained(&mut app, entity, body, key);
             app.world_mut().insert_resource(config);
             last(&mut app);
-            assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+            assert!(app
+                .world()
+                .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+                .is_empty());
             assert!(!app
                 .world()
                 .get::<VoxVolume>(entity)
@@ -1792,7 +1829,10 @@ mod tests {
             app.world_mut().insert_resource(interner);
             let expected = volume_export(&app, entity, key);
             last(&mut app);
-            assert!(app.world().resource::<PendingUnloads>().0.is_empty());
+            assert!(app
+                .world()
+                .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+                .is_empty());
             assert_eq!(
                 app.world().resource::<UnloadedVoxelEdits>().get(body, key),
                 Some(expected.as_slice())

@@ -39,7 +39,7 @@ impl Arena {
         ))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
         .init_resource::<KeyedStateTable<ChunkPair, GenState>>()
-        .init_resource::<PendingUnloads>()
+        .init_resource::<PendingUnloads<(BodyKey, ChunkKey), crate::voxel::stream::PendingUnload>>()
         .init_resource::<StagedChunks>()
         .configure_sets(
             FixedUpdate,

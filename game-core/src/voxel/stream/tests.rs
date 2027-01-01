@@ -1099,8 +1099,7 @@ fn unload_without_save_store_still_releases() {
         harness
             .app
             .world()
-            .resource::<PendingUnloads>()
-            .0
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .is_empty(),
         "释放后 pending 必须清空"
     );
@@ -1151,7 +1150,10 @@ fn new_simulation_host_release_without_save_store_keeps_pending_and_blocks_unloa
             harness.app.world().get_entity(entity).is_ok(),
             "旧卸载路径不得删除 Persist 实体"
         );
-        let pending = &harness.app.world().resource::<PendingUnloads>().0;
+        let pending = harness
+            .app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>();
         assert!(
             pending.contains_key(&(body, key)),
             "新版宿主下 pending 必须保留"
@@ -1178,9 +1180,8 @@ fn new_simulation_host_release_keeps_existing_pending_and_blocks_unload() {
         harness
             .app
             .world_mut()
-            .resource_mut::<PendingUnloads>()
-            .0
-            .insert(
+            .resource_mut::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .register(
                 (body, key),
                 PendingUnload {
                     from: Residency::Data,
@@ -1210,7 +1211,10 @@ fn new_simulation_host_release_keeps_existing_pending_and_blocks_unload() {
             harness.will_unload().is_empty(),
             "不得发送 ChunkWillUnload 删除新版逻辑实体"
         );
-        let pending = &harness.app.world().resource::<PendingUnloads>().0;
+        let pending = harness
+            .app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>();
         assert_eq!(
             pending.get(&(body, key)).map(|entry| entry.from),
             Some(Residency::Data),

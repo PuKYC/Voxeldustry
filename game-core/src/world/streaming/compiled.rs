@@ -396,6 +396,7 @@ mod tests {
     use game_engine::residency::{BodyRef, ChunkAnchor, Residency, ResidencyChanged};
     use game_engine::save::{PersistPlugin, SavePlugin, SaveStore};
     use game_engine::snapshot::SnapshotSlotStore;
+    use game_engine::streaming::PendingUnloads;
     use game_engine::voxel::{
         body_voxel, chunk_content_hash, chunk_voxels_per_axis, set_voxel_for, ChunkKey, MaxDepth,
         VoxOpsRead, VoxOpsWrite, VoxTree, VoxelBox, VoxelDirtySet, VoxelInterner, CHUNK_DEPTH,
@@ -404,9 +405,7 @@ mod tests {
     use crate::input::control::LocalPlayer;
     use crate::simulation_rules::{CompiledSurvivalHost, SurvivalSaveOwnership};
     use crate::static_data::voxel::{AIR_BLOCK, DIRT_BLOCK, GRASS_BLOCK, STONE_BLOCK};
-    use crate::voxel::stream::{
-        CompiledStreamSlot, PendingUnload, PendingUnloads, StreamStats, VoxelStreamConfig,
-    };
+    use crate::voxel::stream::{CompiledStreamSlot, PendingUnload, StreamStats, VoxelStreamConfig};
     use crate::world::{StreamingWorldPlugin, WorldPlugin};
 
     const SEED: u64 = 0x51EE_D700_7007;
@@ -510,15 +509,19 @@ mod tests {
     }
 
     fn save_through_unload(app: &mut App, body: BodyKey) {
-        app.world_mut().resource_mut::<PendingUnloads>().0.insert(
-            (body, EDIT_KEY),
-            PendingUnload {
-                from: Residency::Data,
-            },
-        );
+        app.world_mut()
+            .resource_mut::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .register(
+                (body, EDIT_KEY),
+                PendingUnload {
+                    from: Residency::Data,
+                },
+            );
         app.world_mut().run_schedule(Last);
         assert!(
-            app.world().resource::<PendingUnloads>().0.is_empty(),
+            app.world()
+                .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+                .is_empty(),
             "新版流式保存成功后必须清掉 pending"
         );
     }
@@ -622,16 +625,20 @@ mod tests {
 
     fn save_pending_chunks(app: &mut App, body: BodyKey, keys: &[ChunkKey]) {
         for &key in keys {
-            app.world_mut().resource_mut::<PendingUnloads>().0.insert(
-                (body, key),
-                PendingUnload {
-                    from: Residency::Data,
-                },
-            );
+            app.world_mut()
+                .resource_mut::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+                .register(
+                    (body, key),
+                    PendingUnload {
+                        from: Residency::Data,
+                    },
+                );
         }
         app.world_mut().run_schedule(Last);
         assert!(
-            app.world().resource::<PendingUnloads>().0.is_empty(),
+            app.world()
+                .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+                .is_empty(),
             "新版流式保存成功后必须清掉 pending"
         );
         crate::voxel::stream::save_compiled_stream(app.world_mut())
@@ -741,7 +748,7 @@ mod tests {
             assert!(world.contains_resource::<CompiledStreamSlot>());
             assert!(world.contains_resource::<UnloadedVoxelEdits>());
             assert!(world.contains_resource::<Messages<game_engine::residency::ChunkReached>>());
-            assert!(world.contains_resource::<PendingUnloads>());
+            assert!(world.contains_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>());
             assert!(app.is_plugin_added::<GameVoxelPlugin>());
             assert!(!app.is_plugin_added::<StreamingWorldPlugin>());
             assert!(!app.is_plugin_added::<WorldPlugin>());

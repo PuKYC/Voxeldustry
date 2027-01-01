@@ -18,7 +18,7 @@ use game_engine::residency::{
     BodyRef, GameTickSet, PinRequests, Residency, ResidencySet, ResidencyTable,
 };
 use game_engine::streaming::voxel::GenState;
-use game_engine::streaming::KeyedStateTable;
+use game_engine::streaming::{KeyedStateTable, PendingUnloads};
 use game_engine::voxel::{chunk_voxels_per_axis, ChunkKey, VoxVolume, VoxelSet};
 use game_engine::voxel::{
     Collider, ColliderDisabled, ColliderOf, RigidBody, RigidBodyDisabled, VoxelCollider,
@@ -26,7 +26,8 @@ use game_engine::voxel::{
 };
 
 use crate::gameplay::GameplaySet;
-use crate::voxel::{PendingUnloads, StagedChunks};
+use crate::voxel::stream::PendingUnload;
+use crate::voxel::StagedChunks;
 
 use placement::{expire_actor_requests, spawn_ready_actors};
 pub use placement::{ActorAdmissionConfig, ActorSpawnQueue, ActorSpawnRequest};
@@ -105,7 +106,7 @@ struct ActorTerrain<'w, 's> {
     index: Option<Res<'w, StableEntityIndex>>,
     residency: Option<Res<'w, ResidencyTable>>,
     generation: Option<Res<'w, KeyedStateTable<ChunkPair, GenState>>>,
-    unloading: Option<Res<'w, PendingUnloads>>,
+    unloading: Option<Res<'w, PendingUnloads<ChunkPair, PendingUnload>>>,
     staged: Option<Res<'w, StagedChunks>>,
     volumes: Query<'w, 's, &'static VoxVolume>,
     physics: TerrainPhysics<'w, 's>,
@@ -137,7 +138,7 @@ impl ActorTerrain<'_, '_> {
             && self
                 .unloading
                 .as_ref()
-                .is_some_and(|state| !state.0.contains_key(&pair))
+                .is_some_and(|state| !state.contains_key(&pair))
             && self
                 .staged
                 .as_ref()

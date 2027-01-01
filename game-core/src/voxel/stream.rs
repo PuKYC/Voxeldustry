@@ -122,7 +122,7 @@ use game_engine::simulation::SimulationState;
 use game_engine::spatial::Size;
 use game_engine::streaming::voxel::{ChunkPersistence, ChunkRecord, GenState, ProposalRecord};
 use game_engine::streaming::{
-    bounded_ordered_map, DemandQueue, KeyedStateTable, LoadResult, PrefetchBudget,
+    bounded_ordered_map, DemandQueue, KeyedStateTable, LoadResult, PendingUnloads, PrefetchBudget,
     PrefetchDiagnostics, PrefetchLimits, StreamProvider,
 };
 use game_engine::voxel::{
@@ -287,23 +287,16 @@ pub fn retry_chunk_read(world: &mut World, body: BodyKey, key: ChunkKey) -> bool
         .is_some_and(|mut failures| failures.0.remove(&pair).is_some())
 }
 
-/// 一条待卸载登记。
+/// 一条待卸载登记的业务元数据。
 ///
 /// 编译流式适配器安装时由 `Last` 的批次保存/释放处理；未安装时由
-/// [release_pending_unloads] 在按驻留锁定复查后释放。
+/// [release_pending_unloads] 在按驻留锁定复查后释放。队列本体是
+/// [`game_engine::streaming::PendingUnloads`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingUnload {
     /// 卸载前的驻留档位（释放时原样带进 [ChunkWillUnload]）。
     pub from: Residency,
 }
-
-/// 待释放的区块：`(body, key) -> PendingUnload`。
-///
-/// 由 [intake_residency_changes] 的 `to == None` 分支记入（此时**不释放**
-/// 任何东西）；编译流式由适配器在 `Last` 批次提交后释放，无盘流式由
-/// [release_pending_unloads] 取走并真正释放。键序 = `(BodyKey, ChunkKey)` 升序。
-#[derive(Resource, Debug, Default)]
-pub struct PendingUnloads(pub BTreeMap<(BodyKey, ChunkKey), PendingUnload>);
 
 /// 已到达 [Residency::Render] 的块 -> 分组实体。
 ///
@@ -392,7 +385,7 @@ impl Plugin for VoxelStreamPlugin {
             .init_resource::<TerrainGeneratedBlocks>()
             .init_resource::<TerrainNeighborBlocks>()
             .init_resource::<RenderGroups>()
-            .init_resource::<PendingUnloads>()
+            .init_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
             .init_resource::<StagedChunks>()
             .init_resource::<ProposalCache>()
             .init_resource::<MemoryPressure>()
@@ -461,7 +454,7 @@ pub struct StreamWriters<'w, 's> {
     /// 读取失败、阻止生成与覆盖的区块诊断。
     pub failures: ResMut<'w, ReadFailures>,
     /// 等待落盘确认的卸载登记。
-    pub pending: ResMut<'w, PendingUnloads>,
+    pub pending: ResMut<'w, PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>,
     /// 稳定实体索引（headless 下缺失）。
     pub index: Option<ResMut<'w, StableEntityIndex>>,
     /// 稳定 ID 分配器（headless 下缺失）。
@@ -520,7 +513,7 @@ pub fn intake_residency_changes(
         // 直接撤销登记即可——绝不能释放，也不能再发 ChunkWillUnload。
         // 这一步必须早于下面的 Render 幂等检查，否则一次「Render -> None 未确认
         // 就重新升 Render」的请求会被当成重复 Render 丢掉。
-        let revived = io.pending.0.remove(&pair).is_some();
+        let revived = io.pending.cancel(&pair);
 
         // 幂等：该块已经到过 Render（恒有分组实体）时，重复的 Render 请求
         // 不再入队、不再发第二条 Render 消息。
@@ -1384,14 +1377,14 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
 
     // 去重：同一 pair 已经登记过（同一 tick 里的第二次降档）就什么都不再做。
     // 释放前树还在容器里，`present` 仍成立；第二次消息必须在这里被挡住。
-    if w.pending.0.contains_key(&pair) {
+    // register 只在首次登记生效，保留首次元数据且不覆盖。
+    if !w.pending.register(pair, PendingUnload { from }) {
         return;
     }
 
     // 只取消生成并登记；消息与释放都推到确认落盘之后
     // （[release_pending_unloads]）。
     w.gen.cancel(pair);
-    w.pending.0.insert(pair, PendingUnload { from });
 }
 
 /// 系统 3：释放 [PendingUnloads] 里可回收的区块（exclusive）。
@@ -1409,50 +1402,41 @@ pub fn release_pending_unloads(world: &mut World) {
             warn!("stream: 新版模拟宿主已安装，旧卸载释放路径已禁用：{error}");
             world.insert_resource(SaveBlocked);
         }
-        if let Some(pending) = world.get_resource::<PendingUnloads>() {
-            let remaining = pending.0.len();
+        if let Some(pending) =
+            world.get_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+        {
+            let remaining = pending.len();
             if let Some(mut stats) = world.get_resource_mut::<StreamStats>() {
                 stats.pending_unloads = remaining;
             }
         }
         return;
     }
-    let pending = {
-        let Some(mut table) = world.get_resource_mut::<PendingUnloads>() else {
-            return;
-        };
-        std::mem::take(&mut table.0)
-    };
-    if pending.is_empty() {
-        world.resource_mut::<StreamStats>().pending_unloads = 0;
+    if !world.contains_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>() {
         return;
     }
 
-    // 提交后、确认前主体可能移入；释放前必须复查驻留锁定。
+    // 提交后、确认前主体可能移入；释放前必须复查驻留锁定。候选快照不修改
+    // 登记表；只有确认提交的键才真正释放并收到旧卸载消息。
     let pinned = crate::world::streaming::resident_chunks(world);
-    let mut ready = Vec::new();
-    let mut kept = BTreeMap::new();
-    for (pair, entry) in pending {
-        if pinned.contains(&pair) {
-            kept.insert(pair, entry);
-            continue;
-        }
-        ready.push((pair, entry));
-    }
-
-    // 先写回未释放的条目，再释放（释放会可变借用 world）。
-    world.resource_mut::<PendingUnloads>().0 = kept;
-    for ((body, key), entry) in ready {
-        // 消息紧贴在释放之前发出；监听方读到它时树已经被取走（见类型文档）。
-        world.write_message(ChunkWillUnload {
-            body,
-            key,
-            from: entry.from,
-            to: Residency::None,
-        });
-        release_unloaded_chunk(world, body, key, entry.from);
-    }
-    let remaining = world.resource::<PendingUnloads>().0.len();
+    world.resource_scope::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>, _>(
+        |world, mut pending| {
+            let ready = pending.select_ready(|pair, _| !pinned.contains(pair));
+            pending.commit_ready(ready, |(body, key), entry| {
+                // 消息紧贴在释放之前发出；监听方读到它时树已经被取走（见类型文档）。
+                world.write_message(ChunkWillUnload {
+                    body,
+                    key,
+                    from: entry.from,
+                    to: Residency::None,
+                });
+                release_unloaded_chunk(world, body, key, entry.from);
+            });
+        },
+    );
+    let remaining = world
+        .get_resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+        .map_or(0, |pending| pending.len());
     world.resource_mut::<StreamStats>().pending_unloads = remaining;
 }
 
