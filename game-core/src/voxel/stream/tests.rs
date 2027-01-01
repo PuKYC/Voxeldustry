@@ -174,15 +174,6 @@ impl Harness {
         });
     }
 
-    /// 模拟玩家/系统真的写过该块：生产路径由 `set_voxel_for` 标记。
-    /// 没标过的块在卸载/存档时只有墓碑语义，内容交给生成器重算。
-    fn mark_edited(&mut self, key: ChunkKey) {
-        self.app
-            .world_mut()
-            .resource_mut::<VoxelDirtySet>()
-            .mark_edited_for(Some(self.body), key, VoxelBox::FULL);
-    }
-
     fn reached(&mut self) -> Vec<ChunkReached> {
         self.app
             .world_mut()
