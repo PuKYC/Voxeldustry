@@ -12,7 +12,7 @@
 //! 两者安装后共用同一个 `CompiledStreamSlot` 卸载/重载流程，由 `Last` 的独占
 //! 系统在完整步边界处理 [`PendingUnloads`] 以及正常退出自动保存：
 //!
-//! 1. 筛掉重新请求（`StreamWanted` / `ResidencyTable`）与驻留锁定（`resident_chunks`）
+//! 1. 筛掉重新请求（`DemandQueue` / `ResidencyTable`）与驻留锁定（`resident_chunks`）
 //!    的区块，保留它们的 pending；
 //! 2. 预采集所有即将卸载活区块的编辑字节，并按 `MAX_MODULE_PAYLOAD_BYTES` 限额；
 //! 3. 对整批（含同一帧的 BackendShutdown / AppExit::Success 自动保存）只调用一次
@@ -39,6 +39,7 @@ use game_engine::residency::{ChunkReached, Residency, ResidencyTable};
 use game_engine::save::export_chunk;
 use game_engine::simulation::SimulationState;
 use game_engine::snapshot::MAX_MODULE_PAYLOAD_BYTES;
+use game_engine::streaming::DemandQueue;
 use game_engine::voxel::{ChunkKey, VoxVolume, VoxelDirtySet, VoxelInterner};
 
 use crate::simulation_rules::checkpoint::{UnloadedVoxelEdits, VoxelCheckpointConfig};
@@ -46,7 +47,7 @@ use crate::simulation_rules::slot::SurvivalSlot;
 use crate::world::chunk::{region_of, RegionIndex, WorldChunkConfig, WorldChunkUnloading};
 use crate::world::streaming::{check_write_role, resident_chunks};
 
-use super::{body_entity, PendingUnloads, StreamStats, StreamWanted};
+use super::{body_entity, PendingUnloads, StreamStats};
 
 /// 已显式安装的新版流式持久化句柄资源。
 ///
@@ -359,11 +360,11 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
             update_pending_stat(world);
             return;
         };
-        let wanted = world.get_resource::<StreamWanted>();
+        let wanted = world.get_resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>();
         let residency = world.get_resource::<ResidencyTable>();
         for (&pair, entry) in &pending.0 {
             let (body, key) = pair;
-            let re_requested = wanted.is_some_and(|wanted| wanted.0.contains_key(&pair))
+            let re_requested = wanted.is_some_and(|wanted| wanted.contains_key(&pair))
                 || residency.is_some_and(|table| {
                     table.is_requested(body, key) || table.target(body, key) != Residency::None
                 });
@@ -527,8 +528,8 @@ mod tests {
     use crate::simulation_rules::SimulationRole;
     use crate::static_data::voxel::DEFAULT_BIOME;
     use crate::voxel::stream::{
-        retry_chunk_read, ChunkEntities, ChunkWillUnload, ReadFailures, StreamWanted,
-        VoxelStreamConfig, VoxelStreamPlugin,
+        retry_chunk_read, ChunkEntities, ChunkWillUnload, ReadFailures, VoxelStreamConfig,
+        VoxelStreamPlugin,
     };
     use crate::voxel::terrain::TerrainConfig;
     use crate::voxel::GameVoxelPlugin;
@@ -920,8 +921,7 @@ mod tests {
         );
         assert!(
             app.world()
-                .resource::<StreamWanted>()
-                .0
+                .resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>()
                 .contains_key(&(body, key)),
             "失败必须留在队列阻止生成"
         );
@@ -964,8 +964,7 @@ mod tests {
             demote(&mut app, body, key);
         }
         app.world_mut()
-            .resource_mut::<StreamWanted>()
-            .0
+            .resource_mut::<DemandQueue<(BodyKey, ChunkKey), Residency>>()
             .insert((body, re_requested), Residency::Data);
         // 真实稳定身份 + ChunkAnchor，不借助旧存档层模拟驻留锁定。
         app.world_mut().spawn_stable(ChunkAnchor::new(body, locked));

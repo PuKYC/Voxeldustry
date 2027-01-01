@@ -38,7 +38,7 @@
 //! 1. [intake_residency_changes]：消费 [ResidencyChanged]。
 //!    - 升档：先撤销同 pair 的 [PendingUnloads] 登记（复活；树还在容器里，
 //!      绝不释放、绝不再发卸载消息），再 `KeyedStateTable::enqueue` + 记入
-//!      [StreamWanted]；若块**已经在** `VoxVolume` 里且生成态是
+//!      [`DemandQueue`]；若块**已经在** `VoxVolume` 里且生成态是
 //!      `Undetermined`（地形 Startup 已生成 / 上一轮装载留下的数据），或这是
 //!      一次复活，直接结算并发 [ChunkReached]，不重生成、不查存档；
 //!    - 降档（`to == None`，或 `Render -> Data`）：只有「请求还在队列里」或
@@ -117,7 +117,7 @@ use game_engine::save::EntityRecord;
 use game_engine::simulation::SimulationState;
 use game_engine::spatial::Size;
 use game_engine::streaming::voxel::{ChunkPersistence, GenState, ProposalRecord, StoreLookup};
-use game_engine::streaming::KeyedStateTable;
+use game_engine::streaming::{DemandQueue, KeyedStateTable};
 use game_engine::voxel::{
     dec_ref_recursive, ChunkKey, Lod, MeshBlock, Neighbourhood, VoxTree, VoxVolume, VoxelBox,
     VoxelDirtySet, VoxelInterner,
@@ -164,7 +164,7 @@ impl Default for VoxelStreamConfig {
 /// 流式加载统计（每 tick 由 [advance_proposals] / [settle_chunks] 刷新）。
 #[derive(Resource, Debug, Default, Clone, PartialEq, Eq)]
 pub struct StreamStats {
-    /// 当前等待结算的区块数（[StreamWanted] 长度）。
+    /// 当前等待结算的区块数（[`DemandQueue`] 长度）。
     pub queued: usize,
     /// 其中本 tick 仍在等存档回包（`StoreLookup::Pending`）的数量。
     pub pending: usize,
@@ -223,10 +223,6 @@ pub struct ChunkEntities {
     pub entities: Vec<EntityRecord>,
 }
 
-/// 待结算队列：`(body, key) -> 目标档位`，键序即结算顺序。
-#[derive(Resource, Debug, Default)]
-pub struct StreamWanted(pub BTreeMap<(BodyKey, ChunkKey), Residency>);
-
 /// 一次区块读取的显式失败诊断（读取失败 / 超时 / 损坏 / 版本不匹配）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadFailure {
@@ -238,7 +234,7 @@ pub struct ReadFailure {
 
 /// 已被阻止生成/覆盖的区块：`(body, key) -> 失败诊断`。
 ///
-/// 这些区块仍留在 [StreamWanted] 里等待显式重试，但不会反复查存档、不会生成，
+/// 这些区块仍留在 [`DemandQueue`] 里等待显式重试，但不会反复查存档、不会生成，
 /// 也不会覆盖存档。调用 [retry_chunk_read] 清除后下一 tick 才会重新查询。
 #[derive(Resource, Debug, Default)]
 pub struct ReadFailures(pub BTreeMap<(BodyKey, ChunkKey), ReadFailure>);
@@ -337,7 +333,7 @@ impl Plugin for VoxelStreamPlugin {
             .init_resource::<StreamStats>()
             .init_resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
             .init_resource::<ChunkPersistence>()
-            .init_resource::<StreamWanted>()
+            .init_resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>()
             .init_resource::<ReadFailures>()
             .init_resource::<WrappedBlockCache>()
             .init_resource::<TerrainGeneratedBlocks>()
@@ -408,7 +404,7 @@ pub struct StreamWriters<'w, 's> {
     /// 生成调度表。
     pub gen: ResMut<'w, KeyedStateTable<(BodyKey, ChunkKey), GenState>>,
     /// 排队中的目标档位。
-    pub wanted: ResMut<'w, StreamWanted>,
+    pub wanted: ResMut<'w, DemandQueue<(BodyKey, ChunkKey), Residency>>,
     /// 读取失败、阻止生成与覆盖的区块诊断。
     pub failures: ResMut<'w, ReadFailures>,
     /// 等待落盘确认的卸载登记。
@@ -485,7 +481,7 @@ pub fn intake_residency_changes(
         if let Err(error) = io.gen.enqueue(pair) {
             debug!("stream: enqueue({body:?}, {key:?}) 被拒绝：{error:?}");
         }
-        let is_new = io.wanted.0.insert(pair, to).is_none();
+        let is_new = io.wanted.insert(pair, to).is_none();
         if !is_new {
             continue;
         }
@@ -538,16 +534,9 @@ pub fn advance_proposals(
     // 跳过已经暂存的块：它们的树与提案已在 [StagedChunks] 里，再生成一次只会
     // 白烧一棵树、还会把 `observed` 重置成 false（`wanted` 要到 settle 才出队，
     // 不跳过就永远结算不了）。读取失败的块也跳过：保留诊断，等显式重试。
-    let keys: Vec<((BodyKey, ChunkKey), Residency)> = io
-        .wanted
-        .0
-        .iter()
-        .filter(|(pair, _)| {
-            !io.staging.staged.0.contains_key(pair) && !io.failures.0.contains_key(pair)
-        })
-        .take(budget)
-        .map(|(pair, level)| (*pair, *level))
-        .collect();
+    let keys = io.wanted.select_ready(budget, |pair, _| {
+        !io.staging.staged.0.contains_key(pair) && !io.failures.0.contains_key(pair)
+    });
     let mut pending_count = 0usize;
 
     // 新版适配器安装后走完全独立的 UnloadedVoxelEdits 路径：不读任何旧持久化
@@ -604,7 +593,7 @@ pub fn advance_proposals(
         }
     }
 
-    io.stats.queued = io.wanted.0.len();
+    io.stats.queued = io.wanted.len();
     io.stats.pending = pending_count;
     io.stats.staged = io.staging.staged.0.len();
 }
@@ -909,7 +898,7 @@ pub fn settle_chunks(mut p: SettleParams) {
         }
     }
 
-    p.io.stats.queued = p.io.wanted.0.len();
+    p.io.stats.queued = p.io.wanted.len();
     p.io.stats.staged = p.io.staging.staged.0.len();
 }
 
@@ -938,7 +927,7 @@ fn abandon_settled(
 /// [settle_one] 的独立参数传入。
 struct SettleCtx<'a> {
     interner: &'a mut VoxelInterner,
-    wanted: &'a StreamWanted,
+    wanted: &'a DemandQueue<(BodyKey, ChunkKey), Residency>,
     index: Option<&'a StableEntityIndex>,
 }
 
@@ -972,7 +961,7 @@ fn settle_one(
     let union = gather_neighbour_proposals(pair, proposals, staging, world)?;
     arbitrate_and_realize(key, &union, tree, world, ctx.interner)?;
 
-    let level = ctx.wanted.0.get(&pair).copied().unwrap_or(Residency::Data);
+    let level = ctx.wanted.get(&pair).copied().unwrap_or(Residency::Data);
     let owned = tree.take().expect("装容器之前树必须还在槽里");
     let raw = install_chunk(&mut volume, key, owned, ctx.interner, level);
     Ok(Settled { level, raw })
@@ -1085,7 +1074,7 @@ fn fail_staged(
     tree: VoxTree<u8>,
     interner: &mut VoxelInterner,
     gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>,
-    wanted: &mut StreamWanted,
+    wanted: &mut DemandQueue<(BodyKey, ChunkKey), Residency>,
     staging: &mut Staging,
 ) {
     staging.cache.0.remove(&pair);
@@ -1130,7 +1119,7 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
 
     // Render -> Data 只撤表现。还在生成/读盘也要继续，更新最终目标即可。
     if to != Residency::None {
-        if let Some(level) = w.wanted.0.get_mut(&pair) {
+        if let Some(level) = w.wanted.get_mut(&pair) {
             *level = to;
         }
         return;
@@ -1149,7 +1138,7 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
     }
     w.staging.cache.0.remove(&pair);
 
-    let removed = w.wanted.0.remove(&pair).is_some();
+    let removed = w.wanted.remove(&pair).is_some();
     let entity = body_entity(w.index.as_deref(), body);
     let present = entity
         .and_then(|entity| w.volumes.get(entity).ok())
@@ -1391,7 +1380,7 @@ fn finish_chunk(
         key,
         level: Residency::Data,
     });
-    w.wanted.0.remove(&pair);
+    w.wanted.remove(&pair);
 
     if level != Residency::Render {
         return;
@@ -1540,12 +1529,12 @@ fn settle(gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>, pair: (BodyK
 /// 放弃一个请求：取消 → 复位调度态 → 出队（失败路径统一走这里，不重试）。
 fn drop_request(
     gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>,
-    wanted: &mut StreamWanted,
+    wanted: &mut DemandQueue<(BodyKey, ChunkKey), Residency>,
     pair: (BodyKey, ChunkKey),
 ) {
     gen.cancel(pair);
     let _ = gen.reset(pair);
-    wanted.0.remove(&pair);
+    wanted.remove(&pair);
 }
 
 /// 释放一棵被替换下来的旧树的引用（`VoxTree` 没有 `Drop`）。
