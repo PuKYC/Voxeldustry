@@ -1872,6 +1872,130 @@ fn zero_prefetch_budget_falls_back_to_on_demand() {
     assert_eq!(harness.stats().proposal_cache_bytes, 0);
 }
 
+/// 零提案空条目同样占用缓存条目名额：达到硬上限后停止接纳，
+/// 其余邻块仍在 gather 当步按需算完，结算结果不变。
+#[test]
+fn empty_proposal_entries_respect_proposal_cache_entry_limit() {
+    let key = chunk_key(16, 0, 4);
+    let mut harness = harness_with_setup(vec![Answer::Miss], |app| {
+        let mut config = app.world().resource::<VoxelStreamConfig>().clone();
+        config.max_proposal_cache_entries = 3;
+        app.insert_resource(config);
+    });
+
+    harness.upgrade(key);
+    harness.settle_all();
+
+    assert!(harness.volume().contains_chunk(&key), "请求不得丢失");
+    assert_eq!(harness.reached().len(), 1, "条目上限只影响缓存，不阻断结算");
+
+    let body = harness.body;
+    let world = harness.app.world();
+    let cache = world.resource::<ProposalCache>();
+    assert_eq!(cache.0.len(), 3, "空提案条目也必须受条目硬上限约束");
+    assert!(cache.0.values().all(|records| records.is_empty()));
+    assert!(cache.0.contains_key(&(body, key)), "自身条目优先接纳");
+    for offset in NEIGHBOUR_OFFSETS.iter().take(2) {
+        let neighbour = chunk_key(key.x + offset.x, key.y + offset.y, key.z + offset.z);
+        assert!(
+            cache.0.contains_key(&(body, neighbour)),
+            "剩余名额按稳定邻键序接纳：{neighbour:?}"
+        );
+    }
+    assert!(cache.0.len() <= 3, "缓存条目总数不得超过硬上限");
+    assert_eq!(harness.stats().proposal_cache_bytes, 0);
+    assert!(
+        harness.stats().prefetch_backpressure_total > 0,
+        "条目上限背压应计入统计"
+    );
+}
+
+/// 卸载清除缓存条目后应释放名额与字节额度；重新加载仍按稳定顺序接纳并保持核算准确。
+#[test]
+fn unload_and_reload_keeps_proposal_cache_entry_and_byte_accounting() {
+    let key = chunk_key(16, 2, 4);
+    let mut registry = WorldFeatureRegistry::default();
+    registry.register::<TreeFeature>().expect("注册测试物体");
+    let mut harness = harness_with_setup(vec![Answer::Miss], |app| {
+        let mut config = app.world().resource::<VoxelStreamConfig>().clone();
+        config.max_proposal_cache_entries = 2;
+        app.insert_resource(config);
+    });
+    harness.app.insert_resource(registry);
+
+    harness.upgrade(key);
+    harness.settle_all();
+    let first_hash = harness.content_hash(&key);
+    let body = harness.body;
+    let record_bytes = std::mem::size_of::<ProposalRecord>();
+    let retained_bytes = |harness: &Harness| -> usize {
+        harness
+            .app
+            .world()
+            .resource::<ProposalCache>()
+            .0
+            .values()
+            .map(|records| records.len() * record_bytes)
+            .sum()
+    };
+    assert_eq!(
+        harness.app.world().resource::<ProposalCache>().0.len(),
+        2,
+        "满额后其余邻块按需计算但不写入缓存"
+    );
+    assert!(harness
+        .app
+        .world()
+        .resource::<ProposalCache>()
+        .0
+        .contains_key(&(body, key)));
+    assert_eq!(
+        harness.stats().proposal_cache_bytes,
+        retained_bytes(&harness),
+        "写入后的字节计数必须准确"
+    );
+    assert!(retained_bytes(&harness) > 0, "测试物体应产出非空提案");
+
+    harness.demote(key);
+    harness.tick();
+    assert!(
+        !harness
+            .app
+            .world()
+            .resource::<ProposalCache>()
+            .0
+            .contains_key(&(body, key)),
+        "卸载必须清除该块的缓存条目"
+    );
+    assert_eq!(
+        harness.app.world().resource::<ProposalCache>().0.len(),
+        1,
+        "清掉的条目释放一个名额"
+    );
+    assert_eq!(
+        harness.stats().proposal_cache_bytes,
+        retained_bytes(&harness),
+        "清除后的字节计数必须同步扣减"
+    );
+
+    harness.upgrade(key);
+    harness.settle_all();
+    assert_eq!(harness.content_hash(&key), first_hash, "卸载重载结果一致");
+    let cache = harness.app.world().resource::<ProposalCache>();
+    assert_eq!(cache.0.len(), 2, "重载后仍受条目硬上限约束");
+    assert!(
+        cache.0.contains_key(&(body, key)),
+        "卸载释放名额后自身条目可重新接纳"
+    );
+    assert_eq!(
+        harness.stats().proposal_cache_bytes,
+        retained_bytes(&harness),
+        "重新接纳后的字节计数必须准确"
+    );
+    assert_eq!(harness.stats().generated, 2);
+    assert_eq!(harness.stats().unloaded, 1);
+}
+
 #[test]
 fn unload_before_settle_releases_staged_tree() {
     let key = chunk_key(13, 0, 3);

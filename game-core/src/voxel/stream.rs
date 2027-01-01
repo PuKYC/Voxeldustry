@@ -105,7 +105,7 @@
 //! [PendingUnloads] 落盘——内容还没定稿，没有可落盘的东西（文档 §8）。
 //! `VoxTree` 没有 `Drop`：每条失败/丢弃路径都必须 [release_tree]。
 
-use std::collections::{btree_map, BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use bevy::ecs::system::SystemParam;
@@ -178,6 +178,11 @@ pub struct VoxelStreamConfig {
     /// 体素树、暂存块与 interner 由各自机制（如 [MemoryPressure]）管理。
     /// 超预算的结果不写入缓存，仍在 `gather` 当步按需算出并使用。
     pub max_proposal_cache_bytes: usize,
+    /// [`ProposalCache`] 保留的条目总数硬上限（含零提案空条目）。
+    ///
+    /// 满额时缺失条目不再写入缓存，仍在 `gather` 当步按需算出并使用；
+    /// 已有键的替换不增加条目数，不受此上限阻塞。
+    pub max_proposal_cache_entries: usize,
 }
 
 impl Default for VoxelStreamConfig {
@@ -188,6 +193,7 @@ impl Default for VoxelStreamConfig {
             generator_version: 1,
             max_neighbour_prefetch_items: 64,
             max_proposal_cache_bytes: 1024 * 1024,
+            max_proposal_cache_entries: 4096,
         }
     }
 }
@@ -220,7 +226,8 @@ pub struct StreamStats {
     pub prefetch: PrefetchDiagnostics,
     /// 当前 [ProposalCache] 保留的提案记录载荷字节（仅记录载荷，不是整体驻留内存）。
     pub proposal_cache_bytes: usize,
-    /// 累计预取项上限 / 字节预算背压触发次数（含 `stage_chunk` 缓存保留被拒）。
+    /// 累计预取项上限 / 字节预算 / 缓存条目上限背压触发次数
+    /// （含 `stage_chunk` 缓存保留被拒）。
     pub prefetch_backpressure_total: u64,
 }
 
@@ -345,9 +352,58 @@ impl std::fmt::Debug for StagedChunk {
 /// 键是 `(body, chunk)`，值是 [WorldFeatureRegistry::propose_chunk] 为该块产出的
 /// 提案（已按 `(feature_type, seq)` 排序，可直接当 union 的稳定顺序用）。
 /// [advance_proposals] 写自己的块，[settle_chunks] 现算 26 邻并补齐；降档与真正
-/// 卸载时清掉对应键。保留受 [VoxelStreamConfig::max_proposal_cache_bytes] 约束。
+/// 卸载时清掉对应键。保留同时受 [VoxelStreamConfig::max_proposal_cache_bytes]
+/// 与 [VoxelStreamConfig::max_proposal_cache_entries] 约束（后者也统计零提案空条目）。
+/// 所有写入与清除都走本类型方法，保持载荷字节计数与条目数一致。
 #[derive(Resource, Debug, Default)]
-pub struct ProposalCache(pub BTreeMap<(BodyKey, ChunkKey), Vec<ProposalRecord>>);
+pub struct ProposalCache(BTreeMap<(BodyKey, ChunkKey), Vec<ProposalRecord>>, usize);
+
+impl ProposalCache {
+    /// 当前保留的条目总数（含零提案空条目）。
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// 是否已有该键的缓存条目。
+    fn contains_key(&self, pair: &(BodyKey, ChunkKey)) -> bool {
+        self.0.contains_key(pair)
+    }
+
+    /// 读取该键的缓存提案。
+    fn get(&self, pair: &(BodyKey, ChunkKey)) -> Option<&Vec<ProposalRecord>> {
+        self.0.get(pair)
+    }
+
+    /// 是否还能容纳该键：已有键替换不增加条目数，缺失键受条目硬上限约束。
+    fn has_capacity_for(&self, pair: &(BodyKey, ChunkKey), max_entries: usize) -> bool {
+        self.contains_key(pair) || self.len() < max_entries
+    }
+
+    /// 当前保留的记录载荷字节（随写入/清除精确维护，不扫描全表）。
+    fn payload_bytes(&self) -> usize {
+        self.1
+    }
+
+    /// 写入/替换条目，并同步维护载荷字节计数。
+    fn insert(&mut self, pair: (BodyKey, ChunkKey), records: Vec<ProposalRecord>) {
+        let bytes = proposal_payload_bytes(&records);
+        if let Some(old) = self.0.insert(pair, records) {
+            self.1 = self
+                .1
+                .saturating_sub(proposal_payload_bytes(&old))
+                .saturating_add(bytes);
+        } else {
+            self.1 = self.1.saturating_add(bytes);
+        }
+    }
+
+    /// 清除条目，并同步维护载荷字节计数。
+    fn remove(&mut self, pair: &(BodyKey, ChunkKey)) -> Option<Vec<ProposalRecord>> {
+        let removed = self.0.remove(pair)?;
+        self.1 = self.1.saturating_sub(proposal_payload_bytes(&removed));
+        Some(removed)
+    }
+}
 
 /// `ProposalRecord` 是 `Copy` 定长记录（无 `String` / `Vec` 动态字段），每条载荷
 /// 恒为 `size_of::<ProposalRecord>()`；只把记录载荷计入预算，不虚报容器/分配器上限。
@@ -356,13 +412,6 @@ const PROPOSAL_RECORD_BYTES: usize = std::mem::size_of::<ProposalRecord>();
 /// 一组提案的记录载荷字节（饱和累加，诊断与预算共用）。
 fn proposal_payload_bytes(records: &[ProposalRecord]) -> usize {
     records.len().saturating_mul(PROPOSAL_RECORD_BYTES)
-}
-
-/// [ProposalCache] 当前保留的记录载荷字节（不含 `Vec` 余量 / `BTreeMap` 节点开销）。
-fn proposal_cache_bytes(cache: &ProposalCache) -> usize {
-    cache.0.values().fold(0usize, |total, records| {
-        total.saturating_add(proposal_payload_bytes(records))
-    })
 }
 
 /// Data 档流式加载插件。
@@ -625,9 +674,13 @@ pub fn advance_proposals(
             Resolution::Pending => pending_count += 1,
             Resolution::Deferred => {}
             Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
-            Resolution::Generate => {
-                stage_chunk(&mut io, pair, &world, config.max_proposal_cache_bytes)
-            }
+            Resolution::Generate => stage_chunk(
+                &mut io,
+                pair,
+                &world,
+                config.max_proposal_cache_bytes,
+                config.max_proposal_cache_entries,
+            ),
             Resolution::Resident(raw) => finish_chunk(&mut io, pair, level, raw),
             Resolution::Loaded(raw) => {
                 finish_chunk(&mut io, pair, level, raw);
@@ -653,7 +706,7 @@ pub fn advance_proposals(
     io.stats.queued = io.wanted.len();
     io.stats.pending = pending_count;
     io.stats.staged = io.staging.staged.0.len();
-    io.stats.proposal_cache_bytes = proposal_cache_bytes(&io.staging.cache);
+    io.stats.proposal_cache_bytes = io.staging.cache.payload_bytes();
 }
 
 // 只在调用方修改队列。已驻留的块只补发完成消息，不计入存档命中。
@@ -967,6 +1020,7 @@ pub struct SettleParams<'w, 's> {
 /// 的提案都已存在」，本轮不排 tick 等待。
 pub fn settle_chunks(mut p: SettleParams) {
     // 先把所有暂存块标成「看见过」，再挑出上一次就已标记的来结算。
+    let mut cache_entry_limit_hits = 0u64;
     let ready = collect_ready(&mut p.io.staging.staged, p.config.max_resolve_per_tick);
     let (mut precomputed, mut prefetch_budget) = precompute_missing_neighbours(
         &ready,
@@ -995,6 +1049,8 @@ pub fn settle_chunks(mut p: SettleParams) {
                 interner: &mut p.io.interner,
                 wanted: &p.io.wanted,
                 index: p.io.index.as_deref(),
+                max_cache_entries: p.config.max_proposal_cache_entries,
+                cache_entry_limit_hits: &mut cache_entry_limit_hits,
             };
             settle_one(
                 pair,
@@ -1022,10 +1078,11 @@ pub fn settle_chunks(mut p: SettleParams) {
     p.io.stats.staged = p.io.staging.staged.0.len();
     let diagnostics = prefetch_budget.diagnostics();
     p.io.stats.prefetch = diagnostics;
-    p.io.stats.proposal_cache_bytes = proposal_cache_bytes(&p.io.staging.cache);
+    p.io.stats.proposal_cache_bytes = p.io.staging.cache.payload_bytes();
     let hits = diagnostics
         .item_limit_hits
-        .saturating_add(diagnostics.byte_limit_hits);
+        .saturating_add(diagnostics.byte_limit_hits)
+        .saturating_add(cache_entry_limit_hits);
     p.io.stats.prefetch_backpressure_total =
         p.io.stats.prefetch_backpressure_total.saturating_add(hits);
 }
@@ -1060,6 +1117,8 @@ struct SettleCtx<'a> {
     interner: &'a mut VoxelInterner,
     wanted: &'a DemandQueue<(BodyKey, ChunkKey), Residency>,
     index: Option<&'a StableEntityIndex>,
+    max_cache_entries: usize,
+    cache_entry_limit_hits: &'a mut u64,
 }
 
 /// 单块结算成功的产物：目标档位 + 该档位抽出的原始体素载荷。
@@ -1096,14 +1155,7 @@ fn settle_one(
         return Err(SettleError::VolumeMissing { entity, key });
     };
 
-    let union = gather_neighbour_proposals(
-        pair,
-        proposals,
-        staging,
-        world,
-        ctx.precomputed,
-        ctx.cache_budget,
-    )?;
+    let union = gather_neighbour_proposals(pair, proposals, staging, world, ctx)?;
     arbitrate_and_realize(key, &union, tree, world, ctx.interner)?;
 
     let level = ctx.wanted.get(&pair).copied().unwrap_or(Residency::Data);
@@ -1126,7 +1178,7 @@ fn precompute_missing_neighbours(
     world: &WorldInputs<'_>,
     limits: PrefetchLimits,
 ) -> (NeighbourProposalMap, PrefetchBudget) {
-    let mut budget = PrefetchBudget::with_used_bytes(limits, proposal_cache_bytes(cache));
+    let mut budget = PrefetchBudget::with_used_bytes(limits, cache.payload_bytes());
     let (Some(registry), Some(seed)) = (world.registry.as_deref(), world.seed.as_deref()) else {
         return (NeighbourProposalMap::new(), budget);
     };
@@ -1143,7 +1195,7 @@ fn precompute_missing_neighbours(
         for offset in NEIGHBOUR_OFFSETS {
             let neighbour = ChunkKey::new(key.x + offset.x, key.y + offset.y, key.z + offset.z);
             let neighbour_pair = (body, neighbour);
-            if cache.0.contains_key(&neighbour_pair) {
+            if cache.contains_key(&neighbour_pair) {
                 continue;
             }
             if !queued.contains(&neighbour_pair) && budget.admit_item() {
@@ -1177,62 +1229,69 @@ fn precompute_missing_neighbours(
 ///
 /// `precomputed` 里已有本步并行算好的缺失邻块时直接取用（其字节已在预取阶段
 /// 计入预算）；若该键在预取后被其它失败块清出缓存、未预取或预取结果被字节
-/// 预算拒绝，则按原邻键序现算；现算结果仅当字节预算允许时才写入缓存。
+/// 预算拒绝，则按原邻键序现算；现算结果仅在字节预算与条目硬上限都允许时才
+/// 写入缓存，条目满额时仍使用本次结果但不保留。
 fn gather_neighbour_proposals(
     pair: (BodyKey, ChunkKey),
     proposals: Vec<ProposalRecord>,
     staging: &mut Staging<'_>,
     world: &WorldInputs<'_>,
-    precomputed: &mut NeighbourProposalMap,
-    cache_budget: &mut PrefetchBudget,
+    ctx: &mut SettleCtx<'_>,
 ) -> Result<Vec<ProposalRecord>, SettleError> {
+    let precomputed = &mut *ctx.precomputed;
+    let cache_budget = &mut *ctx.cache_budget;
+    let max_cache_entries = ctx.max_cache_entries;
+    let cache_entry_limit_hits = &mut *ctx.cache_entry_limit_hits;
     let (body, key) = pair;
     // 常量里就是 26 个邻块，按邻键升序排列（无自身）。
     let mut union = proposals;
     for offset in NEIGHBOUR_OFFSETS {
         let neighbour = ChunkKey::new(key.x + offset.x, key.y + offset.y, key.z + offset.z);
         let neighbour_pair = (body, neighbour);
-        match staging.cache.0.entry(neighbour_pair) {
-            btree_map::Entry::Occupied(entry) => {
-                union.extend(entry.get().iter().copied());
-            }
-            btree_map::Entry::Vacant(slot) => {
-                let (computed, reserved) =
-                    if let Some(result) = precomputed.remove(&neighbour_pair) {
-                        let computed = result.map_err(|error| SettleError::NeighbourProposal {
+        if let Some(records) = staging.cache.get(&neighbour_pair) {
+            union.extend(records.iter().copied());
+            continue;
+        }
+        let (computed, reserved) = if let Some(result) = precomputed.remove(&neighbour_pair) {
+            let computed = result.map_err(|error| SettleError::NeighbourProposal {
+                key,
+                neighbour,
+                error,
+            })?;
+            (computed, true)
+        } else {
+            let computed =
+                match (world.registry.as_deref(), world.seed.as_deref()) {
+                    (Some(registry), Some(seed)) => registry
+                        .propose_chunk(seed.0, neighbour)
+                        .map_err(|error| SettleError::NeighbourProposal {
                             key,
                             neighbour,
                             error,
-                        })?;
-                        (computed, true)
-                    } else {
-                        let computed = match (world.registry.as_deref(), world.seed.as_deref()) {
-                            (Some(registry), Some(seed)) => registry
-                                .propose_chunk(seed.0, neighbour)
-                                .map_err(|error| SettleError::NeighbourProposal {
-                                    key,
-                                    neighbour,
-                                    error,
-                                })?,
-                            // 有注册表却没有种子：提案不可复现，按错误放弃。
-                            (Some(_), None) => {
-                                return Err(SettleError::SeedMissing {
-                                    key,
-                                    neighbour: Some(neighbour),
-                                });
-                            }
-                            // 没有注册表 = 没有物体：邻块提案是空。
-                            (None, _) => Vec::new(),
-                        };
-                        (computed, false)
-                    };
-                let retain =
-                    reserved || cache_budget.retain_result(proposal_payload_bytes(&computed));
-                union.extend(computed.iter().copied());
-                if retain {
-                    slot.insert(computed);
-                }
-            }
+                        })?,
+                    // 有注册表却没有种子：提案不可复现，按错误放弃。
+                    (Some(_), None) => {
+                        return Err(SettleError::SeedMissing {
+                            key,
+                            neighbour: Some(neighbour),
+                        });
+                    }
+                    // 没有注册表 = 没有物体：邻块提案是空。
+                    (None, _) => Vec::new(),
+                };
+            (computed, false)
+        };
+        let has_room = staging
+            .cache
+            .has_capacity_for(&neighbour_pair, max_cache_entries);
+        if !has_room {
+            *cache_entry_limit_hits = (*cache_entry_limit_hits).saturating_add(1);
+        }
+        let retain =
+            has_room && (reserved || cache_budget.retain_result(proposal_payload_bytes(&computed)));
+        union.extend(computed.iter().copied());
+        if retain {
+            staging.cache.insert(neighbour_pair, computed);
         }
     }
     Ok(union)
@@ -1305,7 +1364,7 @@ fn fail_staged(
     wanted: &mut DemandQueue<(BodyKey, ChunkKey), Residency>,
     staging: &mut Staging,
 ) {
-    staging.cache.0.remove(&pair);
+    staging.cache.remove(&pair);
     release_tree(interner, Some(tree));
     drop_request(gen, wanted, pair);
 }
@@ -1360,11 +1419,11 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
     // 不落盘（文档 §8：降档时半成品不能进容器）。
     if let Some(chunk) = w.staging.staged.0.remove(&pair) {
         release_tree(&mut w.interner, Some(chunk.tree));
-        w.staging.cache.0.remove(&pair);
+        w.staging.cache.remove(&pair);
         drop_request(&mut w.gen, &mut w.wanted, pair);
         return;
     }
-    w.staging.cache.0.remove(&pair);
+    w.staging.cache.remove(&pair);
 
     let removed = w.wanted.remove(&pair).is_some();
     let entity = body_entity(w.index.as_deref(), body);
@@ -1452,7 +1511,7 @@ fn release_unloaded_chunk(world: &mut World, body: BodyKey, key: ChunkKey, from:
         release_tree(&mut interner, Some(chunk.tree));
     }
     if let Some(mut cache) = world.get_resource_mut::<ProposalCache>() {
-        cache.0.remove(&pair);
+        cache.remove(&pair);
     }
 
     let entity = body_entity(world.get_resource::<StableEntityIndex>(), body);
@@ -1535,6 +1594,7 @@ fn stage_chunk(
     pair: (BodyKey, ChunkKey),
     world: &WorldInputs,
     max_proposal_cache_bytes: usize,
+    max_proposal_cache_entries: usize,
 ) {
     let (body, key) = pair;
     let Some(seed) = world.seed.as_deref() else {
@@ -1566,15 +1626,23 @@ fn stage_chunk(
         None => Vec::new(),
     };
     // 缓存是邻居门的输入：先写自己的，等 settle 现算 26 邻时再补齐邻键。
-    // 保留受缓存字节预算约束；超预算时只跳过缓存，提案仍在暂存块里使用。
+    // 保留同时受缓存字节预算与条目总数硬上限约束；任一超限只跳过缓存，
+    // 提案仍在暂存块里使用。
     let mut cache_budget = PrefetchBudget::with_used_bytes(
         PrefetchLimits::new(0, max_proposal_cache_bytes),
-        proposal_cache_bytes(&w.staging.cache),
+        w.staging.cache.payload_bytes(),
     );
-    if cache_budget.retain_result(proposal_payload_bytes(&proposals)) {
-        w.staging.cache.0.insert(pair, proposals.clone());
+    let has_room = w
+        .staging
+        .cache
+        .has_capacity_for(&pair, max_proposal_cache_entries);
+    if has_room && cache_budget.retain_result(proposal_payload_bytes(&proposals)) {
+        w.staging.cache.insert(pair, proposals.clone());
     }
-    let hits = cache_budget.diagnostics().byte_limit_hits;
+    let hits = cache_budget
+        .diagnostics()
+        .byte_limit_hits
+        .saturating_add(u64::from(!has_room));
     w.stats.prefetch_backpressure_total = w.stats.prefetch_backpressure_total.saturating_add(hits);
     w.staging.staged.0.insert(
         pair,
