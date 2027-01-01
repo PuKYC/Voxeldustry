@@ -9,10 +9,10 @@
 //!
 //! 该入口是独立、无体素、仅权威的世界装配：
 //! - 只接受包含 `gameplay`、`death`、`stable_id` 的非体素 profile；
-//! - 拒绝只读、副本、旧 world/streaming 保存、旧执行器和已安装资源/插件；
+//! - 拒绝只读、副本、旧 world/streaming 保存和已安装资源/插件；
 //! - 所有可在装配前发现的错误都在修改 `App` 之前返回，避免半装配和双权威；
-//! - 不准备或安装旧规则执行器、不把旧 [`PreparedRules`] 资源写入运行期 World，也不
-//!   安装任何旧写盘会话；生存初值仍通过 [`SurvivalDefaults`] 交给既有出生链路。
+//! - 不准备或安装旧规则执行器，也不安装任何旧写盘会话；生存初值仍通过
+//!   [`SurvivalDefaults`] 交给既有出生链路。
 
 use std::path::PathBuf;
 
@@ -32,14 +32,11 @@ use super::PreparedGame;
 use crate::{
     actor::CoreActorPlugin,
     app::GameDefinition,
-    gameplay::{CameraPlugin, DeathPlugin, GameplayPlugin, MovementPlugin},
+    gameplay::{CameraPlugin, DeathPlugin, GameplayPlugin, MovementPlugin, SurvivalDefaults},
     input::{CoreActions, GameInputPlugin, InputBindingPlan, ReadOnlySession},
     prediction::PredictionPlugin,
     presentation::{PresentationEvent, PresentationPlugin, SyncPayload},
-    rules::{
-        PreparedRules, RuleFault, RuleSaveSession, RuleTick, SimulationRole, SurvivalDefaults,
-    },
-    simulation_rules::{packages::SurvivalPackagesError, CompiledSurvivalHost},
+    simulation_rules::{packages::SurvivalPackagesError, CompiledSurvivalHost, SimulationRole},
     static_data::{ObjectTables, ObjectTablesHandle},
     world::{
         streaming::SaveBlocked, ActivePlugins, IslandRegistry, ModuleRole, StreamingWorldPlugin,
@@ -92,8 +89,6 @@ pub enum CompiledSurvivalInstallError {
     LegacyWorld(&'static str),
     /// 检测到旧写盘会话或旧存档插件/资源。
     LegacySaveSession(&'static str),
-    /// 检测到旧规则执行器数据（可能造成双权威）。
-    LegacyExecutor(&'static str),
     /// 目标 `App` 已有与本次安装冲突的资源。
     PreinstalledConflict(&'static str),
     /// 目标 `App` 已有与本次安装冲突的插件。
@@ -128,7 +123,6 @@ impl CompiledSurvivalInstallError {
                 "compiled_survival.legacy_world"
             }
             Self::LegacySaveSession(_) => "compiled_survival.legacy_save",
-            Self::LegacyExecutor(_) => "compiled_survival.legacy_executor",
             Self::PreinstalledConflict(_) | Self::PreinstalledPlugin(_) => {
                 "compiled_survival.conflict"
             }
@@ -160,9 +154,6 @@ impl std::fmt::Display for CompiledSurvivalInstallError {
             Self::LegacyWorld(what) => write!(f, "首版不支持旧 world/streaming 装配：{what}"),
             Self::LegacySaveSession(what) => {
                 write!(f, "拒绝旧写盘会话与旧存档装配：{what}")
-            }
-            Self::LegacyExecutor(what) => {
-                write!(f, "拒绝旧规则执行器或第二权威资源：{what}")
             }
             Self::PreinstalledConflict(what) => {
                 write!(f, "目标 App 已预装冲突资源：{what}")
@@ -266,9 +257,8 @@ impl PreparedGame {
     ) -> Result<u64, CompiledSurvivalInstallError> {
         game_engine::simulation::prepare_backend(app, host.simulation())
             .map_err(|error| CompiledSurvivalInstallError::Backend(error.to_string()))?;
-        // 先插入宿主资源，确保随后安装的 DeathPlugin 捕获新版宿主并跳过旧
-        // rules::install，且 PreparedGame::install 不再写入旧 PreparedRules 资源；
-        // 再复用 PreparedGame.install 安装其余资源/插件。
+        // 先插入宿主资源，确保随后安装的 DeathPlugin 捕获新版宿主并安装正式
+        // 模拟运行时；再复用 PreparedGame.install 安装其余资源/插件。
         app.insert_resource(host);
         app.init_resource::<SurvivalDefaults>();
         Ok(self.install(app))
@@ -339,11 +329,6 @@ fn preflight_compiled_app(
         }
     }
 
-    if world.contains_resource::<RuleSaveSession>() {
-        return Err(CompiledSurvivalInstallError::LegacySaveSession(
-            "RuleSaveSession",
-        ));
-    }
     if app.is_plugin_added::<SavePlugin>() || app.is_plugin_added::<PersistPlugin>() {
         return Err(CompiledSurvivalInstallError::LegacySaveSession(
             "旧 SavePlugin/PersistPlugin",
@@ -390,7 +375,7 @@ fn preflight_compiled_app(
         ));
     }
 
-    // 预装冲突：PreparedGame.install 会写入的资源或旧/新执行器资源。
+    // 预装冲突：PreparedGame.install 会写入的资源或模拟宿主资源。
     reject_resource!(
         CompiledSurvivalHost,
         PreinstalledConflict,
@@ -398,9 +383,6 @@ fn preflight_compiled_app(
     );
     reject_resource!(SimulationState, PreinstalledConflict, "SimulationState");
     reject_resource!(HostRequestOutput, PreinstalledConflict, "HostRequestOutput");
-    reject_resource!(RuleTick, LegacyExecutor, "RuleTick");
-    reject_resource!(RuleFault, LegacyExecutor, "RuleFault");
-    reject_resource!(PreparedRules, LegacyExecutor, "PreparedRules");
     reject_resource!(GameDefinition, PreinstalledConflict, "GameDefinition");
     reject_resource!(ActivePlugins, PreinstalledConflict, "ActivePlugins");
     reject_resource!(ActorRuntime, PreinstalledConflict, "ActorRuntime");

@@ -111,13 +111,19 @@ pub(crate) fn check_legacy_save_host(world: &World) -> Result<(), &'static str> 
 
 /// 只读/副本角色禁止写入或内存卸载；释放阶段仍需照常回收内存。
 pub(crate) fn check_write_role(world: &World) -> Result<(), &'static str> {
-    let role = world.get_resource::<crate::rules::SimulationRole>();
+    let role = world.get_resource::<crate::simulation_rules::SimulationRole>();
     if world.contains_resource::<ReadOnlySession>()
-        || matches!(role, Some(crate::rules::SimulationRole::ReadOnly))
+        || matches!(
+            role,
+            Some(crate::simulation_rules::SimulationRole::ReadOnly)
+        )
     {
         return Err("read-only worlds cannot save");
     }
-    if matches!(role, Some(crate::rules::SimulationRole::ClientReplica)) {
+    if matches!(
+        role,
+        Some(crate::simulation_rules::SimulationRole::ClientReplica)
+    ) {
         return Err("client replica worlds cannot save");
     }
     Ok(())
@@ -624,9 +630,13 @@ mod tests {
         assert!(app.world().get_resource::<SaveConfig>().is_none());
         assert!(!app.is_plugin_added::<PersistPlugin>());
         assert!(!app.is_plugin_added::<SavePlugin>());
+        assert!(app
+            .world()
+            .get_resource::<game_engine::simulation::SimulationState>()
+            .is_none());
         assert!(!app
             .world()
-            .contains_resource::<crate::rules::RuleSaveSession>());
+            .contains_resource::<crate::simulation_rules::CompiledSurvivalHost>());
     }
 
     #[test]

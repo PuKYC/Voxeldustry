@@ -14,7 +14,7 @@ use game_engine::modules::{
 use game_engine::spatial::{Size, SpatialPlugin};
 
 use crate::input::ReadOnlySession;
-use crate::rules::SimulationRole;
+use crate::simulation_rules::SimulationRole;
 
 pub(crate) const HOST_MODULE_CONTRACT_VERSION: u32 = 1;
 pub(crate) const HOST_MODULE_VERSION: SemanticVersion = SemanticVersion::new(1, 0, 0);

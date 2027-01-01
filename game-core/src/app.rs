@@ -7,10 +7,7 @@ use std::collections::BTreeMap;
 use bevy::prelude::*;
 
 use game_engine::backend::GameModule;
-use game_engine::{
-    modding::ModError,
-    rules::{BuildDiagnostic, BuildErrors},
-};
+use game_engine::modding::ModError;
 
 use crate::mods::{default_core_mods, CoreMods};
 use crate::spec::CoreSpec;
@@ -82,39 +79,23 @@ impl From<ProfileError> for WorldBuildError {
     }
 }
 
-/// 准备世界时的完整错误：规则诊断保持结构化，其余沿用既有错误类型。
+/// 准备世界时的完整错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareError {
-    Diagnostics(BuildErrors),
     Mod(ModError),
     Profile(ProfileError),
 }
 
 impl PrepareError {
-    /// 稳定错误码。规则错误直接使用 R001–R010 诊断码。
+    /// 稳定错误码，供 Godot 侧按 code 分支处理。
     pub fn code(&self) -> &'static str {
         match self {
-            PrepareError::Diagnostics(errors) => errors.code(),
             PrepareError::Mod(error) => mod_error_code(error),
             PrepareError::Profile(error) => error.code(),
         }
     }
 
-    pub fn diagnostics(&self) -> &[BuildDiagnostic] {
-        match self {
-            PrepareError::Diagnostics(errors) => errors.diagnostics(),
-            PrepareError::Mod(_) | PrepareError::Profile(_) => &[],
-        }
-    }
-
-    pub fn build_errors(&self) -> Option<&BuildErrors> {
-        match self {
-            PrepareError::Diagnostics(errors) => Some(errors),
-            PrepareError::Mod(_) | PrepareError::Profile(_) => None,
-        }
-    }
-
-    /// 兼容旧入口：规则诊断按 `mod.definition` 字符串错误暴露。
+    /// 兼容旧入口：装配错误按 `mod.definition` 字符串错误暴露。
     pub fn into_world_build_error(self) -> WorldBuildError {
         self.into()
     }
@@ -123,7 +104,6 @@ impl PrepareError {
 impl std::fmt::Display for PrepareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PrepareError::Diagnostics(errors) => write!(f, "规则装配失败：{errors}"),
             PrepareError::Mod(error) => write!(f, "mod 装配失败：{error}"),
             PrepareError::Profile(error) => write!(f, "世界档插件解析失败：{error}"),
         }
@@ -133,16 +113,9 @@ impl std::fmt::Display for PrepareError {
 impl std::error::Error for PrepareError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            PrepareError::Diagnostics(errors) => Some(errors),
             PrepareError::Mod(error) => Some(error),
             PrepareError::Profile(error) => Some(error),
         }
-    }
-}
-
-impl From<BuildErrors> for PrepareError {
-    fn from(errors: BuildErrors) -> Self {
-        PrepareError::Diagnostics(errors)
     }
 }
 
@@ -161,9 +134,6 @@ impl From<ProfileError> for PrepareError {
 impl From<PrepareError> for WorldBuildError {
     fn from(error: PrepareError) -> Self {
         match error {
-            PrepareError::Diagnostics(errors) => {
-                WorldBuildError::Mod(ModError::Definition(errors.to_string()))
-            }
             PrepareError::Mod(error) => WorldBuildError::Mod(error),
             PrepareError::Profile(error) => WorldBuildError::Profile(error),
         }
@@ -175,7 +145,7 @@ impl CoreGame {
         builder.prepare()
     }
 
-    /// 与 [`CoreGame::prepare`] 相同，但保留结构化规则诊断和稳定诊断码。
+    /// 与 [`CoreGame::prepare`] 相同，返回可区分的装配错误类型。
     pub fn try_prepare(&self, builder: CoreGameBuilder) -> Result<PreparedGame, PrepareError> {
         builder.try_prepare()
     }

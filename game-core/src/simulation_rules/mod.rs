@@ -1,6 +1,5 @@
 //! 新版模拟规则独立模块（RFC §7.4 / M4）。
 //!
-//! 本模块与旧 `rules` 模块隔离：旧规则执行器、存储和结算路径均不由这里运行。
 //! 提供 `ExactHealth` / `Hunger` 的只读绑定、宿主原生字段注册与可信 `core`
 //! 原生 API4 声明/规则/视图，并在装配时直接经 `compile_simulation` 冻结，
 //! 交由新版宿主安装；不写 World，也不迁移旧档。
@@ -12,6 +11,7 @@ pub(crate) mod gate;
 mod host;
 mod native;
 pub mod packages;
+mod role;
 pub mod slot;
 pub mod storage;
 
@@ -33,7 +33,10 @@ pub use native::{
     trusted_core_manifest, CORE_DECLARATION_PATH, CORE_MODULE_MANIFEST, CORE_SURVIVAL_DECLARATION,
     CORE_SURVIVAL_VIEW, CORE_VIEW_PATH, HEALTH_TYPE_ID, HUNGER_TYPE_ID, SURVIVAL_SCHEMA_VERSION,
 };
+pub use role::SimulationRole;
 pub use slot::{SurvivalPartitionConfig, SurvivalSaveOwnership};
 
+#[cfg(test)]
+mod budget_tests;
 #[cfg(test)]
 mod tests;

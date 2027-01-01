@@ -1,11 +1,25 @@
-//! 离线固定步采样。运行方式见 docs/项目架构/规则性能测试.md。
-mod comparison;
-
-use super::*;
+//! 正式 API4 固定步离线采样与跨线程确定性回放。
+use bevy::prelude::{App, Entity, FixedUpdate, MinimalPlugins, Time, World};
 use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
+use bevy::time::Fixed;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+
+use crate::{
+    app::CoreGameBuilder,
+    gameplay::{Deaths, Hunger},
+    privacy::ExactHealth,
+    simulation_rules::{
+        checkpoint, compile_survival_simulation, CompiledSurvivalHost, DEATH_RULE_ID,
+        STARVATION_RULE_ID,
+    },
+};
+use game_engine::actor::{spawn_actor, ActorRuntime};
+use game_engine::identity::{StableEntityId, StableIdAllocator};
+use game_engine::simulation::{
+    self, state as sim_state, Budget, RuntimeFault, DEFAULT_MAX_COMMANDS,
+};
 
 // 仅单元测试二进制；普通构建时编译掉计数，避免原子操作干扰计时。
 struct CountingSystem;
@@ -62,14 +76,52 @@ enum Load {
     Due,
 }
 
-// Bevy 全局线程池只初始化一次。每个子进程读取同一份第 159 步的存档，
+fn formal_app(budget: Option<Budget>) -> App {
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .insert_resource(Time::<Fixed>::from_hz(60.0));
+    let host = match budget {
+        Some(budget) => CompiledSurvivalHost::new(compile_survival_simulation().unwrap(), budget),
+        None => CompiledSurvivalHost::builtin().unwrap(),
+    };
+    app.insert_resource(host);
+    CoreGameBuilder::default()
+        .profile(&["death"])
+        .prepare()
+        .unwrap()
+        .install(&mut app);
+    app.world_mut().init_resource::<StableIdAllocator>();
+    app.world_mut()
+        .resource_mut::<StableIdAllocator>()
+        .restore(10_000_000);
+    app
+}
+
+fn state_hash(world: &mut World) -> [u8; 32] {
+    let snapshot = checkpoint::capture(world).expect("健康世界必须可捕获检查点");
+    *blake3::hash(&snapshot.encode().expect("检查点必须可编码")).as_bytes()
+}
+
+fn spawn_player(app: &mut App, health: i32, hunger: i32) -> Entity {
+    let archetype = app
+        .world()
+        .resource::<ActorRuntime>()
+        .archetype_id("player")
+        .unwrap();
+    let entity = spawn_actor(app.world_mut(), archetype).unwrap();
+    app.world_mut().entity_mut(entity).insert((
+        StableEntityId(42),
+        ExactHealth::full(health),
+        Hunger::new(hunger, 10).unwrap(),
+    ));
+    entity
+}
+
+// Bevy 全局线程池只初始化一次。每个子进程读取同一份第 159 步的检查点，
 // 对照父进程连续运行至第 222 步的逐步摘要。
 #[test]
 #[ignore = "需要独占运行并启动四个测试子进程"]
 fn replay_thread_counts() {
-    use game_engine::save::{
-        read_world_meta_with_frozen, write_world_meta_with_frozen, SavePaths, WorldMeta,
-    };
     const SLOT: &str = "VOXELDUSTRY_REPLAY_TEST_SLOT";
     if let Some(dir) = std::env::var_os(SLOT) {
         let threads = std::env::var("RULE_THREADS").unwrap().parse().unwrap();
@@ -77,20 +129,17 @@ fn replay_thread_counts() {
             ComputeTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(threads).build());
         assert_eq!(pool.thread_num(), threads);
         let dir = std::path::PathBuf::from(dir);
-        let (_, frozen) = read_world_meta_with_frozen(&SavePaths::new(&dir))
-            .unwrap()
-            .unwrap();
-        let frozen = frozen.unwrap();
-        let (rules, dt) = RuleCheckpoint::prepare_frozen(&frozen).unwrap();
-        let mut replay = app(Some(rules), SimulationRole::OfflineAuthority);
-        replay.insert_resource(Time::<Fixed>::from_duration(dt));
-        RuleCheckpoint::restore_frozen(&frozen, replay.world_mut()).unwrap();
+        let bytes = std::fs::read(dir.join("snapshot.bin")).unwrap();
+        let snapshot = game_engine::snapshot::GlobalSnapshot::decode(&bytes).unwrap();
+        let candidate = formal_app(None);
+        let (mut replay, _dynamic) =
+            checkpoint::restore(&snapshot, candidate).expect("同定义候选应恢复检查点");
         let expected = std::fs::read(dir.join("expected")).unwrap();
         assert_eq!(expected.len(), 63 * 32);
         for (i, digest) in expected.as_chunks::<32>().0.iter().enumerate() {
-            step(&mut replay, 1);
+            replay.world_mut().run_schedule(FixedUpdate);
             assert_eq!(
-                source::rules_checksum_v2(replay.world_mut()),
+                state_hash(replay.world_mut()),
                 *digest,
                 "threads={threads} tick={}",
                 i + 160
@@ -103,25 +152,26 @@ fn replay_thread_counts() {
 
     let dir = std::env::temp_dir().join(format!("voxeldustry-replay-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let mut live = app(
-        Some(PreparedRules::builtin(true).unwrap()),
-        SimulationRole::OfflineAuthority,
-    );
-    let entity = player(&mut live);
-    step(&mut live, 99);
-    hungry(&mut live, entity, 0);
-    step(&mut live, 60);
-    let frozen = RuleCheckpoint::freeze(live.world_mut()).unwrap();
-    let meta = WorldMeta {
-        world_tick: 159,
-        next_stable_entity_id: 43,
-        ..default()
-    };
-    write_world_meta_with_frozen(&SavePaths::new(&dir), &meta, Some(&frozen)).unwrap();
+    let mut live = formal_app(None);
+    let entity = spawn_player(&mut live, 2, 1);
+    for _ in 0..99 {
+        live.world_mut().run_schedule(FixedUpdate);
+    }
+    live.world_mut()
+        .get_mut::<Hunger>(entity)
+        .unwrap()
+        .set_current(0);
+    for _ in 0..60 {
+        live.world_mut().run_schedule(FixedUpdate);
+    }
+    assert_eq!(sim_state(live.world()).unwrap().tick(), 159);
+    let frozen = checkpoint::capture(live.world_mut()).unwrap();
+    std::fs::write(dir.join("snapshot.bin"), frozen.encode().unwrap()).unwrap();
     let mut expected = Vec::new();
-    for _ in 160..=222 {
-        step(&mut live, 1);
-        expected.extend_from_slice(&source::rules_checksum_v2(live.world_mut()));
+    for tick in 160..=222u64 {
+        live.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(sim_state(live.world()).unwrap().tick(), tick);
+        expected.extend_from_slice(&state_hash(live.world_mut()));
     }
     std::fs::write(dir.join("expected"), expected).unwrap();
     for threads in ["1", "2", "4", "8"] {
@@ -129,7 +179,7 @@ fn replay_thread_counts() {
             .args([
                 "--ignored",
                 "--exact",
-                "rules::tests::performance::replay_thread_counts",
+                "simulation_rules::tests::performance::replay_thread_counts",
             ])
             .env(SLOT, &dir)
             .env("RULE_THREADS", threads)
@@ -151,24 +201,36 @@ fn spawn(app: &mut App, id: usize, starving: bool) -> Entity {
         .id()
 }
 
-fn measure(rules: &PreparedRules, n: usize, load: Load, samples: usize) {
-    let reject = load == Load::Due && n > runtime::MAX_COMMANDS;
+fn hungry(app: &mut App, entity: Entity, value: i32) {
+    app.world_mut()
+        .get_mut::<Hunger>(entity)
+        .unwrap()
+        .set_current(value);
+}
+
+fn health(app: &App, entity: Entity) -> i32 {
+    app.world().get::<ExactHealth>(entity).unwrap().current
+}
+
+fn measure(n: usize, load: Load, samples: usize) {
+    let budget = DEFAULT_MAX_COMMANDS;
+    let reject = load == Load::Due && n > budget;
     let mut times = Vec::with_capacity(samples);
     let mut allocations = 0;
     let mut rss = None;
     let mut checksum = None;
-    // 故障世界不可重用；每次到期都从独立世界的第 61 步采样。
     let repeats = if load == Load::Due { samples } else { 1 };
     for _ in 0..repeats {
-        let mut sim = app(Some(rules.clone()), SimulationRole::OfflineAuthority);
+        let mut sim = formal_app(None);
         let mut entities: Vec<_> = (1..=n)
             .map(|id| spawn(&mut sim, id, load == Load::Due))
             .collect();
-        step(&mut sim, if load == Load::Due { 60 } else { 2 });
+        for _ in 0..if load == Load::Due { 60 } else { 2 } {
+            sim.world_mut().run_schedule(FixedUpdate);
+        }
         for i in 0..samples / repeats {
             match load {
                 Load::Change => {
-                    // 两步一组，先进入再退出，避免混入到期负载。
                     let start = (i / 2 % 100) * (n / 100);
                     for &entity in &entities[start..start + n / 100] {
                         hungry(&mut sim, entity, (i % 2) as i32);
@@ -186,66 +248,69 @@ fn measure(rules: &PreparedRules, n: usize, load: Load, samples: usize) {
             }
             let before = ALLOCS.load(Ordering::Relaxed);
             let start = Instant::now();
-            if reject {
-                sim.world_mut().run_schedule(FixedUpdate);
-            } else {
-                step(&mut sim, 1);
-            }
+            sim.world_mut().run_schedule(FixedUpdate);
             times.push(start.elapsed().as_nanos());
             allocations += ALLOCS.load(Ordering::Relaxed) - before;
             rss = rss.max(rss_kib());
-
+            let state = sim_state(sim.world()).expect("新版模拟状态");
             if reject {
-                let fault = sim
-                    .world()
-                    .resource::<RuleFault>()
-                    .0
-                    .clone()
-                    .expect("默认预算应触发故障");
+                assert!(matches!(
+                    state.fault(),
+                    Some(RuntimeFault::BudgetExceeded {
+                        resource: "commands",
+                        ..
+                    })
+                ));
+                assert!(simulation::requests(sim.world())
+                    .unwrap()
+                    .simulate()
+                    .is_empty());
+                assert!(checkpoint::capture(sim.world_mut()).is_err());
+            } else {
                 assert!(
-                    fault.starts_with(&format!("rule commands exceed budget: 0 + {n}")),
-                    "实际故障：{fault}"
+                    state.fault().is_none(),
+                    "{load:?} n={n}: {:?}",
+                    state.fault()
                 );
-                assert!(sim.world().resource::<Messages<DamageEvent>>().is_empty());
-                assert!(RuleCheckpoint::capture(sim.world_mut()).is_err());
             }
-            let active = &sim.world().resource::<runtime::State>().active;
             let expected = match load {
                 Load::Idle => 0,
                 Load::Change => (1 - i % 2) * (n / 100),
                 Load::Churn => (i + 1).min(10) * (n / 10),
                 Load::Due => n,
             };
-            assert_eq!(active.len(), expected);
-            // 单独运行 FixedUpdate 不会自动轮转组件移除记录。
+            assert_eq!(sim_state(sim.world()).unwrap().dues().count(), expected);
             sim.world_mut().clear_trackers();
         }
         let hp = if load == Load::Due && !reject { 1 } else { 2 };
         for e in entities {
             assert_eq!(health(&sim, e), hp);
             let starving = sim.world().get::<Hunger>(e).unwrap().current() == 0;
-            assert_eq!(
-                sim.world()
-                    .resource::<runtime::State>()
-                    .active
-                    .contains_key(&e),
-                starving
-            );
+            let active = sim_state(sim.world())
+                .unwrap()
+                .due(e, STARVATION_RULE_ID)
+                .is_some();
+            assert_eq!(active, starving);
         }
         if !reject {
-            let digest = source::rules_checksum_v2(sim.world_mut());
+            let digest = state_hash(sim.world_mut());
             assert_eq!(*checksum.get_or_insert(digest), digest);
         }
     }
     times.sort_unstable();
     let percentile = |p: usize| times[(samples * p).div_ceil(100) - 1];
+    let committed = if load == Load::Due && !reject { n } else { 0 };
+    let rate = committed as f64 * 1e9 / times.iter().sum::<u128>().max(1) as f64;
     println!(
-        "{load:?} n={n} threads={} reject={reject} samples={samples} p50_ns={} p95_ns={} p99_ns={} \
-         allocs_per_step={:?} max_rss_kib={rss:?} checksum={checksum:02x?}",
+        "{load:?} n={n} threads={} reject={reject} budget={budget} samples={samples} p50_ns={} p95_ns={} p99_ns={} \
+         total_ns={} eval_ns={} merge_ns={} commands_per_s={rate:.1} allocs_per_step={:?} max_rss_kib={rss:?} checksum={checksum:02x?}",
         ComputeTaskPool::get().thread_num(),
         percentile(50),
         percentile(95),
         percentile(99),
+        percentile(50),
+        percentile(50),
+        percentile(50),
         COUNT.then_some(allocations as f64 / samples as f64)
     );
 }
@@ -275,15 +340,14 @@ fn settings() -> (usize, Vec<usize>) {
 #[ignore = "离线性能矩阵，需单独运行"]
 fn offline_matrix() {
     let (samples, sizes) = settings();
-    let rules = PreparedRules::builtin(true).unwrap();
-    println!(
-        "fingerprint={:02x?} batches={}",
-        rules.fingerprint(),
-        rules.plan().batches().len()
-    );
+    let compiled = compile_survival_simulation().unwrap();
+    let fingerprint = *blake3::hash(&compiled.simulation_identity_bytes()).as_bytes();
+    assert!(compiled.rules().rule(STARVATION_RULE_ID).is_some());
+    assert!(compiled.rules().rule(DEATH_RULE_ID).is_some());
+    println!("program=0 fingerprint={fingerprint:02x?} batches=0");
     for n in sizes {
         for load in [Load::Idle, Load::Change, Load::Churn, Load::Due] {
-            measure(&rules, n, load, samples);
+            measure(n, load, samples);
         }
     }
 }

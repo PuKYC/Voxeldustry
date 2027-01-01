@@ -14,7 +14,7 @@ use super::{add_resolved_plugins, PrepareError, WorldBuildError};
 use crate::{
     input::InputBindingPlan,
     mods::CoreMods,
-    rules::{identity::DefinitionModule, source, PreparedRules, RuleCheckpoint, SimulationRole},
+    simulation_rules::SimulationRole,
     spec::{CoreSpec, SessionTables},
     static_data::{self, ObjectTableSources, ObjectTables},
     world::{
@@ -25,12 +25,7 @@ use crate::{
 
 pub mod compiled;
 mod identity;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IdentityEncoding {
-    Canonical,
-    LegacyJsonV1,
-}
+use identity::DefinitionModule;
 
 #[derive(Resource, Clone)]
 pub struct GameDefinition(Arc<FrozenCore>);
@@ -41,13 +36,9 @@ struct FrozenCore {
     params: Vec<ParamRecord>,
     tables: SessionTables,
     bindings: Option<InputBindingPlan>,
-    rules: Option<PreparedRules>,
     data: DataRegistry,
     fingerprint: [u8; 32],
-    legacy_fingerprint: [u8; 32],
     modules: Vec<DefinitionModule>,
-    legacy_modules: Vec<DefinitionModule>,
-    identity_encoding: IdentityEncoding,
 }
 
 impl GameDefinition {
@@ -66,38 +57,16 @@ impl GameDefinition {
     pub fn bindings(&self) -> Option<&InputBindingPlan> {
         self.0.bindings.as_ref()
     }
-    pub fn rules(&self) -> Option<&PreparedRules> {
-        self.0.rules.as_ref()
-    }
     pub fn data(&self) -> &DataRegistry {
         &self.0.data
     }
-    /// 当前生效的定义指纹。旧 v3 存档恢复后保持其 legacy 编码，
-    /// 新世界使用规范二进制编码。
+    /// 当前生效的定义指纹。
     pub fn fingerprint(&self) -> [u8; 32] {
-        match self.0.identity_encoding {
-            IdentityEncoding::Canonical => self.0.fingerprint,
-            IdentityEncoding::LegacyJsonV1 => self.0.legacy_fingerprint,
-        }
-    }
-    /// 旧 v3 存档曾使用的确定性 JSON 元组指纹，仅用于兼容接入与明确迁移。
-    pub fn legacy_fingerprint(&self) -> [u8; 32] {
-        self.0.legacy_fingerprint
-    }
-    /// 当前恢复的世界是否为了保持既有 v3 存档字节兼容而使用 legacy 编码。
-    pub fn uses_legacy_fingerprint(&self) -> bool {
-        self.0.identity_encoding == IdentityEncoding::LegacyJsonV1
+        self.0.fingerprint
     }
     /// 可复用的分模块规范化身份记录（不含调用时才知的固定步长）。
     pub fn modules(&self) -> &[DefinitionModule] {
-        match self.0.identity_encoding {
-            IdentityEncoding::Canonical => &self.0.modules,
-            IdentityEncoding::LegacyJsonV1 => &self.0.legacy_modules,
-        }
-    }
-    /// 旧 v3 存档中的分模块身份记录（用于差异诊断或迁移工具）。
-    pub fn legacy_modules(&self) -> &[DefinitionModule] {
-        &self.0.legacy_modules
+        &self.0.modules
     }
 }
 
@@ -109,7 +78,6 @@ pub struct CoreGameBuilder {
     sources: ObjectTableSources,
     read_only: bool,
     role: Option<ModuleRole>,
-    offline_rules: Option<source::Options>,
 }
 
 impl CoreGameBuilder {
@@ -155,23 +123,8 @@ impl CoreGameBuilder {
         }
     }
 
-    /// 离线新世界显式选择。false 只启用死亡规则。持久化另由会话入口授权。
-    pub fn offline_rules(self, survival: bool) -> Self {
-        self.offline_rule_options(source::Options::survival(survival))
-    }
-
-    pub fn offline_rule_options(mut self, options: source::Options) -> Self {
-        self.offline_rules = Some(options);
-        self
-    }
-
     pub fn prepare(self) -> Result<PreparedGame, WorldBuildError> {
         self.try_prepare().map_err(WorldBuildError::from)
-    }
-
-    /// 完整诊断入口：规则错误保留 R001–R010 码、来源位置与候选值。
-    pub fn try_prepare(self) -> Result<PreparedGame, PrepareError> {
-        self.try_prepare_with_rules(None)
     }
 
     /// `try_prepare` 的显式别名。
@@ -179,65 +132,8 @@ impl CoreGameBuilder {
         self.try_prepare()
     }
 
-    /// 恢复独立的权威模拟。仅在所有定义和检查点都匹配后返回候选 App。
-    /// 不负责载入地形、网络连接、输入设备或渲染资源。
-    pub fn restore_simulation(
-        self,
-        archive: &game_engine::save::FrozenWorld,
-    ) -> Result<App, WorldBuildError> {
-        if self.module_role() != ModuleRole::Authority {
-            return Err(ModError::Definition("权威模拟恢复不接受副本或只读角色".into()).into());
-        }
-        let (prepared, step) = self.prepare_frozen(archive)?;
-        let mut candidate = App::new();
-        candidate
-            .add_plugins(MinimalPlugins)
-            .insert_resource(Time::<Fixed>::from_duration(step));
-        prepared.install(&mut candidate);
-        RuleCheckpoint::restore_frozen(archive, candidate.world_mut())
-            .map_err(ModError::Definition)?;
-        Ok(candidate)
-    }
-
-    /// 严格复用已保存的程序和调度图。预检时不安装插件，不重新规划。
-    pub(crate) fn prepare_frozen(
-        self,
-        archive: &game_engine::save::FrozenWorld,
-    ) -> Result<(PreparedGame, std::time::Duration), WorldBuildError> {
-        let read_only = self.module_role() == ModuleRole::ReadOnly;
-        let (rules, step) =
-            RuleCheckpoint::prepare_frozen(archive).map_err(ModError::Definition)?;
-        let rules_id = rules.fingerprint();
-        let mut prepared = self.prepare_with_rules(Some(rules))?;
-        // 与 RuleCheckpoint 的 core.simulation.v1 编码一致；在调用任何安装钩子前
-        // 拒绝对象表、参数、Actor 版本或 profile 漂移。legacy 只接受旧 JSON
-        // 定义的精确匹配，绝不跳过比较。
-        let canonical = simulation_identity(&rules_id, step, &prepared.definition().fingerprint());
-        let legacy =
-            simulation_identity(&rules_id, step, &prepared.definition().legacy_fingerprint());
-        let matches_canonical = canonical == archive.definition_fingerprint;
-        let matches_legacy = legacy == archive.definition_fingerprint;
-        if !matches_canonical && !matches_legacy && !read_only {
-            return Err(ModError::Definition("存档模拟定义指纹不匹配".into()).into());
-        }
-        if !matches_canonical && matches_legacy {
-            prepared.select_legacy_identity();
-        }
-        Ok((prepared, step))
-    }
-
-    pub(crate) fn prepare_with_rules(
-        self,
-        saved: Option<PreparedRules>,
-    ) -> Result<PreparedGame, WorldBuildError> {
-        self.try_prepare_with_rules(saved)
-            .map_err(WorldBuildError::from)
-    }
-
-    pub(crate) fn try_prepare_with_rules(
-        self,
-        saved: Option<PreparedRules>,
-    ) -> Result<PreparedGame, PrepareError> {
+    /// 完整诊断入口。
+    pub fn try_prepare(self) -> Result<PreparedGame, PrepareError> {
         let role = self.module_role();
         let read_only = role == ModuleRole::ReadOnly;
         let selection: Vec<&str> = match &self.selection {
@@ -270,47 +166,19 @@ impl CoreGameBuilder {
             .map(|actor| InputBindingPlan::compile(&mods.actions, actor))
             .transpose()
             .map_err(|error| PrepareError::Mod(ModError::Definition(error)))?;
-        let rules = match (saved, self.offline_rules) {
-            (Some(_), Some(_)) => {
-                return Err(PrepareError::Mod(ModError::Definition(
-                    "读档不能覆盖已冻结规则".into(),
-                )))
-            }
-            (Some(rules), None) => {
-                if !read_only {
-                    let missing = rules.binding_diagnostics(&profile);
-                    if !missing.is_empty() {
-                        return Err(PrepareError::Diagnostics(missing));
-                    }
-                }
-                Some(rules)
-            }
-            (None, Some(options)) => Some(
-                source::with_options_for_profile(options, Some(profile.as_slice()))
-                    .map_err(PrepareError::Diagnostics)?
-                    .into_prepared(),
-            ),
-            _ => None,
-        };
         let mut core = FrozenCore {
             profile,
             objects,
             data,
             bindings,
-            rules,
             params: params.world_values(),
             tables: SessionTables::new(mods.actions.clone(), mods.payloads.clone()),
             fingerprint: [0; 32],
-            legacy_fingerprint: [0; 32],
             modules: Vec::new(),
-            legacy_modules: Vec::new(),
-            identity_encoding: IdentityEncoding::Canonical,
         };
         let built = core.build_identity(&mods, &manifests, actor.is_some())?;
         core.fingerprint = built.fingerprint;
-        core.legacy_fingerprint = built.legacy_fingerprint;
         core.modules = built.modules;
-        core.legacy_modules = built.legacy_modules;
         Ok(PreparedGame {
             definition: GameDefinition(Arc::new(core)),
             entries,
@@ -320,19 +188,6 @@ impl CoreGameBuilder {
             role,
         })
     }
-}
-
-fn simulation_identity(
-    rules: &[u8; 32],
-    step: std::time::Duration,
-    definition: &[u8; 32],
-) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"core.simulation.v1");
-    hash.update(rules);
-    hash.update(&step.as_nanos().to_le_bytes());
-    hash.update(definition);
-    *hash.finalize().as_bytes()
 }
 
 pub struct PreparedGame {
@@ -351,12 +206,6 @@ impl PreparedGame {
 
     pub fn role(&self) -> ModuleRole {
         self.role
-    }
-
-    fn select_legacy_identity(&mut self) {
-        let core = Arc::get_mut(&mut self.definition.0)
-            .expect("prepared definition must be uniquely owned before install");
-        core.identity_encoding = IdentityEncoding::LegacyJsonV1;
     }
 
     pub fn install(self, app: &mut App) -> u64 {
@@ -380,14 +229,6 @@ impl PreparedGame {
                     .expect("prepared actor bindings")
                     .clone(),
             );
-        }
-        // 编译生存路径直接持有原生 API4 宿主，不把旧 PreparedRules 资源写入
-        // 运行期 World；旧路径的冻结规则仍按原行为作为资源安装。
-        let compiled = app
-            .world()
-            .contains_resource::<crate::simulation_rules::CompiledSurvivalHost>();
-        if let (false, Some(rules)) = (compiled, self.definition.rules()) {
-            app.insert_resource(rules.clone());
         }
         static_data::install_frozen(app, self.definition.objects().clone());
         app.insert_resource(self.definition)
@@ -458,7 +299,7 @@ mod tests {
         gameplay::death::{DamageEvent, Deaths},
         input::ReadOnlySession,
         privacy::ExactHealth,
-        rules::RuleTick,
+        simulation_rules::SimulationState,
         world::ActivePlugins,
     };
     use game_engine::identity::StableEntityId;
@@ -472,9 +313,7 @@ mod tests {
 
     fn install_death(role: Option<ModuleRole>, read_only: bool) -> App {
         let mut app = minimal_app();
-        let mut builder = CoreGameBuilder::default()
-            .profile(&["death"])
-            .offline_rules(true);
+        let mut builder = CoreGameBuilder::default().profile(&["death"]);
         if let Some(role) = role {
             builder = builder.role(role);
         }
@@ -523,7 +362,7 @@ mod tests {
             .write_message(DamageEvent { entity, amount: 2 });
         app.world_mut().run_schedule(FixedUpdate);
         assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 1);
-        assert_eq!(app.world().resource::<RuleTick>().0, 0);
+        assert_eq!(app.world().resource::<SimulationState>().tick(), 0);
         assert_eq!(app.world().resource::<Deaths>().count, 0);
     }
 
@@ -532,7 +371,7 @@ mod tests {
         let mut app = install_death(None, false);
         assert!(app.world().get_resource::<SimulationRole>().is_none());
         app.world_mut().run_schedule(FixedUpdate);
-        assert_eq!(app.world().resource::<RuleTick>().0, 1);
+        assert_eq!(app.world().resource::<SimulationState>().tick(), 1);
     }
 
     #[test]

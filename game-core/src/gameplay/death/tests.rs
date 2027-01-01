@@ -92,10 +92,13 @@ fn assert_immediate_death(app: &mut App, entity: Entity) {
 }
 
 #[test]
-fn local_entity_without_stable_id_or_runtime() {
+fn stable_entity_without_actor_runtime_is_removed_immediately() {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, super::super::EngineSetPlugin, DeathPlugin));
-    let entity = app.world_mut().spawn(ExactHealth::full(2)).id();
+    let entity = app
+        .world_mut()
+        .spawn((StableEntityId(42), ExactHealth::full(2)))
+        .id();
     lethal_damage(&mut app, entity);
     let mut trace = Trace::default();
     trace.step(&mut app, &[entity], &[], 1);
@@ -265,55 +268,37 @@ fn commit_orders_deduplicates_and_skips_stale_targets() {
 }
 
 #[test]
-fn jsonc_and_legacy_match_on_the_same_post_combat_values() {
-    // 同一结算结果分别交给两个判定器；每个 World 只有一个发布者。
-    for rules in [false, true] {
-        let mut app = App::new();
-        if rules {
-            app.insert_resource(crate::rules::PreparedRules::builtin(false).unwrap());
-        }
-        app.add_plugins((MinimalPlugins, GameplayPlugin, DeathPlugin));
-        if !rules {
-            // PR02 对照：只读取本步结算值，不把影子判定写回消息队列。
-            let program = crate::rules::source::builtin(false).unwrap();
-            let threshold = program
-                .rules()
+fn death_requests_match_nonpositive_health_on_post_combat_values() {
+    let mut app = app();
+    app.add_systems(
+        FixedUpdate,
+        (|health: Query<(&StableEntityId, &ExactHealth), Changed<ExactHealth>>,
+          ids: Query<&StableEntityId>,
+          mut facts: MessageReader<EventDeath>| {
+            let mut expected: Vec<_> = health
                 .iter()
-                .find(|r| r.id == "core:death")
-                .unwrap()
-                .when
-                .lte;
-            app.add_systems(
-                FixedUpdate,
-                (move |health: Query<(&StableEntityId, &ExactHealth), Changed<ExactHealth>>,
-                       ids: Query<&StableEntityId>,
-                       mut facts: MessageReader<EventDeath>| {
-                    let mut expected: Vec<_> = health
-                        .iter()
-                        .filter(|(_, hp)| hp.current <= threshold)
-                        .map(|(id, _)| id.0)
-                        .collect();
-                    expected.sort_unstable();
-                    let actual: Vec<_> = facts
-                        .read()
-                        .map(|fact| ids.get(fact.entity).unwrap().0)
-                        .collect();
-                    assert_eq!(actual, expected);
-                })
-                .after(commit_death_requests)
-                .before(finish_pending_deaths),
-            );
-        }
-        let [positive, zero, negative, damaged] =
-            [(4, 1), (3, 0), (2, -1), (1, 2)].map(|(id, current)| {
-                app.world_mut()
-                    .spawn((StableEntityId(id), ExactHealth { current, max: 2 }))
-                    .id()
-            });
-        lethal_damage(&mut app, damaged);
-        let mut trace = Trace::default();
-        trace.step(&mut app, &[damaged, negative, zero], &[], 3);
-        assert_eq!(app.world().get::<ExactHealth>(positive).unwrap().current, 1);
-        trace.step(&mut app, &[], &[], 3);
-    }
+                .filter(|(_, hp)| hp.current <= 0)
+                .map(|(id, _)| id.0)
+                .collect();
+            expected.sort_unstable();
+            let actual: Vec<_> = facts
+                .read()
+                .map(|fact| ids.get(fact.entity).unwrap().0)
+                .collect();
+            assert_eq!(actual, expected);
+        })
+        .after(commit_death_requests)
+        .before(finish_pending_deaths),
+    );
+    let [positive, zero, negative, damaged] =
+        [(4, 1), (3, 0), (2, -1), (1, 2)].map(|(id, current)| {
+            app.world_mut()
+                .spawn((StableEntityId(id), ExactHealth { current, max: 2 }))
+                .id()
+        });
+    lethal_damage(&mut app, damaged);
+    let mut trace = Trace::default();
+    trace.step(&mut app, &[damaged, negative, zero], &[], 3);
+    assert_eq!(app.world().get::<ExactHealth>(positive).unwrap().current, 1);
+    trace.step(&mut app, &[], &[], 3);
 }

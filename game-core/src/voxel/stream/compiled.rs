@@ -522,9 +522,9 @@ mod tests {
 
     use super::*;
     use crate::gameplay::{DeathPlugin, GameplayPlugin};
-    use crate::rules::SimulationRole;
     use crate::simulation_rules::slot::SurvivalSlotBinding;
     use crate::simulation_rules::CompiledSurvivalHost;
+    use crate::simulation_rules::SimulationRole;
     use crate::static_data::voxel::DEFAULT_BIOME;
     use crate::voxel::stream::{
         retry_chunk_read, ChunkEntities, ChunkWillUnload, ReadFailures, StreamWanted,
@@ -967,7 +967,7 @@ mod tests {
             .resource_mut::<StreamWanted>()
             .0
             .insert((body, re_requested), Residency::Data);
-        // 真实稳定身份 + ChunkAnchor，不借助旧 RuleSaveSession/Persist 模拟驻留锁定。
+        // 真实稳定身份 + ChunkAnchor，不借助旧存档层模拟驻留锁定。
         app.world_mut().spawn_stable(ChunkAnchor::new(body, locked));
 
         last(&mut app);

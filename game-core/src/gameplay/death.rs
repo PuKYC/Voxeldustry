@@ -12,14 +12,8 @@ mod checkpoint;
 mod dynamic;
 pub(crate) use checkpoint::DeathCheckpoint;
 
-/// 完整死亡运行时的规范字节：受理步、投递状态、生产者序号与计数。
-/// 未安装或暂不可采集死亡运行时时返回错误，由调用方编码明确的缺省标记。
-pub(crate) fn checksum_bytes(world: &mut World) -> Result<Vec<u8>, String> {
-    DeathCheckpoint::capture(world)?.encode()
-}
-
 use crate::privacy::ExactHealth;
-use crate::simulation_rules::{self, CompiledSurvivalHost};
+use crate::simulation_rules::{self, CompiledSurvivalHost, SimulationRole};
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DeathDecision;
@@ -86,15 +80,19 @@ impl Plugin for DeathPlugin {
             .world_mut()
             .resource_mut::<ExtensionIdAllocator>()
             .allocate_producer();
-        let new_host = app.world().get_resource::<CompiledSurvivalHost>().cloned();
-        let dynamic_host = new_host
-            .as_ref()
-            .is_some_and(CompiledSurvivalHost::is_dynamic);
+        // 未显式选择宿主时同样使用正式 API4 内嵌生存宿主，不再隐式安装旧执行器。
+        let host = match app.world().get_resource::<CompiledSurvivalHost>().cloned() {
+            Some(host) => host,
+            None => {
+                let host =
+                    CompiledSurvivalHost::builtin().expect("invalid embedded survival simulation");
+                app.insert_resource(host.clone());
+                host
+            }
+        };
+        let dynamic_host = host.is_dynamic();
         app.insert_resource(DeathProducer(ActorProducer::new(id)))
-            .configure_sets(
-                FixedUpdate,
-                AuthorityFixedStep.run_if(crate::rules::is_authority),
-            )
+            .configure_sets(FixedUpdate, AuthorityFixedStep.run_if(authority_condition))
             .configure_sets(
                 FixedUpdate,
                 DeathDecision.in_set(super::GameplaySet::Reaction),
@@ -127,58 +125,64 @@ impl Plugin for DeathPlugin {
                     .run_if(settlement_authority),
             );
         }
-        if let Some(host) = new_host {
-            // 安装前登记强类型排除标记：在途死亡主体下一步起不再参与规则观察/求值，
-            // 但同一步受理死亡已有的激活状态仍进入快照，下一步再剔除。
-            game_engine::dynamic::DynamicWorld::register_query_exclusion_marker::<PendingDespawn>(
-                app.world_mut(),
+        // 安装前登记强类型排除标记：在途死亡主体下一步起不再参与规则观察/求值，
+        // 但同一步受理死亡已有的激活状态仍进入快照，下一步再剔除。
+        game_engine::dynamic::DynamicWorld::register_query_exclusion_marker::<PendingDespawn>(
+            app.world_mut(),
+        );
+        if let Err(error) = simulation::install(app, host.simulation().clone(), host.budget()) {
+            panic!("failed to install compiled survival simulation: {error}");
+        }
+        if host.is_dynamic() {
+            let storage = host
+                .dynamic_storage(app.world_mut())
+                .unwrap_or_else(|error| {
+                    panic!("failed to bind dynamic survival storage: {error}");
+                });
+            app.insert_resource(storage);
+            configure_new_host(app);
+            app.add_systems(
+                FixedUpdate,
+                dynamic::damage_system
+                    .in_set(super::GameplaySet::Combat)
+                    .in_set(AuthorityFixedStep)
+                    .after(publish_survival_damage_requests)
+                    .before(RuntimeSet::ReactionObserve)
+                    .run_if(settlement_authority),
             );
-            if let Err(error) = simulation::install(app, host.simulation().clone(), host.budget()) {
-                panic!("failed to install compiled survival simulation: {error}");
-            }
-            if host.is_dynamic() {
-                let storage = host
-                    .dynamic_storage(app.world_mut())
-                    .unwrap_or_else(|error| {
-                        panic!("failed to bind dynamic survival storage: {error}");
-                    });
-                app.insert_resource(storage);
-                configure_new_host(app);
-                app.add_systems(
-                    FixedUpdate,
-                    dynamic::damage_system
-                        .in_set(super::GameplaySet::Combat)
-                        .in_set(AuthorityFixedStep)
-                        .after(publish_survival_damage_requests)
-                        .before(RuntimeSet::ReactionObserve)
-                        .run_if(settlement_authority),
-                );
-            } else {
-                configure_new_host(app);
-            }
         } else {
-            crate::rules::install(app);
+            configure_new_host(app);
         }
     }
 }
 
-fn settlement_authority(
-    role: Option<Res<crate::rules::SimulationRole>>,
+fn is_authority(
+    role: Option<&SimulationRole>,
+    read_only: bool,
+    state: Option<&SimulationState>,
+) -> bool {
+    !read_only
+        && matches!(
+            role.copied().unwrap_or_default(),
+            SimulationRole::OfflineAuthority | SimulationRole::ServerAuthority
+        )
+        && state.is_none_or(|state| state.fault().is_none())
+}
+
+fn authority_condition(
+    role: Option<Res<SimulationRole>>,
     read_only: Option<Res<crate::input::ReadOnlySession>>,
-    fault: Option<Res<crate::rules::RuleFault>>,
-    new_host: Option<Res<CompiledSurvivalHost>>,
+    state: Option<Res<SimulationState>>,
+) -> bool {
+    is_authority(role.as_deref(), read_only.is_some(), state.as_deref())
+}
+
+fn settlement_authority(
+    role: Option<Res<SimulationRole>>,
+    read_only: Option<Res<crate::input::ReadOnlySession>>,
     simulation: Option<Res<SimulationState>>,
 ) -> bool {
-    if !crate::rules::is_authority(role, read_only, fault) {
-        return false;
-    }
-    if new_host.is_some() {
-        simulation
-            .as_deref()
-            .is_some_and(|state| state.fault().is_none())
-    } else {
-        true
-    }
+    is_authority(role.as_deref(), read_only.is_some(), simulation.as_deref())
 }
 
 fn configure_new_host(app: &mut App) {

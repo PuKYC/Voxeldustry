@@ -130,7 +130,7 @@ pub fn compile_survival_simulation() -> Result<CompiledSimulation, SurvivalCompi
     compile_trusted_core(&declarations, &rules)
 }
 
-/// 显式选择新版生存模拟宿主；插入后再安装 `DeathPlugin`，旧规则执行器将不安装。
+/// 显式选择新版生存模拟宿主；插入后再安装 `DeathPlugin` 直接使用正式 API4 运行时。
 #[derive(Resource, Clone, Debug)]
 pub struct CompiledSurvivalHost {
     simulation: CompiledSimulation,

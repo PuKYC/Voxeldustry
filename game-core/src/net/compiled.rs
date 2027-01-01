@@ -48,8 +48,7 @@ use crate::presentation::{
     field_publish::install_field_publish,
     remote_projection::{RemoteProjectionPlugin, DEFAULT_SERVER_INTERPOLATION_DELAY_TICKS},
 };
-use crate::rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick, SimulationRole};
-use crate::simulation_rules::CompiledSurvivalHost;
+use crate::simulation_rules::{CompiledSurvivalHost, SimulationRole};
 
 /// 编译 API4 服务器使用的真实授权范围（仅服务器宿主可写）。
 ///
@@ -126,7 +125,7 @@ impl CompiledServerScope {
 ///
 /// 安装前必须已经通过 `game_engine::simulation::install` 或等价 API4 运行时
 /// 绑定 `compiled` 与当前 `World`，并安装 `RepliconPlugins`（`ProtocolCheck`）。
-/// 拒绝旧规则执行器混用；不注册任何静态原始隐私
+/// 拒绝规则运行时混用；不注册任何静态原始隐私
 /// 组件复制。
 pub struct CompiledNetServerPlugin {
     compiled: CompiledSimulation,
@@ -332,13 +331,6 @@ fn preflight_common(app: &App, compiled: &CompiledSimulation, expected: Simulati
         !world.contains_resource::<ReadOnlySession>(),
         "只读会话不能安装编译 API4 网络装配"
     );
-    assert!(
-        !world.contains_resource::<RuleTick>()
-            && !world.contains_resource::<RuleFault>()
-            && !world.contains_resource::<RuleSaveSession>()
-            && !world.contains_resource::<PreparedRules>(),
-        "编译 API4 网络装配拒绝与旧规则执行器混用"
-    );
     let role = world
         .get_resource::<SimulationRole>()
         .copied()
@@ -496,14 +488,8 @@ fn bind_compiled_simulation_protocol(app: &mut App, compiled: &CompiledSimulatio
         ));
 }
 
-fn guard_compiled_replica_without_rules(
-    simulation: Option<Res<SimulationState>>,
-    legacy: Option<Res<RuleTick>>,
-) {
-    assert!(
-        simulation.is_none() && legacy.is_none(),
-        "编译 API4 副本不得运行规则运行时"
-    );
+fn guard_compiled_replica_without_rules(simulation: Option<Res<SimulationState>>) {
+    assert!(simulation.is_none(), "编译 API4 副本不得运行规则运行时");
 }
 
 /// 编译 API4 服务端授权同步系统集合。

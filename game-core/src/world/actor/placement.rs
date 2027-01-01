@@ -11,7 +11,7 @@ use game_engine::{
 };
 
 use crate::input::ReadOnlySession;
-use crate::rules::SimulationRole;
+use crate::simulation_rules::SimulationRole;
 use crate::world::modules::{module_role, module_role_from_world};
 
 use super::grid_floor;

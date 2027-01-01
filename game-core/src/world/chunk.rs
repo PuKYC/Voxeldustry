@@ -411,9 +411,7 @@ fn ensure_entity(world: &mut World, id: u64) -> Entity {
 /// - 单个实体应用失败只 `error!` 并跳过，不回滚整块、不 panic；
 /// - 缺 [PersistRegistry] / [OpaqueComponents]（headless 装配）时整条消息 warn 后跳过。
 pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkEntities>>) {
-    if world.contains_resource::<crate::rules::RuleSaveSession>()
-        || check_legacy_save_host(world).is_err()
-    {
+    if check_legacy_save_host(world).is_err() {
         // v3 或新版模拟宿主的实体由各自检查点恢复；旧区块消息不能回滚锚点、覆盖组件或复活死者。
         cursor.clear(world.resource::<Messages<ChunkEntities>>());
         return;
@@ -486,9 +484,7 @@ pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkE
 ///   `unregister_removed_stable_ids` 会在 PostUpdate 按 `RemovedComponents` 兜底；
 /// - 确定性：先按 `(StableEntityId, Entity)` 排序再逐个销毁，不依赖查询顺序。
 pub fn unload_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkWillUnload>>) {
-    if world.contains_resource::<crate::rules::RuleSaveSession>()
-        || check_legacy_save_host(world).is_err()
-    {
+    if check_legacy_save_host(world).is_err() {
         // 防御迟到消息；v3 待死亡主体由死亡系统确认，新版宿主实体由其检查点管理。
         cursor.clear(world.resource::<Messages<ChunkWillUnload>>());
         return;
@@ -1044,10 +1040,10 @@ mod tests {
     }
 
     #[test]
-    fn v3_stale_messages_cannot_roll_back_despawn_or_resurrect_a_subject() {
+    fn stale_messages_cannot_roll_back_despawn_or_resurrect_under_simulation_host() {
         let mut app = test_app();
         attach_restore_registry(&mut app);
-        app.insert_resource(crate::rules::RuleSaveSession(None));
+        app.insert_resource(game_engine::simulation::SimulationState::default());
         let b = body(21);
         let old = ChunkKey::ZERO;
         let current = ChunkKey::new(1, 0, 0);

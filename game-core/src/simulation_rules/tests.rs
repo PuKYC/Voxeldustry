@@ -18,6 +18,7 @@ use game_engine::simulation::{self, Budget};
 
 use super::native::{read_health, read_hunger, restore_health, restore_hunger};
 use super::*;
+mod performance;
 use crate::gameplay::survival::Hunger;
 use crate::presentation::local_projection::{LocalProjection, LocalProjectionPlugin};
 use crate::privacy::ExactHealth;

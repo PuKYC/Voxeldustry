@@ -1,7 +1,6 @@
 //! 新版宿主的固定步暂停/故障门控。
 //!
-//! 旧宿主由 `rules::fault` 按 `RuleFault` 冻结；新版宿主保留同一组权威阶段
-//! 集合与 `Actor begin_tick` 注入点，但额外区分暂停边界：
+//! 权威阶段集合与 `Actor begin_tick` 注入点统一挂在实时条件上：
 //! - 固定步开始时已暂停：本步不启动，输入时钟与所有权威阶段都冻结；
 //! - 步中暂停：本步已获准继续，余下阶段（含清理与物理收尾）完成后再冻结；
 //! - 故障：每个阶段的动态条件立即看到故障，后续阶段同一步内即停止。
@@ -9,6 +8,10 @@
 //! Bevy 的 set `run_if` 每次调度最多求值一次，因此共享安装器逐集合挂条件，
 //! 而不是把多个阶段放进一个带条件的匿名集合；故障检查始终读取实时状态。
 
+use bevy::ecs::schedule::{
+    BoxedCondition, ConditionWithAccess, NodeId, SystemCondition, SystemSet,
+};
+use bevy::ecs::system::IntoSystem;
 use bevy::prelude::*;
 use game_engine::actor::ActorSet;
 use game_engine::input::InputSet;
@@ -17,8 +20,11 @@ use game_engine::simulation::SimulationState;
 use game_engine::voxel::VoxelSet;
 
 use crate::gameplay::GameplaySet;
-use crate::rules::fault::AuthorityGateInternal;
-use crate::rules::RuleFault;
+
+/// 门控开始/结束系统标记；图扫描必须排除这些系统，避免把 `begin_fixed`
+/// （同样排在 `ActorSet::PreCollect` 之前）误挂上条件。
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AuthorityGateInternal;
 
 /// 当前固定步内已获准继续的暂停边界。
 ///
@@ -39,10 +45,6 @@ impl AuthorityGate {
     }
 }
 
-fn legacy_fault(fault: Option<&RuleFault>) -> bool {
-    fault.is_none_or(|fault| fault.0.is_none())
-}
-
 fn no_fault(state: Option<&SimulationState>) -> bool {
     state.is_none_or(|state| state.fault().is_none())
 }
@@ -52,12 +54,11 @@ fn admitted(state: Option<&SimulationState>) -> bool {
 }
 
 fn phase_open(
-    fault: Option<&RuleFault>,
     state: Option<&SimulationState>,
     gate: Option<&AuthorityGate>,
     open: fn(&AuthorityGate) -> bool,
 ) -> bool {
-    if !legacy_fault(fault) || !no_fault(state) {
+    if !no_fault(state) {
         return false;
     }
     let Some(state) = state else {
@@ -69,71 +70,40 @@ fn phase_open(
     state.in_step() || state.step_authorized() || gate.is_some_and(open)
 }
 
-fn pre_open(
-    fault: Option<&RuleFault>,
-    state: Option<&SimulationState>,
-    gate: Option<&AuthorityGate>,
-) -> bool {
-    phase_open(fault, state, gate, |gate| gate.pre_open)
+fn pre_open(state: Option<&SimulationState>, gate: Option<&AuthorityGate>) -> bool {
+    phase_open(state, gate, |gate| gate.pre_open)
 }
 
-fn fixed_open(
-    fault: Option<&RuleFault>,
-    state: Option<&SimulationState>,
-    gate: Option<&AuthorityGate>,
-) -> bool {
-    phase_open(fault, state, gate, |gate| {
-        gate.update_open || gate.pre_approved
-    })
+fn fixed_open(state: Option<&SimulationState>, gate: Option<&AuthorityGate>) -> bool {
+    phase_open(state, gate, |gate| gate.update_open || gate.pre_approved)
 }
 
-fn post_open_phase(
-    fault: Option<&RuleFault>,
-    state: Option<&SimulationState>,
-    gate: Option<&AuthorityGate>,
-) -> bool {
-    phase_open(fault, state, gate, |gate| {
-        gate.post_open || gate.carry_to_post
-    })
+fn post_open_phase(state: Option<&SimulationState>, gate: Option<&AuthorityGate>) -> bool {
+    phase_open(state, gate, |gate| gate.post_open || gate.carry_to_post)
 }
 
-fn pre_healthy(
-    fault: Option<Res<RuleFault>>,
-    state: Option<Res<SimulationState>>,
-    gate: Option<Res<AuthorityGate>>,
-) -> bool {
-    pre_open(fault.as_deref(), state.as_deref(), gate.as_deref())
+fn pre_healthy(state: Option<Res<SimulationState>>, gate: Option<Res<AuthorityGate>>) -> bool {
+    pre_open(state.as_deref(), gate.as_deref())
 }
 
-fn fixed_healthy(
-    fault: Option<Res<RuleFault>>,
-    state: Option<Res<SimulationState>>,
-    gate: Option<Res<AuthorityGate>>,
-) -> bool {
-    fixed_open(fault.as_deref(), state.as_deref(), gate.as_deref())
+fn fixed_healthy(state: Option<Res<SimulationState>>, gate: Option<Res<AuthorityGate>>) -> bool {
+    fixed_open(state.as_deref(), gate.as_deref())
 }
 
-fn post_healthy(
-    fault: Option<Res<RuleFault>>,
-    state: Option<Res<SimulationState>>,
-    gate: Option<Res<AuthorityGate>>,
-) -> bool {
-    post_open_phase(fault.as_deref(), state.as_deref(), gate.as_deref())
+fn post_healthy(state: Option<Res<SimulationState>>, gate: Option<Res<AuthorityGate>>) -> bool {
+    post_open_phase(state.as_deref(), gate.as_deref())
 }
 
 /// 单个系统（物理收尾、Actor 输入能力、预测采样、网络输入等）的宿主门控。
-///
-/// 旧宿主没有 `SimulationState`/`AuthorityGate`，只按 `RuleFault` 判断，
-/// 与原有 `simulation_healthy` 行为一致。
 pub(crate) fn healthy(
-    fault: Option<Res<RuleFault>>,
     state: Option<Res<SimulationState>>,
     gate: Option<Res<AuthorityGate>>,
 ) -> bool {
-    if !legacy_fault(fault.as_deref()) || !no_fault(state.as_deref()) {
+    let state = state.as_deref();
+    if !no_fault(state) {
         return false;
     }
-    let Some(state) = state.as_deref() else {
+    let Some(state) = state else {
         return true;
     };
     if !state.is_paused() {
@@ -193,7 +163,124 @@ fn finish_post(mut state: Option<ResMut<SimulationState>>, mut gate: ResMut<Auth
     }
 }
 
-/// 安装新版宿主门控，并复用旧宿主相同的集合/`begin_tick` 门控安装逻辑。
+/// 逐集合安装门控，并给直接排在 `ActorSet::PreCollect` 之前的 `begin_tick`
+/// 注入同一固定步条件。
+///
+/// 每个集合使用独立条件实例，避免 Bevy 的 set `run_if` 单次缓存把后续阶段
+/// 一起放行（尤其步中发生的故障）；集合条件也覆盖安装后才加入的插件系统。
+pub(crate) fn install_authority_gate<Pre, MP, Fixed, MF, Post, MS>(
+    app: &mut App,
+    pre: Pre,
+    fixed: Fixed,
+    post: Post,
+) where
+    Pre: SystemCondition<MP> + Clone,
+    Fixed: SystemCondition<MF> + Clone,
+    Post: SystemCondition<MS> + Clone,
+{
+    for set in [
+        InputSet::Collect,
+        InputSet::Availability,
+        InputSet::Apply,
+        InputSet::Events,
+    ] {
+        app.configure_sets(FixedPreUpdate, set.run_if(pre.clone()));
+    }
+    for set in [
+        GameplaySet::Input,
+        GameplaySet::Availability,
+        GameplaySet::Decision,
+        GameplaySet::Motion,
+        GameplaySet::Combat,
+        GameplaySet::Reaction,
+        GameplaySet::Cleanup,
+    ] {
+        app.configure_sets(FixedUpdate, set.run_if(fixed.clone()));
+    }
+    for set in [
+        ActorSet::PreCollect,
+        ActorSet::Collect,
+        ActorSet::UpdateCapabilities,
+        ActorSet::Dispatch,
+        ActorSet::ApplyEffects,
+        ActorSet::PostEffects,
+        ActorSet::Simulate,
+        ActorSet::PostSimulate,
+    ] {
+        app.configure_sets(FixedUpdate, set.run_if(fixed.clone()));
+    }
+    for set in [
+        GameTickSet::Residency,
+        GameTickSet::Streaming,
+        GameTickSet::WorldChunk,
+        GameTickSet::Gameplay,
+    ] {
+        app.configure_sets(FixedUpdate, set.run_if(fixed.clone()));
+    }
+    app.configure_sets(
+        FixedUpdate,
+        crate::world::actor::ActorAdmissionSet.run_if(fixed.clone()),
+    );
+    for set in [VoxelSet::Apply, VoxelSet::Collision, VoxelSet::Mesh] {
+        app.configure_sets(FixedUpdate, set.run_if(fixed.clone()));
+    }
+    for set in [
+        game_engine::voxel::PhysicsSystems::First,
+        game_engine::voxel::PhysicsSystems::Prepare,
+        game_engine::voxel::PhysicsSystems::StepSimulation,
+        game_engine::voxel::PhysicsSystems::Writeback,
+        game_engine::voxel::PhysicsSystems::Last,
+    ] {
+        app.configure_sets(FixedPostUpdate, set.run_if(post.clone()));
+    }
+
+    // `ActorRuntimePlugin` 的 `begin_tick` 只排在 `ActorSet::PreCollect` 之前，
+    // 不属于任何集合；只给集合加条件仍会让它推进/清空 `ActorEffects`。
+    // 仅补齐直接排在 PreCollect 之前的系统。其它插件、保存和诊断系统
+    // 不应因安装顺序不同而被附加条件。关闭 debug 时系统名称也不可用。
+    let fixed_condition = fixed;
+    app.edit_schedule(FixedUpdate, move |schedule| {
+        let graph = schedule.graph_mut();
+        let Some(pre_collect) = graph.system_sets.get_key(ActorSet::PreCollect.intern()) else {
+            return;
+        };
+        let gate_systems: Vec<_> = graph
+            .system_sets
+            .get_key(AuthorityGateInternal.intern())
+            .map(|gate_set| {
+                graph
+                    .hierarchy()
+                    .neighbors(NodeId::Set(gate_set))
+                    .filter_map(|node| match node {
+                        NodeId::System(key) => Some(key),
+                        NodeId::Set(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let targets: Vec<_> = graph
+            .systems
+            .iter()
+            .map(|(key, _, _)| key)
+            .filter(|key| {
+                !gate_systems.contains(key)
+                    && graph
+                        .dependency()
+                        .neighbors(NodeId::System(*key))
+                        .any(|node| node == NodeId::Set(pre_collect))
+            })
+            .collect();
+        for key in targets {
+            if let Some(conditions) = graph.systems.get_conditions_mut(key) {
+                let condition: BoxedCondition =
+                    Box::new(IntoSystem::into_system(fixed_condition.clone()));
+                conditions.push(ConditionWithAccess::new(condition));
+            }
+        }
+    });
+}
+
+/// 安装新版宿主门控与权威阶段条件。
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<AuthorityGate>()
         .add_systems(
@@ -250,5 +337,9 @@ pub(crate) fn install(app: &mut App) {
         .after(crate::gameplay::physics_player::PhysicsPlayerOutput);
     app.add_systems(FixedPostUpdate, finish_post);
 
-    crate::rules::fault::install_authority_gate(app, pre_healthy, fixed_healthy, post_healthy);
+    install_authority_gate(app, pre_healthy, fixed_healthy, post_healthy);
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod tests;

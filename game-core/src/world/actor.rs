@@ -365,10 +365,10 @@ mod module_tests {
                     app.insert_resource(crate::input::ReadOnlySession);
                 }
                 "simulation_readonly" => {
-                    app.insert_resource(crate::rules::SimulationRole::ReadOnly);
+                    app.insert_resource(crate::simulation_rules::SimulationRole::ReadOnly);
                 }
                 "replica" => {
-                    app.insert_resource(crate::rules::SimulationRole::ClientReplica);
+                    app.insert_resource(crate::simulation_rules::SimulationRole::ClientReplica);
                 }
                 _ => unreachable!(),
             }

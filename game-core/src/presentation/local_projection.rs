@@ -31,7 +31,7 @@ use game_engine::projection::{
 use game_engine::simulation::{RuntimeFault, SimulationState};
 
 use crate::presentation::field_bridge::{FieldBatch, FieldBatchBridge, FieldBridgeError};
-use crate::rules::SimulationRole;
+use crate::simulation_rules::SimulationRole;
 
 /// 单机直通投影的装配/运行/采样错误。
 ///

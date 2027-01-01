@@ -1714,25 +1714,20 @@ mod tests {
     #[test]
     fn b04_frozen_prepared_game_rejects_reload_and_preserves_runtime_tables() {
         use crate::app::{CoreGameBuilder, GameDefinition};
+        use crate::gameplay::Hunger;
         use crate::privacy::ExactHealth;
-        use crate::rules::{
-            source::{rules_checksum_v2, Options},
-            Hunger, PreparedRules, RuleFault, RuleTick,
-        };
+        use crate::simulation_rules::{CompiledSurvivalHost, STARVATION_RULE_ID};
         use game_engine::identity::StableEntityId;
+        use game_engine::simulation::{state as sim_state, SimulationState};
 
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(Time::<Fixed>::from_hz(60.0));
         let handle = ObjectTablesHandle::default();
         app.insert_resource(handle.clone());
+        app.insert_resource(CompiledSurvivalHost::builtin().unwrap());
         CoreGameBuilder::default()
             .profile(&["death"])
-            .offline_rule_options(Options {
-                survival: Some(true),
-                interval_ticks: Some(5),
-                damage_amount: None,
-            })
             .prepare()
             .unwrap()
             .install(&mut app);
@@ -1756,8 +1751,10 @@ mod tests {
                 Hunger::new(0, 10).unwrap(),
             ))
             .id();
-        app.world_mut().run_schedule(FixedUpdate); // tick 1，计时到 tick 6 到期
-        assert_eq!(app.world().resource::<RuleFault>().0, None);
+        app.world_mut().run_schedule(FixedUpdate); // tick 1，计时到 tick 61 到期
+        let state = sim_state(app.world()).expect("新版模拟状态");
+        assert!(state.fault().is_none());
+        assert_eq!(state.tick(), 1);
         assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 3);
 
         let tables_before = app.world().resource::<ObjectTables>().clone();
@@ -1770,10 +1767,14 @@ mod tests {
         assert_eq!(ui_before.generation(), generation_before);
         let tags_before = tag_snapshot(app.world().resource::<ItemTagIndex>());
         let solidity_before = solidity_snapshot(&app);
-        let fingerprint_before = app.world().resource::<PreparedRules>().fingerprint();
+        let host_before = app
+            .world()
+            .resource::<CompiledSurvivalHost>()
+            .simulation()
+            .simulation_identity_bytes();
         let definition_before = app.world().resource::<GameDefinition>().fingerprint();
-        let checksum_before = rules_checksum_v2(app.world_mut());
-        let tick_before = app.world().resource::<RuleTick>().0;
+        let state_before = app.world().resource::<SimulationState>().clone();
+        let tick_before = state_before.tick();
 
         let request = ReloadObjectTables {
             voxel_src: Some(VOXEL_OBJECTS_JSONC.to_string()),
@@ -1791,13 +1792,20 @@ mod tests {
 
         app.world_mut().write_message(request);
         app.world_mut().run_schedule(FixedUpdate); // tick 2，尚未到扣血步
-        assert_eq!(app.world().resource::<RuleFault>().0, None);
+        let state = sim_state(app.world()).unwrap();
+        assert!(state.fault().is_none());
         assert_eq!(app.world().get::<ExactHealth>(entity).unwrap().current, 3);
-        for _ in 0..4 {
-            app.world_mut().run_schedule(FixedUpdate); // tick 3..=6
+        for _ in 0..59 {
+            app.world_mut().run_schedule(FixedUpdate); // tick 3..=61
         }
-        assert_eq!(app.world().resource::<RuleFault>().0, None);
-        assert_eq!(app.world().resource::<RuleTick>().0, 6);
+        let state = sim_state(app.world()).unwrap();
+        assert!(state.fault().is_none());
+        assert_eq!(state.tick(), 61);
+        assert_eq!(
+            state.due(7, STARVATION_RULE_ID),
+            Some(121),
+            "下一饥饿到期步必须保持在 121"
+        );
         assert_eq!(
             app.world().get::<ExactHealth>(entity).unwrap().current,
             2,
@@ -1820,16 +1828,18 @@ mod tests {
         );
         assert_eq!(solidity_snapshot(&app), solidity_before);
         assert_eq!(
-            app.world().resource::<PreparedRules>().fingerprint(),
-            fingerprint_before
+            app.world()
+                .resource::<CompiledSurvivalHost>()
+                .simulation()
+                .simulation_identity_bytes(),
+            host_before
         );
         assert_eq!(
             app.world().resource::<GameDefinition>().fingerprint(),
             definition_before
         );
-        assert_ne!(
-            rules_checksum_v2(app.world_mut()),
-            checksum_before,
+        assert!(
+            app.world().resource::<SimulationState>() != &state_before,
             "规则应正常推进到下一步而不是被重载冻结"
         );
         assert_eq!(tick_before, 1);

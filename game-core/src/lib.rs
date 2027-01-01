@@ -39,7 +39,7 @@ pub mod bevy_backend;
 mod dev;
 /// 流式 / 驻留诊断快照（Bevy 每帧抄一份，Godot 另一线程读取）。
 pub mod diagnostics;
-mod gameplay;
+pub mod gameplay;
 pub mod input;
 /// 中立扩展字段袋（逻辑侧容器，见模块文档的分层说明）。
 pub mod logic_ext;
@@ -47,7 +47,6 @@ pub mod mods;
 mod prediction;
 pub mod presentation;
 pub mod privacy;
-pub mod rules;
 /// 新版模拟规则：原生 API4 JSONC 声明/规则/视图、旧组件只读绑定与新版宿主。
 pub mod simulation_rules;
 pub mod spec;

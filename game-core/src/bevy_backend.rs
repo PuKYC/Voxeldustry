@@ -316,14 +316,16 @@ mod tests {
     #[test]
     fn dev_profile_installs_explicit_modules_without_legacy_rule_runtime() {
         use crate::gameplay::DeathPlugin;
-        use crate::rules::{PreparedRules, RuleSaveSession, RuleTick};
 
         let mut app = assembly_app();
         module(TerrainMode::Eager).build(&mut app);
         assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
-        assert!(!app.world().contains_resource::<PreparedRules>());
-        assert!(!app.world().contains_resource::<RuleSaveSession>());
-        assert!(!app.world().contains_resource::<RuleTick>());
+        assert!(!app
+            .world()
+            .contains_resource::<crate::simulation_rules::CompiledSurvivalHost>());
+        assert!(!app
+            .world()
+            .contains_resource::<game_engine::simulation::SimulationState>());
         assert!(!app.is_plugin_added::<DeathPlugin>());
 
         let active = app.world().resource::<ActivePlugins>();

@@ -1,8 +1,4 @@
 use super::*;
-use crate::rules::{
-    source::{rules_checksum_v1, rules_checksum_v2},
-    RuleTick,
-};
 use game_engine::actor::ActorProducerParts;
 
 fn sent(accepted: u64, sequence: u64) -> PendingDeath {
@@ -24,7 +20,6 @@ fn queued(accepted: u64) -> PendingDeath {
 
 fn state(pending_tick: u64, producer_sequence: u64, record: Option<PendingDeath>) -> World {
     let mut world = World::new();
-    world.insert_resource(RuleTick(10));
     world.insert_resource(Deaths { count: 2 });
     world.insert_resource(DeathProducer(
         ActorProducer::from_parts(ActorProducerParts::new(7, producer_sequence)).unwrap(),
@@ -44,60 +39,44 @@ fn state(pending_tick: u64, producer_sequence: u64, record: Option<PendingDeath>
     world
 }
 
-#[test]
-fn full_checksum_covers_pending_death_acceptance_delivery_and_orders() {
-    let mut base = state(10, 4, Some(sent(8, 0)));
-    let v1_base = rules_checksum_v1(&mut base);
-    let v2_base = rules_checksum_v2(&mut base);
+fn encoded(world: &mut World) -> Vec<u8> {
+    DeathCheckpoint::capture(world)
+        .expect("完整死亡运行时必须可捕获")
+        .encode()
+        .expect("合法死亡检查点必须可编码")
+}
 
+#[test]
+fn death_checkpoint_covers_pending_acceptance_delivery_and_orders() {
+    let base = encoded(&mut state(10, 4, Some(sent(8, 0))));
     for mut changed in [
         state(10, 4, Some(sent(9, 0))),
         state(10, 4, Some(sent(8, 1))),
         state(10, 5, Some(sent(8, 0))),
         state(11, 4, Some(sent(8, 0))),
     ] {
-        assert_eq!(rules_checksum_v1(&mut changed), v1_base);
-        assert_ne!(rules_checksum_v2(&mut changed), v2_base);
+        assert_ne!(encoded(&mut changed), base);
     }
 
     let mut queued_world = state(10, 4, Some(queued(10)));
     let mut queued_again = state(10, 4, Some(queued(10)));
-    assert_eq!(
-        rules_checksum_v2(&mut queued_world),
-        rules_checksum_v2(&mut queued_again)
-    );
-    assert_ne!(rules_checksum_v2(&mut queued_world), v2_base);
-    assert_eq!(rules_checksum_v1(&mut queued_world), v1_base);
-
+    assert_eq!(encoded(&mut queued_world), encoded(&mut queued_again));
+    assert_ne!(encoded(&mut queued_world), base);
     let mut sent_world = state(10, 4, Some(sent(9, 0)));
-    assert_eq!(
-        rules_checksum_v1(&mut queued_world),
-        rules_checksum_v1(&mut sent_world)
-    );
-    assert_ne!(
-        rules_checksum_v2(&mut queued_world),
-        rules_checksum_v2(&mut sent_world)
-    );
+    assert_ne!(encoded(&mut queued_world), encoded(&mut sent_world));
 }
 
 #[test]
-fn full_checksum_covers_empty_death_queue_tick_and_producer_sequence() {
-    let mut base = state(10, 4, None);
-    let v1_base = rules_checksum_v1(&mut base);
-    let v2_base = rules_checksum_v2(&mut base);
-
+fn death_checkpoint_covers_empty_queue_tick_and_producer_sequence() {
+    let base = encoded(&mut state(10, 4, None));
     for mut changed in [state(11, 4, None), state(10, 5, None)] {
-        assert_eq!(rules_checksum_v1(&mut changed), v1_base);
-        assert_ne!(rules_checksum_v2(&mut changed), v2_base);
+        assert_ne!(encoded(&mut changed), base);
     }
 }
 
 #[test]
-fn full_checksum_is_defined_without_death_runtime() {
+fn death_checkpoint_requires_complete_death_runtime() {
     let mut world = World::new();
     world.spawn(StableEntityId(1));
-    let v1 = rules_checksum_v1(&mut world);
-    let v2 = rules_checksum_v2(&mut world);
-    assert_eq!(v1, rules_checksum_v1(&mut world));
-    assert_eq!(v2, rules_checksum_v2(&mut world));
+    assert!(DeathCheckpoint::capture(&mut world).is_err());
 }

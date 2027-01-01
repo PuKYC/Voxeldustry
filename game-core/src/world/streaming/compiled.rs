@@ -749,7 +749,6 @@ mod tests {
             assert!(!app.is_plugin_added::<SavePlugin>());
             assert!(!world.contains_resource::<SaveStore>());
             assert!(!world.contains_resource::<game_engine::save::SaveConfig>());
-            assert!(!world.contains_resource::<crate::rules::PreparedRules>());
 
             let checkpoint = world.resource::<VoxelCheckpointConfig>();
             assert_eq!(
@@ -886,7 +885,6 @@ mod tests {
 
         let mut reopened = open(dir.path(), config()).expect("打开新槽位应成功");
         let world = reopened.world_mut();
-        assert!(!world.contains_resource::<crate::rules::PreparedRules>());
         let (restored_terrain, restored_stable) = only_terrain(world);
         assert_eq!(restored_stable, stable, "恢复必须复用原稳定地形 ID");
         let entities_after = {
@@ -1007,14 +1005,9 @@ mod tests {
     }
 
     #[test]
-    fn compiled_resident_chunks_lock_live_anchors_without_rule_session_and_release_on_move() {
+    fn compiled_resident_chunks_lock_live_anchors_and_release_on_move() {
         let dir = TempDir::new("compiled_resident_lock");
         let mut app = create(dir.path(), config()).expect("创建编译流式 App");
-        assert!(
-            !app.world()
-                .contains_resource::<crate::rules::RuleSaveSession>(),
-            "测试前提：新版 App 没有旧 RuleSaveSession"
-        );
         assert!(app.world().contains_resource::<CompiledStreamSlot>());
         let (_, terrain_stable) = only_terrain(app.world_mut());
         let body = BodyKey::new(terrain_stable);

@@ -297,7 +297,7 @@ fn install_streaming_view(app: &mut App) {
 
 fn follow_observer_authority(
     read_only: Option<Res<ReadOnlySession>>,
-    simulation: Option<Res<crate::rules::SimulationRole>>,
+    simulation: Option<Res<crate::simulation_rules::SimulationRole>>,
 ) -> bool {
     crate::world::modules::module_role(read_only.is_some(), simulation.as_deref().copied())
         == ModuleRole::Authority
@@ -543,12 +543,12 @@ mod tests {
             (
                 ModuleRole::ReadOnly,
                 true,
-                Some(crate::rules::SimulationRole::ClientReplica),
+                Some(crate::simulation_rules::SimulationRole::ClientReplica),
             ),
             (
                 ModuleRole::Replica,
                 false,
-                Some(crate::rules::SimulationRole::ClientReplica),
+                Some(crate::simulation_rules::SimulationRole::ClientReplica),
             ),
         ] {
             let mut app = App::new();
@@ -589,7 +589,7 @@ mod tests {
 
         use crate::gameplay::Velocity;
         use crate::input::control::LocalPlayer;
-        use crate::rules::SimulationRole;
+        use crate::simulation_rules::SimulationRole;
         use crate::world::actor::{ActorAdmissionSet, ActorFootprint};
 
         let target = Vec3::new(10.0, 0.0, 0.0);

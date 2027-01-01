@@ -33,6 +33,7 @@ use game_engine::spatial::Size;
 use crate::actor::{LookDelta, MoveDirection};
 use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::gameplay::Velocity;
+use crate::gameplay::{Hunger, SurvivalDefaults};
 use crate::input::control::{
     ControlledBy, ControlsEntity, InputSource, InputSourceId, LocalPlayer,
 };
@@ -44,7 +45,6 @@ use crate::presentation::local_projection::{LocalProjection, LocalProjectionPlug
 use crate::presentation::payload::PresentationState;
 use crate::presentation::PresentedTransform;
 use crate::privacy::{CoreRequiredPerception, ExactHealth, PerceptionMask};
-use crate::rules::{Hunger, SurvivalDefaults};
 use crate::simulation_rules::frozen::{self, CompiledWorldParams};
 use crate::simulation_rules::packages::compile_survival_from_frozen;
 use crate::simulation_rules::CompiledSurvivalHost;
@@ -509,7 +509,6 @@ mod tests {
     use game_engine::simulation::SimulationState;
 
     use crate::privacy::PerceptionMask;
-    use crate::rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick};
     use crate::simulation_rules::frozen;
     use crate::simulation_rules::CompiledSurvivalHost;
     use crate::world::{ActivePlugins, StreamingWorldPlugin, WorldPlugin, WorldSeed};
@@ -518,10 +517,6 @@ mod tests {
         let world = app.world();
         assert!(world.get_resource::<CompiledSurvivalHost>().is_some());
         assert!(world.get_resource::<SimulationState>().is_some());
-        assert!(world.get_resource::<PreparedRules>().is_none());
-        assert!(world.get_resource::<RuleTick>().is_none());
-        assert!(world.get_resource::<RuleFault>().is_none());
-        assert!(world.get_resource::<RuleSaveSession>().is_none());
         assert!(world
             .get_resource::<game_engine::save::SaveConfig>()
             .is_none());
@@ -602,10 +597,6 @@ mod tests {
             panic!("编译生存模块装配失败 {}：{}", failure.code, failure.message);
         }
         assert_no_legacy_runtime(&app);
-        assert!(
-            app.world().resource::<GameDefinition>().rules().is_none(),
-            "正式新建不得准备旧 PreparedRules"
-        );
         let host = app.world().resource::<CompiledSurvivalHost>();
         assert!(host
             .simulation()

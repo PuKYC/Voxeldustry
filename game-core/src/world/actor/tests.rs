@@ -115,11 +115,11 @@ struct FlipRoleAfterAdmission(bool);
 
 fn flip_role_after_admission(
     mut flip: ResMut<FlipRoleAfterAdmission>,
-    mut role: ResMut<crate::rules::SimulationRole>,
+    mut role: ResMut<crate::simulation_rules::SimulationRole>,
 ) {
     if !flip.0 {
         flip.0 = true;
-        *role = crate::rules::SimulationRole::ClientReplica;
+        *role = crate::simulation_rules::SimulationRole::ClientReplica;
     }
 }
 
@@ -300,7 +300,7 @@ fn readonly_assembly_keeps_admission_facts_but_never_spawns_or_consumes() {
 #[test]
 fn replica_assembly_keeps_admission_facts_but_never_spawns_or_consumes() {
     let mut arena = Arena::new_with(|app| {
-        app.insert_resource(crate::rules::SimulationRole::ClientReplica);
+        app.insert_resource(crate::simulation_rules::SimulationRole::ClientReplica);
     });
     assert!(arena.app.world().contains_resource::<ActorSpawnQueue>());
     assert!(arena
@@ -349,7 +349,7 @@ fn queued_request_survives_role_transfer_and_resumes_only_for_authority() {
     arena
         .app
         .world_mut()
-        .insert_resource(crate::rules::SimulationRole::ClientReplica);
+        .insert_resource(crate::simulation_rules::SimulationRole::ClientReplica);
     arena.step();
     arena.step();
     assert_eq!(calls.load(Ordering::SeqCst), 0, "转副本后不得生成");
@@ -385,7 +385,7 @@ fn queued_request_survives_role_transfer_and_resumes_only_for_authority() {
     arena
         .app
         .world_mut()
-        .insert_resource(crate::rules::SimulationRole::OfflineAuthority);
+        .insert_resource(crate::simulation_rules::SimulationRole::OfflineAuthority);
     arena.step();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "恢复权威后应继续准入");
     assert_eq!(actor_count(&mut arena), 1);
@@ -404,7 +404,7 @@ fn deferred_commit_rechecks_role_changed_after_ready_candidate() {
     let mut arena = Arena::new();
     arena
         .app
-        .insert_resource(crate::rules::SimulationRole::OfflineAuthority);
+        .insert_resource(crate::simulation_rules::SimulationRole::OfflineAuthority);
     arena.app.init_resource::<FlipRoleAfterAdmission>();
     arena.app.add_systems(
         FixedUpdate,
@@ -421,8 +421,11 @@ fn deferred_commit_rechecks_role_changed_after_ready_candidate() {
 
     arena.step();
     assert_eq!(
-        *arena.app.world().resource::<crate::rules::SimulationRole>(),
-        crate::rules::SimulationRole::ClientReplica
+        *arena
+            .app
+            .world()
+            .resource::<crate::simulation_rules::SimulationRole>(),
+        crate::simulation_rules::SimulationRole::ClientReplica
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -443,7 +446,7 @@ fn deferred_commit_rechecks_role_changed_after_ready_candidate() {
     arena
         .app
         .world_mut()
-        .insert_resource(crate::rules::SimulationRole::OfflineAuthority);
+        .insert_resource(crate::simulation_rules::SimulationRole::OfflineAuthority);
     arena.step();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(actor_count(&mut arena), 1);
@@ -479,7 +482,7 @@ fn forbidden_roles_do_not_advance_timeout_or_consume_player_request() {
     arena
         .app
         .world_mut()
-        .insert_resource(crate::rules::SimulationRole::ClientReplica);
+        .insert_resource(crate::simulation_rules::SimulationRole::ClientReplica);
     arena.step();
     arena.step();
     assert_eq!(calls.load(Ordering::SeqCst), 0);

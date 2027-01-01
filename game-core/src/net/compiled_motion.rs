@@ -31,10 +31,8 @@ use game_engine::{
 };
 
 use crate::{
-    gameplay::GameplaySet,
-    prediction::NetPredictionPlugin,
-    presentation::remote::RemotePresentationPlugin,
-    rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick, SimulationRole},
+    gameplay::GameplaySet, prediction::NetPredictionPlugin,
+    presentation::remote::RemotePresentationPlugin, simulation_rules::SimulationRole,
     world::actor::ActorSpawnQueue,
 };
 
@@ -49,7 +47,7 @@ use super::{
 
 /// 显式可选的 API4 新版运动服务器插件。
 ///
-/// 必须在 [`CompiledNetServerPlugin`] 之后安装且只安装一次；拒绝旧规则执行器
+/// 必须在 [`CompiledNetServerPlugin`] 之后安装且只安装一次；拒绝规则运行时
 /// 资源及与副本/其它运动角色混用。
 pub struct CompiledMotionServerPlugin;
 
@@ -142,13 +140,6 @@ fn preflight_reject_legacy(app: &App) {
     assert!(
         !world.contains_resource::<ReadOnlySession>(),
         "只读会话不能安装编译 API4 运动装配"
-    );
-    assert!(
-        !world.contains_resource::<RuleTick>()
-            && !world.contains_resource::<RuleFault>()
-            && !world.contains_resource::<RuleSaveSession>()
-            && !world.contains_resource::<PreparedRules>(),
-        "编译 API4 运动装配拒绝与旧规则执行器混用"
     );
     assert!(
         world.contains_resource::<ProtocolHasher>(),

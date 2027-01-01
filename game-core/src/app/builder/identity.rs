@@ -1,9 +1,7 @@
 //! 共同模拟定义的版本化规范二进制身份。
 //!
 //! 编码只包含决定模拟结果的有序数据；不包含注释、空白、绝对路径、调试
-//! 字符串、哈希表迭代顺序或运行期句柄。旧 v3 存档曾用 JSON 元组计算指纹，
-//! 这里同时保留逐字节兼容的 legacy 计算入口，供已有可写 v3 存档接入，
-//! 但不会把不一致的定义放行。
+//! 字符串、哈希表迭代顺序或运行期句柄。
 
 use std::time::Duration;
 
@@ -14,13 +12,6 @@ use crate::{
         graph::{ACTOR_SEMANTICS_VERSION, ARCHETYPES, MACHINE_ID, OPTIONAL_STATES, STATE_ORDER},
     },
     input::InputBindingPlan,
-    rules::{
-        identity::{
-            module_digest, DefinitionModule, IDENTITY_SECTION_SCHEMA, MODULE_ACTORS, MODULE_INPUT,
-            MODULE_OBJECTS, MODULE_PARAMS, MODULE_PLUGINS,
-        },
-        PreparedRules,
-    },
     spec::CoreSpec,
     static_data::{self, ObjectTables},
 };
@@ -38,6 +29,111 @@ const HOST_SEMANTICS_VERSION: u32 = 1;
 const MODULE_MARKER: &[u8] = b"voxeldustry.module.v1\0";
 /// 单个模块负载编码格式版本。
 const MODULE_ENCODING_VERSION: u32 = 1;
+
+/// 分模块身份段的外层 schema / 模块版本。
+pub const IDENTITY_SECTION_SCHEMA: u16 = 1;
+
+pub const MODULE_OBJECTS: &str = "core:objects";
+pub const MODULE_PARAMS: &str = "core:params";
+pub const MODULE_INPUT: &str = "core:input";
+pub const MODULE_ACTORS: &str = "core:actors";
+pub const MODULE_PLUGINS: &str = "core:plugins";
+
+/// 单个模拟模块的稳定身份。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DefinitionModule {
+    pub id: String,
+    pub schema: u16,
+    pub fingerprint: [u8; 32],
+}
+
+impl DefinitionModule {
+    #[must_use]
+    pub fn new(id: impl Into<String>, schema: u16, fingerprint: [u8; 32]) -> Self {
+        Self {
+            id: id.into(),
+            schema,
+            fingerprint,
+        }
+    }
+}
+
+/// 计算模块子指纹。调用者提供已经规范化的负载字节。
+pub(crate) fn module_digest(id: &str, schema: u16, body: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"voxeldustry.module.v1\0");
+    hash.update(&(id.len() as u32).to_le_bytes());
+    hash.update(id.as_bytes());
+    hash.update(&schema.to_le_bytes());
+    hash.update(&(body.len() as u64).to_le_bytes());
+    hash.update(body);
+    *hash.finalize().as_bytes()
+}
+
+/// 一个模块相对另一份定义的差异。
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleDiff {
+    pub id: String,
+    pub saved_schema: Option<u16>,
+    pub current_schema: Option<u16>,
+    pub saved_fingerprint: Option<String>,
+    pub current_fingerprint: Option<String>,
+    pub changed: bool,
+}
+
+#[cfg(test)]
+fn hex32(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// 只输出发生变化的模块，按 id 升序。
+#[cfg(test)]
+pub(crate) fn diff_modules(
+    saved: &[DefinitionModule],
+    current: &[DefinitionModule],
+) -> Vec<ModuleDiff> {
+    let saved_map: BTreeMap<&str, &DefinitionModule> = saved
+        .iter()
+        .map(|module| (module.id.as_str(), module))
+        .collect();
+    let current_map: BTreeMap<&str, &DefinitionModule> = current
+        .iter()
+        .map(|module| (module.id.as_str(), module))
+        .collect();
+    let ids: std::collections::BTreeSet<&str> = saved_map
+        .keys()
+        .chain(current_map.keys())
+        .copied()
+        .collect();
+    let mut out = Vec::new();
+    for id in ids {
+        let s = saved_map.get(id).copied();
+        let c = current_map.get(id).copied();
+        let changed = match (s, c) {
+            (Some(s), Some(c)) => s.schema != c.schema || s.fingerprint != c.fingerprint,
+            (None, None) => false,
+            _ => true,
+        };
+        if !changed {
+            continue;
+        }
+        out.push(ModuleDiff {
+            id: id.to_string(),
+            saved_schema: s.map(|module| module.schema),
+            current_schema: c.map(|module| module.schema),
+            saved_fingerprint: s.map(|module| hex32(&module.fingerprint)),
+            current_fingerprint: c.map(|module| hex32(&module.fingerprint)),
+            changed: true,
+        });
+    }
+    out
+}
 
 /// `CanonicalEncoder` 是有版本的定长小端二进制写入器。
 ///
@@ -124,9 +220,7 @@ impl CanonicalEncoder {
 
 pub(super) struct CoreIdentity {
     pub fingerprint: [u8; 32],
-    pub legacy_fingerprint: [u8; 32],
     pub modules: Vec<DefinitionModule>,
-    pub legacy_modules: Vec<DefinitionModule>,
 }
 
 fn module_writer(id: &str) -> Result<CanonicalEncoder, String> {
@@ -489,154 +583,16 @@ impl FrozenCore {
             overall.len(body.len()).map_err(ModError::Definition)?;
             overall.bytes(body);
         }
-        match &self.rules {
-            Some(rules) => {
-                overall.bool(true);
-                overall.fixed32(&rules.fingerprint());
-            }
-            None => overall.bool(false),
-        }
         let fingerprint = *blake3::hash(&overall.finish()).as_bytes();
 
         let mut modules = vec![plugins, objects, params, input, actors];
         modules.sort_by(|a, b| a.id.cmp(&b.id));
 
-        let (legacy_fingerprint, legacy_modules) = self.legacy_identity_components(mods, actor)?;
         Ok(CoreIdentity {
             fingerprint,
-            legacy_fingerprint,
             modules,
-            legacy_modules,
         })
     }
-
-    // 旧 v3 存档的 JSON 元组指纹。仅用于既有可写存档兼容与明确迁移；
-    // 新定义一律使用上面的规范二进制编码。不要改动这里的序列化形状。
-    fn legacy_identity_components(
-        &self,
-        mods: &PreparedMods<CoreSpec>,
-        actor: bool,
-    ) -> Result<([u8; 32], Vec<DefinitionModule>), ModError> {
-        use static_data::item::PlacedObject;
-        let objects = &self.objects;
-        let blocks: Vec<_> = objects.blocks().iter().map(|b| (b.slot, b)).collect();
-        let biomes: Vec<_> = objects
-            .biomes()
-            .iter()
-            .map(|b| {
-                (
-                    b.id.0,
-                    &b.name,
-                    b.base_height,
-                    b.amplitude,
-                    b.surface_block,
-                    b.subsurface_block,
-                    b.stone_block,
-                )
-            })
-            .collect();
-        let items: Vec<_> = objects
-            .items()
-            .iter()
-            .map(|i| {
-                let places = i.places.map(|p| match p {
-                    PlacedObject::Block(id) => (0, u32::from(id)),
-                    PlacedObject::VoxelObject(id) => (1, id),
-                    PlacedObject::Entity(id) => (2, id.0),
-                });
-                (
-                    i.id,
-                    &i.name,
-                    i.category.as_u8(),
-                    i.sub_category.0,
-                    i.tags.iter().map(|t| t.0).collect::<Vec<_>>(),
-                    i.mass_grams,
-                    i.stack_capacity_grams,
-                    i.world_prototype.0,
-                    i.version,
-                    places,
-                )
-            })
-            .collect();
-        let actions: Vec<_> = mods
-            .actions
-            .table()
-            .iter()
-            .map(|a| (a.name, a.action.0, a.channel_bit))
-            .collect();
-        let params: Vec<_> = self
-            .params
-            .iter()
-            .map(|p| (&p.key, p.ty, p.scale, p.value))
-            .collect();
-        let applied_mods: Vec<_> = mods
-            .applied
-            .mods
-            .iter()
-            .map(|m| (&m.id, m.version))
-            .collect();
-        let domains: Vec<_> = self
-            .data
-            .domains()
-            .into_iter()
-            .map(|domain| {
-                (
-                    domain,
-                    self.data
-                        .sorted(domain)
-                        .into_iter()
-                        .map(|e| (e.id, &e.name))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&(
-            "core-definition-v1",
-            &self.profile,
-            &applied_mods,
-            &domains,
-            actor.then_some("actor-v1"),
-            self.bindings.as_ref().map(InputBindingPlan::fingerprint),
-            &actions,
-            &params,
-            &blocks,
-            &biomes,
-            objects.entities(),
-            &items,
-            self.rules.as_ref().map(PreparedRules::fingerprint),
-        ))
-        .map_err(|e| ModError::Definition(e.to_string()))?;
-        let fingerprint = *blake3::hash(&bytes).as_bytes();
-        let objects_module = legacy_module_body(&(&blocks, &biomes, objects.entities(), &items))?;
-        let params_module = legacy_module_body(&params)?;
-        let input_module = legacy_module_body(&(
-            &actions,
-            self.bindings.as_ref().map(InputBindingPlan::fingerprint),
-        ))?;
-        let actors_module = legacy_module_body(&actor.then_some("actor-v1"))?;
-        let plugins_module = legacy_module_body(&(&self.profile, &applied_mods, &domains))?;
-        let mut modules = vec![
-            legacy_module(MODULE_OBJECTS, &objects_module),
-            legacy_module(MODULE_PARAMS, &params_module),
-            legacy_module(MODULE_INPUT, &input_module),
-            legacy_module(MODULE_ACTORS, &actors_module),
-            legacy_module(MODULE_PLUGINS, &plugins_module),
-        ];
-        modules.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok((fingerprint, modules))
-    }
-}
-
-fn legacy_module_body<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, ModError> {
-    serde_json::to_vec(value).map_err(|e| ModError::Definition(e.to_string()))
-}
-
-fn legacy_module(id: &str, body: &[u8]) -> DefinitionModule {
-    DefinitionModule::new(
-        id,
-        IDENTITY_SECTION_SCHEMA,
-        module_digest(id, IDENTITY_SECTION_SCHEMA, body),
-    )
 }
 
 #[cfg(test)]
@@ -646,10 +602,6 @@ mod tests {
         actor::{abilities::ActorAbilityDefinition, build_runtime},
         app::CoreGameBuilder,
         mods::CoreMods,
-        rules::{
-            identity::{diff_modules, DefinitionIdentity, IDENTITY_SECTION_ID},
-            PreparedRules, RuleCheckpoint,
-        },
         spec::CoreSpec,
     };
     use bevy::prelude::*;
@@ -752,22 +704,12 @@ mod tests {
 
     #[test]
     fn definition_identity_is_stable_and_versioned() {
-        let first = CoreGameBuilder::default()
-            .offline_rules(true)
-            .prepare()
-            .unwrap();
-        let second = CoreGameBuilder::default()
-            .offline_rules(true)
-            .prepare()
-            .unwrap();
+        let first = CoreGameBuilder::default().prepare().unwrap();
+        let second = CoreGameBuilder::default().prepare().unwrap();
         let first = first.definition();
         let second = second.definition();
         assert_eq!(first.fingerprint(), second.fingerprint());
         assert_eq!(first.modules(), second.modules());
-        assert_eq!(first.legacy_fingerprint(), second.legacy_fingerprint());
-        assert_eq!(first.legacy_modules(), second.legacy_modules());
-        assert_ne!(first.fingerprint(), first.legacy_fingerprint());
-        assert!(!first.uses_legacy_fingerprint());
     }
 
     static PROBE_MANIFEST: ModManifest = ModManifest {
@@ -803,9 +745,7 @@ mod tests {
     }
 
     fn probe_builder(overrides: &BTreeMap<String, i64>) -> CoreGameBuilder {
-        CoreGameBuilder::new(CoreMods::new().push(ProbeMod), overrides)
-            .profile(&["death"])
-            .offline_rules(false)
+        CoreGameBuilder::new(CoreMods::new().push(ProbeMod), overrides).profile(&["death"])
     }
 
     #[test]
@@ -821,28 +761,23 @@ mod tests {
         assert!(changes.iter().any(|change| change.id == MODULE_PARAMS));
         assert!(changes.iter().all(|change| change.id == MODULE_PARAMS));
 
-        let no_rules = CoreGameBuilder::default()
-            .profile(&["death"])
-            .prepare()
-            .unwrap();
         let death_only = CoreGameBuilder::default()
             .profile(&["death"])
-            .offline_rules(false)
             .prepare()
             .unwrap();
-        let survival = CoreGameBuilder::default()
-            .profile(&["death"])
-            .offline_rules(true)
+        let with_camera = CoreGameBuilder::default()
+            .profile(&["death", "camera"])
             .prepare()
             .unwrap();
-        assert_ne!(
-            no_rules.definition().fingerprint(),
-            death_only.definition().fingerprint()
-        );
         assert_ne!(
             death_only.definition().fingerprint(),
-            survival.definition().fingerprint()
+            with_camera.definition().fingerprint()
         );
+        let changes = diff_modules(
+            death_only.definition().modules(),
+            with_camera.definition().modules(),
+        );
+        assert!(changes.iter().any(|change| change.id == MODULE_PLUGINS));
 
         let without_actor = CoreGameBuilder::default()
             .profile(&["stable_id"])
@@ -858,58 +793,5 @@ mod tests {
             with_actor.definition().modules(),
         );
         assert!(changes.iter().any(|change| change.id == MODULE_ACTORS));
-    }
-
-    #[test]
-    fn legacy_v3_archive_restores_without_relaxing_mismatch() {
-        let builder = || CoreGameBuilder::default().profile(&["death"]);
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
-        app.insert_resource(Time::<Fixed>::from_hz(60.0));
-        builder()
-            .offline_rules(true)
-            .prepare()
-            .unwrap()
-            .install(&mut app);
-        app.finish();
-        app.cleanup();
-
-        let step = app.world().resource::<Time<Fixed>>().timestep();
-        let mut archive = RuleCheckpoint::freeze(app.world_mut()).unwrap();
-        let definition = app.world().resource::<crate::app::GameDefinition>();
-        let legacy_definition = definition.legacy_fingerprint();
-        let legacy_modules = definition.legacy_modules().to_vec();
-        let rules = app.world().resource::<PreparedRules>().fingerprint();
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"core.simulation.v1");
-        hash.update(&rules);
-        hash.update(&step.as_nanos().to_le_bytes());
-        hash.update(&legacy_definition);
-        archive.definition_fingerprint = *hash.finalize().as_bytes();
-        let identity_section = archive
-            .sections
-            .iter_mut()
-            .find(|section| section.id == IDENTITY_SECTION_ID)
-            .expect("core:identity section");
-        identity_section.payload = DefinitionIdentity::new(legacy_modules)
-            .unwrap()
-            .encode()
-            .unwrap();
-
-        let restored = builder()
-            .restore_simulation(&archive)
-            .expect("legacy v3 archive must stay writable");
-        {
-            let restored_definition = restored.world().resource::<crate::app::GameDefinition>();
-            assert!(restored_definition.uses_legacy_fingerprint());
-            assert_eq!(restored_definition.fingerprint(), legacy_definition);
-        }
-
-        let mut tampered = archive.clone();
-        tampered.definition_fingerprint[0] ^= 0x80;
-        assert!(builder().restore_simulation(&tampered).is_err());
-
-        let changed_definition = CoreGameBuilder::default().profile(&["death", "camera"]);
-        assert!(changed_definition.restore_simulation(&archive).is_err());
     }
 }

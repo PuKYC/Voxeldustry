@@ -12,6 +12,7 @@ mod interaction;
 mod movement;
 pub(crate) mod physics_player;
 pub mod survival;
+pub use survival::{Hunger, SurvivalDefaults};
 
 pub(crate) type WithoutPlayerCapsule = Without<physics_player::PlayerCollider>;
 
@@ -23,7 +24,7 @@ pub(crate) use camera::ensure_facing_plugin;
 pub use camera::{
     camera_system, spawn_camera_rig, CameraFlag, CameraPlugin, CameraView, Facing, LOOK_SENSITIVITY,
 };
-pub use death::DeathPlugin;
+pub use death::{DamageEvent, DeathPlugin, Deaths, EventDeath};
 pub use movement::{MovementPlugin, Velocity};
 
 use bevy::prelude::*;

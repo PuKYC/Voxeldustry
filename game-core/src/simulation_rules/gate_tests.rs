@@ -1,26 +1,20 @@
-//! §8.3 回归：真实 RuleFault 后，所有权威固定子阶段都必须冻结，
-//! 但故障诊断、存档拒写与无故障/恢复路径保持可用。
-
+//! 故障/暂停门控与固定步权威阶段回归（正式 API4 宿主）。
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     actor::ActorArchetype,
     app::CoreGameBuilder,
-    gameplay::{death::DamageEvent, DeathPlugin, GameplayPlugin, MovementPlugin, Velocity},
+    gameplay::{DamageEvent, DeathPlugin, Hunger, Velocity},
     input::{
         control::{ControlledBy, ControlsEntity, InputSource, InputSourceId},
         raw::RawInputFrame,
         snapshot::{InputBuffer, PlayerInput},
         staging::InputStaging,
-        CoreActions, GameInputPlugin,
+        CoreActions,
     },
     privacy::ExactHealth,
-    rules::{
-        Action, Attribute, Condition, Hunger, Phase, PreparedRules, Program, Rule, RuleCheckpoint,
-        RuleFault, RuleTick, SimulationRole, Trigger,
-    },
-    simulation_rules::{compile_survival_simulation, CompiledSurvivalHost},
+    simulation_rules::{checkpoint, compile_survival_simulation, CompiledSurvivalHost},
     voxel::stream::VoxelStreamConfig,
     world::streaming::compiled::{create as create_compiled_streaming, CompiledStreamingConfig},
 };
@@ -28,52 +22,12 @@ use bevy::prelude::*;
 use game_engine::{
     actor::{spawn_actor, ActorEffects, ActorRuntime},
     body_key::BodyKey,
-    identity::{StableEntityId, StableEntityIndex},
+    identity::{StableEntityId, StableEntityIndex, StableIdAllocator},
     input::{InputSet, SimulationTick},
     residency::{GameTickSet, PinRequests, Residency, ResidencyConfig, ResidencyTable},
     simulation::{self, state as sim_state, Budget, SimulationState},
     voxel::{ChunkKey, VoxVolume},
 };
-
-fn burn_rules() -> PreparedRules {
-    let rule = |name: &str| Rule {
-        id: format!("probe:{name}"),
-        enabled: true,
-        phase: Phase::PreCombat,
-        priority: 0,
-        when: Condition {
-            attribute: Attribute::Hunger,
-            lte: 10,
-        },
-        trigger: Trigger::OnEnter,
-        actions: vec![Action::Damage { amount: 1 }],
-    };
-    let mut rules = PreparedRules::builtin(false)
-        .unwrap()
-        .program()
-        .rules()
-        .to_vec();
-    rules.extend([rule("burn_a"), rule("burn_b")]);
-    let program = Program::compile(rules).unwrap();
-    PreparedRules::new(program, false)
-}
-
-fn app(prepared: PreparedRules, budget: Option<usize>, with_input: bool) -> App {
-    let mut app = App::new();
-    app.add_plugins(MinimalPlugins)
-        .insert_resource(Time::<Fixed>::from_hz(60.0))
-        .insert_resource(SimulationRole::OfflineAuthority)
-        .insert_resource(prepared);
-    if let Some(budget) = budget {
-        app.insert_resource(super::super::runtime::RuleCommandBudget(budget));
-    }
-    app.add_plugins((GameplayPlugin, MovementPlugin, DeathPlugin));
-    if with_input {
-        app.add_plugins(GameInputPlugin)
-            .init_resource::<StableEntityIndex>();
-    }
-    app
-}
 
 fn spawn_actor_like(app: &mut App, hunger: i32) -> (Entity, Entity) {
     let archetype = app
@@ -129,127 +83,6 @@ fn submit_input(app: &App, names: &[&str]) {
         .submit(InputSourceId(1), frame);
 }
 
-#[test]
-fn real_rule_fault_freezes_all_following_authoritative_fixed_schedules() {
-    let mut app = app(burn_rules(), Some(1), true);
-    let (actor, _source) = spawn_actor_like(&mut app, 0);
-    let mover = app
-        .world_mut()
-        .spawn((
-            StableEntityId(7),
-            Transform::from_xyz(0.0, 0.0, 0.0),
-            Velocity { linear: Vec3::X },
-        ))
-        .id();
-
-    // 故障前的输入链真实推进一次，证明门控不是无条件暂停。
-    submit_input(&app, &["move_forward"]);
-    app.world_mut().run_schedule(FixedPreUpdate);
-    let input_tick_before = app.world().resource::<SimulationTick>().0;
-    let input_before = *app.world().get::<PlayerInput>(actor).unwrap();
-    assert_eq!(input_tick_before, 1);
-    assert_ne!(input_before, PlayerInput::NONE);
-
-    // 第一个固定步在 PreCombat 因两条规则合计 2 条命令超过测试预算 1 而故障。
-    app.world_mut().run_schedule(FixedUpdate);
-    let fault_before = app
-        .world()
-        .resource::<RuleFault>()
-        .0
-        .clone()
-        .expect("over-budget rules must fault");
-    assert!(fault_before.contains("rule commands exceed budget: 0 + 2 > 1"));
-    assert_eq!(app.world().resource::<RuleTick>().0, 1);
-    assert_eq!(app.world().get::<ExactHealth>(actor).unwrap().current, 2);
-    assert!(app
-        .world()
-        .get::<crate::input::ActorInputCaps>(actor)
-        .is_none());
-
-    // 记录故障时已写入的状态；后续固定步不得再改动其中任何一项。
-    let transform_before = app.world().get::<Transform>(mover).unwrap().translation;
-    let velocity_before = app.world().get::<Velocity>(mover).unwrap().linear;
-    assert!(transform_before.x > 0.0, "故障前 Motion 应已真实推进");
-    let actor_tick_before = app.world().resource::<ActorEffects>().tick();
-    assert!(actor_tick_before > 0);
-
-    submit_input(&app, &["jump"]);
-    app.world_mut().write_message(DamageEvent {
-        entity: actor,
-        amount: 1,
-    });
-    app.world_mut().run_schedule(FixedPreUpdate);
-    app.world_mut().run_schedule(FixedUpdate);
-    app.world_mut().run_schedule(FixedPostUpdate);
-
-    assert_eq!(
-        app.world().resource::<RuleFault>().0.as_deref(),
-        Some(fault_before.as_str()),
-        "故障诊断必须原样保留"
-    );
-    assert_eq!(app.world().resource::<RuleTick>().0, 1);
-    assert_eq!(
-        app.world().resource::<SimulationTick>().0,
-        input_tick_before
-    );
-    assert_eq!(
-        *app.world().get::<PlayerInput>(actor).unwrap(),
-        input_before,
-        "输入折叠/控制关系不得继续改写 PlayerInput"
-    );
-    assert_eq!(
-        app.world().get::<Transform>(mover).unwrap().translation,
-        transform_before,
-        "移动系统不得继续积分"
-    );
-    assert_eq!(
-        app.world().get::<Velocity>(mover).unwrap().linear,
-        velocity_before,
-        "阻尼系统不得继续改写速度"
-    );
-    assert_eq!(
-        app.world().get::<ExactHealth>(actor).unwrap().current,
-        2,
-        "伤害系统不得消费故障后的 DamageEvent"
-    );
-    assert_eq!(
-        app.world().resource::<ActorEffects>().tick(),
-        actor_tick_before,
-        "Actor begin_tick/状态机不得继续推进"
-    );
-    assert!(
-        app.world()
-            .get::<crate::input::ActorInputCaps>(actor)
-            .is_none(),
-        "FixedPostUpdate 的 Actor 收尾系统也不得运行"
-    );
-
-    let freeze_error = RuleCheckpoint::freeze(app.world_mut()).unwrap_err();
-    assert!(freeze_error.contains("faulted rules"), "{freeze_error}");
-    assert!(RuleCheckpoint::capture(app.world_mut()).is_err());
-}
-
-#[test]
-fn fault_free_and_restored_worlds_keep_advancing() {
-    let rules = burn_rules();
-    let mut live = app(rules.clone(), None, false);
-    let (actor, _source) = spawn_actor_like(&mut live, 0);
-    live.world_mut().run_schedule(FixedUpdate);
-    assert!(live.world().resource::<RuleFault>().0.is_none());
-    assert_eq!(live.world().resource::<RuleTick>().0, 1);
-    assert_eq!(live.world().get::<ExactHealth>(actor).unwrap().current, 0);
-
-    let archive = RuleCheckpoint::freeze(live.world_mut()).unwrap();
-    let mut restored = app(rules, None, false);
-    RuleCheckpoint::restore_frozen(&archive, restored.world_mut()).unwrap();
-    assert!(restored.world().resource::<RuleFault>().0.is_none());
-    assert_eq!(restored.world().resource::<RuleTick>().0, 1);
-
-    restored.world_mut().run_schedule(FixedUpdate);
-    assert!(restored.world().resource::<RuleFault>().0.is_none());
-    assert_eq!(restored.world().resource::<RuleTick>().0, 2);
-}
-
 fn new_host_app(budget: Option<Budget>) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -265,6 +98,10 @@ fn new_host_app(budget: Option<Budget>) -> App {
         .unwrap()
         .install(&mut app);
     app.init_resource::<StableEntityIndex>();
+    app.init_resource::<StableIdAllocator>();
+    app.world_mut()
+        .resource_mut::<StableIdAllocator>()
+        .restore(1000);
     app
 }
 
@@ -729,6 +566,156 @@ fn new_host_streaming_actor_timeout_freezes_on_pause_and_fault() {
 }
 
 #[test]
+fn formal_rule_fault_freezes_all_following_authoritative_fixed_schedules() {
+    let mut app = new_host_app(Some(Budget::new(usize::MAX, usize::MAX, 0)));
+    let (actor, _source) = spawn_actor_like(&mut app, 0);
+    let mover = app
+        .world_mut()
+        .spawn((
+            StableEntityId(7),
+            Transform::from_xyz(0.0, 0.0, 0.0),
+            Velocity { linear: Vec3::X },
+        ))
+        .id();
+
+    // 前 60 步健康；第 61 步单条饥饿伤害超过预算 0 触发故障。
+    for _ in 0..60 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    assert!(sim_state(app.world()).unwrap().fault().is_none());
+    assert_eq!(sim_state(app.world()).unwrap().tick(), 60);
+
+    submit_input(&app, &["move_forward"]);
+    app.world_mut().run_schedule(FixedPreUpdate);
+    let input_tick_before = app.world().resource::<SimulationTick>().0;
+    let input_before = *app.world().get::<PlayerInput>(actor).unwrap();
+    app.world_mut().run_schedule(FixedUpdate);
+    let fault_before = sim_state(app.world())
+        .unwrap()
+        .fault()
+        .cloned()
+        .expect("over-budget rules must fault");
+    assert_eq!(sim_state(app.world()).unwrap().tick(), 60);
+    assert_eq!(app.world().get::<ExactHealth>(actor).unwrap().current, 2);
+
+    let transform_before = app.world().get::<Transform>(mover).unwrap().translation;
+    let velocity_before = app.world().get::<Velocity>(mover).unwrap().linear;
+    assert!(transform_before.x > 0.0, "故障前 Motion 应已真实推进");
+    let actor_tick_before = app.world().resource::<ActorEffects>().tick();
+
+    submit_input(&app, &["jump"]);
+    app.world_mut().write_message(DamageEvent {
+        entity: actor,
+        amount: 1,
+    });
+    app.world_mut().run_schedule(FixedPreUpdate);
+    app.world_mut().run_schedule(FixedUpdate);
+    app.world_mut().run_schedule(FixedPostUpdate);
+
+    assert_eq!(
+        sim_state(app.world()).unwrap().fault(),
+        Some(&fault_before),
+        "首个故障必须原样保留"
+    );
+    assert_eq!(sim_state(app.world()).unwrap().tick(), 60);
+    assert_eq!(
+        app.world().resource::<SimulationTick>().0,
+        input_tick_before,
+        "输入时钟不得继续推进"
+    );
+    assert_eq!(
+        *app.world().get::<PlayerInput>(actor).unwrap(),
+        input_before,
+        "输入折叠/控制关系不得继续改写 PlayerInput"
+    );
+    assert_eq!(
+        app.world().get::<Transform>(mover).unwrap().translation,
+        transform_before,
+        "移动系统不得继续积分"
+    );
+    assert_eq!(
+        app.world().get::<Velocity>(mover).unwrap().linear,
+        velocity_before,
+        "阻尼系统不得继续改写速度"
+    );
+    assert_eq!(
+        app.world().get::<ExactHealth>(actor).unwrap().current,
+        2,
+        "伤害系统不得消费故障后的 DamageEvent"
+    );
+    assert_eq!(
+        app.world().resource::<ActorEffects>().tick(),
+        actor_tick_before,
+        "Actor begin_tick/状态机不得继续推进"
+    );
+    assert!(checkpoint::capture(app.world_mut()).is_err());
+}
+
+#[test]
+fn fault_free_checkpoint_restore_keeps_advancing() {
+    let mut live = new_host_app(None);
+    let (actor, _source) = spawn_actor_like(&mut live, 0);
+    for _ in 0..61 {
+        live.world_mut().run_schedule(FixedUpdate);
+    }
+    assert!(sim_state(live.world()).unwrap().fault().is_none());
+    assert_eq!(sim_state(live.world()).unwrap().tick(), 61);
+    assert_eq!(live.world().get::<ExactHealth>(actor).unwrap().current, 1);
+    let saved = checkpoint::capture(live.world_mut()).expect("健康世界必须可捕获");
+
+    let candidate = new_host_app(None);
+    let (mut restored, _dynamic) =
+        checkpoint::restore(&saved, candidate).expect("同定义候选应可恢复");
+    assert!(sim_state(restored.world()).unwrap().fault().is_none());
+    assert_eq!(sim_state(restored.world()).unwrap().tick(), 61);
+    restored.world_mut().run_schedule(FixedUpdate);
+    let state = sim_state(restored.world()).unwrap();
+    assert_eq!(state.tick(), 62);
+    assert!(state.fault().is_none());
+}
+
+#[test]
+fn lowered_budget_rejects_whole_batch_without_damage() {
+    let mut app = new_host_app(Some(Budget::new(usize::MAX, usize::MAX, 1)));
+    let a = app
+        .world_mut()
+        .spawn((
+            StableEntityId(1),
+            ExactHealth::full(10),
+            Hunger::new(0, 10).unwrap(),
+        ))
+        .id();
+    let b = app
+        .world_mut()
+        .spawn((
+            StableEntityId(2),
+            ExactHealth::full(10),
+            Hunger::new(0, 10).unwrap(),
+        ))
+        .id();
+    for _ in 0..60 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    assert!(sim_state(app.world()).unwrap().fault().is_none());
+    app.world_mut().run_schedule(FixedUpdate);
+    let state = sim_state(app.world()).unwrap();
+    assert!(matches!(
+        state.fault(),
+        Some(game_engine::simulation::RuntimeFault::BudgetExceeded {
+            resource: "commands",
+            limit: 1,
+            actual: 2,
+            ..
+        })
+    ));
+    assert_eq!(state.tick(), 60);
+    assert_eq!(app.world().get::<ExactHealth>(a).unwrap().current, 10);
+    assert_eq!(app.world().get::<ExactHealth>(b).unwrap().current, 10);
+    assert!(app.world().resource::<Messages<DamageEvent>>().is_empty());
+    assert!(checkpoint::capture(app.world_mut()).is_err());
+}
+
+#[test]
 fn fault_gates_physics_system_sets_in_fixed_post_update() {
     #[derive(Resource, Default)]
     struct PhysicsProbe(u32);
@@ -739,8 +726,7 @@ fn fault_gates_physics_system_sets_in_fixed_post_update() {
 
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
-        .insert_resource(SimulationRole::OfflineAuthority)
-        .insert_resource(PreparedRules::builtin(false).unwrap())
+        .insert_resource(Time::<Fixed>::from_hz(60.0))
         .init_resource::<PhysicsProbe>()
         .add_plugins((
             crate::gameplay::EngineSetPlugin,
@@ -756,7 +742,9 @@ fn fault_gates_physics_system_sets_in_fixed_post_update() {
 
     app.world_mut().run_schedule(FixedPostUpdate);
     assert_eq!(app.world().resource::<PhysicsProbe>().0, 1);
-    app.insert_resource(RuleFault(Some("failed step".into())));
+    app.world_mut()
+        .resource_mut::<SimulationState>()
+        .fail_host("failed step");
     app.world_mut().run_schedule(FixedPostUpdate);
     assert_eq!(
         app.world().resource::<PhysicsProbe>().0,

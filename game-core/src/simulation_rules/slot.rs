@@ -5,7 +5,7 @@
 //!
 //! 新建或成功打开槽位时会取得一份不可克隆的写入绑定：绑定同时记录在槽位句柄与
 //! 目标 `World` 中，且包含当前预期代次。保存只接受这个 `World`，并拒绝只读会话、
-//! 副本角色、故障运行时、混入的旧规则运行时、外部推进导致的过时代次以及未加载就
+//! 副本角色、故障运行时、混入的旧 `SaveStore`、外部推进导致的过时代次以及未加载就
 //! 覆盖已有槽位。任何拒绝、捕获失败或写盘失败都不会修改活 `World`、槽位预期代次或
 //! 已有磁盘代次；读取/恢复失败时只丢弃候选 `App`。
 
@@ -24,10 +24,8 @@ use game_engine::snapshot::{
 
 use super::checkpoint::{self, CheckpointError};
 use super::host::CompiledSurvivalHost;
+use super::SimulationRole;
 use crate::input::ReadOnlySession;
-use crate::rules::{
-    PreparedRules, RuleFault, RuleMetrics, RuleSaveSession, RuleTick, SimulationRole,
-};
 
 mod ownership;
 use ownership::{ownership_from_world, registry_from_world, restore_components};
@@ -62,8 +60,8 @@ pub enum SurvivalSlotError {
     FaultedWorld,
     /// 目标 World 未安装新版生存宿主或模拟状态。
     NotSurvivalHost,
-    /// 同一 World 混装了旧规则运行时，禁止保存或恢复。
-    OldRuntimeMix,
+    /// 同一 World 混装了旧 SaveStore，禁止保存或恢复。
+    LegacySaveStoreMix,
     /// 目标 World 已绑定其他槽位句柄。
     WorldAlreadyBound,
     /// 当前 World 不是本槽位句柄绑定的 World。
@@ -95,7 +93,7 @@ impl fmt::Display for SurvivalSlotError {
             Self::ReplicaWorld => write!(f, "副本角色禁止保存正式生存存档"),
             Self::FaultedWorld => write!(f, "模拟运行时已故障，禁止保存"),
             Self::NotSurvivalHost => write!(f, "目标 World 未安装新版生存宿主或模拟状态"),
-            Self::OldRuntimeMix => write!(f, "禁止与旧规则运行时混用存读入口"),
+            Self::LegacySaveStoreMix => write!(f, "禁止与旧 SaveStore 混用存读入口"),
             Self::WorldAlreadyBound => write!(f, "目标 World 已绑定其他槽位"),
             Self::NotBoundToWorld => write!(f, "当前 World 未绑定本槽位写入权"),
             Self::ForeignSlot => write!(f, "当前 World 绑定的是另一个槽位"),
@@ -171,14 +169,8 @@ fn validate_writable_world(world: &World) -> Result<(), SurvivalSlotError> {
     ) {
         return Err(SurvivalSlotError::ReplicaWorld);
     }
-    if world.contains_resource::<RuleTick>()
-        || world.contains_resource::<RuleMetrics>()
-        || world.contains_resource::<RuleFault>()
-        || world.contains_resource::<RuleSaveSession>()
-        || world.contains_resource::<PreparedRules>()
-        || world.contains_resource::<SaveStore>()
-    {
-        return Err(SurvivalSlotError::OldRuntimeMix);
+    if world.contains_resource::<SaveStore>() {
+        return Err(SurvivalSlotError::LegacySaveStoreMix);
     }
     if simulation_state(world).is_some_and(|state| state.fault().is_some()) {
         return Err(SurvivalSlotError::FaultedWorld);
@@ -671,15 +663,6 @@ mod tests {
         assert_eq!(disk_files(&root), disk_before);
         live.world_mut().remove_resource::<SimulationRole>();
 
-        live.world_mut().insert_resource(RuleTick::default());
-        let before = world_view(&mut live);
-        let error = slot.save(live.world_mut()).unwrap_err();
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
-        assert_eq!(world_view(&mut live), before);
-        assert_eq!(slot.expected_generation(), 1);
-        assert_eq!(disk_files(&root), disk_before);
-        live.world_mut().remove_resource::<RuleTick>();
-
         let second = slot.save(live.world_mut()).unwrap();
         assert_eq!(second.generation, 2);
         assert_eq!(second.previous_generation, Some(1));
@@ -811,19 +794,6 @@ mod tests {
                 EngineCheckpointError::DefinitionMismatch
             ))
         ));
-        assert_eq!(world_view(&mut live), live_before);
-        assert_eq!(slot.expected_generation(), 1);
-        assert_eq!(disk_files(&root), disk_before);
-
-        let mut old_candidate = candidate_host();
-        old_candidate
-            .world_mut()
-            .insert_resource(RuleFault(Some("old runtime".into())));
-        let error = expect_err(
-            SurvivalSlot::open(&root, old_candidate),
-            "混入旧运行时的候选必须拒绝",
-        );
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
         assert_eq!(world_view(&mut live), live_before);
         assert_eq!(slot.expected_generation(), 1);
         assert_eq!(disk_files(&root), disk_before);
@@ -1279,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_rule_session_and_save_store_are_rejected_before_slot_creation_or_open() {
+    fn legacy_save_store_is_rejected_before_slot_creation_or_open() {
         let valid_temp = temp_root("legacy-valid");
         let valid_root = valid_temp.0.clone();
         let mut live = live_host(None);
@@ -1288,24 +1258,7 @@ mod tests {
         let mut slot = SurvivalSlot::create(&valid_root, live.world_mut()).unwrap();
         assert_eq!(slot.save(live.world_mut()).unwrap().generation, 1);
         let disk_before = disk_files(&valid_root);
-
         let store_root = temp_root("legacy-store");
-
-        let mut create_session = live_host(None);
-        create_session
-            .world_mut()
-            .insert_resource(RuleSaveSession(None));
-        let session_root_temp = temp_root("legacy-create-session");
-        let session_root = session_root_temp.0.clone();
-        let error = expect_err(
-            SurvivalSlot::create(&session_root, create_session.world_mut()),
-            "旧 RuleSaveSession 不得创建新槽位",
-        );
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
-        assert!(!session_root.exists());
-        assert!(!create_session
-            .world()
-            .contains_resource::<SurvivalSlotBinding>());
 
         let mut create_store = live_host(None);
         create_store
@@ -1320,59 +1273,11 @@ mod tests {
             SurvivalSlot::create(&store_slot_root, create_store.world_mut()),
             "旧 SaveStore 不得创建新槽位",
         );
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
+        assert!(matches!(error, SurvivalSlotError::LegacySaveStoreMix));
         assert!(!store_slot_root.exists());
         assert!(!create_store
             .world()
             .contains_resource::<SurvivalSlotBinding>());
-
-        let mut open_session = candidate_host();
-        open_session
-            .world_mut()
-            .insert_resource(RuleSaveSession(None));
-        let error = expect_err(
-            SurvivalSlot::open(&valid_root, open_session),
-            "旧 RuleSaveSession 不得打开新槽位",
-        );
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
-        assert_eq!(disk_files(&valid_root), disk_before);
-
-        let mut create_prepared = live_host(None);
-        create_prepared
-            .world_mut()
-            .insert_resource(PreparedRules::builtin(false).unwrap());
-        let prepared_create_temp = temp_root("legacy-create-prepared");
-        let prepared_create_root = prepared_create_temp.0.clone();
-        let error = expect_err(
-            SurvivalSlot::create(&prepared_create_root, create_prepared.world_mut()),
-            "旧 PreparedRules 不得创建新槽位",
-        );
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
-        assert!(!prepared_create_root.exists());
-        assert!(!create_prepared
-            .world()
-            .contains_resource::<SurvivalSlotBinding>());
-
-        let mut open_prepared = candidate_host();
-        open_prepared
-            .world_mut()
-            .insert_resource(PreparedRules::builtin(false).unwrap());
-        let error = expect_err(
-            SurvivalSlot::open(&valid_root, open_prepared),
-            "旧 PreparedRules 不得打开新槽位",
-        );
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
-        assert_eq!(disk_files(&valid_root), disk_before);
-
-        live.world_mut()
-            .insert_resource(PreparedRules::builtin(false).unwrap());
-        let before = world_view(&mut live);
-        let error = slot.save(live.world_mut()).unwrap_err();
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
-        assert_eq!(world_view(&mut live), before);
-        assert_eq!(slot.expected_generation(), 1);
-        assert_eq!(disk_files(&valid_root), disk_before);
-        live.world_mut().remove_resource::<PreparedRules>();
 
         let mut open_store = candidate_host();
         open_store
@@ -1385,17 +1290,8 @@ mod tests {
             SurvivalSlot::open(&valid_root, open_store),
             "旧 SaveStore 不得打开新槽位",
         );
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
+        assert!(matches!(error, SurvivalSlotError::LegacySaveStoreMix));
         assert_eq!(disk_files(&valid_root), disk_before);
-
-        live.world_mut().insert_resource(RuleSaveSession(None));
-        let before = world_view(&mut live);
-        let error = slot.save(live.world_mut()).unwrap_err();
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
-        assert_eq!(world_view(&mut live), before);
-        assert_eq!(slot.expected_generation(), 1);
-        assert_eq!(disk_files(&valid_root), disk_before);
-        live.world_mut().remove_resource::<RuleSaveSession>();
 
         live.world_mut().insert_resource(SaveStore::new(SaveConfig {
             root: store_root.0.clone(),
@@ -1403,7 +1299,7 @@ mod tests {
         }));
         let before = world_view(&mut live);
         let error = slot.save(live.world_mut()).unwrap_err();
-        assert!(matches!(error, SurvivalSlotError::OldRuntimeMix));
+        assert!(matches!(error, SurvivalSlotError::LegacySaveStoreMix));
         assert_eq!(world_view(&mut live), before);
         assert_eq!(slot.expected_generation(), 1);
         assert_eq!(disk_files(&valid_root), disk_before);
