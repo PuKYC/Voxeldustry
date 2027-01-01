@@ -3,7 +3,7 @@
 //! 本模块必须与已安装的 [`CompiledNetServerPlugin`] / [`CompiledNetReplicaPlugin`]
 //! 成对使用，只复用既有输入校验、ack、快照捕获、玩家绑定和预测系统；协议只注册
 //! 运动必需的 `StableEntityId` / `AuthoritativeSnapshot` / `OwnerInputAck` 与
-//! `ClientInput`，不安装 [`CoreNetSharedPlugin`]，也不注册任何旧玩法/隐私组件。
+//! `ClientInput`，也不注册任何旧玩法/隐私组件。
 //!
 //! - 服务器输入与捕获受 [`SimulationRole::ServerAuthority`]、只读会话、故障和
 //!   暂停门控；客户端只绑定、发送输入并采样权威快照；
@@ -43,15 +43,14 @@ use super::compiled::{
 };
 use super::{
     attach_local_actor, bind_local, capture, consume_inputs, disconnect, receive_inputs,
-    send_input, AckRecipient, AuthoritativeSnapshot, BindLocalPlayerSet, ClientInput,
-    CoreNetClientPlugin, CoreNetServerAoiPlugin, CoreNetServerPlugin, CoreNetSharedPlugin,
-    Incoming, OwnerInputAck, ServerInputStats,
+    send_input, AckRecipient, AuthoritativeSnapshot, BindLocalPlayerSet, ClientInput, Incoming,
+    OwnerInputAck, ServerInputStats,
 };
 
 /// 显式可选的 API4 新版运动服务器插件。
 ///
-/// 必须在 [`CompiledNetServerPlugin`] 之后安装且只安装一次；拒绝旧
-/// `CoreNet*Plugin`、旧规则执行器资源及与副本/其它运动角色混用。
+/// 必须在 [`CompiledNetServerPlugin`] 之后安装且只安装一次；拒绝旧规则执行器
+/// 资源及与副本/其它运动角色混用。
 pub struct CompiledMotionServerPlugin;
 
 impl Plugin for CompiledMotionServerPlugin {
@@ -109,7 +108,7 @@ impl Plugin for CompiledMotionServerPlugin {
 /// 显式可选的 API4 新版运动副本插件。
 ///
 /// 必须在 [`CompiledNetReplicaPlugin`] 之后安装且只安装一次；只安装远端表现、
-/// 本地绑定与预测，不安装规则运行时，拒绝旧 `CoreNet*Plugin` 与服务器角色。
+/// 本地绑定与预测，不安装规则运行时，拒绝服务器角色。
 pub struct CompiledMotionReplicaPlugin;
 
 impl Plugin for CompiledMotionReplicaPlugin {
@@ -137,14 +136,6 @@ impl Plugin for CompiledMotionReplicaPlugin {
 }
 
 fn preflight_reject_legacy(app: &App) {
-    assert!(
-        !app.is_plugin_added::<CoreNetSharedPlugin>()
-            && !app.is_plugin_added::<CoreNetServerPlugin>()
-            && !app.is_plugin_added::<CoreNetClientPlugin>()
-            && !app.is_plugin_added::<CoreNetServerAoiPlugin>()
-            && !app.is_plugin_added::<game_engine::net::AoiReplicationBridgePlugin>(),
-        "编译 API4 运动装配拒绝与旧 CoreNetSharedPlugin/CoreNet*Plugin/旧 Replicated AOI 宿主混用"
-    );
     let world = app.world();
     assert!(
         !world.contains_resource::<ReadOnlySession>(),
@@ -155,7 +146,7 @@ fn preflight_reject_legacy(app: &App) {
             && !world.contains_resource::<RuleFault>()
             && !world.contains_resource::<RuleSaveSession>()
             && !world.contains_resource::<PreparedRules>(),
-        "编译 API4 运动装配拒绝与旧 RuleRoom/旧规则执行器混用"
+        "编译 API4 运动装配拒绝与旧规则执行器混用"
     );
     assert!(
         world.contains_resource::<ProtocolHasher>(),

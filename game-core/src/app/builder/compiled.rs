@@ -9,7 +9,7 @@
 //!
 //! 该入口是独立、无体素、仅权威的世界装配：
 //! - 只接受包含 `gameplay`、`death`、`stable_id` 的非体素 profile；
-//! - 拒绝只读、副本、旧房间、旧 world/streaming 保存、旧执行器和已安装资源/插件；
+//! - 拒绝只读、副本、旧 world/streaming 保存、旧执行器和已安装资源/插件；
 //! - 所有可在装配前发现的错误都在修改 `App` 之前返回，避免半装配和双权威；
 //! - 不准备或安装旧规则执行器、不把旧 [`PreparedRules`] 资源写入运行期 World，也不
 //!   安装任何旧写盘会话；生存初值仍通过 [`SurvivalDefaults`] 交给既有出生链路。
@@ -87,10 +87,8 @@ pub enum CompiledSurvivalInstallError {
     RoleRejected(ModuleRole),
     /// 目标 `App` 已处于只读会话。
     AppReadOnly,
-    /// 目标 `App` 已带有非离线权威角色（只读、副本或旧房间服务器）。
+    /// 目标 `App` 已带有非离线权威角色（只读或副本）。
     AppRoleRejected(SimulationRole),
-    /// 检测到旧房间/网络角色装配。
-    LegacyRoom(&'static str),
     /// 检测到旧 world / streaming / 体素状态。
     LegacyWorld(&'static str),
     /// 检测到旧写盘会话或旧存档插件/资源。
@@ -127,7 +125,6 @@ impl CompiledSurvivalInstallError {
         match self {
             Self::RoleRejected(_) | Self::AppRoleRejected(_) => "compiled_survival.role_rejected",
             Self::AppReadOnly => "compiled_survival.read_only",
-            Self::LegacyRoom(_) => "compiled_survival.legacy_room",
             Self::LegacyWorld(_) | Self::UnsupportedLegacyWorldProfile(_) => {
                 "compiled_survival.legacy_world"
             }
@@ -159,9 +156,8 @@ impl std::fmt::Display for CompiledSurvivalInstallError {
             Self::AppReadOnly => write!(f, "只读会话不能安装编译生存权威宿主"),
             Self::AppRoleRejected(role) => write!(
                 f,
-                "目标 App 已带非离线权威角色 {role:?}，拒绝旧房间、只读或副本误装"
+                "目标 App 已带非离线权威角色 {role:?}，拒绝只读或副本误装"
             ),
-            Self::LegacyRoom(what) => write!(f, "拒绝在旧房间/网络装配上安装编译生存：{what}"),
             Self::LegacyWorld(what) => write!(f, "首版不支持旧 world/streaming 装配：{what}"),
             Self::LegacySaveSession(what) => {
                 write!(f, "拒绝旧写盘会话与旧存档装配：{what}")
@@ -341,18 +337,6 @@ fn preflight_compiled_app(
     if let Some(role) = world.get_resource::<SimulationRole>() {
         if *role != SimulationRole::OfflineAuthority {
             return Err(CompiledSurvivalInstallError::AppRoleRejected(*role));
-        }
-    }
-
-    #[cfg(feature = "net")]
-    {
-        if app.is_plugin_added::<crate::net::CoreNetSharedPlugin>()
-            || app.is_plugin_added::<crate::net::CoreNetServerPlugin>()
-            || app.is_plugin_added::<crate::net::CoreNetClientPlugin>()
-        {
-            return Err(CompiledSurvivalInstallError::LegacyRoom(
-                "Replicon/RuleRoom 网络插件",
-            ));
         }
     }
 

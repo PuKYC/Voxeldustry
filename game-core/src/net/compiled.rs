@@ -2,8 +2,7 @@
 //!
 //! 本模块只提供显式 opt-in 的服务器 / 副本装配，复用引擎的
 //! [`ProjectionServerPlugin`] / [`ProjectionClientPlugin`]、字段桥与远端投影表现，
-//! 不安装旧 [`CoreNetSharedPlugin`] / `RuleRoom`，也不注册任何原始隐私组件的静态
-//! 复制：
+//! 不注册任何原始隐私组件的静态复制：
 //!
 //! - 服务器从宿主维护的 [`CompiledServerScope`]（真实授权范围）与服务器侧可信
 //!   [`NetworkPlayer`] 连接实体映射派生订阅与 owner；客户端消息不参与授权；
@@ -51,10 +50,6 @@ use crate::presentation::{
 };
 use crate::rules::{PreparedRules, RuleFault, RuleSaveSession, RuleTick, SimulationRole};
 use crate::simulation_rules::CompiledSurvivalHost;
-
-use super::{
-    CoreNetClientPlugin, CoreNetServerAoiPlugin, CoreNetServerPlugin, CoreNetSharedPlugin,
-};
 
 /// 编译 API4 服务器使用的真实授权范围（仅服务器宿主可写）。
 ///
@@ -131,7 +126,7 @@ impl CompiledServerScope {
 ///
 /// 安装前必须已经通过 `game_engine::simulation::install` 或等价 API4 运行时
 /// 绑定 `compiled` 与当前 `World`，并安装 `RepliconPlugins`（`ProtocolCheck`）。
-/// 拒绝旧 `CoreNet*` / `RuleRoom` / 旧规则执行器混用；不注册任何静态原始隐私
+/// 拒绝旧规则执行器混用；不注册任何静态原始隐私
 /// 组件复制。
 pub struct CompiledNetServerPlugin {
     compiled: CompiledSimulation,
@@ -245,8 +240,8 @@ impl Plugin for CompiledNetServerPlugin {
 /// 显式 API4 副本网络装配插件。
 ///
 /// 副本只安装 [`ProjectionClientPlugin`]、[`RemoteProjectionPlugin`] 与字段发布，
-/// 接受宿主提供的 [`FieldFrameSlot`]（通常来自 `ClientBridge`）。插件拒绝旧
-/// `CoreNet*` / `RuleRoom` 与任何已安装的规则运行时，副本不运行规则。
+/// 接受宿主提供的 [`FieldFrameSlot`]（通常来自 `ClientBridge`）。
+/// 副本不运行规则，拒绝已安装规则运行时或已有权威模拟状态的世界。
 pub struct CompiledNetReplicaPlugin {
     compiled: CompiledSimulation,
     field_slot: FieldFrameSlot,
@@ -308,6 +303,14 @@ impl Plugin for CompiledNetReplicaPlugin {
                 !app.is_plugin_added::<game_engine::sim::EngineSetPlugin>(),
                 "副本不得安装规则调度插件"
             );
+            assert!(
+                !world.iter_entities().any(|entity| {
+                    entity.contains::<crate::privacy::ExactHealth>()
+                        || entity.contains::<crate::gameplay::survival::Hunger>()
+                        || entity.contains::<game_engine::actor::ActorInstance>()
+                }),
+                "编译 API4 副本必须从无权威模拟状态的候选开始"
+            );
         }
 
         install_compiled_fixed_step_lock(app);
@@ -324,14 +327,6 @@ impl Plugin for CompiledNetReplicaPlugin {
 }
 
 fn preflight_common(app: &App, compiled: &CompiledSimulation, expected: SimulationRole) {
-    assert!(
-        !app.is_plugin_added::<CoreNetSharedPlugin>()
-            && !app.is_plugin_added::<CoreNetServerPlugin>()
-            && !app.is_plugin_added::<CoreNetClientPlugin>()
-            && !app.is_plugin_added::<CoreNetServerAoiPlugin>()
-            && !app.is_plugin_added::<game_engine::net::AoiReplicationBridgePlugin>(),
-        "编译 API4 网络装配拒绝与旧 CoreNetSharedPlugin/CoreNet*Plugin/旧 Replicated AOI 宿主混用"
-    );
     let world = app.world();
     assert!(
         !world.contains_resource::<ReadOnlySession>(),
@@ -342,7 +337,7 @@ fn preflight_common(app: &App, compiled: &CompiledSimulation, expected: Simulati
             && !world.contains_resource::<RuleFault>()
             && !world.contains_resource::<RuleSaveSession>()
             && !world.contains_resource::<PreparedRules>(),
-        "编译 API4 网络装配拒绝与旧 RuleRoom/旧规则执行器混用"
+        "编译 API4 网络装配拒绝与旧规则执行器混用"
     );
     let role = world
         .get_resource::<SimulationRole>()

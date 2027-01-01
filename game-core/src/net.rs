@@ -1,39 +1,23 @@
-//! Transport-independent Replicon protocol. Install Replicon and the normal core
-//! simulation first, then exactly one role plugin. Only Replicated entities opt in.
+//! API4 编译网络的共享运动协议与输入、本地绑定系统。
+//!
+//! 由 [`compiled`] / [`compiled_motion`] 显式装配；仅 Replicated 实体 opt in。
 mod compiled;
 mod compiled_motion;
 mod player;
-mod session;
-mod survival;
 pub use compiled::{CompiledNetReplicaPlugin, CompiledNetServerPlugin, CompiledServerScope};
 pub use compiled_motion::{CompiledMotionReplicaPlugin, CompiledMotionServerPlugin};
-pub use survival::OwnerHunger;
-#[cfg(test)]
-mod session_tests;
 pub use player::queue_streamed_player;
-pub use session::RuleRoom;
 
-use crate::{
-    gameplay::GameplaySet,
-    input::ActorInputCaps,
-    prediction::{move_controlled_player, HISTORY_CAPACITY},
-    privacy::*,
-    rules::SimulationRole,
-    static_data::prototype::{Prototype, PrototypeId},
-    world::actor::ActorSpawnQueue,
-};
 pub use crate::{
     gameplay::{Facing, Velocity},
     prediction::{NetPredictionPlugin, Snapshot, ACCEL, MAX_SPEED},
 };
+use crate::{input::ActorInputCaps, prediction::HISTORY_CAPACITY, world::actor::ActorSpawnQueue};
 use bevy::{ecs::entity::EntityHashMap, prelude::*};
 use bevy_replicon::prelude::*;
-use game_engine::net::AoiReplicationBridgePlugin;
 use game_engine::{
     actor::{ActorInstance, ActorRuntime},
-    input::{
-        tick_delta, ControlsEntity, InputBuffer, InputSet, InputSource, LocalPlayer, SimulationTick,
-    },
+    input::{tick_delta, ControlsEntity, InputBuffer, InputSource, LocalPlayer, SimulationTick},
     presentation::{PresentedTransform, RenderTransform},
     rollback::RenderHistory,
 };
@@ -100,153 +84,6 @@ pub struct LocalNetworkPlayer {
 }
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BindLocalPlayerSet;
-
-impl From<Prototype> for PrototypeId {
-    fn from(p: Prototype) -> Self {
-        p.0
-    }
-}
-impl From<PrototypeId> for Prototype {
-    fn from(p: PrototypeId) -> Self {
-        Self(p)
-    }
-}
-
-pub struct CoreNetSharedPlugin;
-impl Plugin for CoreNetSharedPlugin {
-    fn build(&self, app: &mut App) {
-        // Prediction/replay integrates one dt per input. Bind the exact duration
-        // (not rounded Hz) to Replicon's normal connection compatibility check.
-        let step = app.world().resource::<Time<Fixed>>().timestep();
-        app.world_mut()
-            .resource_mut::<ProtocolHasher>()
-            .add_custom(("core-motion-step-v2", step.as_secs(), step.subsec_nanos()));
-        session::bind_definition(app);
-        let lock_step = move |mut fixed: ResMut<Time<Fixed>>| {
-            if fixed.timestep() != step {
-                warn!("Restoring network fixed timestep to negotiated {step:?}");
-                fixed.set_timestep(step);
-            }
-        };
-        app.add_systems(First, lock_step)
-            .add_systems(PreUpdate, lock_step)
-            .add_systems(FixedPreUpdate, lock_step.before(InputSet::Availability))
-            // RepliconPlugins may install both transports even in a replica.
-            // Only the authority installs the component privacy filters.
-            .configure_sets(
-                PostUpdate,
-                (
-                    ServerSystems::IncrementTick.run_if(session::can_publish),
-                    ServerSystems::Send.run_if(session::can_publish),
-                    ServerSystems::SendPackets.run_if(session::can_publish),
-                ),
-            );
-        app.replicate::<StableEntityId>()
-            .replicate::<AuthoritativeSnapshot>()
-            .replicate::<OwnerInputAck>()
-            .replicate::<OwnerHunger>()
-            .replicate_as::<Prototype, PrototypeId>()
-            .replicate::<crate::presentation::payload::PresentationState>()
-            .replicate::<crate::presentation::payload::InteractionHint>()
-            .replicate::<ExactHealth>()
-            .replicate::<InventoryContents>()
-            .replicate::<StealthDetail>()
-            .add_client_message::<ClientInput>(Channel::Ordered);
-    }
-}
-
-pub struct CoreNetServerAoiPlugin;
-impl Plugin for CoreNetServerAoiPlugin {
-    fn build(&self, app: &mut App) {
-        register_component_visibility(app);
-        app.add_plugins(AoiReplicationBridgePlugin)
-            .add_visibility_filter::<MissingPrivacyPolicy>()
-            .add_systems(
-                PostUpdate,
-                guard_private_components.before(ServerSystems::Send),
-            );
-    }
-}
-
-// Replicon treats absent filters as public. A missing or removed policy must
-// withhold private components even in release builds, without hiding the pose.
-#[derive(Component)]
-#[component(immutable)]
-struct MissingPrivacyPolicy;
-
-impl VisibilityFilter for MissingPrivacyPolicy {
-    type ClientComponent = AuthorizedClient;
-    type Scope = CorePrivacyScope;
-
-    fn is_visible(&self, _: Entity, _: Option<&AuthorizedClient>) -> bool {
-        false
-    }
-}
-
-type PrivateData = Or<(
-    With<ExactHealth>,
-    With<InventoryContents>,
-    With<StealthDetail>,
-)>;
-
-fn guard_private_components(
-    mut commands: Commands,
-    missing: Query<
-        Entity,
-        (
-            With<Replicated>,
-            PrivateData,
-            Without<CoreRequiredPerception>,
-            Without<MissingPrivacyPolicy>,
-        ),
-    >,
-    restored: Query<Entity, (With<MissingPrivacyPolicy>, With<CoreRequiredPerception>)>,
-) {
-    for entity in &missing {
-        commands.entity(entity).insert(MissingPrivacyPolicy);
-    }
-    for entity in &restored {
-        commands.entity(entity).remove::<MissingPrivacyPolicy>();
-    }
-}
-
-/// Network authority; install the core world profile before this role.
-pub struct CoreNetServerPlugin;
-impl Plugin for CoreNetServerPlugin {
-    fn build(&self, app: &mut App) {
-        session::lock_role(app, SimulationRole::ServerAuthority);
-        app.add_plugins((CoreNetSharedPlugin, CoreNetServerAoiPlugin))
-            .add_visibility_filter::<AckRecipient>()
-            .add_visibility_filter::<survival::Recipient>()
-            .add_systems(
-                PostUpdate,
-                survival::project
-                    .before(ServerSystems::Send)
-                    .run_if(session::can_publish),
-            )
-            .init_resource::<Incoming>()
-            .init_resource::<ServerInputStats>()
-            .add_systems(PreUpdate, receive_inputs.after(ServerSystems::Receive))
-            .add_systems(
-                FixedPreUpdate,
-                consume_inputs
-                    .after(InputSet::Availability)
-                    .before(InputSet::Apply)
-                    .run_if(crate::simulation_rules::gate::healthy),
-            )
-            .add_systems(
-                FixedUpdate,
-                move_controlled_player::<With<NetworkPlayer>>
-                    .in_set(GameplaySet::Motion)
-                    .run_if(not(resource_exists::<ActorSpawnQueue>)),
-            );
-        if app.world().contains_resource::<ActorSpawnQueue>() {
-            player::install(app);
-        }
-        let capture = capture.after(crate::gameplay::physics_player::PhysicsPlayerOutput);
-        app.add_systems(FixedPostUpdate, capture.run_if(session::can_publish));
-    }
-}
 
 #[derive(Default)]
 struct Inbox {
@@ -485,31 +322,6 @@ fn publish_capture(
     }
 }
 
-pub struct CoreNetClientPlugin;
-impl Plugin for CoreNetClientPlugin {
-    fn build(&self, app: &mut App) {
-        session::lock_role(app, SimulationRole::ClientReplica);
-        app.add_plugins((
-            CoreNetSharedPlugin,
-            crate::prediction::NetPredictionPlugin,
-            crate::presentation::remote::RemotePresentationPlugin,
-        ))
-        .add_systems(
-            OnExit(ClientState::Connected),
-            disconnect.before(ClientSystems::Reset),
-        )
-        .configure_sets(PreUpdate, BindLocalPlayerSet.after(ClientSystems::Receive))
-        .add_systems(PreUpdate, bind_local.in_set(BindLocalPlayerSet))
-        .add_systems(PreUpdate, attach_local_actor.after(BindLocalPlayerSet))
-        .add_systems(
-            FixedPreUpdate,
-            send_input
-                .after(InputSet::Apply)
-                .run_if(crate::simulation_rules::gate::healthy)
-                .run_if(in_state(ClientState::Connected)),
-        );
-    }
-}
 /// Replicon resets transport state but deliberately leaves remote entities to the game.
 fn disconnect(
     mut commands: Commands,
@@ -832,34 +644,6 @@ mod tests {
         app.world_mut().run_schedule(PreUpdate);
         assert!(app.world().get::<Transform>(e).is_none());
         assert!(app.world().get::<PresentedTransform>(e).is_none());
-    }
-
-    #[test]
-    fn protocol_hash_binds_fixed_step_and_clock_cannot_drift() {
-        fn configured(hz: f64) -> App {
-            let mut app = App::new();
-            app.add_plugins((
-                MinimalPlugins,
-                bevy::state::app::StatesPlugin,
-                RepliconPlugins,
-            ));
-            app.insert_resource(Time::<Fixed>::from_hz(hz));
-            app.add_plugins(CoreNetSharedPlugin).finish();
-            app.cleanup();
-            app
-        }
-        let mut server = configured(60.0);
-        let client = configured(60.0);
-        let incompatible = configured(30.0);
-        let hash = *server.world().resource::<ProtocolHash>();
-        assert_eq!(hash, *client.world().resource::<ProtocolHash>());
-        assert_ne!(hash, *incompatible.world().resource::<ProtocolHash>());
-        server.insert_resource(Time::<Fixed>::from_hz(30.0));
-        server.update();
-        assert_eq!(
-            server.world().resource::<Time<Fixed>>().timestep(),
-            client.world().resource::<Time<Fixed>>().timestep()
-        );
     }
 
     fn message(tick: u32) -> ClientInput {

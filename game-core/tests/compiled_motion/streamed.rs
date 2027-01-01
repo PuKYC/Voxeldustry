@@ -1,14 +1,14 @@
 use super::*;
-use bevy_replicon::test_app::TestClientEntity;
 use game_core::{
     input::{raw::RawInputFrame, staging::InputStaging, CoreActions},
     net::{queue_streamed_player, AvatarMotion, LocalNetworkPlayer, OwnerInputAck, Snapshot},
+    simulation_rules::CompiledSurvivalHost,
     static_data::voxel::{DEFAULT_VOXEL_SIZE, STONE_BLOCK},
-    voxel::{
-        terrain::{TerrainConfig, TerrainMode},
-        VoxelStreamConfig,
+    voxel::VoxelStreamConfig,
+    world::{
+        actor::{ActorAdmissionConfig, ActorFootprint},
+        streaming::compiled::{create_with_plugins, CompiledStreamingConfig},
     },
-    world::actor::{ActorAdmissionConfig, ActorFootprint},
 };
 use game_engine::{
     body_key::BodyKey,
@@ -48,6 +48,7 @@ struct Session {
     terrain: Entity,
     body: BodyKey,
     connection: Entity,
+    _root: TempRoot,
 }
 
 impl Session {
@@ -56,49 +57,58 @@ impl Session {
     }
 
     fn with_player_timeout(player_timeout_ticks: Option<u32>) -> Self {
-        let mut server = loopback_app_with(CoreNetServerPlugin, |app| {
-            app.insert_resource(TerrainMode::Streaming)
-                .insert_resource(TerrainConfig::default())
-                .insert_resource(VoxelStreamConfig {
+        let root = TempRoot::new("streamed");
+        let mut server =
+            create_with_plugins(root.path(), CompiledStreamingConfig::new(1, 1), |app| {
+                app.add_plugins(StatesPlugin);
+                app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+                app.insert_resource(VoxelStreamConfig {
                     max_resolve_per_tick: 0,
                     ..default()
                 });
-            if player_timeout_ticks.is_some() {
-                app.insert_resource(ActorAdmissionConfig {
-                    player_timeout_ticks,
-                });
-            }
-        });
-        let mut client = loopback_app(CoreNetClientPlugin);
+                if player_timeout_ticks.is_some() {
+                    app.insert_resource(ActorAdmissionConfig {
+                        player_timeout_ticks,
+                    });
+                }
+                app.add_plugins(RepliconPlugins.set(ServerPlugin::new(PostUpdate)));
+                let simulation = app
+                    .world()
+                    .get_resource::<CompiledSurvivalHost>()
+                    .ok_or_else(|| "缺少 CompiledSurvivalHost".to_string())?
+                    .simulation()
+                    .clone();
+                let dynamic = DynamicWorld::bind_compiled(app.world_mut(), &simulation)
+                    .map_err(|error| error.to_string())?;
+                app.add_plugins(CompiledNetServerPlugin::new(simulation, dynamic));
+                app.add_plugins(CompiledMotionServerPlugin);
+                Ok(())
+            })
+            .expect("真实编译流式房间应装配网络与运动插件");
+        let compiled = server
+            .world()
+            .get_resource::<CompiledSurvivalHost>()
+            .expect("编译流式宿主")
+            .simulation()
+            .clone();
+        let mut client = client_fixture(&compiled);
         for app in [&mut server, &mut client] {
             app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
             app.update();
         }
-        server.connect_client(&mut client);
-        let connection = **client.world().resource::<TestClientEntity>();
         assert_eq!(
             server.world().resource::<ProtocolHash>(),
             client.world().resource::<ProtocolHash>(),
             "streamed and planar profiles must negotiate the same movement protocol"
         );
-        // The helper wires the transport; let Replicon's handshake finish before joining.
-        for _ in 0..4 {
-            if server.world().get::<AuthorizedClient>(connection).is_some() {
-                break;
-            }
-            server.update();
-            server.exchange_with_client(&mut client);
-            client.update();
-        }
-        let world = server.world_mut();
-        assert!(
-            world.get::<AuthorizedClient>(connection).is_some(),
-            "protocol handshake must authorize the connection"
-        );
-        let (terrain, &id) = world
-            .query_filtered::<(Entity, &StableEntityId), With<VoxVolume>>()
-            .single(world)
-            .unwrap();
+        let connection = connect(&mut server, &mut client);
+        let (terrain, id) = {
+            let world = server.world_mut();
+            let mut query = world.query_filtered::<(Entity, &StableEntityId), With<VoxVolume>>();
+            let (terrain, &id) = query.single(world).unwrap();
+            (terrain, id)
+        };
+        let world = server.world();
         assert_eq!(
             world.resource::<StableEntityIndex>().entity(id),
             Some(terrain)
@@ -110,6 +120,7 @@ impl Session {
             terrain,
             body: BodyKey::new(id),
             connection,
+            _root: root,
         }
     }
 
@@ -188,10 +199,25 @@ impl Session {
         assert!(self.server_avatar(id).is_none());
         for _ in 0..16 {
             self.server_step();
+            if self.server_avatar(id).is_some() {
+                break;
+            }
         }
         let authority = self
             .server_avatar(id)
             .expect("the ready floor admits the player");
+        self.server
+            .world_mut()
+            .resource_mut::<CompiledServerScope>()
+            .allow(id, self.connection);
+        for _ in 0..16 {
+            self.server_step();
+            if find_replica(&mut self.client, id)
+                .is_some_and(|entity| self.client.world().get::<LocalPlayer>(entity).is_some())
+            {
+                break;
+            }
+        }
         let world = self.client.world_mut();
         let owner = world
             .query_filtered::<Entity, With<LocalPlayer>>()

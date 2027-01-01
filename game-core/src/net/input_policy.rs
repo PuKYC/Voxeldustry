@@ -88,7 +88,7 @@ impl Inbox {
         Ok(overflow)
     }
 
-    /// Legacy queue helper used by focused queue tests. Per-step receive budget
+    /// Queue helper used by focused queue tests. Per-step receive budget
     /// is enforced by `receive`, which runs only for authorized connections.
     #[cfg(test)]
     pub(super) fn push(&mut self, msg: ClientInput) -> bool {

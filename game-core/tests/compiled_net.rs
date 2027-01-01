@@ -2,7 +2,7 @@
 //!
 //! 覆盖显式 API4 服务器/副本装配、真实授权范围与唯一 `NetworkPlayer` owner 映射、
 //! 撤权/转移/重复所有者在无固定步帧生效、`ClientBridge` 字段帧取用、原始隐私
-//! 组件不被复制、副本不安装规则运行时，以及拒绝旧 CoreNet/Rule 混用。
+//! 组件不被复制、副本不安装规则运行时，以及拒绝旧规则运行时混用。
 
 #![cfg(feature = "net")]
 
@@ -17,10 +17,7 @@ use bevy_replicon::{
 };
 use game_core::{
     input::ReadOnlySession,
-    net::{
-        CompiledNetReplicaPlugin, CompiledNetServerPlugin, CompiledServerScope,
-        CoreNetSharedPlugin, NetworkPlayer,
-    },
+    net::{CompiledNetReplicaPlugin, CompiledNetServerPlugin, CompiledServerScope, NetworkPlayer},
     presentation::FieldFrame,
     privacy::ExactHealth,
     rules::{PreparedRules, RuleTick, SimulationRole},
@@ -1010,6 +1007,21 @@ fn preset_roles_host_identity_and_protocol_identity_are_checked() {
         result.is_err(),
         "CompiledSurvivalHost 规则身份不一致必须拒绝"
     );
+    let mut app = replicon_app();
+    app.insert_resource(CompiledSurvivalHost::new(
+        modified_rules.clone(),
+        Budget::default(),
+    ));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        app.add_plugins(CompiledNetReplicaPlugin::new(
+            compiled.clone(),
+            ClientBridge::new(1).field_frame_slot(),
+        ));
+    }));
+    assert!(
+        result.is_err(),
+        "副本 CompiledSurvivalHost 规则身份不一致必须拒绝"
+    );
 
     // 缺少编译原生签名，在绑定定义时即拒绝。
     let survival = compile_survival_simulation().expect("可信生存模拟可编译");
@@ -1072,29 +1084,8 @@ fn preset_roles_host_identity_and_protocol_identity_are_checked() {
 }
 
 #[test]
-fn legacy_core_net_and_rule_runtime_are_rejected_by_compiled_endpoints() {
+fn legacy_rule_runtime_is_rejected_by_compiled_endpoints() {
     let compiled = compiled_incubator();
-
-    let mut app = replicon_app();
-    app.add_plugins(CoreNetSharedPlugin);
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        app.add_plugins(CompiledNetReplicaPlugin::new(
-            compiled.clone(),
-            ClientBridge::new(1).field_frame_slot(),
-        ));
-    }));
-    assert!(result.is_err(), "旧 CoreNetSharedPlugin 必须被拒绝");
-
-    let mut app = replicon_app();
-    let dynamic = DynamicWorld::bind(app.world_mut(), compiled.definition()).expect("绑定动态定义");
-    app.add_plugins(CoreNetSharedPlugin);
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        app.add_plugins(CompiledNetServerPlugin::new(
-            compiled.clone(),
-            dynamic.clone(),
-        ));
-    }));
-    assert!(result.is_err(), "旧 CoreNetSharedPlugin 不得与服务器混用");
 
     let mut app = replicon_app();
     app.insert_resource(RuleTick(0));
@@ -1104,7 +1095,7 @@ fn legacy_core_net_and_rule_runtime_are_rejected_by_compiled_endpoints() {
             ClientBridge::new(1).field_frame_slot(),
         ));
     }));
-    assert!(result.is_err(), "旧 RuleRoom/规则执行器资源必须被拒绝");
+    assert!(result.is_err(), "旧规则执行器资源必须被拒绝");
 
     let mut app = replicon_app();
     app.insert_resource(PreparedRules::builtin(true).unwrap());
@@ -1125,4 +1116,18 @@ fn legacy_core_net_and_rule_runtime_are_rejected_by_compiled_endpoints() {
         ));
     }));
     assert!(result.is_err(), "副本不得接受已安装的规则运行时");
+}
+
+#[test]
+fn replica_rejects_preexisting_authority_state() {
+    let compiled = compiled_incubator();
+    let mut app = replicon_app();
+    app.world_mut().spawn(ExactHealth::full(5));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        app.add_plugins(CompiledNetReplicaPlugin::new(
+            compiled,
+            ClientBridge::new(1).field_frame_slot(),
+        ));
+    }));
+    assert!(result.is_err(), "副本必须拒绝预装权威模拟状态的候选 App");
 }

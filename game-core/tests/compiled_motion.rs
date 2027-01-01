@@ -17,23 +17,25 @@ use bevy_replicon::{
 };
 use game_core::{
     actor::{CoreActorPlugin, LookDelta, MoveDirection},
+    app::CoreGameBuilder,
     input::{
         raw::RawInputFrame, staging::InputStaging, ActorInputCaps, CoreActions, ReadOnlySession,
     },
     net::{
         AuthoritativeSnapshot, ClientInput, CompiledMotionReplicaPlugin,
         CompiledMotionServerPlugin, CompiledNetReplicaPlugin, CompiledNetServerPlugin,
-        CompiledServerScope, CoreNetSharedPlugin, Facing, LocalNetworkPlayer, NetworkPlayer,
-        OwnerHunger, OwnerInputAck, PlayerInput, ServerInputStats, Velocity,
+        CompiledServerScope, Facing, LocalNetworkPlayer, NetworkPlayer, OwnerInputAck, PlayerInput,
+        ServerInputStats, Snapshot, Velocity,
     },
     privacy::{ExactHealth, InventoryContents, StealthDetail},
     rules::{Hunger, PreparedRules, SimulationRole},
-    simulation_rules::compile_survival_simulation,
+    simulation_rules::{compile_survival_simulation, CompiledSurvivalHost},
     spec::ClientBridge,
 };
 use game_engine::{
     aoi::{AoIPlugin, AoiObserver},
     definition::CompiledSimulation,
+    dynamic::DynamicWorld,
     identity::{StableEntityId, StableIdPlugin},
     input::{InputPlugin, InputSourceId, LocalPlayer, SimulationTick},
     math::FixedPoint,
@@ -46,6 +48,9 @@ use game_engine::{
 fn fixed_step() -> Duration {
     Duration::from_secs_f64(1.0 / 60.0)
 }
+
+#[path = "compiled_motion/streamed.rs"]
+mod streamed;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -116,7 +121,11 @@ fn server_fixture(aoi: bool) -> (App, CompiledSimulation) {
 fn client_fixture(compiled: &CompiledSimulation) -> App {
     let bridge = ClientBridge::new(1);
     let mut app = base_app();
-    app.add_plugins((InputPlugin::<CoreActions>::default(), StableIdPlugin));
+    app.add_plugins((
+        InputPlugin::<CoreActions>::default(),
+        StableIdPlugin,
+        CoreActorPlugin,
+    ));
     app.add_plugins(CompiledNetReplicaPlugin::with_config(
         compiled.clone(),
         bridge.field_frame_slot(),
@@ -195,7 +204,6 @@ fn spawn_avatar(
             is_hidden: true,
             source_ability: 2,
         },
-        OwnerHunger { current: 4, max: 8 },
     ));
     let archetype = server
         .world()
@@ -223,6 +231,67 @@ fn submit(client: &mut App, source: InputSourceId, action: &str, axis: (f32, f32
         .world()
         .resource::<InputStaging>()
         .submit(source, frame);
+}
+
+fn motion(app: &App, player: Entity) -> Snapshot {
+    let entity = app.world().entity(player);
+    Snapshot {
+        translation: entity.get::<Transform>().unwrap().translation,
+        velocity: entity.get::<Velocity>().unwrap().linear,
+        yaw: entity.get::<Facing>().unwrap().yaw,
+    }
+}
+
+fn compiled_owner_pair() -> (App, App, Entity, Entity, InputSourceId) {
+    let (mut server, compiled) = server_fixture(false);
+    let mut client = client_fixture(&compiled);
+    let connection = connect(&mut server, &mut client);
+    let id = StableEntityId(9);
+    let source = InputSourceId(1);
+    let player = spawn_avatar(&mut server, id, connection, source);
+    server
+        .world_mut()
+        .resource_mut::<CompiledServerScope>()
+        .allow(id, connection);
+    client.insert_resource(LocalNetworkPlayer { id, source });
+    let mut owner = None;
+    for _ in 0..16 {
+        pump(&mut server, &mut [&mut client]);
+        let world = client.world_mut();
+        owner = world
+            .query_filtered::<Entity, With<LocalPlayer>>()
+            .iter(world)
+            .next();
+        if owner.is_some() {
+            break;
+        }
+    }
+    let owner = owner.expect("客户端应绑定本地玩家");
+    (server, client, player, owner, source)
+}
+
+fn compiled_survival_server_fixture() -> (App, CompiledSimulation) {
+    let mut app = base_app();
+    let prepared = CoreGameBuilder::default()
+        .profile(&["input", "gameplay", "death", "stable_id"])
+        .prepare()
+        .expect("编译生存网络服务端 profile 应准备成功");
+    prepared
+        .install_compiled_survival(&mut app)
+        .expect("编译生存网络服务端应安装成功");
+    let simulation = app
+        .world()
+        .get_resource::<CompiledSurvivalHost>()
+        .expect("编译生存宿主")
+        .simulation()
+        .clone();
+    let dynamic =
+        DynamicWorld::bind_compiled(app.world_mut(), &simulation).expect("绑定编译生存动态世界");
+    app.add_plugins(CompiledNetServerPlugin::new(simulation.clone(), dynamic));
+    app.add_plugins(CompiledMotionServerPlugin);
+    app.finish();
+    app.cleanup();
+    (app, simulation)
 }
 
 #[test]
@@ -255,7 +324,6 @@ fn two_peer_loopback_validates_input_and_gates_pause_and_fault() {
     assert!(world.get::<Hunger>(replica).is_none());
     assert!(world.get::<InventoryContents>(replica).is_none());
     assert!(world.get::<StealthDetail>(replica).is_none());
-    assert!(world.get::<OwnerHunger>(replica).is_none());
 
     let before = acked(&server, avatar).unwrap_or(0);
     for _ in 0..8 {
@@ -465,13 +533,6 @@ fn motion_plugin_rejects_legacy_reversed_roles_and_duplicates() {
     let compiled = compile_survival_simulation().expect("可信生存模拟可编译");
 
     let mut app = base_app();
-    app.add_plugins(CoreNetSharedPlugin);
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        app.add_plugins(CompiledMotionServerPlugin);
-    }));
-    assert!(result.is_err(), "旧 CoreNetSharedPlugin 必须被拒绝");
-
-    let mut app = base_app();
     app.insert_resource(PreparedRules::builtin(true).unwrap());
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         app.add_plugins(CompiledMotionServerPlugin);
@@ -506,6 +567,287 @@ fn motion_plugin_rejects_legacy_reversed_roles_and_duplicates() {
         app.add_plugins(CompiledMotionServerPlugin);
     }));
     assert!(result.is_err(), "同一运动插件不得重复安装");
+}
+
+#[test]
+fn disconnect_removes_owner_replica_and_acks_only_owner() {
+    let (mut server, compiled) = server_fixture(false);
+    let mut owner = client_fixture(&compiled);
+    let owner_connection = connect(&mut server, &mut owner);
+    let mut observer = client_fixture(&compiled);
+    let observer_connection = connect(&mut server, &mut observer);
+    let id = StableEntityId(9);
+    let source = InputSourceId(1);
+    let avatar = spawn_avatar(&mut server, id, owner_connection, source);
+    {
+        let mut scope = server.world_mut().resource_mut::<CompiledServerScope>();
+        scope.allow(id, owner_connection);
+        scope.allow(id, observer_connection);
+    }
+    owner.insert_resource(LocalNetworkPlayer { id, source });
+    for _ in 0..16 {
+        pump(&mut server, &mut [&mut owner, &mut observer]);
+        if find_replica(&mut owner, id).is_some_and(|entity| {
+            owner.world().get::<LocalPlayer>(entity).is_some()
+                && owner.world().get::<OwnerInputAck>(entity).is_some()
+        }) && find_replica(&mut observer, id).is_some()
+        {
+            break;
+        }
+    }
+    let owner_replica = find_replica(&mut owner, id).expect("owner 绑定时复制头像");
+    let observer_replica = find_replica(&mut observer, id).expect("观察者可见公开头像");
+    let baseline = *server
+        .world()
+        .get::<AuthoritativeSnapshot>(avatar)
+        .expect("服务端权威快照");
+    let mut first_ack = None;
+    for _ in 0..6 {
+        pump(&mut server, &mut [&mut owner, &mut observer]);
+        assert_eq!(
+            observer
+                .world()
+                .get::<AuthoritativeSnapshot>(observer_replica),
+            Some(&baseline),
+            "未移动时观察者不应收到 owner ack 快照"
+        );
+        assert!(observer
+            .world()
+            .get::<OwnerInputAck>(observer_replica)
+            .is_none());
+        let ack = *owner
+            .world()
+            .get::<OwnerInputAck>(owner_replica)
+            .expect("owner 应收到私有 ack");
+        assert_eq!(ack.pose_tick, baseline.tick);
+        assert_eq!(Some(&ack), server.world().get::<OwnerInputAck>(avatar));
+        if let Some(previous) = first_ack.replace(ack.input_tick) {
+            assert!(ack.input_tick > previous, "空闲输入必须推进 owner ack");
+        }
+    }
+    assert!(first_ack.is_some());
+    server.disconnect_client(&mut owner);
+    assert_eq!(
+        owner
+            .world_mut()
+            .query::<&AuthoritativeSnapshot>()
+            .iter(owner.world())
+            .count(),
+        0,
+        "断线必须清理副本运动实体"
+    );
+}
+
+#[test]
+fn listen_server_local_network_player_advances_once() {
+    use game_core::net::{ACCEL, MAX_SPEED};
+    use game_engine::actor::{ActorEvent, ActorMessage, ActorOrder, ActorRuntime};
+
+    let mut app = base_app();
+    let compiled = compile_survival_simulation().unwrap();
+    let dynamic = simulation::install(&mut app, compiled.clone(), Budget::default()).unwrap();
+    app.add_plugins((
+        InputPlugin::<CoreActions>::default(),
+        StableIdPlugin,
+        CoreActorPlugin,
+        CompiledNetServerPlugin::new(compiled, dynamic),
+        CompiledMotionServerPlugin,
+        game_core::net::NetPredictionPlugin,
+    ));
+    app.finish();
+    app.cleanup();
+    app.update();
+    let client = app.world_mut().spawn_empty().id();
+    let input = PlayerInput {
+        move_x: FixedPoint::from_num(1),
+        ..PlayerInput::NONE
+    };
+    let entity = app
+        .world_mut()
+        .spawn((
+            LocalPlayer,
+            NetworkPlayer { client },
+            Transform::default(),
+            Velocity { linear: Vec3::ZERO },
+            Facing::default(),
+            MoveDirection {
+                axis: Vec2::new(1.0, 0.0),
+            },
+        ))
+        .id();
+    let archetype = app
+        .world()
+        .resource::<ActorRuntime>()
+        .archetype_id("player")
+        .unwrap();
+    game_core::actor::attach_actor(app.world_mut(), entity, archetype).unwrap();
+    app.world_mut()
+        .resource_mut::<bevy::ecs::message::Messages<ActorMessage>>()
+        .write(ActorMessage {
+            target: entity,
+            order: ActorOrder {
+                producer: 0xFFFF_FFFC,
+                sequence: 1,
+            },
+            event: ActorEvent::Move,
+        });
+    let dt = app
+        .world()
+        .resource::<Time<Fixed>>()
+        .timestep()
+        .as_secs_f32();
+    let expected = motion(&app, entity).advance(&input, MAX_SPEED, ACCEL, dt);
+    app.world_mut().run_schedule(FixedUpdate);
+    assert_eq!(motion(&app, entity), expected);
+}
+
+#[test]
+fn delayed_input_burst_converges_at_each_acknowledged_boundary() {
+    let (mut server, mut client, player, owner, source) = compiled_owner_pair();
+    let mut predicted = Vec::new();
+    // Advance only the client: all these messages will cross in one burst.
+    for (action, axis, turn) in [
+        ("move_right", (1., 0.), 3.),
+        ("move_forward", (0., 1.), -5.),
+        ("move_left", (-1., 0.), 7.),
+        ("move_back", (0., -1.), 1.),
+    ] {
+        let (frame, unknown) =
+            RawInputFrame::from_names::<CoreActions>([action], [], [], axis, (turn, 0.), 1, 0);
+        assert!(unknown.is_empty());
+        client
+            .world()
+            .resource::<InputStaging>()
+            .submit(source, frame);
+        client.update();
+        predicted.push((
+            client.world().resource::<SimulationTick>().0,
+            motion(&client, owner),
+        ));
+    }
+    let (_, latest) = *predicted.last().unwrap();
+    assert_ne!(latest.translation, Vec3::ZERO);
+    assert_ne!(latest.yaw, 0.);
+    assert_eq!(motion(&server, player).translation, Vec3::ZERO);
+    // Keep receiving/reconciling, but do not create additional local inputs.
+    client.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
+    server.exchange_with_client(&mut client);
+    let mut observed = 0;
+    for _ in 0..12 {
+        server.update();
+        server.exchange_with_client(&mut client);
+        // A stale uncorrected transform must not accidentally pass this comparison.
+        client
+            .world_mut()
+            .get_mut::<Transform>(owner)
+            .unwrap()
+            .translation
+            .y = 99.;
+        client.update();
+        let snapshot = client.world().get::<AuthoritativeSnapshot>(owner).unwrap();
+        let (tick, expected) = predicted[observed];
+        if snapshot.input_tick != Some(tick) {
+            continue;
+        }
+        assert_eq!(
+            snapshot.state, expected,
+            "authority vs prediction at input {tick}"
+        );
+        assert_eq!(motion(&server, player), expected);
+        assert_eq!(
+            motion(&client, owner),
+            latest,
+            "replay remaining inputs after {tick}"
+        );
+        observed += 1;
+        if observed == predicted.len() {
+            break;
+        }
+    }
+    assert_eq!(
+        observed,
+        predicted.len(),
+        "every input in the burst must be acknowledged"
+    );
+}
+
+#[test]
+fn delayed_inputs_and_pose_correction_do_not_repeat_starvation() {
+    let (mut server, compiled) = compiled_survival_server_fixture();
+    let mut client = client_fixture(&compiled);
+    let connection = connect(&mut server, &mut client);
+    let id = StableEntityId(9);
+    let source = InputSourceId(1);
+    let player = spawn_avatar(&mut server, id, connection, source);
+    server
+        .world_mut()
+        .resource_mut::<CompiledServerScope>()
+        .allow(id, connection);
+    client.insert_resource(LocalNetworkPlayer { id, source });
+    let mut owner = None;
+    for _ in 0..16 {
+        pump(&mut server, &mut [&mut client]);
+        let world = client.world_mut();
+        owner = world
+            .query_filtered::<Entity, With<LocalPlayer>>()
+            .iter(world)
+            .next();
+        if owner.is_some() {
+            break;
+        }
+    }
+    let owner = owner.expect("客户端应绑定本地玩家");
+    server
+        .world_mut()
+        .entity_mut(player)
+        .insert((ExactHealth::full(3), Hunger::new(0, 10).unwrap()));
+    let before = simulation::state(server.world())
+        .expect("API4 模拟状态")
+        .tick();
+    for step in 1..=64 {
+        if step == 60 {
+            for _ in 0..4 {
+                let (frame, unknown) = RawInputFrame::from_names::<CoreActions>(
+                    ["move_right"],
+                    [],
+                    [],
+                    (1., 0.),
+                    (0., 0.),
+                    1,
+                    0,
+                );
+                assert!(unknown.is_empty());
+                client
+                    .world()
+                    .resource::<InputStaging>()
+                    .submit(source, frame);
+                client.update();
+            }
+            server.exchange_with_client(&mut client);
+        }
+        server.update();
+        server.exchange_with_client(&mut client);
+        client
+            .world_mut()
+            .get_mut::<Transform>(owner)
+            .unwrap()
+            .translation
+            .y = 99.;
+        client.update();
+        assert_eq!(
+            simulation::state(server.world())
+                .expect("API4 模拟状态")
+                .tick(),
+            before + step
+        );
+        assert!(client.world().get_resource::<SimulationState>().is_none());
+        assert!(client.world().get::<Hunger>(owner).is_none());
+        assert_eq!(
+            server.world().get::<ExactHealth>(player).unwrap().current,
+            if step < 61 { 3 } else { 2 }
+        );
+    }
+    assert_ne!(motion(&client, owner).translation.y, 99.);
 }
 
 #[test]

@@ -327,12 +327,12 @@
         },
         {
           "name": "streamed_owner_walk_jump_land",
-          "test": "game-core/tests/net_loopback/streamed.rs::streamed_owner_turns_locally_and_walks_and_jumps_on_authority",
-          "command": "cargo test --locked -p game-core --all-features --test net_loopback streamed::streamed_owner_turns_locally_and_walks_and_jumps_on_authority -- --exact --nocapture",
-          "seed": "TerrainConfig::default() 0x00C0FFEE",
-          "seed_note": "测试手动注入 FLOOR_TOP=6 的石头地板 chunk；不依赖地形生成",
-          "fixed_hz": null,
-          "fixed_step_note": "每个 server_step 推进一个 Time<Fixed> 步；测试未显式固定为 60Hz",
+          "test": "game-core/tests/compiled_motion/streamed.rs::streamed_owner_turns_locally_and_walks_and_jumps_on_authority",
+          "command": "cargo test --locked -p game-core --all-features --test compiled_motion streamed::streamed_owner_turns_locally_and_walks_and_jumps_on_authority -- --exact --nocapture",
+          "seed": "CompiledStreamingConfig::new(1, 1)（默认 biome）",
+          "seed_note": "测试手动注入 FLOOR_TOP=6 的石头地板 chunk；不依赖地形生成，使用编译流式固定 seed=1/generator=1",
+          "fixed_hz": 60,
+          "fixed_step_note": "编译流式 App 固定 60Hz；每个 server_step 推进一个 Time<Fixed> 步",
           "inputs": [
             "玩家在 chunk (0,0,0) 石头地板上方 (6.0, surface, 6.0) 准入",
             "输入 move_forward，axis=(0,1)，look_x=524.0",

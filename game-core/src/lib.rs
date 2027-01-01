@@ -23,7 +23,7 @@
 //! | [`static_data`] | 静态数据（prototype / item / voxel 数值 + WorldTables） |
 //! | `voxel` | 体素世界层（Body / 停靠 / LOD / 地形；GameVoxelPlugin + TerrainPlugin） |
 //! | `world` | 世界确定性状态（Island / WorldSeed / WorldRng） |
-//! | `net`（`feature = "net"`） | Replicon 输入、快照、可见性和客户端角色装配 |
+//! | `net`（`feature = "net"`） | API4 编译网络投影、运动输入/预测与流式玩家准入 |
 //! | `dev` | 仅开发 / 演示场景（生产可整体删除） |
 
 /// 游戏版本字符串（取自 `Cargo.toml` 的 workspace 版本）。
@@ -58,6 +58,6 @@ pub mod voxel;
 /// 游戏世界语义：Island / WorldSeed / WorldRng（极简确定性状态）。
 pub mod world;
 
-/// 网络适配（replicon VisibilityFilter / AOI 桥）；仅 feature = "net" 编译。
+/// 网络适配（API4 编译网络投影、运动输入/预测、流式玩家准入）；仅 feature = "net" 编译。
 #[cfg(feature = "net")]
 pub mod net;

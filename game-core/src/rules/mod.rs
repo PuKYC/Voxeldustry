@@ -155,12 +155,6 @@ pub(crate) fn is_authority(
         && fault.is_none_or(|fault| fault.0.is_none())
 }
 
-/// 普通世界沿用原存档格式，只安装内置的无计时死亡程序。
-/// 独立保留协议身份，避免把这类会话误认为带冻结段的 v3。
-#[cfg(feature = "net")]
-#[derive(Resource)]
-pub(crate) struct BuiltinDeathRules(pub [u8; 32]);
-
 pub(crate) fn install(app: &mut App) {
     if app
         .world()
@@ -176,12 +170,7 @@ pub(crate) fn install(app: &mut App) {
         .world()
         .get_resource::<PreparedRules>()
         .cloned()
-        .unwrap_or_else(|| {
-            let rules = PreparedRules::builtin(false).expect("invalid embedded death rules");
-            #[cfg(feature = "net")]
-            app.insert_resource(BuiltinDeathRules(rules.fingerprint()));
-            rules
-        });
+        .unwrap_or_else(|| PreparedRules::builtin(false).expect("invalid embedded death rules"));
     if prepared.survival {
         app.init_resource::<SurvivalDefaults>();
     }
