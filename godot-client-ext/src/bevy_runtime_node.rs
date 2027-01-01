@@ -78,7 +78,7 @@ impl INode for BevyAppManager {
     }
 
     fn ready(&mut self) {
-        // 如果需要场景加载后自动启动，可在此处调用 self.start_bevy();
+        // 启动由场景或 BevyClient 调用显式入口；节点就绪时不自动启动。
     }
 
     fn process(&mut self, _delta: f64) {
@@ -133,16 +133,6 @@ impl BevyAppManager {
     fn bev_custom(message: GString);
 
     // ───────────────────────── 生命周期 ─────────────────────────
-
-    #[func]
-    fn start_bevy(&mut self) {
-        self.start_bevy_with_config(60.0, 60.0, true);
-    }
-
-    #[func]
-    fn start_bevy_with_rate(&mut self, fixed_hz: f64, runner_hz: f64) {
-        self.start_bevy_with_config(fixed_hz, runner_hz, true);
-    }
 
     /// `enable_demo = false` 时不挂 `game-core::dev::demo`（生产环境应为 `false`）。
     #[func]

@@ -15,12 +15,11 @@ use game_engine::residency::MemorySoftLimitHandle;
 
 use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::dev::demo::DemoPlugin;
-use crate::mods::{default_core_mods, CoreMods};
+use crate::mods::default_core_mods;
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::ObjectTablesHandle;
 use crate::voxel::terrain::{TerrainConfig, TerrainMode, VoxelLodHandle, VoxelLodRuntime};
 use crate::world::streaming::ObserverDrivenStreamingPlayer;
-use crate::world::{default_plugin_selection, intern_plugin_selection};
 
 pub mod compiled_survival;
 pub use compiled_survival::{
@@ -44,6 +43,30 @@ fn module_error(code: &str, message: impl Into<String>) -> ModuleBuildFailure {
         message: message.into(),
     }
 }
+
+/// 开发演示 / 性能 / 流式探针共用的显式内置 profile。
+///
+/// 包含完整世界、体素、表现与输入链，但不含 `death`：这些场景没有真实死亡
+/// 结算需求，避免隐式安装旧规则执行器。正式 API4 编译生存仍使用显式包含
+/// `death` 的 `compiled_survival::COMPILED_SURVIVAL_PROFILE`。
+const DEV_BACKEND_PROFILE: &[&str] = &[
+    "input",
+    "presentation",
+    "stable_id",
+    "spatial",
+    "aoi",
+    "gameplay",
+    "movement",
+    "camera",
+    "block_edit",
+    "world",
+    "game_voxel",
+    "terrain",
+    "streaming",
+    "voxel_mesh_refresh",
+    "prediction",
+    "sync_register",
+];
 
 /// 后台 Bevy 实例的配置参数。
 #[derive(Debug, Clone)]
@@ -86,13 +109,6 @@ pub struct BevyBackendConfig {
     /// Some 时在 CoreGame.build 之前把它插进 World；[StaticDataPlugin]
     /// 会复用这个句柄发布启动表与后续重载，Godot 侧因此能看到同一份数据。
     pub object_tables: Option<ObjectTablesHandle>,
-    /// 编译期 native mod 集合。默认 [`default_core_mods`]；Godot 入口无法从
-    /// GDScript 构造 `dyn Mod`，需要注入 mod 时由 Rust 侧在启动前写入。
-    pub mods: CoreMods,
-    /// 世界插件选择（注册表 id）。None = 默认 profile（default_plugin_selection）。
-    /// Some 时空列表表示「一个可选插件都不装」，不是「用默认」；未知 id 在启动阶段
-    /// 结构化失败（ModuleBuildFailure + bev_error），不会 panic。
-    pub plugins: Option<Vec<String>>,
 }
 
 impl Default for BevyBackendConfig {
@@ -111,8 +127,6 @@ impl Default for BevyBackendConfig {
             terrain_mode: TerrainMode::Eager,
             memory_soft_limit: None,
             object_tables: None,
-            mods: default_core_mods(),
-            plugins: None,
         }
     }
 }
@@ -180,12 +194,8 @@ impl BevyBackendConfig {
     }
 
     fn assemble_world(&self, app: &mut App) -> Result<(), ModuleBuildFailure> {
-        let selection = match self.plugins.as_deref() {
-            None => default_plugin_selection(),
-            Some(ids) => intern_plugin_selection(ids)
-                .map_err(|error| module_error(error.code(), error.to_string()))?,
-        };
-        let builder = CoreGameBuilder::new(self.mods.clone(), &BTreeMap::new()).profile(&selection);
+        let builder = CoreGameBuilder::new(default_core_mods(), &BTreeMap::new())
+            .profile(DEV_BACKEND_PROFILE);
         let prepared = builder
             .try_prepare()
             .map_err(|error| module_error(error.code(), error.to_string()))?;
@@ -262,8 +272,7 @@ pub fn run_bevy_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::{resolve_plugins, ActivePlugins};
-    use game_engine::modding::{Mod, ModManifest, ParamScope, ParamSpec, ParamTable, ParamType};
+    use crate::world::ActivePlugins;
     use std::time::Duration;
 
     /// 只关心装配顺序：其它装饰字段全关，避免把 demo / perf / 观察者一起拉起来。
@@ -274,64 +283,6 @@ mod tests {
             terrain_mode,
             ..Default::default()
         }
-    }
-
-    static BACKEND_PARAM: ModManifest = ModManifest {
-        id: "test:backend",
-        version: 1,
-        engine_api: 1,
-        load_after: &[],
-        load_after_optional: &[],
-        conflicts: &[],
-        exclusive_groups: &[],
-        params: &[ParamSpec {
-            key: "radius",
-            ty: ParamType::Int {
-                min: 1,
-                max: 16,
-                step: 1,
-            },
-            default: 4,
-            scope: ParamScope::World,
-            group: "test",
-            visible_if: None,
-        }],
-        actions: &[],
-        presentation: &[],
-    };
-
-    struct BackendParamMod;
-
-    impl Mod<CoreSpec> for BackendParamMod {
-        fn manifest(&self) -> &'static ModManifest {
-            &BACKEND_PARAM
-        }
-    }
-
-    /// 后端配置必须真的把编译期 mod 集合送进 CoreGame 装配，
-    /// 而不是只把字段存下来。
-    #[test]
-    fn backend_module_applies_compiled_mods() {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
-        app.insert_resource(Time::<Fixed>::from_hz(60.0));
-        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            Duration::from_millis(20),
-        ));
-
-        let mut module = module(TerrainMode::Eager);
-        module.mods = CoreMods::new().push(BackendParamMod);
-        module.build(&mut app);
-
-        assert_eq!(
-            app.world()
-                .resource::<ParamTable>()
-                .get_mod("test:backend", "radius")
-                .unwrap()
-                .value,
-            BACKEND_PARAM.params[0].default,
-            "BevyBackendConfig 的 mods 必须进入 ParamTable"
-        );
     }
 
     #[test]
@@ -363,16 +314,42 @@ mod tests {
     }
 
     #[test]
-    fn memory_world_stays_unfrozen_without_rule_session() {
+    fn dev_profile_installs_explicit_modules_without_legacy_rule_runtime() {
+        use crate::gameplay::DeathPlugin;
         use crate::rules::{PreparedRules, RuleSaveSession, RuleTick};
 
-        let no_save = module(TerrainMode::Eager);
         let mut app = assembly_app();
-        no_save.build(&mut app);
+        module(TerrainMode::Eager).build(&mut app);
         assert_eq!(app.world().get_resource::<ModuleBuildFailure>(), None);
         assert!(!app.world().contains_resource::<PreparedRules>());
         assert!(!app.world().contains_resource::<RuleSaveSession>());
-        assert!(app.world().contains_resource::<RuleTick>());
+        assert!(!app.world().contains_resource::<RuleTick>());
+        assert!(!app.is_plugin_added::<DeathPlugin>());
+
+        let active = app.world().resource::<ActivePlugins>();
+        assert!(!active.ids().contains(&"death"));
+        for required in [
+            "input",
+            "presentation",
+            "gameplay",
+            "world",
+            "game_voxel",
+            "terrain",
+            "streaming",
+            "prediction",
+        ] {
+            assert!(
+                active.ids().contains(&required),
+                "开发演示内置 profile 缺少 {required}，实际：{:?}",
+                active.ids()
+            );
+        }
+
+        app.finish();
+        app.cleanup();
+        for _ in 0..2 {
+            app.update();
+        }
     }
 
     /// 静态表句柄复用：Godot 在起线程前持有 ObjectTablesHandle，
@@ -430,89 +407,14 @@ mod tests {
         );
     }
 
-    /// 只做装配、不跑调度：插件选择测试只需要看 App 里留下了什么资源。
+    /// 只做装配、不跑调度：装配顺序测试只需要看 App 里留下了什么资源。
     fn assembly_app() -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.insert_resource(Time::<Fixed>::from_hz(60.0));
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_millis(20),
+        ));
         app
-    }
-
-    /// plugins = None 必须与旧行为逐项一致：默认 profile 的解析结果（装配顺序）。
-    ///
-    /// `ActivePlugins` 记的是 resolve 之后的序列，不是注册表顺序——例如
-    /// `block_edit` 会被排到它依赖的 world / game_voxel / camera / gameplay 之后。
-    #[test]
-    fn plugins_none_uses_default_profile() {
-        let mut app = assembly_app();
-        let mut module = module(TerrainMode::Eager);
-        module.plugins = None;
-        module.build(&mut app);
-
-        let expected: Vec<&str> = resolve_plugins(&default_plugin_selection())
-            .expect("默认 profile 必须可解析")
-            .iter()
-            .map(|entry| entry.id)
-            .collect();
-        assert_eq!(
-            app.world().resource::<ActivePlugins>().ids(),
-            &expected[..],
-            "None 必须装配默认 profile（default_plugin_selection 的解析结果）"
-        );
-    }
-
-    /// 显式选择只装选中的插件（及其依赖）；顺序以 resolve 结果为准，不写死。
-    #[test]
-    fn plugins_some_overrides_selection() {
-        let mut app = assembly_app();
-        let mut module = module(TerrainMode::Eager);
-        module.plugins = Some(vec!["input".to_string(), "presentation".to_string()]);
-        module.build(&mut app);
-
-        let active = app.world().resource::<ActivePlugins>();
-        assert_eq!(active.ids().len(), 2, "只应装配选中的两个插件");
-        assert!(active.ids().contains(&"input"));
-        assert!(active.ids().contains(&"presentation"));
-        assert!(
-            app.world().get_resource::<ModuleBuildFailure>().is_none(),
-            "合法选择不应留下 ModuleBuildFailure"
-        );
-    }
-
-    /// 选择叶子插件时，requires 必须自动补齐（block_edit -> world/game_voxel/camera/gameplay）。
-    #[test]
-    fn plugins_some_auto_adds_requires() {
-        let mut app = assembly_app();
-        let mut module = module(TerrainMode::Eager);
-        module.plugins = Some(vec!["block_edit".to_string()]);
-        module.build(&mut app);
-
-        let active = app.world().resource::<ActivePlugins>();
-        for required in ["block_edit", "world", "game_voxel", "camera", "gameplay"] {
-            assert!(
-                active.ids().contains(&required),
-                "REQUIRES_BLOCK_EDIT 要求装配 {required}，实际：{:?}",
-                active.ids()
-            );
-        }
-    }
-
-    /// 未知 id 结构化失败：只留 ModuleBuildFailure，不 panic，也不写入 ActivePlugins。
-    #[test]
-    fn unknown_plugin_fails_structurally() {
-        let mut app = assembly_app();
-        let mut module = module(TerrainMode::Eager);
-        module.plugins = Some(vec!["no_such_plugin".to_string()]);
-        module.build(&mut app);
-
-        let failure = app
-            .world()
-            .get_resource::<ModuleBuildFailure>()
-            .expect("未知插件必须留下 ModuleBuildFailure");
-        assert_eq!(failure.code, "profile.unknown_plugin");
-        assert!(
-            app.world().get_resource::<ActivePlugins>().is_none(),
-            "解析失败必须零写入（不能有 ActivePlugins）"
-        );
     }
 }

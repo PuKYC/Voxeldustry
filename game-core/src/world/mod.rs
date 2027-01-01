@@ -31,9 +31,9 @@ pub use load::{
     WorldLoadRejectionHandle,
 };
 pub use profile::{
-    default_plugin_selection, intern_plugin_selection, readonly_excluded_plugins,
-    readonly_plugin_selection, resolve_plugins, resolve_plugins_for_role, ActivePlugins,
-    PluginEntry, ProfileError, PLUGIN_REGISTRY,
+    default_plugin_selection, readonly_excluded_plugins, readonly_plugin_selection,
+    resolve_plugins, resolve_plugins_for_role, ActivePlugins, PluginEntry, ProfileError,
+    PLUGIN_REGISTRY,
 };
 pub use rng::WorldRng;
 pub use save::{capture_world, current_saved_with, write_capture, SaveBlocked, WorldCapture};

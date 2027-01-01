@@ -317,6 +317,7 @@ mod tests {
     #[test]
     fn build_with_profile_rejects_unknown_plugin_before_writing_anything() {
         let mut app = App::new();
+        let entities_before = app.world().entities().len();
         let error = CoreGame
             .build_with_profile(&mut app, CoreMods::new(), &BTreeMap::new(), &["nope"])
             .expect_err("未知插件 id 必须被拒绝");
@@ -328,6 +329,17 @@ mod tests {
             })
         );
         assert!(app.world().get_resource::<ParamTable>().is_none());
+        assert!(app
+            .world()
+            .get_resource::<crate::world::ActivePlugins>()
+            .is_none());
+        assert!(app.world().get_resource::<GameDefinition>().is_none());
+        assert!(app
+            .world()
+            .get_resource::<crate::world::IslandRegistry>()
+            .is_none());
+        assert!(!app.is_plugin_added::<game_engine::modding::ModParamsPlugin>());
+        assert_eq!(app.world().entities().len(), entities_before);
     }
 
     #[test]
@@ -379,6 +391,27 @@ mod tests {
                     .contains_resource::<crate::world::IslandRegistry>());
             }
         }
+    }
+
+    #[test]
+    fn builder_installs_compiled_mod_defaults_into_param_table() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        let prepared = CoreGameBuilder::new(CoreMods::new().push(ParamMod), &BTreeMap::new())
+            .profile(&["world"])
+            .prepare()
+            .expect("默认参数装配应成功");
+        prepared.install(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<ParamTable>()
+                .get_mod("test:param", "width")
+                .unwrap()
+                .value,
+            PARAM_MANIFEST.params[0].default,
+            "编译期 mod 默认参数必须进入 ParamTable"
+        );
+        assert!(app.world().resource::<WorldParamsFrozen>().0);
     }
 
     #[test]

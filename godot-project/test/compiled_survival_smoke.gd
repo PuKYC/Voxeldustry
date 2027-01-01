@@ -54,6 +54,7 @@ func run() -> void:
 	_check(not _manager.has_method("start_bevy_compiled_survival"),
 		"native node no longer exposes legacy start_bevy_compiled_survival()")
 	for removed_method in [
+		"start_bevy", "start_bevy_with_rate",
 		"scan_mod_packages", "verify_mod", "verify_mods", "get_param_schema",
 		"get_world_param_schema", "preview_bevy_survival",
 		"preview_bevy_survival_with_options", "get_active_mod_ui",
