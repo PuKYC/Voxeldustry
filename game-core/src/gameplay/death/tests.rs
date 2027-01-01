@@ -244,8 +244,11 @@ fn checkpoint_rejects_missing_or_changed_identity() {
             app.world_mut()
                 .entity_mut(entity)
                 .remove::<StableEntityId>();
+            // API4 伤害只寻址稳定 ID；直接提交无身份请求，验证受理后的检查点拒绝行为。
+            app.world_mut().write_message(DeathRequest(entity));
+        } else {
+            lethal_damage(&mut app, entity);
         }
-        lethal_damage(&mut app, entity);
         Trace::default().step(&mut app, &[entity], &[], 0);
         app.world_mut().entity_mut(entity).insert(StableEntityId(9));
         assert!(DeathCheckpoint::capture(app.world_mut()).is_err());

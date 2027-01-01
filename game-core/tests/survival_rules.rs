@@ -188,6 +188,10 @@ fn fixed_clock_obeys_pause_and_catch_up() {
     use bevy::time::TimeUpdateStrategy;
     let mut app = simulation();
     let dt = app.world().resource::<Time<Fixed>>().timestep();
+    // 允许测试帧一次补齐 60 步，避免虚拟时钟默认的 250 ms 截断。
+    app.world_mut()
+        .resource_mut::<Time<Virtual>>()
+        .set_max_delta(dt * 60);
     let e = app
         .world_mut()
         .spawn((
