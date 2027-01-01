@@ -9,33 +9,24 @@
 pub mod actor;
 pub mod chunk;
 pub mod island;
-pub mod load;
 pub(crate) mod modules;
 pub mod profile;
 pub mod rng;
-pub mod save;
 pub mod seed;
 pub mod streaming;
 
-pub use crate::rules::{ModuleDiff, RuleChangeKind, RuleFieldDiff};
 pub use chunk::{
     region_of, region_origin, RegionIndex, RegionKey, WorldChunkConfig, WorldChunkLoaded,
     WorldChunkPlugin, WorldChunkSet, WorldChunkUnloading,
 };
 pub use game_engine::modules::ModuleRole;
 pub use island::{Biome, Island, IslandId, IslandRegistry};
-pub use load::{
-    compute_load_diff, load_world, load_world_with_mode, ActionDiff, LoadMode, LoadStats,
-    LoadedWorld, ModDiff, ParamDiff, PluginDiff, RuleDiff, WorldLoadDiff, WorldLoadRejection,
-    WorldLoadRejectionHandle,
-};
 pub use profile::{
     default_plugin_selection, readonly_excluded_plugins, readonly_plugin_selection,
     resolve_plugins, resolve_plugins_for_role, ActivePlugins, PluginEntry, ProfileError,
     PLUGIN_REGISTRY,
 };
 pub use rng::WorldRng;
-pub use save::{capture_world, current_saved_with, write_capture, SaveBlocked, WorldCapture};
 pub use seed::WorldSeed;
 pub use streaming::StreamingWorldPlugin;
 // BiomeId 定义在 static_data（游戏数值），这里重导出以满足 world 语义入口。

@@ -1,6 +1,6 @@
 //! 显式新版流式持久化适配器。
 //!
-//! 旧 `SaveStore` / 旧卸载消息路径在新版模拟宿主下按原有约定 fail closed。
+//! 无适配器的旧卸载消息路径在新版模拟宿主下按原有约定 fail closed。
 //! 本模块提供两个显式开关：
 //!
 //! - [`install_compiled_stream_slot`]：调用方已经创建或打开并绑定了一个
@@ -25,8 +25,8 @@
 //!    与活区块，并把错误写入 [`CompiledStreamSaveStatus`] 与日志。
 //!
 //! 新版读路径只从 [`UnloadedVoxelEdits`] 安装（成功后才移除，失败阻止生成），
-//! 未命中索引只生成；完全不读取旧 `SaveStore` 或 `ChunkPersistence` 注入源，
-//! 也不发送旧 `ChunkEntities`。索引只在安装时初始化，运行期缺失视为显式故障。
+//! 未命中索引只生成；完全不读取旧 `ChunkPersistence` 注入源，也不发送旧
+//! `ChunkEntities`。索引只在安装时初始化，运行期缺失视为显式故障。
 
 use std::collections::BTreeMap;
 
@@ -44,7 +44,7 @@ use game_engine::voxel::{ChunkKey, VoxVolume, VoxelDirtySet, VoxelInterner};
 use crate::simulation_rules::checkpoint::{UnloadedVoxelEdits, VoxelCheckpointConfig};
 use crate::simulation_rules::slot::SurvivalSlot;
 use crate::world::chunk::{region_of, RegionIndex, WorldChunkConfig, WorldChunkUnloading};
-use crate::world::streaming::resident_chunks;
+use crate::world::streaming::{check_write_role, resident_chunks};
 
 use super::{body_entity, PendingUnloads, StreamStats, StreamWanted};
 
@@ -178,7 +178,7 @@ fn commit_memory_unloads(world: &mut World) -> Result<(), String> {
         record_save_failure(world, message.clone());
         return Err(message);
     }
-    if let Err(reason) = crate::world::save::check_write_role(world) {
+    if let Err(reason) = check_write_role(world) {
         let message = format!("当前世界角色禁止内存卸载：{reason}");
         record_save_failure(world, message.clone());
         return Err(message);
@@ -1800,6 +1800,15 @@ mod tests {
             let (mut app, entity, body, key) = pending_memory_app();
             app.world_mut()
                 .insert_resource(SimulationRole::ClientReplica);
+            last(&mut app);
+            assert_memory_retained(&mut app, entity, body, key);
+            assert_eq!(app.world().resource::<StreamStats>().unloaded, 0);
+        }
+        // 只读角色。
+        {
+            let (mut app, entity, body, key) = pending_memory_app();
+            app.world_mut()
+                .insert_resource(crate::input::ReadOnlySession);
             last(&mut app);
             assert_memory_retained(&mut app, entity, body, key);
             assert_eq!(app.world().resource::<StreamStats>().unloaded, 0);

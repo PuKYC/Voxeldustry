@@ -87,6 +87,42 @@ use crate::world::IslandRegistry;
 pub mod compiled;
 mod modules;
 
+/// 安全卸载闸门：存在时旧卸载/旧成员消息路径必须 fail closed。
+///
+/// 新版模拟宿主已安装但缺少 `CompiledStreamSlot` 适配器时由
+/// `voxel::stream::release_pending_unloads` 写入：保留 pending 与活区块、不发送
+/// `ChunkWillUnload`。编译生存预检也会拒绝预装该资源的候选 App。正式编译流式
+/// 走 `CompiledStreamSlot` / `SurvivalSlot`，不依赖本资源。
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaveBlocked;
+
+/// 新版模拟宿主安装后，旧存档/旧卸载消息路径必须在写入或释放前 fail closed。
+///
+/// 返回 `Err` 时调用方必须保留 pending/活区块或忽略旧成员消息；正式路径由
+/// `simulation_rules::checkpoint` 与 `CompiledStreamSlot` 负责。
+pub(crate) fn check_legacy_save_host(world: &World) -> Result<(), &'static str> {
+    let simulation = world.contains_resource::<game_engine::simulation::SimulationState>();
+    let host = world.contains_resource::<crate::simulation_rules::CompiledSurvivalHost>();
+    if !simulation && !host {
+        return Ok(());
+    }
+    Err("legacy save/load/unload path is disabled while SimulationState or CompiledSurvivalHost is installed; use simulation_rules::checkpoint")
+}
+
+/// 只读/副本角色禁止写入或内存卸载；释放阶段仍需照常回收内存。
+pub(crate) fn check_write_role(world: &World) -> Result<(), &'static str> {
+    let role = world.get_resource::<crate::rules::SimulationRole>();
+    if world.contains_resource::<ReadOnlySession>()
+        || matches!(role, Some(crate::rules::SimulationRole::ReadOnly))
+    {
+        return Err("read-only worlds cannot save");
+    }
+    if matches!(role, Some(crate::rules::SimulationRole::ClientReplica)) {
+        return Err("client replica worlds cannot save");
+    }
+    Ok(())
+}
+
 /// 本地玩家作为流式观察者的参数。
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamingPlayerConfig {
@@ -180,7 +216,7 @@ pub(crate) fn resident_chunks(
     if !world.contains_resource::<CompiledStreamSlot>() {
         return BTreeSet::new();
     }
-    // 新版宿主由检查点保存整个活世界，不维护旧 EntityChunks 账本；所有带有效
+    // 新版宿主由检查点保存整个活世界，不维护旧区块归属账本；所有带有效
     // 稳定身份与区块锚点的活主体都必须锁住当前区块，显式 Transient 除外。
     let mut pinned = BTreeSet::new();
     let mut anchors = world.query::<CompiledResidentAnchors>();

@@ -26,9 +26,8 @@
 //!   [WorldChunkSet::Dirty] 的 `mark_dirty`，以及 [WorldChunkSet::Lifecycle]
 //!   的两端：`restore_members`（恢复）与 `unload_members`（销毁，发生在
 //!   Streaming 落盘之后）。
-//! - 运行期恢复只由流式层发来的 [ChunkEntities] 驱动（存档命中、整块内容装成功后
-//!   才发）。启动期的批量恢复仍走 `load_world` 的装载流程，不经过本模块，避免同一批
-//!   实体被应用两次。
+//! - 实体恢复只由流式层发来的 [ChunkEntities] 驱动（存档/卸载索引命中、整块内容
+//!   装成功后才发）。旧世界读档实现已删除，不再有启动期批量恢复路径。
 //! - `mark_dirty` **只标实体当前所在的 region**。文档要求新旧两个 region 都标脏，
 //!   但 `Changed<ChunkAnchor>` 拿不到变更前的值；要等后续引入组件历史 / 上一帧
 //!   镜像后再补旧 region。
@@ -53,7 +52,7 @@ use game_engine::save::{OpaqueComponents, Persist, PersistRegistry};
 use game_engine::voxel::ChunkKey;
 
 use crate::voxel::stream::{ChunkEntities, ChunkWillUnload};
-use crate::world::load::ensure_entity;
+use crate::world::streaming::check_legacy_save_host;
 
 /// 世界区块配置。
 ///
@@ -384,21 +383,36 @@ pub fn mark_dirty(
     }
 }
 
+/// 按稳定 ID 找实体，没有就新建并登记索引。
+///
+/// 区块运行期的实体恢复复用同一入口，保证同一个稳定 ID 落到同一个实体上，
+/// 使重复的 [ChunkEntities] 投递幂等。调用方需保证 [StableEntityIndex] 已初始化。
+fn ensure_entity(world: &mut World, id: u64) -> Entity {
+    let stable = StableEntityId(id);
+    if let Some(entity) = world.resource::<StableEntityIndex>().entity(stable) {
+        return entity;
+    }
+    let entity = world.spawn(stable).id();
+    world
+        .resource_mut::<StableEntityIndex>()
+        .insert(stable, entity);
+    entity
+}
+
 /// 系统 3：按流式层发来的 [ChunkEntities] 恢复块内实体（exclusive）。
 ///
 /// 顺序由 [GameTickSet] 决定（`Residency -> Streaming -> WorldChunk`）：Streaming
-/// 的 `resolve_chunks` 在存档命中且整块内容装成功后写消息，本系统在同一 tick 的
-/// [WorldChunkSet::Lifecycle] 读到。运行期恢复**只**由这条消息驱动；启动期的批量
-/// 恢复走 `load_world`，不经过这里。
+/// 的 `resolve_chunks` 在存档/卸载索引命中且整块内容装成功后写消息，本系统在同一
+/// tick 的 [WorldChunkSet::Lifecycle] 读到。实体恢复**只**由这条消息驱动。
 ///
 /// - 逐条消息按 `(stable_entity_id, 记录顺序)` 排序后再应用，不依赖查询/哈希顺序；
-/// - 复用 `load_world` 的 `ensure_entity`：稳定 ID 已存在就更新同一个实体，所以重复
-///   投递幂等，[Persist] 等组件按记录覆盖；
+/// - 复用本模块 `ensure_entity`：稳定 ID 已存在就更新同一个实体，所以重复投递幂等，
+///   [Persist] 等组件按记录覆盖；
 /// - 单个实体应用失败只 `error!` 并跳过，不回滚整块、不 panic；
 /// - 缺 [PersistRegistry] / [OpaqueComponents]（headless 装配）时整条消息 warn 后跳过。
 pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkEntities>>) {
     if world.contains_resource::<crate::rules::RuleSaveSession>()
-        || crate::world::save::check_legacy_save_host(world).is_err()
+        || check_legacy_save_host(world).is_err()
     {
         // v3 或新版模拟宿主的实体由各自检查点恢复；旧区块消息不能回滚锚点、覆盖组件或复活死者。
         cursor.clear(world.resource::<Messages<ChunkEntities>>());
@@ -457,9 +471,9 @@ pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkE
 /// 系统 4：区块降到 `None` 时销毁块内要存档的实体（exclusive）。
 ///
 /// 顺序由 [GameTickSet] 决定（`Residency -> Streaming -> WorldChunk -> ...`），
-/// 本系统在 [WorldChunkSet::Lifecycle]；旧流式保存路径已删除，本系统仍属于待后续
-/// 清理的普通世界/存档路径，保留对旧 [ChunkWillUnload] 消息的处理。恢复端由
-/// 同一 chain 里的 [restore_members] 负责。
+/// 本系统在 [WorldChunkSet::Lifecycle]；旧世界读写存档已删除，本系统仍属于无盘
+/// 流式安全卸载管线，保留对 [ChunkWillUnload] 消息的处理。恢复端由同一 chain
+/// 里的 [restore_members] 负责。
 ///
 /// - 只认 `to == Residency::None`：`Render -> Data` 是渲染档清理，实体不销毁；
 /// - 只销毁 `(body, chunk)` 与消息完全一致的 [Persist] 实体，同 body 的其它块、
@@ -473,7 +487,7 @@ pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkE
 /// - 确定性：先按 `(StableEntityId, Entity)` 排序再逐个销毁，不依赖查询顺序。
 pub fn unload_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkWillUnload>>) {
     if world.contains_resource::<crate::rules::RuleSaveSession>()
-        || crate::world::save::check_legacy_save_host(world).is_err()
+        || check_legacy_save_host(world).is_err()
     {
         // 防御迟到消息；v3 待死亡主体由死亡系统确认，新版宿主实体由其检查点管理。
         cursor.clear(world.resource::<Messages<ChunkWillUnload>>());

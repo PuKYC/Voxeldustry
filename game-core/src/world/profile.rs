@@ -111,10 +111,9 @@ impl ModuleSpec for PluginEntry {
 
 /// 本次装配实际装上的插件 id，按装配顺序保存。
 ///
-/// 这是注册表与存档之间唯一的桥：存档写入时把它冻结进 `world.meta`，读档时
-/// 逐项比对——顺序也是数据，重算会把「注册表变了」降级成静默漂移。
+/// 顺序也是数据，供装配检查与诊断使用；重算会把「注册表变化」降级成静默漂移。
 ///
-/// 直接搭 `App` 的单测没有这个资源：存档侧按空清单落盘，读档侧按空清单放行。
+/// 直接搭 `App` 的单测可能没有这个资源。
 #[derive(Resource, Clone, Debug, PartialEq, Eq, Default)]
 pub struct ActivePlugins(Vec<&'static str>);
 

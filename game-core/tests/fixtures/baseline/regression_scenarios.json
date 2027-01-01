@@ -405,7 +405,7 @@
           ],
           "expected": [
             "首次回读与新会话打开后的四格值均为 [DIRT,AIR,STONE,STONE]，两块哈希与编辑后一致",
-            "SurvivalSlot/CompiledStreamSlot 与 UnloadedVoxelEdits 恢复地形体、块编辑与 seed 0x00C0FFEE，不依赖旧 SavePlugin/Streaming 存档引导或旧 WorldLoadReport",
+            "SurvivalSlot/CompiledStreamSlot 与 UnloadedVoxelEdits 恢复地形体、块编辑与 seed 0x00C0FFEE，不依赖旧 SavePlugin/Streaming 存档引导、旧 WorldLoadReport 或已删除的 world/save、world/load",
             "第二次编辑后值 [DIRT,GRASS,STONE,STONE]；左块哈希不变、右块哈希变化并跨新会话保留"
           ]
         },

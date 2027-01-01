@@ -514,8 +514,6 @@ mod tests {
             (body, EDIT_KEY),
             PendingUnload {
                 from: Residency::Data,
-                version: None,
-                failed: false,
             },
         );
         app.world_mut().run_schedule(Last);
@@ -628,8 +626,6 @@ mod tests {
                 (body, key),
                 PendingUnload {
                     from: Residency::Data,
-                    version: None,
-                    failed: false,
                 },
             );
         }

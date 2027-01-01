@@ -20,7 +20,7 @@ use game_core::{
         RuleTick, SimulationRole, SurvivalDefaults,
     },
     simulation_rules::{CompiledSurvivalHost, DEATH_RULE_ID, STARVATION_RULE_ID},
-    world::{ActivePlugins, ModuleRole, ReadOnlySession, SaveBlocked},
+    world::{streaming::SaveBlocked, ActivePlugins, ModuleRole, ReadOnlySession},
 };
 use game_engine::{
     actor::{spawn_actor, ActorEvent, ActorMessage, ActorRuntime},
@@ -451,7 +451,7 @@ fn explicit_replica_read_only_and_conflicts_are_rejected_before_any_app_change()
     app.insert_resource(SaveBlocked);
     let error = prepared_authority()
         .install_compiled_survival(&mut app)
-        .expect_err("旧存档阻挡资源必须拒绝");
+        .expect_err("安全卸载阻挡资源必须拒绝");
     assert_eq!(error.code(), "compiled_survival.legacy_save");
     assert!(app.world().contains_resource::<SaveBlocked>());
     assert!(app.world().get_resource::<CompiledSurvivalHost>().is_none());

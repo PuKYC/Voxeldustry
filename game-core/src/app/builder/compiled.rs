@@ -42,8 +42,8 @@ use crate::{
     simulation_rules::{packages::SurvivalPackagesError, CompiledSurvivalHost},
     static_data::{ObjectTables, ObjectTablesHandle},
     world::{
-        ActivePlugins, IslandRegistry, ModuleRole, SaveBlocked, StreamingWorldPlugin,
-        WorldLoadRejection, WorldLoadRejectionHandle, WorldPlugin, WorldRng, WorldSeed,
+        streaming::SaveBlocked, ActivePlugins, IslandRegistry, ModuleRole, StreamingWorldPlugin,
+        WorldPlugin, WorldRng, WorldSeed,
     },
 };
 
@@ -367,16 +367,10 @@ fn preflight_compiled_app(
         };
     }
 
-    // 旧写盘/旧世界资源：即使插件未登记为已添加，也拒绝带旧持久化配置的候选 App。
+    // 旧写盘/安全卸载资源：即使插件未登记为已添加，也拒绝带旧持久化配置的候选 App。
     reject_resource!(SaveConfig, LegacySaveSession, "SaveConfig");
     reject_resource!(SaveStore, LegacySaveSession, "SaveStore");
     reject_resource!(SaveBlocked, LegacySaveSession, "SaveBlocked");
-    reject_resource!(WorldLoadRejection, LegacyWorld, "WorldLoadRejection");
-    reject_resource!(
-        WorldLoadRejectionHandle,
-        LegacyWorld,
-        "WorldLoadRejectionHandle"
-    );
     reject_resource!(IslandRegistry, LegacyWorld, "IslandRegistry");
     reject_resource!(WorldSeed, LegacyWorld, "WorldSeed");
     reject_resource!(WorldRng, LegacyWorld, "WorldRng");

@@ -963,7 +963,7 @@ fn new_simulation_host_release_without_save_store_keeps_pending_and_blocks_unloa
             pending.contains_key(&(body, key)),
             "新版宿主下 pending 必须保留"
         );
-        assert_eq!(pending[&(body, key)].version, None);
+        assert_eq!(pending[&(body, key)].from, Residency::Data);
         assert_eq!(harness.stats().unloaded, 0);
         assert_eq!(
             harness.stats().pending_unloads,
@@ -975,7 +975,7 @@ fn new_simulation_host_release_without_save_store_keeps_pending_and_blocks_unloa
 }
 
 #[test]
-fn new_simulation_host_release_keeps_versioned_pending_and_blocks_unload() {
+fn new_simulation_host_release_keeps_existing_pending_and_blocks_unload() {
     for use_compiled_host in [false, true] {
         let key = chunk_key(36, 0, 36);
         let mut harness = harness(vec![Answer::Miss]);
@@ -991,8 +991,6 @@ fn new_simulation_host_release_keeps_versioned_pending_and_blocks_unload() {
                 (body, key),
                 PendingUnload {
                     from: Residency::Data,
-                    version: Some(7),
-                    failed: false,
                 },
             );
         if use_compiled_host {
@@ -1012,7 +1010,7 @@ fn new_simulation_host_release_keeps_versioned_pending_and_blocks_unload() {
 
         assert!(
             harness.volume().contains_chunk(&key),
-            "旧已确认 pending 也不得在新版宿主下触发释放"
+            "既有 pending 也不得在新版宿主下触发释放"
         );
         assert_eq!(harness.alive_nodes(), loaded_nodes);
         assert!(
@@ -1021,9 +1019,9 @@ fn new_simulation_host_release_keeps_versioned_pending_and_blocks_unload() {
         );
         let pending = &harness.app.world().resource::<PendingUnloads>().0;
         assert_eq!(
-            pending.get(&(body, key)).and_then(|entry| entry.version),
-            Some(7),
-            "已确认的 pending 与版本必须保留"
+            pending.get(&(body, key)).map(|entry| entry.from),
+            Some(Residency::Data),
+            "既有 pending 的驻留档位必须保留"
         );
         assert_eq!(harness.stats().unloaded, 0);
         assert_eq!(harness.stats().pending_unloads, 1);

@@ -131,7 +131,7 @@ use crate::voxel::terrain::{
     unload_chunk, TerrainConfig, TerrainGeneratedBlocks, TerrainNeighborBlocks,
 };
 use crate::voxel::{arbitrate, realize_chunk, FeatureError, WorldFeatureRegistry};
-use crate::world::save::SaveBlocked;
+use crate::world::streaming::{check_legacy_save_host, SaveBlocked};
 use crate::world::WorldSeed;
 
 /// 流式加载配置。
@@ -176,7 +176,7 @@ pub struct StreamStats {
     pub proposed: u64,
     /// 累计真正卸载的块数（重复降档消息不重复计数）。
     pub unloaded: u64,
-    /// 当前还没落盘确认的待卸载块数（[PendingUnloads] 长度），
+    /// 当前待释放的待卸载块数（[PendingUnloads] 长度），
     /// 每次 [release_pending_unloads] 跑完刷新。
     pub pending_unloads: usize,
     /// 当前存活的分组实体数（[RenderGroups] 的长度），每次增删后刷新。
@@ -256,16 +256,11 @@ pub fn retry_chunk_read(world: &mut World, body: BodyKey, key: ChunkKey) -> bool
 /// 一条待卸载登记。
 ///
 /// 编译流式适配器安装时由 `Last` 的批次保存/释放处理；未安装时由
-/// [release_pending_unloads] 释放。`version` / `failed` 仍供旧世界存档屏障读取，
-/// 随普通 `world/save` 清理一并收敛。
+/// [release_pending_unloads] 在按驻留锁定复查后释放。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingUnload {
     /// 卸载前的驻留档位（释放时原样带进 [ChunkWillUnload]）。
     pub from: Residency,
-    /// 已提交给存档的版本号；`None` = 还没写。
-    pub version: Option<u64>,
-    /// 上一次提交是否失败（用来只警告一次）。
-    pub failed: bool,
 }
 
 /// 待释放的区块：`(body, key) -> PendingUnload`。
@@ -1100,8 +1095,8 @@ fn fail_staged(
 /// 降档处理：先按需清理渲染档，再把数据卸载**登记**进 [PendingUnloads]。
 ///
 /// **重复消息不二次释放的判据**：第一次降档会把队列项移除、把
-/// `(pair, PendingUnload { from, version: None, failed: false })` 记进
-/// [PendingUnloads]；第二次同样的消息在去重检查处直接返回——不重复登记。
+/// `(pair, PendingUnload { from })` 记进 [PendingUnloads]；第二次同样的消息在
+/// 去重检查处直接返回——不重复登记。
 /// 此时**不发** [ChunkWillUnload]、**不**释放任何东西（树与实体都留着）。
 /// 真正的释放（缓存 / `GenTable::reset` / `stats.unloaded`）由无盘
 /// [release_pending_unloads] 或编译流式 `Last` 批次系统在提交后做。
@@ -1171,14 +1166,7 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
     // 只取消生成并登记；消息与释放都推到确认落盘之后
     // （[release_pending_unloads]）。
     w.gen.cancel(pair);
-    w.pending.0.insert(
-        pair,
-        PendingUnload {
-            from,
-            version: None,
-            failed: false,
-        },
-    );
+    w.pending.0.insert(pair, PendingUnload { from });
 }
 
 /// 系统 3：释放 [PendingUnloads] 里可回收的区块（exclusive）。
@@ -1191,7 +1179,7 @@ pub fn release_pending_unloads(world: &mut World) {
     if world.contains_resource::<CompiledStreamSlot>() {
         return;
     }
-    if let Err(error) = crate::world::save::check_legacy_save_host(world) {
+    if let Err(error) = check_legacy_save_host(world) {
         if !world.contains_resource::<SaveBlocked>() {
             warn!("stream: 新版模拟宿主已安装，旧卸载释放路径已禁用：{error}");
             world.insert_resource(SaveBlocked);
@@ -1219,9 +1207,8 @@ pub fn release_pending_unloads(world: &mut World) {
     let pinned = crate::world::streaming::resident_chunks(world);
     let mut ready = Vec::new();
     let mut kept = BTreeMap::new();
-    for (pair, mut entry) in pending {
+    for (pair, entry) in pending {
         if pinned.contains(&pair) {
-            entry.version = None;
             kept.insert(pair, entry);
             continue;
         }
