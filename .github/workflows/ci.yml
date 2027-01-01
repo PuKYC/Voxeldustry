@@ -200,9 +200,9 @@ jobs:
           cargo build --locked -p game-engine --no-default-features --features jit --example snapshot_backup --example snapshot_comparison
           cargo test --locked -p game-engine --no-default-features --features jit --test production_extension -- --ignored --exact snapshot_cli_release_drill --nocapture
 
-      - name: Replay saved rules with 1, 2, 4 and 8 threads
+      - name: Replay saved simulation with 1, 2, 4 and 8 threads
         if: ${{ !cancelled() && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
-        run: cargo test --locked -p game-core --lib rules::tests::performance::replay_thread_counts -- --ignored --exact
+        run: cargo test --locked -p game-core --lib simulation_rules::tests::performance::replay_thread_counts -- --ignored --exact
 
   # ---------------------------------------------------------------------------
   # GDExtension：平台矩阵，每个平台并行构建 native 库。

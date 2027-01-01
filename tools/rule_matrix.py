@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the two ignored rule benchmarks and compare results across thread counts."""
+"""Run the formal API4 fixed-step benchmark and compare results across thread counts."""
 
 import argparse
 import csv
@@ -14,7 +14,7 @@ def measurements(binary, case, threads, samples, size):
     env.pop("RULE_SIZE", None)
     if size:
         env["RULE_SIZE"] = str(size)
-    command = [binary, "--ignored", "--exact", f"rules::tests::performance::{case}",
+    command = [binary, "--ignored", "--exact", f"simulation_rules::tests::performance::{case}",
                "--nocapture", "--test-threads=1"]
     output = subprocess.run(command, env=env, text=True, capture_output=True)
     if output.returncode or "1 passed" not in output.stdout:
@@ -35,8 +35,7 @@ def measurements(binary, case, threads, samples, size):
             raise ValueError(f"unexpected benchmark settings: {line}")
         rows.append(row)
     sizes = [size] if size else [1000, 10000, 100000]
-    expected = 4 * len(sizes) if case == "offline_matrix" else sum(
-        25 if n > 65536 else 20 for n in sizes)
+    expected = 4 * len(sizes)
     if len(rows) != expected:
         raise ValueError(f"{case}: expected {expected} records, got {len(rows)}")
     return rows
@@ -59,7 +58,7 @@ def main():
         writer.writeheader()
         for threads in args.threads:
             current = {}
-            for case in ("offline_matrix", "comparison::matrix"):
+            for case in ("offline_matrix",):
                 rows = measurements(args.binary.resolve(), case, threads, args.samples, args.size)
                 for row in rows:
                     key = (row["mode"], row["load"], row["n"], row.get("budget"))

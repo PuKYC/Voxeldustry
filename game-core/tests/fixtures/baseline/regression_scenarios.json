@@ -71,22 +71,6 @@
       "sha256": "d33cf41d9089cb5380f4b1f0721157781c01cb46ff2c57a4e02ba3be362e1932"
     },
     {
-      "path": "game-core/src/static_data/data/rules/death.jsonc",
-      "kind": "jsonc",
-      "role": "旧规则死亡定义（compiled_survival 新旧对照基线）",
-      "version": { "schema": 1 },
-      "bytes": 335,
-      "sha256": "c81541c8dc412183267cc6bff9e96539b7b61760f5dc12fdf7764172eb8a430c"
-    },
-    {
-      "path": "game-core/src/static_data/data/rules/starvation.jsonc",
-      "kind": "jsonc",
-      "role": "旧规则饥饿定义（compiled_survival 新旧对照基线）",
-      "version": { "schema": 1 },
-      "bytes": 361,
-      "sha256": "8f192f0312bc0ff6a412b89f587e5610897375b4c2d6dddefccbbb127ee1c3c6"
-    },
-    {
       "path": "game-core/src/static_data/data/biomes.jsonc",
       "kind": "jsonc",
       "role": "生物群系与地形高度参数（流式世界内容）",
@@ -185,7 +169,7 @@
     {
       "path": "game-core/tests/fixtures/rules/starvation_timeline.json",
       "kind": "json",
-      "role": "旧规则饥饿时间线样本（周期 60，含逐步输入与预期事件）",
+      "role": "API4 固定步饥饿时间线样本（周期 60，含逐步输入与预期事件）",
       "version": { "schema": 1 },
       "bytes": 385,
       "sha256": "b6473ae1e3e6c9510235f5332d008f198c5b5dbfa10f22c4c8c11745f11e6a75"
@@ -209,7 +193,7 @@
           "test": "game-core/tests/compiled_builder.rs::real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory",
           "command": "cargo test --locked -p game-core --test compiled_builder real_builder_profile_installs_compiled_host_and_runs_fixed_tick_trajectory -- --exact --nocapture",
           "seed": null,
-          "seed_note": "无地形；使用内嵌可信 core JSONC 与生存规则转换",
+          "seed_note": "无地形；使用内嵌可信 core API4 JSONC 与正式编译生存宿主",
           "fixed_hz": 60,
           "jsonc_refs": [
             "game-core/src/simulation_rules/data/survival.jsonc",
@@ -217,16 +201,16 @@
             "game-core/src/simulation_rules/views/survival.jsonc"
           ],
           "inputs": [
-            "装配 profile gameplay+death+stable_id，offline rules: survival=true, interval_ticks=2, damage_amount=1",
+            "装配 profile gameplay+death+stable_id，直接编译内嵌可信 core API4 生存规则",
             "tick 0: 生成 player Actor，StableEntityId=41，ExactHealth=2/2，Hunger=0/10",
-            "tick 1..=6: 每步执行一次 FixedUpdate，不提交额外输入"
+            "tick 1..=122: 每步执行一次 FixedUpdate，不提交额外输入"
           ],
           "expected": [
             "每步 SimulationState.tick 等于步号且 fault() 为 None",
-            "damage_events=[(3,1),(5,1)]",
-            "death_events=[5]，actor_die=[6]",
-            "第 6 步实体已被移除，Deaths.count=1",
-            "安装 CompiledSurvivalHost/SimulationState；旧 RuleTick/RuleSaveSession 不存在"
+            "damage_events=[(61,1),(121,1)]",
+            "death_events=[121]，actor_die=[122]",
+            "第 122 步实体已被移除，Deaths.count=1",
+            "安装 CompiledSurvivalHost/SimulationState；旧规则执行器资源不存在"
           ]
         },
         {
@@ -249,7 +233,7 @@
             "恰好 1 个 LocalPlayer，StableEntityId 非零且索引双向一致",
             "ExactHealth=(100,100)，Hunger=(100,100)，PerceptionMask=1，CoreRequiredPerception=0b0100",
             "存在 ActorInstance/ControlledBy；LocalProjection observer=1 且 session 已建立",
-            "无旧 world/streaming/terrain/voxel_mesh_refresh/block_edit 插件，无旧 RuleTick/SaveStore"
+            "无旧 world/streaming/terrain/voxel_mesh_refresh/block_edit 插件，无旧规则执行器/SaveStore"
           ]
         },
         {
@@ -491,7 +475,7 @@
           ]
         },
         {
-          "name": "old_rule_timeline_checkpoint_restarts",
+          "name": "api4_timeline_checkpoint_restarts",
           "test": "game-core/tests/survival_rules.rs::timeline_and_independent_restarts",
           "command": "cargo test --locked -p game-core --test survival_rules timeline_and_independent_restarts -- --exact --nocapture",
           "seed": "none",
@@ -499,12 +483,11 @@
           "inputs": [
             "读取 fixture：entity=42, actor=player, health=2, hunger=1, period=60",
             "tick 100 与 159 把 hunger 设为 0",
-            "在 split_after=[159,190,220] 处冻结 RuleCheckpoint 并在独立 App 恢复"
+            "在 split_after=[159,190,220] 处捕获 GlobalSnapshot 并在独立候选 App 恢复"
           ],
           "expected": [
             "damage_ticks=[160,220]，death_accepted_ticks=[220]，actor_die_ticks=[221]，removed_ticks=[221]，deaths=1",
-            "每个切断点恢复后的后续 rules_checksum_v2 序列与不中断基线完全一致",
-            "period=30 变体预期 damage=[130,160]，death=[160]，actor_die/removed=[161]，切点 159 一致"
+            "每个切断点恢复后的后续 GlobalSnapshot 摘要序列与不中断基线完全一致"
           ]
         },
         {
@@ -519,42 +502,40 @@
           ],
           "expected": [
             "damage_ticks=[61]，death_accepted_ticks=[61]，actor_die_ticks=[62]，removed_ticks=[62]，deaths=1",
-            "三个边界切断恢复后的后续校验和序列与连续运行一致"
+            "三个边界切断恢复后的后续 GlobalSnapshot 摘要序列与连续运行一致"
           ]
         },
         {
-          "name": "frozen_rule_disk_restore",
-          "test": "game-core/tests/guide_acceptance.rs::p06_package_identity_and_disk_restore_preserve_frozen_rules",
-          "command": "cargo test --locked -p game-core --test guide_acceptance p06_package_identity_and_disk_restore_preserve_frozen_rules -- --exact --nocapture",
-          "seed": "0x5EED",
-          "seed_note": "world_identity(rules_fingerprint, 0x5EED, 1)",
+          "name": "api4_definition_identity_and_disk_restore",
+          "test": "game-core/tests/guide_acceptance.rs::p06_api4_definition_identity_and_disk_restore_preserve_frozen_definition",
+          "command": "cargo test --locked -p game-core --test guide_acceptance p06_api4_definition_identity_and_disk_restore_preserve_frozen_definition -- --exact --nocapture",
+          "seed": "none",
           "inputs": [
-            "建档选项 survival=true, interval_ticks=60, damage_amount=1 两次准备；再以 damage_amount=2 准备新选项",
-            "用 damage=1 新建世界，实体 42 Health=5 Hunger=0/10，tick 61 后冻结 v3 档",
-            "当前选项变化后用旧档恢复并 tick 60 步；新建 damage=2 新世界 tick 61",
-            "用不兼容 profile（death+camera）尝试恢复旧档"
+            "相同 profile 两次准备并比较 GameDefinition 指纹；增加 camera 改变定义",
+            "比较内置 CompiledSurvivalHost 身份；加入普通 API4 lab 包改变模拟身份",
+            "正式编译生存槽位中实体 42 Health=5 Hunger=0/10，tick 61 后写入 SurvivalSlot",
+            "同定义候选 SurvivalSlot::open 恢复并继续 60 步；加载不同定义候选打开同槽位"
           ],
           "expected": [
-            "相同建档选项保持规则/定义指纹；damage 变化改变指纹与 world_identity",
-            "旧档恢复保留旧定义指纹，继续按每次扣 1：tick 121 时 Health=3",
-            "恢复/打开不修改原 world_meta 字节；新世界按每次扣 2：tick 61 时 Health=3",
-            "定义不兼容恢复被拒绝，错误含定义/指纹不匹配，原档字节不变"
+            "相同 profile 保持定义指纹，camera 改变定义指纹；普通 API4 包改变模拟身份",
+            "槽位恢复 tick=61、Health=4，继续到 tick 121 时 Health=3",
+            "打开槽位不改写 manifest.bin 字节；不同冻结定义打开被拒绝且原清单字节不变"
           ]
         },
         {
-          "name": "old_new_survival_65_step_parity",
-          "test": "game-core/tests/compiled_survival.rs::old_and_new_worlds_match_step_61_damage_death_and_step_62_actor_cleanup",
-          "command": "cargo test --locked -p game-core --test compiled_survival old_and_new_worlds_match_step_61_damage_death_and_step_62_actor_cleanup -- --exact --nocapture",
+          "name": "formal_survival_65_step_timeline",
+          "test": "game-core/tests/compiled_survival.rs::fixed_step_timeline_damages_at_61_deaths_at_61_and_cleans_up_at_62",
+          "command": "cargo test --locked -p game-core --test compiled_survival fixed_step_timeline_damages_at_61_deaths_at_61_and_cleans_up_at_62 -- --exact --nocapture",
           "seed": "none",
           "fixed_hz": null,
           "fixed_step_note": "直接 run_schedule(FixedUpdate)；测试未显式设置 Time<Fixed> 为 60Hz",
           "inputs": [
-            "旧执行器与新 CompiledSurvivalHost 各建独立 World",
+            "正式 CompiledSurvivalHost 建立独立 World",
             "实体 StableEntityId=42，Health=1/1，Hunger=0/10",
             "tick 1..=65"
           ],
           "expected": [
-            "新旧 Trace 完全相等，deaths=1",
+            "正式宿主轨迹一致，deaths=1",
             "damage=[(61,1)]，death=[61]，actor_die=[62]，removed=[62]，tick61 health=0"
           ]
         },
@@ -740,17 +721,17 @@
         "status": "gap",
         "reason": "子代理禁止本地 test/bench；同提交 c8ab7f9 为纯文档提交，GitHub API 查询 perf.yml 无运行（0），rule-matrix.yml 未触发，无可引用的真实基线结果。",
         "command": [
-          "RULE_THREADS=1 RULE_SAMPLES=10 RULE_SIZE=1000 cargo test --locked --release -p game-core --lib rules::tests::performance::offline_matrix -- --ignored --exact --nocapture",
+          "RULE_THREADS=1 RULE_SAMPLES=10 RULE_SIZE=1000 cargo test --locked --release -p game-core --lib simulation_rules::tests::performance::offline_matrix -- --ignored --exact --nocapture",
           "cargo bench --locked -p game-engine --no-default-features --features jit --bench simulation -- --warm-up-time 1 --measurement-time 2 --sample-size 10 --nresamples 1000",
           "python3 -B tools/simulation_report.py --criterion-dir target/criterion --output-dir target/baseline-1.2 --strict"
         ],
-        "note": "offline_matrix 覆盖旧规则固定步 Idle/Change/Churn/Due 的 P50/P95/P99；simulation bench 覆盖 API4 规则结算 5 tick 窗口与快照 capture/encode；完整 compiled survival 逐帧（含物理/流式地形）尚无专用基准，列为缺口。"
+        "note": "offline_matrix 覆盖正式 API4 固定步 Idle/Change/Churn/Due 的 P50/P95/P99；simulation bench 覆盖 API4 规则结算 5 tick 窗口与快照 capture/encode；完整 compiled survival 逐帧（含物理/流式地形）尚无专用基准，列为缺口。"
       },
       "peak_memory": {
         "status": "gap",
         "reason": "未运行测试/基准，无真实进程峰值 RSS。",
         "command": [
-          "RULE_THREADS=1 RULE_SAMPLES=10 RULE_SIZE=1000 cargo test --locked --release -p game-core --lib rules::tests::performance::offline_matrix -- --ignored --exact --nocapture",
+          "RULE_THREADS=1 RULE_SAMPLES=10 RULE_SIZE=1000 cargo test --locked --release -p game-core --lib simulation_rules::tests::performance::offline_matrix -- --ignored --exact --nocapture",
           "# Linux 下 offline_matrix 行尾打印 max_rss_kib（/proc/self/status VmRSS）；其他进程建议用 /usr/bin/time -v（若已安装）包装对应测试/基准"
         ]
       },

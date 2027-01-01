@@ -1,4 +1,4 @@
-name: Rule performance
+name: Simulation performance
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           rustflags: ""
-      - name: Measure fixed steps and compare schedules
+      - name: Measure fixed steps
         shell: bash
         run: |
           set -euo pipefail

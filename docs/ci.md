@@ -10,7 +10,7 @@
 | `.github/workflows/release.yml` | 推送 `v*` tag，或手动 `workflow_dispatch` | Rust **release** 构建 + Godot **release** 导出，汇总为 GitHub Release |
 | `.github/workflows/generate-android-keystore.yml` | 手动 `workflow_dispatch` | 一次性生成 Android release keystore，并（可选）自动写入 Secrets |
 | `.github/workflows/perf.yml` | 改动 Cargo/共享依赖（`Cargo.toml`、`Cargo.lock`、`.cargo/**`、`rust-toolchain*`、`vendor/**`）、`crates/**`、`game-core/**`、`game-engine/**`、`tools/simulation_report.py` 或工作流/脚本的 PR / push 到 `main`，或手动触发 | 性能门禁：criterion 墙钟 A/B + gungraun 指令数 |
-| `.github/workflows/rule-matrix.yml` | 改动共享依赖、`crates/**`、`game-core/**`、`game-engine/**`、`tools/rule_matrix.py` 或工作流的 push 到 `main`，或手动触发 | 旧规则固定步性能矩阵（`tools/rule_matrix.py`） |
+| `.github/workflows/rule-matrix.yml` | 改动共享依赖、`crates/**`、`game-core/**`、`game-engine/**`、`tools/rule_matrix.py` 或工作流的 push 到 `main`，或手动触发 | 正式 API4 固定步性能矩阵（`tools/rule_matrix.py`） |
 
 各构建配置的依赖、平台、命令与检查项见[支持矩阵](开发指南/支持矩阵.md)（任务 1.4 / E11、E14、E17）。
 
@@ -73,7 +73,7 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
     `cargo test --locked -p game-engine --no-default-features --lib backend_contract`、
     `cargo test --locked -p game-engine --no-default-features --features jit --lib`、`bash tools/spatial_free_host.sh`（`game-engine` 最小构建与可选 feature 隔离）；
   - API4 诊断/执行计划/schema 检查、snapshot CLI 备份/回滚演练。
-  所有平台的 `Replay saved rules with 1, 2, 4 and 8 threads` 同样在 `simulation` 变更或 `main`/夜间运行。
+  所有平台的 `Replay saved simulation with 1, 2, 4 and 8 threads` 同样在 `simulation` 变更或 `main`/夜间运行。
 - `gdext`（矩阵，仅在 `extension` 变更且为 PR、`main` push、`ci/*` 验收分支 push 或夜间时运行；普通开发分支 push 不构建扩展）：
   - `linux-x86_64`、`linux-arm64`：`ubuntu-22.04`，前者 `cargo`，后者 `cross`；
   - `android`：`ubuntu-24.04`，`cargo-ndk` 依次编 `aarch64-linux-android` + `armv7-linux-androideabi`，
