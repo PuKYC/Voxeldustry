@@ -553,6 +553,22 @@ pub struct ResidencyConfig {
     /// **只扣升级、不催降级**：降级仍按 `demote_grace_ticks` 防抖正常推进；
     /// 压力消失后下一 tick 自动恢复兑现被扣下的升级。
     pub memory_soft_limit: Option<u32>,
+    /// 新增驻留排队需求的准入限额（[`QueuePressure`] 存在时生效，默认有限）。
+    ///
+    /// [`ResidencySet::Resolve`] 在发出 [`ResidencyChanged`] 前，用流式层上一 tick
+    /// 汇报的真实排队数（[`QueuePressure::queued`]）加上本 tick 已放行的新增数对照
+    /// 本限额：达到限额时，需要新增排队项的升级只保留请求目标、不兑现，留在脏集
+    /// 内按 `(body, key)` 键序重试。
+    ///
+    /// 以下变化不占新增名额、不被队列限额阻塞：取消、降档、待卸载复活
+    /// （`target == None` 且 `reached != None`），以及已在队列中的目标更新
+    /// （`target > reached`）。
+    ///
+    /// 这是准入软上限而非接收端硬截断：压力快照来自上一 tick，消息延迟、同 tick
+    /// 取消/降级与流式层内部变化都可能让瞬时队列短暂超出限额；接收端照常处理全部
+    /// [`ResidencyChanged`]。`QueuePressure` 资源缺失（独立引擎或未接流式层的单测）
+    /// 时完全不做队列准入限制。
+    pub max_queued_demands: usize,
 }
 
 impl Default for ResidencyConfig {
@@ -561,6 +577,7 @@ impl Default for ResidencyConfig {
             // 实测前先给保守值：0.5 秒（60 Hz）。
             demote_grace_ticks: 30,
             memory_soft_limit: None,
+            max_queued_demands: 4096,
         }
     }
 }
@@ -634,10 +651,11 @@ pub struct ResidencyStats {
     pub data_chunks: usize,
     /// 目标档位为 `Render` 的区块数。
     pub render_chunks: usize,
-    /// 因内存压力被扣下的升级次数（累计）。
+    /// 因内存压力或队列压力被扣下的升级次数（累计）。
     ///
-    /// 压力源是流式插件写入的 [`MemoryPressure`]：填充率 `>=`
-    /// [`ResidencyConfig::memory_soft_limit`] 时，升级只记录、不兑现，
+    /// 压力源是流式插件写入的 [`MemoryPressure`] 与 [`QueuePressure`]：内存填充率
+    /// `>=` [`ResidencyConfig::memory_soft_limit`]，或新增排队需求达到
+    /// [`ResidencyConfig::max_queued_demands`] 时，升级只记录、不兑现，
     /// 每扣下一次就在本计数上 +1。只扣升级、不催降级；压力消失后自动恢复。
     pub deferred_upgrades: u64,
     /// 当前挂着 [`AwaitingChunks`] 的 `Real` 实体数。
@@ -659,6 +677,31 @@ pub struct MemoryPressure {
     pub used_nodes: u64,
     /// 节点池容量。
     pub capacity_nodes: u64,
+}
+
+/// 流式待处理需求队列的深度快照（流式层每 tick 写入，驻留层只读）。
+///
+/// 由流式层用真实 `DemandQueue::len()` 覆盖写入；[`ResidencySet::Resolve`] 只把
+/// 它和 [`ResidencyConfig::max_queued_demands`] 比较，限制**新增**排队需求。
+/// 资源缺失视为「没有队列压力源」：不限制新增排队需求（独立引擎/单测行为不变）。
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QueuePressure {
+    /// 当前真正等待流式处理的排队项数。
+    pub queued: usize,
+}
+
+impl QueuePressure {
+    /// 用当前真实排队项数构造。
+    #[must_use]
+    pub fn new(queued: usize) -> Self {
+        Self { queued }
+    }
+
+    /// 是否已达到给定准入限额。
+    #[must_use]
+    pub fn is_full(&self, limit: usize) -> bool {
+        self.queued >= limit
+    }
 }
 
 impl MemoryPressure {

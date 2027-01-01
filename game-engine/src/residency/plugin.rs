@@ -12,8 +12,9 @@ use super::Observer as ObserverTag;
 use super::{
     body_key_for, chunk_of, observer_chunks, AwaitingChunks, BodyRef, ChunkAnchor, ChunkReached,
     ChunkReachedAt, GameTickSet, LogicPos, MemoryPressure, MemorySoftLimitOverride, PathCorridor,
-    PinRequests, Real, RequestSource, Residency, ResidencyChanged, ResidencyConfig, ResidencySet,
-    ResidencySlot, ResidencyStats, ResidencyTable, UnsavedEditClear, UnsavedEditMark, WorkSites,
+    PinRequests, QueuePressure, Real, RequestSource, Residency, ResidencyChanged, ResidencyConfig,
+    ResidencySet, ResidencySlot, ResidencyStats, ResidencyTable, UnsavedEditClear, UnsavedEditMark,
+    WorkSites,
 };
 use crate::body_key::BodyKey;
 use crate::identity::StableEntityId;
@@ -340,12 +341,18 @@ fn observer_snapshot(anchor: &ChunkAnchor, radius: u8) -> BTreeMap<(BodyKey, Chu
 /// `memory_soft_limit` 已配置且填充率超限时，升级只记录、不兑现。降级
 /// 与同档刷新照旧；压力消失后被扣下的升级在下一 tick 自动兑现。
 /// 上限本身可被 [`MemorySoftLimitOverride`] 在运行期覆盖（Godot 测试用）。
+///
+/// 队列准入（[`QueuePressure`] 存在时）复用同一套延迟升级机制：在发出
+/// [`ResidencyChanged`] 前，只对需要新增排队项的升级按
+/// [`ResidencyConfig::max_queued_demands`] 限额准入；被扣下的槽位保持原 target、
+/// 留在脏集里按键序重试，不另建待处理 backlog。压力资源缺失时不做该限制。
 fn resolve_levels(
     mut table: ResMut<ResidencyTable>,
     config: Res<ResidencyConfig>,
     mut stats: ResMut<ResidencyStats>,
     pressure: Option<Res<MemoryPressure>>,
     limit_override: Option<Res<MemorySoftLimitOverride>>,
+    queue_pressure: Option<Res<QueuePressure>>,
 ) {
     let tick = table.tick();
 
@@ -357,6 +364,10 @@ fn resolve_levels(
     let blocked = limit
         .zip(pressure.as_deref())
         .is_some_and(|(limit, p)| p.is_over(limit));
+    let queue_limit = config.max_queued_demands;
+    let queue_base = queue_pressure.as_deref().map(|p| p.queued);
+    // 同一 tick 多次放行的新增需求要一起计入，避免一次突发绕过限额。
+    let mut admitted_new = 0usize;
 
     // 消费本轮的有序集合。重试写入下一轮，不会在同一 tick 连降两档。
     for key in table.demand.take_dirty() {
@@ -364,7 +375,16 @@ fn resolve_levels(
             continue;
         };
         let from = slot.target();
-        let decision = resolve_slot(slot, tick, config.demote_grace_ticks, blocked);
+        let adds_queue_entry = upgrade_needs_queue_entry(slot);
+        let queue_blocked = queue_base.is_some_and(|queued| {
+            adds_queue_entry && queued.saturating_add(admitted_new) >= queue_limit
+        });
+        let decision = resolve_slot(
+            slot,
+            tick,
+            config.demote_grace_ticks,
+            blocked || queue_blocked,
+        );
         match decision {
             SlotDecision::Stable => {}
             SlotDecision::Blocked => {
@@ -375,6 +395,9 @@ fn resolve_levels(
                 table.demand.mark_dirty(&key);
             }
             SlotDecision::Change { to, retry } => {
+                if to > from && adds_queue_entry {
+                    admitted_new = admitted_new.saturating_add(1);
+                }
                 table.demand.set_target(&key, to, tick);
                 if retry {
                     table.demand.mark_dirty(&key);
@@ -391,6 +414,21 @@ fn resolve_levels(
     refresh_and_count(&mut table, &mut stats);
 }
 
+/// 这次档位变化是否会给流式层新增一个待处理队列项。
+///
+/// 引擎只依据槽位自身状态判断，不复制队列内容：
+/// - 待卸载复活（`target == None` 且 `reached != None`）走已有数据快路径，不占新增名额；
+/// - `target > reached` 表示当前目标还在队列/处理中，更新目标不会新增队列项；
+/// - 其余升级（如 `None -> Data` 或已到达后 `Data -> Render`）需要新增排队需求。
+fn upgrade_needs_queue_entry(slot: &ResidencySlot) -> bool {
+    let target = slot.target();
+    let reached = slot.reached();
+    if target == Residency::None && reached != Residency::None {
+        return false;
+    }
+    target <= reached
+}
+
 enum SlotDecision {
     Stable,
     Blocked,
@@ -399,6 +437,8 @@ enum SlotDecision {
 }
 
 /// 单槽只读决策，不写表、不发事件。只有脏槽需要计算精确的最高档位。
+///
+/// `blocked` 合并当前槽的内存与队列准入判断，降级与宽限期不受影响。
 fn resolve_slot(slot: &ResidencySlot, tick: u64, grace: u64, blocked: bool) -> SlotDecision {
     let desired = slot.desired();
     let target = slot.target();

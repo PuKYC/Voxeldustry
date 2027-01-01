@@ -33,7 +33,7 @@ impl Harness {
     fn with_grace(grace: u64) -> Self {
         Self::new(ResidencyConfig {
             demote_grace_ticks: grace,
-            memory_soft_limit: None,
+            ..ResidencyConfig::default()
         })
     }
 
@@ -42,6 +42,16 @@ impl Harness {
         Self::new(ResidencyConfig {
             demote_grace_ticks: grace,
             memory_soft_limit: limit,
+            ..ResidencyConfig::default()
+        })
+    }
+
+    /// 带队列准入限额的装配；[`QueuePressure`] 由各测试按需插入（缺失 = 不限制）。
+    fn with_queue_limit(grace: u64, limit: usize) -> Self {
+        Self::new(ResidencyConfig {
+            demote_grace_ticks: grace,
+            max_queued_demands: limit,
+            ..ResidencyConfig::default()
         })
     }
 
@@ -50,6 +60,13 @@ impl Harness {
         self.app
             .world_mut()
             .insert_resource(MemoryPressure::new(used, capacity));
+    }
+
+    /// 覆盖写入（或插入）本 tick 的真实队列深度快照。
+    fn set_queue(&mut self, queued: usize) {
+        self.app
+            .world_mut()
+            .insert_resource(QueuePressure::new(queued));
     }
 
     fn tick(&mut self) {
@@ -1162,6 +1179,185 @@ fn no_pressure_resource_keeps_upgrading() {
         }]
     );
     assert_eq!(harness.stats().deferred_upgrades, 0);
+}
+
+#[test]
+fn queue_pressure_defers_new_demands_then_resumes_in_key_order() {
+    let mut h = Harness::with_queue_limit(0, 2);
+    h.set_queue(2);
+    // 乱序创建，验证重试只看稳定键序。
+    h.spawn_real(83, pos_voxels(0, 0, 0));
+    h.spawn_real(81, pos_voxels(0, 0, 0));
+    h.spawn_real(82, pos_voxels(0, 0, 0));
+
+    h.tick();
+    assert!(h.take_changes().is_empty(), "低预算满额时不新增排队需求");
+    assert_eq!(h.stats().deferred_upgrades, 3);
+    for id in [81, 82, 83] {
+        assert_eq!(h.table().target(body(id), key(0, 0, 0)), Residency::None);
+    }
+
+    // 压力回落一格：只放行键序最前的 81，其余保持请求与目标不丢失。
+    h.set_queue(1);
+    h.tick();
+    assert_eq!(
+        h.take_changes(),
+        vec![ResidencyChanged {
+            body: body(81),
+            key: key(0, 0, 0),
+            from: Residency::None,
+            to: Residency::Data,
+        }]
+    );
+    assert_eq!(h.stats().deferred_upgrades, 5);
+
+    // 放行的需求进入真实队列，再次满额时剩余键继续按键序等待。
+    h.set_queue(2);
+    h.tick();
+    assert!(h.take_changes().is_empty());
+    assert_eq!(h.stats().deferred_upgrades, 7);
+
+    // 队列清空后剩余目标按稳定键序一次补齐。
+    h.set_queue(0);
+    h.tick();
+    assert_eq!(
+        h.take_changes(),
+        [
+            ResidencyChanged {
+                body: body(82),
+                key: key(0, 0, 0),
+                from: Residency::None,
+                to: Residency::Data,
+            },
+            ResidencyChanged {
+                body: body(83),
+                key: key(0, 0, 0),
+                from: Residency::None,
+                to: Residency::Data,
+            },
+        ]
+    );
+    assert_eq!(h.stats().deferred_upgrades, 7, "兑现本身不再计数");
+    for id in [81, 82, 83] {
+        assert_eq!(h.table().target(body(id), key(0, 0, 0)), Residency::Data);
+    }
+}
+
+#[test]
+fn queue_pressure_allows_queued_updates_without_blocking_new_demands() {
+    let mut h = Harness::with_queue_limit(0, 1);
+    {
+        let mut pins = h.app.world_mut().resource_mut::<PinRequests>();
+        pins.pin(1, 1, body(91), key(0, 0, 0), Residency::Data);
+    }
+    // 无压力源时先建立已排队目标 Data（reached 仍是 None）。
+    h.tick();
+    assert_eq!(h.take_changes().len(), 1);
+
+    h.set_queue(1);
+    {
+        let mut pins = h.app.world_mut().resource_mut::<PinRequests>();
+        pins.pin(1, 1, body(91), key(0, 0, 0), Residency::Render);
+        pins.pin(2, 1, body(92), key(0, 0, 0), Residency::Data);
+    }
+    h.tick();
+
+    // 已在队列中的 (body 91) 目标更新为 Render 不占新增名额；新键 92 被扣下。
+    assert_eq!(
+        h.take_changes(),
+        vec![ResidencyChanged {
+            body: body(91),
+            key: key(0, 0, 0),
+            from: Residency::Data,
+            to: Residency::Render,
+        }]
+    );
+    assert_eq!(h.stats().deferred_upgrades, 1);
+    assert_eq!(h.table().target(body(92), key(0, 0, 0)), Residency::None);
+}
+
+#[test]
+fn queue_pressure_does_not_block_demotion_or_pending_unload_revival() {
+    let mut h = Harness::with_queue_limit(0, 1);
+    {
+        let mut pins = h.app.world_mut().resource_mut::<PinRequests>();
+        pins.pin(7, 7, body(93), key(0, 0, 0), Residency::Render);
+    }
+    // 无压力源：先正常升到 Render 并汇报到达。
+    h.tick();
+    assert_eq!(h.take_changes().len(), 1);
+    h.send_reached(body(93), key(0, 0, 0), Residency::Render);
+    h.tick();
+    assert!(h.take_changes().is_empty());
+
+    // 队列满额时降档照常：Render -> Data -> None（reached 仍停在 Render）。
+    h.set_queue(99);
+    h.app
+        .world_mut()
+        .resource_mut::<PinRequests>()
+        .unpin_all(7, 7);
+    h.tick();
+    assert_eq!(
+        h.take_changes(),
+        vec![ResidencyChanged {
+            body: body(93),
+            key: key(0, 0, 0),
+            from: Residency::Render,
+            to: Residency::Data,
+        }]
+    );
+    h.tick();
+    assert_eq!(
+        h.take_changes(),
+        vec![ResidencyChanged {
+            body: body(93),
+            key: key(0, 0, 0),
+            from: Residency::Data,
+            to: Residency::None,
+        }]
+    );
+
+    // 待卸载复活（target None 而 reached 非 None）不被队列限额阻塞。
+    h.app.world_mut().resource_mut::<PinRequests>().pin(
+        8,
+        8,
+        body(93),
+        key(0, 0, 0),
+        Residency::Data,
+    );
+    h.tick();
+    assert_eq!(
+        h.take_changes(),
+        vec![ResidencyChanged {
+            body: body(93),
+            key: key(0, 0, 0),
+            from: Residency::None,
+            to: Residency::Data,
+        }]
+    );
+    assert_eq!(h.stats().deferred_upgrades, 0);
+}
+
+#[test]
+fn no_queue_pressure_resource_keeps_upgrading() {
+    // 配置了有限限额但缺少压力源资源：不改变独立引擎行为，照常立即升级。
+    let mut harness = Harness::with_queue_limit(0, 0);
+    harness.spawn_real(94, pos_voxels(0, 0, 0));
+
+    harness.tick();
+
+    assert_eq!(
+        harness.table().target(body(94), key(0, 0, 0)),
+        Residency::Data
+    );
+    assert_eq!(harness.take_changes().len(), 1);
+    assert_eq!(harness.stats().deferred_upgrades, 0);
+}
+
+#[test]
+fn default_queue_limit_is_finite() {
+    let limit = ResidencyConfig::default().max_queued_demands;
+    assert!(limit > 0 && limit < usize::MAX, "默认队列准入限额必须有限");
 }
 
 #[test]

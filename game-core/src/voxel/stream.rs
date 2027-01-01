@@ -62,6 +62,8 @@
 //!    暂存达到 `max_staged_chunks` 时，需要生成的请求留在队列里等容量释放
 //!    （不改写加载源、不发实体消息），已加载/已驻留/读失败路径照常推进。
 //! 4. [settle_chunks]：邻提案门 → 全序裁决 → realize 落体素 → 装容器 → 定稿。
+//! 5. [report_queue_pressure]：把 [DemandQueue] 的真实排队数覆盖写进
+//!    [QueuePressure]，供驻留层下一 tick 限制新增排队需求。
 //!
 //! ## 实体恢复
 //!
@@ -115,7 +117,7 @@ use game_engine::identity::{StableEntityIndex, StableIdAllocator};
 use game_engine::presentation::voxel::{extract_raw_halo, WrappedBlockCache, RAW_VOXELS};
 use game_engine::presentation::RenderTransform;
 use game_engine::residency::{
-    ChunkReached, GameTickSet, MemoryPressure, Residency, ResidencyChanged,
+    ChunkReached, GameTickSet, MemoryPressure, QueuePressure, Residency, ResidencyChanged,
 };
 use game_engine::save::EntityRecord;
 use game_engine::simulation::SimulationState;
@@ -462,6 +464,7 @@ impl Plugin for VoxelStreamPlugin {
             .init_resource::<StagedChunks>()
             .init_resource::<ProposalCache>()
             .init_resource::<MemoryPressure>()
+            .init_resource::<QueuePressure>()
             .add_message::<ChunkWillUnload>()
             .add_message::<ChunkEntities>()
             .add_systems(
@@ -472,6 +475,7 @@ impl Plugin for VoxelStreamPlugin {
                     release_pending_unloads,
                     advance_proposals,
                     settle_chunks,
+                    report_queue_pressure,
                 )
                     .chain()
                     .in_set(GameTickSet::Streaming),
@@ -603,6 +607,17 @@ fn defer_for_gate(gate: GenerateGate) -> Resolution {
 /// 本 tick 的值留给下一 tick 用；放在链首是为了让同 tick 后续系统也看到最新值。
 pub fn report_memory_pressure(interner: Res<VoxelInterner>, mut pressure: ResMut<MemoryPressure>) {
     *pressure = MemoryPressure::new(interner.inner().alive_nodes(), interner.capacity());
+}
+
+/// 把 [DemandQueue] 的真实排队数写进 [QueuePressure]（驻留层下一 tick 只读）。
+///
+/// 放在 Streaming 链尾，汇总本 tick 入队 / 结算 / 降档后的真实队列长度；
+/// 覆盖写而不是累加。只用于驻留层的新增需求准入，不截断已经排队的请求。
+pub fn report_queue_pressure(
+    wanted: Res<DemandQueue<(BodyKey, ChunkKey), Residency>>,
+    mut pressure: ResMut<QueuePressure>,
+) {
+    *pressure = QueuePressure::new(wanted.len());
 }
 
 /// 系统 1：把 [ResidencyChanged] 折成队列状态、渲染分组与真正的卸载。

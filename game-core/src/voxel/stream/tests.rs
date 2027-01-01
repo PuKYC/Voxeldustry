@@ -2256,3 +2256,32 @@ fn low_residency_budget_suppresses_prefetch_without_changing_settled_content() {
     assert!(harness.stats().residency.limit_hits > 0);
     assert!(harness.stats().residency.deferred > 0);
 }
+
+#[test]
+fn queue_pressure_mirrors_real_demand_queue_len() {
+    let mut harness = harness(vec![Answer::Pending]);
+    assert_eq!(
+        harness.app.world().resource::<QueuePressure>().queued,
+        0,
+        "空队列初始压力为零"
+    );
+
+    let key = chunk_key(0, 0, 0);
+    harness.upgrade(key);
+    harness.tick();
+    assert_eq!(harness.stats().queued, 1);
+    assert_eq!(
+        harness.app.world().resource::<QueuePressure>().queued,
+        1,
+        "驻留层读到的是真实 DemandQueue 长度"
+    );
+
+    harness.demote(key);
+    harness.tick();
+    assert_eq!(harness.stats().queued, 0);
+    assert_eq!(
+        harness.app.world().resource::<QueuePressure>().queued,
+        0,
+        "取消后压力随真实队列回落"
+    );
+}
