@@ -113,19 +113,6 @@ fn fixed_healthy(
     fixed_open(fault.as_deref(), state.as_deref(), gate.as_deref())
 }
 
-/// 仅新版宿主生效的固定步条件，用于不归属 `GameTickSet` 的流式过渡系统。
-///
-/// 旧宿主与只读会话没有 `SimulationState`，保持原流式行为不变。
-pub(crate) fn new_host_fixed_healthy(
-    state: Option<Res<SimulationState>>,
-    gate: Option<Res<AuthorityGate>>,
-) -> bool {
-    let Some(state) = state.as_deref() else {
-        return true;
-    };
-    fixed_open(None, Some(state), gate.as_deref())
-}
-
 fn post_healthy(
     fault: Option<Res<RuleFault>>,
     state: Option<Res<SimulationState>>,

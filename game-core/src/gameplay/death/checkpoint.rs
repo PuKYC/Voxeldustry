@@ -39,29 +39,6 @@ impl DeathCheckpoint {
         Ok(())
     }
 
-    pub(crate) fn validate_read_only(&self, world: &mut World) -> Result<(), String> {
-        if world
-            .query_filtered::<Entity, With<PendingDespawn>>()
-            .iter(world)
-            .next()
-            .is_some()
-        {
-            return Err("unexpected PendingDespawn in read-only destination".into());
-        }
-        let mut ids = BTreeSet::new();
-        let mut duplicates = Vec::new();
-        for (entity, id) in world.query::<(Entity, &StableEntityId)>().iter(world) {
-            if !ids.insert(id.0) {
-                duplicates.push(id.0);
-            }
-            let _ = entity;
-        }
-        if !duplicates.is_empty() {
-            return Err(format!("duplicate StableEntityId {}", duplicates[0]));
-        }
-        self.validate_subjects(&ids)
-    }
-
     pub(crate) fn capture(world: &mut World) -> Result<Self, String> {
         let ids = identities(world)?;
         let markers = world

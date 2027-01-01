@@ -205,51 +205,6 @@ impl ActorCheckpoint {
         Ok(())
     }
 
-    /// 只读静态校验：结构、计时器、引用和实体次序；不安装 Actor 运行时或资源。
-    pub(crate) fn validate_read_only(&self, world: &World) -> Result<(), String> {
-        let has_instance = world
-            .iter_entities()
-            .any(|entity| entity.get::<ActorInstance>().is_some());
-        let Some(parts) = &self.parts else {
-            if !self.inputs.is_empty() {
-                return Err("Actor inputs without runtime".into());
-            }
-            if has_instance {
-                return Err("unexpected ActorInstance in destination".into());
-            }
-            return Ok(());
-        };
-        if has_instance {
-            return Err("unexpected ActorInstance in destination".into());
-        }
-        let mut shells = HashMap::new();
-        let mut subject_ids = BTreeSet::new();
-        for entity in world.iter_entities() {
-            if let Some(id) = entity.get::<StableEntityId>() {
-                if shells.insert(*id, entity.id()).is_some() {
-                    return Err(format!("duplicate StableEntityId {}", id.0));
-                }
-                subject_ids.insert(id.0);
-            }
-        }
-        self.validate_subjects(&subject_ids)?;
-        let mapped: Vec<Entity> = parts
-            .entities
-            .iter()
-            .map(|item| {
-                shells
-                    .get(&item.entity)
-                    .copied()
-                    .ok_or_else(|| format!("missing destination StableEntityId {}", item.entity.0))
-            })
-            .collect::<Result<_, _>>()?;
-        // 上游 capture 按 Entity 升序导出。重排可能改变跨角色发布次序。
-        if !mapped.is_sorted_by_key(|entity| *entity) {
-            return Err("destination Actor entity order differs from checkpoint".into());
-        }
-        Ok(())
-    }
-
     /// 目标须已安装同一运行时并按源 Entity 相对次序建壳，不能预先 attach。
     pub fn restore(self, world: &mut World) -> Result<(), String> {
         let Some(parts) = self.parts else {

@@ -2,7 +2,6 @@
 //! 急切生成的 demo 保留原来的落地演示。只读会话只有视图，不创建角色。
 
 use bevy::prelude::*;
-use game_engine::body_key::BodyKey;
 use game_engine::identity::{StableEntityIndex, StableIdWorldExt};
 use game_engine::residency::{BodyRef, Observer};
 use game_engine::voxel::VoxVolume;

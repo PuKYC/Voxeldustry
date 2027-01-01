@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use game_engine::identity::{StableIdPlugin, StableIdWorldExt};
 use game_engine::presentation::voxel::raw_halo_has_solid_interior;
 use game_engine::residency::ChunkAnchor;
-use game_engine::save::{EntityRecord, Persist, PersistComponent, StableTypeId};
+use game_engine::save::{export_chunk, EntityRecord, Persist, PersistComponent, StableTypeId};
 use game_engine::streaming::{ChunkRecord, ChunkStore, StoreLookup};
 use game_engine::voxel::{
     chunk_content_hash, chunk_key, MaxDepth, VoxOpsBulkWrite, VoxOpsRead, CHUNK_DEPTH,
