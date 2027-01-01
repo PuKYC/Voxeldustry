@@ -580,6 +580,199 @@ fn budget_limits_resolves_per_tick() {
 }
 
 #[test]
+fn staged_cap_bounds_backlog_and_resumes_after_release() {
+    let keys: Vec<_> = (0..6).map(|i| chunk_key(20 + i, 0, 0)).collect();
+    let mut harness = harness(vec![Answer::Miss]);
+    {
+        let mut config = harness.app.world_mut().resource_mut::<VoxelStreamConfig>();
+        config.max_resolve_per_tick = 4;
+        config.max_staged_chunks = 2;
+    }
+    for &key in &keys {
+        harness.upgrade(key);
+    }
+
+    harness.tick();
+    assert_eq!(harness.stats().staged, 2, "达到上限后不得继续暂存");
+    assert_eq!(harness.stats().proposed, 2);
+    assert_eq!(
+        harness.stats().queued,
+        keys.len(),
+        "被上限延后的请求必须保留在队列里"
+    );
+    assert!(harness.reached().is_empty(), "新暂存块要到下一 tick 才结算");
+
+    let mut reached = Vec::new();
+    for _ in 0..12 {
+        harness.tick();
+        assert!(
+            harness.stats().staged <= 2,
+            "任何 tick 都不得超过 max_staged_chunks"
+        );
+        reached.extend(harness.reached());
+        if harness.stats().queued == 0 && harness.stats().staged == 0 {
+            break;
+        }
+    }
+
+    assert_eq!(harness.stats().staged, 0);
+    assert_eq!(harness.stats().queued, 0);
+    assert_eq!(harness.stats().generated, keys.len() as u64);
+    assert_eq!(harness.stats().proposed, keys.len() as u64);
+    assert_eq!(reached.len(), keys.len(), "每个请求最终都必须推进");
+    for &key in &keys {
+        assert!(
+            reached.iter().any(|message| message.key == key),
+            "请求不得丢失：{key:?}"
+        );
+        assert!(harness.volume().contains_chunk(&key));
+    }
+}
+
+#[test]
+fn staged_cap_released_by_demote_advances_remaining_requests() {
+    let first = chunk_key(3, 1, 3);
+    let second = chunk_key(4, 1, 3);
+    let mut harness = harness(vec![Answer::Miss]);
+    harness
+        .app
+        .world_mut()
+        .resource_mut::<VoxelStreamConfig>()
+        .max_staged_chunks = 1;
+    harness.upgrade(first);
+    harness.upgrade(second);
+
+    harness.tick();
+    assert_eq!(harness.stats().staged, 1);
+    assert_eq!(harness.stats().proposed, 1);
+    assert_eq!(harness.stats().queued, 2);
+    assert!(harness.reached().is_empty());
+
+    harness.demote(first);
+    harness.tick();
+    assert_eq!(harness.stats().staged, 1, "降档释放名额后应暂存下一块");
+    assert_eq!(harness.stats().proposed, 2);
+    assert_eq!(harness.stats().queued, 1, "第二块留在队列直到结算");
+    assert!(harness.reached().is_empty());
+
+    harness.tick();
+    let reached = harness.reached();
+    assert_eq!(reached.len(), 1);
+    assert_eq!(reached[0].key, second);
+    assert!(!harness.volume().contains_chunk(&first));
+    assert!(harness.volume().contains_chunk(&second));
+    assert_eq!(harness.stats().queued, 0);
+    assert_eq!(harness.stats().staged, 0);
+}
+
+#[test]
+fn staged_cap_does_not_block_loaded_or_error_paths() {
+    let first = chunk_key(1, 2, 0);
+    let second = chunk_key(2, 2, 0);
+    let third = chunk_key(3, 2, 0);
+    let (second_bytes, second_hash) = generated_bytes(second);
+    let (third_bytes, third_hash) = generated_bytes(third);
+    let mut harness = harness(vec![
+        Answer::Miss,
+        Answer::Hit(Some(second_bytes)),
+        Answer::Failed("disk".to_string()),
+        Answer::Hit(Some(third_bytes)),
+    ]);
+    harness
+        .app
+        .world_mut()
+        .resource_mut::<VoxelStreamConfig>()
+        .max_staged_chunks = 1;
+    harness.upgrade(first);
+    harness.upgrade(second);
+    harness.upgrade(third);
+
+    harness.tick();
+    let reached = harness.reached();
+    assert_eq!(reached.len(), 1);
+    assert_eq!(reached[0].key, second, "暂存满额时已加载路径仍应完成");
+    assert!(harness.volume().contains_chunk(&second));
+    assert_eq!(harness.content_hash(&second), second_hash);
+    assert_eq!(harness.stats().loaded_from_store, 1);
+    assert_eq!(harness.stats().staged, 1);
+    assert_eq!(harness.stats().queued, 2, "失败请求保留待重试，首块待结算");
+    assert!(harness
+        .app
+        .world()
+        .resource::<ReadFailures>()
+        .0
+        .contains_key(&(harness.body, third)));
+    assert!(!harness.volume().contains_chunk(&third), "读失败不得生成");
+
+    assert!(retry_chunk_read(
+        harness.app.world_mut(),
+        harness.body,
+        third
+    ));
+    harness.tick();
+    let reached = harness.reached();
+    assert_eq!(reached.len(), 2);
+    assert!(reached.iter().any(|message| message.key == first));
+    assert!(reached.iter().any(|message| message.key == third));
+    assert!(harness.volume().contains_chunk(&third));
+    assert_eq!(harness.content_hash(&third), third_hash);
+    assert_eq!(harness.stats().loaded_from_store, 2);
+    assert_eq!(harness.stats().generated, 1);
+    assert_eq!(harness.stats().queued, 0);
+    assert_eq!(harness.stats().staged, 0);
+}
+
+#[test]
+fn staged_cap_defers_entity_only_record_without_premature_restore() {
+    let first = chunk_key(5, 2, 0);
+    let second = chunk_key(6, 2, 0);
+    let entity = EntityRecord {
+        stable_entity_id: 9,
+        stable_type_id: 12,
+        payload: vec![4, 5, 6],
+    };
+    let record = ChunkRecord {
+        generator_version: 1,
+        content: None,
+        proposals: Vec::new(),
+        entities: vec![entity.clone()],
+    };
+    let mut harness = harness(vec![Answer::Miss, Answer::Record(record)]);
+    harness
+        .app
+        .world_mut()
+        .resource_mut::<VoxelStreamConfig>()
+        .max_staged_chunks = 1;
+    harness.upgrade(first);
+    harness.upgrade(second);
+
+    harness.tick();
+    assert!(
+        harness.chunk_entities().is_empty(),
+        "暂存满额时仅实体记录不得先提交或恢复实体"
+    );
+    harness.tick();
+    assert!(
+        harness.chunk_entities().is_empty(),
+        "下一 tick 结算释放名额但尚未生成时仍不得恢复实体"
+    );
+    assert_eq!(harness.stats().staged, 0, "首块已结算释放暂存名额");
+    assert_eq!(harness.stats().queued, 1);
+
+    harness.tick();
+    let entities = harness.chunk_entities();
+    assert_eq!(entities.len(), 1);
+    assert_eq!(entities[0].key, second);
+    assert_eq!(entities[0].entities, vec![entity]);
+
+    harness.tick();
+    assert!(harness.chunk_entities().is_empty(), "实体不得重复恢复");
+    assert!(harness.volume().contains_chunk(&second));
+    assert_eq!(harness.stats().generated, 2);
+    assert_eq!(harness.stats().queued, 0);
+}
+
+#[test]
 fn upgrade_after_unload_regenerates_identically() {
     let key = chunk_key(8, 0, 8);
     let (_, expected) = generated_bytes(key);

@@ -50,7 +50,8 @@
 //!    [ChunkWillUnload]；安装 `CompiledStreamSlot` 后此步跳过，由 `Last` 的
 //!    编译流式批次系统统一保存/释放。
 //! 3. [advance_proposals]（`DemandQueue` 键序，每 tick 最多
-//!    [VoxelStreamConfig::max_resolve_per_tick] 个）：调用方选定加载源后经统一
+//!    [VoxelStreamConfig::max_resolve_per_tick] 个，暂存积压受
+//!    [VoxelStreamConfig::max_staged_chunks] 限制）：调用方选定加载源后经统一
 //!    `StreamProvider` 接口查询/生成：编译流式只从 [UnloadedVoxelEdits] 取内容
 //!    （成功安装并 `commit` 后才移除）；未安装适配器时查询 [ChunkPersistence]
 //!    （默认 NoStore）。`Hit` 且有整块内容且版本匹配 → 装树；`Hit` 无内容
@@ -58,6 +59,8 @@
 //!    真正跑 [WorldGenerator]；`Pending` → 留在队列，下一 tick 再问；
 //!    `Corrupt` / `Failed`（损坏、读失败/超时、版本不匹配）→ 留在队列并记入
 //!    [ReadFailures]，**阻止生成与覆盖**，直到显式调用 [retry_chunk_read]。
+//!    暂存达到 `max_staged_chunks` 时，需要生成的请求留在队列里等容量释放
+//!    （不改写加载源、不发实体消息），已加载/已驻留/读失败路径照常推进。
 //! 4. [settle_chunks]：邻提案门 → 全序裁决 → realize 落体素 → 装容器 → 定稿。
 //!
 //! ## 实体恢复
@@ -145,6 +148,16 @@ pub struct VoxelStreamConfig {
     /// 每 tick 最多结算多少个排队区块（`Pending` 也占一个名额，
     /// 避免队首被存档卡住时饿死后面的块）。
     pub max_resolve_per_tick: usize,
+    /// [StagedChunks] 允许滞留的最大区块数，限制生成提案的速度快于
+    /// [settle_chunks] 结算时形成的积压。**不是**整体内存字节上限——只统计
+    /// 已暂存块的数量，树节点与提案记录另有各自预算管理。
+    ///
+    /// 达到上限时只延后需要生成/暂存的请求：请求仍留在 [`DemandQueue`] 中，
+    /// 不提交、不丢失，容量释放后下一 tick 继续推进；已加载、已驻留与读取
+    /// 失败诊断路径不占暂存名额，仍照常处理，避免被暂存积压阻塞。
+    /// 默认值与默认 [`Self::max_resolve_per_tick`]（8）的两段流水线适配：
+    /// 新暂存块要到下一 tick 才能结算，故默认留出两倍预算（16）。
+    pub max_staged_chunks: usize,
     /// 生成器版本（按块记录在 [ChunkRecord](game_engine::streaming::voxel::ChunkRecord) 里）。
     ///
     /// 读路径用它做运行期过滤：`Hit` 且 `content = Some` 的记录版本与这里不一致时，
@@ -171,6 +184,7 @@ impl Default for VoxelStreamConfig {
     fn default() -> Self {
         Self {
             max_resolve_per_tick: 8,
+            max_staged_chunks: 16,
             generator_version: 1,
             max_neighbour_prefetch_items: 64,
             max_proposal_cache_bytes: 1024 * 1024,
@@ -604,8 +618,19 @@ pub fn advance_proposals(
     };
 
     for (pair, level) in keys {
-        match resolve_request(&mut io, pair, level, &mut source, Some(&mut entities_out)) {
+        // 暂存满额时仍允许解析已驻留 / 已加载 / 读失败等不占暂存名额的路径；
+        // 只有真正需要生成（暂存）的请求延后并留在队列里等待容量释放。
+        let allow_generate = io.staging.staged.0.len() < config.max_staged_chunks;
+        match resolve_request(
+            &mut io,
+            pair,
+            level,
+            &mut source,
+            Some(&mut entities_out),
+            allow_generate,
+        ) {
             Resolution::Pending => pending_count += 1,
+            Resolution::Deferred => {}
             Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
             Resolution::Generate => {
                 stage_chunk(&mut io, pair, &world, config.max_proposal_cache_bytes)
@@ -641,11 +666,16 @@ pub fn advance_proposals(
 // 只在调用方修改队列。已驻留的块只补发完成消息，不计入存档命中。
 enum Resolution {
     Pending,
+    /// 需要生成但暂存已达到上限：请求留在队列里，容量释放后重试。
+    Deferred,
     Drop,
     Generate,
     Resident(Option<Vec<u8>>),
     Loaded(Option<Vec<u8>>),
-    Blocked { path: PathBuf, reason: String },
+    Blocked {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 /// 调用方选定加载源后，`resolve_request` 只经这个统一接口读取。
@@ -734,6 +764,7 @@ fn resolve_request(
     level: Residency,
     provider: &mut impl StreamProvider<(BodyKey, ChunkKey), Output = ChunkRecord>,
     entities_out: Option<&mut MessageWriter<ChunkEntities>>,
+    allow_generate: bool,
 ) -> Resolution {
     let (body, key) = pair;
 
@@ -752,6 +783,7 @@ fn resolve_request(
     }
     let record = match provider.load(pair) {
         LoadResult::Pending => return Resolution::Pending,
+        LoadResult::Miss if !allow_generate => return Resolution::Deferred,
         LoadResult::Miss => return Resolution::Generate,
         LoadResult::Corrupt { path, reason } | LoadResult::Failed { path, reason } => {
             return Resolution::Blocked { path, reason };
@@ -759,6 +791,11 @@ fn resolve_request(
         LoadResult::Hit(record) => record,
     };
     let Some(bytes) = record.content else {
+        // 仅实体记录也走生成并占暂存名额：延后时不能先提交或发实体消息，
+        // 否则容量释放前降档/重试会丢记录或重复恢复实体。
+        if !allow_generate {
+            return Resolution::Deferred;
+        }
         provider.commit(pair);
         // 仅实体记录（content = None）：地形按当前生成器生成，但实体记录必须恢复，
         // 不能在进生成路径时静默丢掉。
