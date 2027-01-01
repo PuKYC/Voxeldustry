@@ -16,8 +16,6 @@ const STOP_TIMEOUT_MS := 45000
 const SAVE_TIMEOUT_MS := 45000
 const MIN_SAVED_TICK := 30
 const HUNGER_ALIASES := ["hunger_current", "hunger_max"]
-const SNAPSHOT_MAGIC := "VXSNAP01"
-const SNAPSHOT_VERSION := 3
 const SAVE_PATH := "user://compiled_survival_snapshot_test.save"
 const CONTENT_ROOT := "user://compiled_survival_content_test"
 const CONTENT_PACKAGE := "user://compiled_survival_content_test/probe"
@@ -525,14 +523,17 @@ func _valid_snapshot(bytes: PackedByteArray, label: String) -> bool:
 			label, parsed.get("error", "?")])
 	var global: PackedByteArray = parsed.get("global", PackedByteArray())
 	var magic_ok := global.size() >= 18 \
-		and global.slice(0, 8).get_string_from_ascii() == SNAPSHOT_MAGIC
+		and global.slice(0, 8).get_string_from_ascii() == String(
+			WORLD_SAVE.get_contract()["snapshot_magic"])
 	var version := -1
 	if global.size() >= 10:
 		version = int(global[8]) | (int(global[9]) << 8)
 	var chunks: Array = parsed.get("chunks", [])
-	return _check(magic_ok and version == SNAPSHOT_VERSION,
+	return _check(magic_ok and version == int(
+			WORLD_SAVE.get_contract()["snapshot_version"]),
 		"%s is VXWORLD1 package with v%d snapshot (%d bytes, %d chunks)" % [
-			label, SNAPSHOT_VERSION, bytes.size(), chunks.size()])
+			label, int(WORLD_SAVE.get_contract()["snapshot_version"]),
+			bytes.size(), chunks.size()])
 
 
 func _snapshot_tick(bytes: PackedByteArray) -> int:

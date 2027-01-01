@@ -86,6 +86,18 @@ func _initialize() -> void:
 
 func _run() -> void:
 	var base := "user://launcher-check-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+	var contract: Dictionary = WORLD_SAVE.get_contract()
+	if not bool(contract.get("ok", false)):
+		check(not ClassDB.class_exists(&"BevyAppManager")
+			and OS.get_environment("VOX_REQUIRE_SAVE_CONTRACT") != "1",
+			"loaded extension must expose the save contract: %s" % contract.get("error", ""))
+		_check_contract_unavailable(contract)
+		_check_main_entry()
+		_check_development_mode(base)
+		await _check_world_game(base)
+		_finish(base)
+		return
+	check(contract.is_read_only(), "save contract is immutable")
 	var save_root := base.path_join("worlds")
 	var existing_package := _write_save(save_root.path_join("Existing.save"),
 		_snapshot_bytes(7), [PackedByteArray([10, 20, 30]), PackedByteArray([40, 50])])
@@ -106,11 +118,33 @@ func _run() -> void:
 	_check_world_save(base)
 	await _check_world_game(base)
 	await _check_mobile(base)
+	_finish(base)
+
+
+func _finish(base: String) -> void:
 	_remove_dir(base)
 	for failure in failures:
 		push_error(failure)
 	print("world_launcher_check: %d failures" % failures.size())
 	quit(0 if failures.is_empty() else 1)
+
+
+func _check_contract_unavailable(contract: Dictionary) -> void:
+	check(not bool(contract.get("ok", true))
+		and int(contract.get("error_code", OK)) == ERR_UNAVAILABLE,
+		"missing extension contract reports ERR_UNAVAILABLE")
+	var path := "user://contract-unavailable.save"
+	for result in [
+		WORLD_SAVE.parse_package(PackedByteArray([1])),
+		WORLD_SAVE.build_package(PackedByteArray([1]), []),
+		WORLD_SAVE.write_package(path, PackedByteArray([1])),
+		WORLD_SAVE.read_package(path),
+	]:
+		check(not bool(result.get("ok", true))
+			and int(result.get("error_code", OK)) == ERR_UNAVAILABLE,
+			"world_save reports ERR_UNAVAILABLE without extension")
+	check(not FileAccess.file_exists(path),
+		"unavailable contract never writes a save file")
 
 
 func _write_file(path: String, data: PackedByteArray) -> bool:
@@ -125,10 +159,13 @@ func _write_file(path: String, data: PackedByteArray) -> bool:
 	return true
 
 
-func _snapshot_bytes(tick: int, version: int = 3) -> PackedByteArray:
+func _snapshot_bytes(tick: int, version: int = -1) -> PackedByteArray:
+	var contract := WORLD_SAVE.get_contract()
+	if version < 0:
+		version = int(contract["snapshot_version"])
 	var bytes := PackedByteArray()
 	bytes.resize(18)
-	var magic := "VXSNAP01".to_ascii_buffer()
+	var magic := String(contract["snapshot_magic"]).to_ascii_buffer()
 	for index in 8:
 		bytes[index] = magic[index]
 	bytes[8] = version & 0xFF
@@ -147,7 +184,7 @@ func _append_u32_le(bytes: PackedByteArray, value: int) -> void:
 
 func _package_bytes(global_snapshot: PackedByteArray, chunks: Array) -> PackedByteArray:
 	var out := PackedByteArray()
-	out.append_array("VXWORLD1".to_ascii_buffer())
+	out.append_array(String(WORLD_SAVE.get_contract()["package_magic"]).to_ascii_buffer())
 	_append_u32_le(out, global_snapshot.size())
 	out.append_array(global_snapshot)
 	_append_u32_le(out, chunks.size())
@@ -522,16 +559,17 @@ func _check_world_save(base: String) -> void:
 	check(not bool(WORLD_SAVE.parse_package(truncated).get("ok", false)),
 		"truncated package is rejected")
 	check(not bool(WORLD_SAVE.parse_package(
-		_package_bytes(_snapshot_bytes(1, 2), [chunk_a])).get("ok", false)),
-		"non-v3 global snapshot is rejected")
+		_package_bytes(_snapshot_bytes(
+			1, int(WORLD_SAVE.get_contract()["snapshot_version"]) + 1), [chunk_a])).get("ok", false)),
+		"non-current global snapshot is rejected")
 	var oversized_chunk := PackedByteArray()
-	oversized_chunk.resize(WORLD_SAVE.MAX_CHUNK_BYTES + 1)
+	oversized_chunk.resize(int(WORLD_SAVE.get_contract()["max_chunk_bytes"]) + 1)
 	check(not bool(WORLD_SAVE.build_package(global_one, [oversized_chunk]).get("ok", false)),
 		"chunk over 1 MiB is rejected")
 	check(not bool(WORLD_SAVE.build_package(global_one, [PackedByteArray()]).get("ok", false)),
 		"empty chunk is rejected")
 	var oversized_global := PackedByteArray()
-	oversized_global.resize(WORLD_SAVE.MAX_GLOBAL_BYTES + 1)
+	oversized_global.resize(int(WORLD_SAVE.get_contract()["max_global_bytes"]) + 1)
 	check(not bool(WORLD_SAVE.build_package(oversized_global, []).get("ok", false)),
 		"global snapshot over 1 MiB is rejected")
 	check(not bool(WORLD_SAVE.write_package("res://bad.save", package_two).get("ok", false))

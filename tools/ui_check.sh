@@ -63,7 +63,11 @@ run_test presentation_access_test.gd
 run_test payload_codec_test.gd
 run_test voxel_group_test.gd
 run_test param_panel_check.gd
-run_test world_launcher_check.gd
+if [ "${1:-}" = "--snapshot" ]; then
+    VOX_REQUIRE_SAVE_CONTRACT=1 run_test world_launcher_check.gd
+else
+    run_test world_launcher_check.gd
+fi
 
 # 可选：真实场景集成探针（需要 godot-project/bin/debug 下已构建 GDExtension，会启动 Bevy 后端）。
 if [ "${1:-}" = "--gameplay" ]; then

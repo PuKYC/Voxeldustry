@@ -6,16 +6,11 @@ extends RefCounted
 ## 磁盘上 `<path>` 保存原子替换的 JSON 清单（全局快照 + 区块 SHA256），
 ## `<path>.chunks/` 按内容哈希保存区块文件。读写均执行严格大小/数量/哈希校验。
 
-const PACKAGE_MAGIC := "VXWORLD1"
-const SNAPSHOT_MAGIC := "VXSNAP01"
-const SNAPSHOT_VERSION := 3
 const MANIFEST_FORMAT := 1
-const MAX_PACKAGE_BYTES := 68 * 1024 * 1024
-const MAX_CHUNKS := 65536
-const MAX_CHUNK_BYTES := 1024 * 1024
-const MAX_GLOBAL_BYTES := 1024 * 1024
 ## 清单包含最多 65536 个哈希与 base64 全局快照；8 MiB 足够容纳合法清单。
 const MAX_MANIFEST_BYTES := 8 * 1024 * 1024
+## Rust 契约成功读取后一次性缓存；失败不缓存，缺扩展统一报告 ERR_UNAVAILABLE。
+static var _contract_cache: Dictionary = {}
 
 
 static func is_safe_save_path(path: String) -> bool:
@@ -27,8 +22,48 @@ static func chunk_directory(path: String) -> String:
 	return path + ".chunks"
 
 
+## Rust 经 GDExtension 暴露的存档协议契约；返回只读缓存字典。
+static func get_contract() -> Dictionary:
+	if not _contract_cache.is_empty():
+		return _contract_cache
+	if not ClassDB.class_exists(&"BevyAppManager") \
+			or not ClassDB.class_has_method(
+				&"BevyAppManager", &"get_world_save_contract"):
+		return _failure("缺少 BevyAppManager 扩展的存档协议契约入口。", ERR_UNAVAILABLE)
+	var raw: Variant = ClassDB.class_call_static(
+		&"BevyAppManager", &"get_world_save_contract")
+	if not (raw is Dictionary):
+		return _failure("BevyAppManager 扩展未返回有效的存档协议契约。", ERR_UNAVAILABLE)
+	var source: Dictionary = raw
+	var package_magic: Variant = source.get("package_magic")
+	var snapshot_magic: Variant = source.get("snapshot_magic")
+	var snapshot_version: Variant = source.get("snapshot_version")
+	var max_package: Variant = source.get("max_package_bytes")
+	var max_chunks: Variant = source.get("max_chunks")
+	var max_chunk: Variant = source.get("max_chunk_bytes")
+	var max_global: Variant = source.get("max_global_bytes")
+	if not (package_magic is String) or not (snapshot_magic is String) \
+			or typeof(snapshot_version) != TYPE_INT \
+			or typeof(max_package) != TYPE_INT or typeof(max_chunks) != TYPE_INT \
+			or typeof(max_chunk) != TYPE_INT or typeof(max_global) != TYPE_INT:
+		return _failure("扩展存档协议契约字段无效。", ERR_UNAVAILABLE)
+	var package_magic_text: String = package_magic
+	var snapshot_magic_text: String = snapshot_magic
+	if package_magic_text.length() != 8 or snapshot_magic_text.length() != 8 \
+			or int(snapshot_version) < 0 or int(max_package) <= 0 \
+			or int(max_chunks) <= 0 or int(max_chunk) <= 0 or int(max_global) <= 0:
+		return _failure("扩展存档协议契约取值无效。", ERR_UNAVAILABLE)
+	source["ok"] = true
+	source.make_read_only()
+	_contract_cache = source
+	return _contract_cache
+
+
 ## 把完整包增量写入磁盘。失败时不替换旧清单、不清理旧区块。
 static func write_package(path: String, data: PackedByteArray) -> Dictionary:
+	var c := get_contract()
+	if not bool(c.get("ok", false)):
+		return c
 	if not is_safe_save_path(path):
 		return _failure("存档路径必须位于 user:// 下。", ERR_INVALID_PARAMETER)
 	var parsed := parse_package(data)
@@ -88,8 +123,15 @@ static func write_package(path: String, data: PackedByteArray) -> Dictionary:
 
 ## 读取清单、校验所有区块与限额，并重组完整包字节。损坏一律拒绝。
 static func read_package(path: String) -> Dictionary:
+	var c := get_contract()
+	if not bool(c.get("ok", false)):
+		return c
 	if not is_safe_save_path(path):
 		return _failure("存档路径必须位于 user:// 下。", ERR_INVALID_PARAMETER)
+	var max_global: int = c["max_global_bytes"]
+	var max_chunks: int = c["max_chunks"]
+	var max_package: int = c["max_package_bytes"]
+	var max_chunk: int = c["max_chunk_bytes"]
 	var file := FileAccess.open(path, FileAccess.READ)
 	if file == null:
 		return _failure("无法打开存档文件。", FileAccess.get_open_error())
@@ -126,8 +168,8 @@ static func read_package(path: String) -> Dictionary:
 	if not _is_hash_name(global_hash):
 		return _failure("存档清单全局哈希无效。", ERR_FILE_CORRUPT)
 	var global_snapshot := Marshalls.base64_to_raw(global_b64)
-	if global_snapshot.is_empty() or global_snapshot.size() > MAX_GLOBAL_BYTES:
-		return _failure("全局快照为空或超过大小上限（%d 字节）。" % MAX_GLOBAL_BYTES,
+	if global_snapshot.is_empty() or global_snapshot.size() > max_global:
+		return _failure("全局快照为空或超过大小上限（%d 字节）。" % max_global,
 			ERR_FILE_CORRUPT)
 	if Marshalls.raw_to_base64(global_snapshot) != global_b64:
 		return _failure("全局快照编码损坏。", ERR_FILE_CORRUPT)
@@ -138,14 +180,14 @@ static func read_package(path: String) -> Dictionary:
 		return _failure("全局快照校验和不匹配。", ERR_FILE_CORRUPT)
 
 	var raw_hashes: Array = chunks_value
-	if raw_hashes.size() > MAX_CHUNKS:
-		return _failure("存档区块数量超过上限（%d）。" % MAX_CHUNKS,
+	if raw_hashes.size() > max_chunks:
+		return _failure("存档区块数量超过上限（%d）。" % max_chunks,
 			ERR_FILE_CORRUPT)
 	var chunks_dir := chunk_directory(path)
 	var chunks: Array = []
 	var total_bytes := 8 + 4 + global_snapshot.size() + 4
-	if total_bytes > MAX_PACKAGE_BYTES:
-		return _failure("存档包超过大小上限（%d 字节）。" % MAX_PACKAGE_BYTES,
+	if total_bytes > max_package:
+		return _failure("存档包超过大小上限（%d 字节）。" % max_package,
 			ERR_FILE_CORRUPT)
 	for raw_hash in raw_hashes:
 		if not (raw_hash is String):
@@ -158,14 +200,14 @@ static func read_package(path: String) -> Dictionary:
 		if chunk_file == null:
 			return _failure("存档区块缺失或无法读取。", ERR_FILE_CORRUPT)
 		var chunk_length := chunk_file.get_length()
-		if chunk_length <= 0 or chunk_length > MAX_CHUNK_BYTES:
+		if chunk_length <= 0 or chunk_length > max_chunk:
 			chunk_file.close()
-			return _failure("存档区块为空或超过大小上限（%d 字节）。" % MAX_CHUNK_BYTES,
+			return _failure("存档区块为空或超过大小上限（%d 字节）。" % max_chunk,
 				ERR_FILE_CORRUPT)
 		total_bytes += 4 + chunk_length
-		if total_bytes > MAX_PACKAGE_BYTES:
+		if total_bytes > max_package:
 			chunk_file.close()
-			return _failure("存档包超过大小上限（%d 字节）。" % MAX_PACKAGE_BYTES,
+			return _failure("存档包超过大小上限（%d 字节）。" % max_package,
 				ERR_FILE_CORRUPT)
 		var chunk_bytes := chunk_file.get_buffer(int(chunk_length))
 		chunk_file.close()
@@ -180,28 +222,35 @@ static func read_package(path: String) -> Dictionary:
 
 ## 把全局快照与有序区块编码成完整包；执行与读取相同的严格限额检查。
 static func build_package(global_snapshot: PackedByteArray, chunks: Array) -> Dictionary:
+	var c := get_contract()
+	if not bool(c.get("ok", false)):
+		return c
+	var package_magic: String = c["package_magic"]
+	var max_chunks: int = c["max_chunks"]
+	var max_chunk: int = c["max_chunk_bytes"]
+	var max_package: int = c["max_package_bytes"]
 	if not _valid_snapshot(global_snapshot):
 		return _failure("全局快照格式无效或超过大小上限。", ERR_FILE_CORRUPT)
-	if chunks.size() > MAX_CHUNKS:
-		return _failure("存档区块数量超过上限（%d）。" % MAX_CHUNKS,
+	if chunks.size() > max_chunks:
+		return _failure("存档区块数量超过上限（%d）。" % max_chunks,
 			ERR_FILE_CORRUPT)
 	var total := 8 + 4 + global_snapshot.size() + 4
 	for raw_chunk in chunks:
 		if not (raw_chunk is PackedByteArray):
 			return _failure("存档区块格式无效。", ERR_FILE_CORRUPT)
 		var chunk: PackedByteArray = raw_chunk
-		if chunk.is_empty() or chunk.size() > MAX_CHUNK_BYTES:
-			return _failure("存档区块为空或超过大小上限（%d 字节）。" % MAX_CHUNK_BYTES,
+		if chunk.is_empty() or chunk.size() > max_chunk:
+			return _failure("存档区块为空或超过大小上限（%d 字节）。" % max_chunk,
 				ERR_FILE_CORRUPT)
 		total += 4 + chunk.size()
-		if total > MAX_PACKAGE_BYTES:
-			return _failure("存档包超过大小上限（%d 字节）。" % MAX_PACKAGE_BYTES,
+		if total > max_package:
+			return _failure("存档包超过大小上限（%d 字节）。" % max_package,
 				ERR_FILE_CORRUPT)
-	if total > MAX_PACKAGE_BYTES:
-		return _failure("存档包超过大小上限（%d 字节）。" % MAX_PACKAGE_BYTES,
+	if total > max_package:
+		return _failure("存档包超过大小上限（%d 字节）。" % max_package,
 			ERR_FILE_CORRUPT)
 	var out := PackedByteArray()
-	out.append_array(PACKAGE_MAGIC.to_ascii_buffer())
+	out.append_array(package_magic.to_ascii_buffer())
 	_append_u32_le(out, global_snapshot.size())
 	out.append_array(global_snapshot)
 	_append_u32_le(out, chunks.size())
@@ -214,20 +263,28 @@ static func build_package(global_snapshot: PackedByteArray, chunks: Array) -> Di
 
 ## 解析并校验完整包，只拆成全局快照与区块列表（不访问磁盘）。
 static func parse_package(data: PackedByteArray) -> Dictionary:
+	var c := get_contract()
+	if not bool(c.get("ok", false)):
+		return c
+	var package_magic: String = c["package_magic"]
+	var max_global: int = c["max_global_bytes"]
+	var max_chunks: int = c["max_chunks"]
+	var max_chunk: int = c["max_chunk_bytes"]
+	var max_package: int = c["max_package_bytes"]
 	if data.is_empty():
 		return _failure("存档包为空。", ERR_FILE_CORRUPT)
-	if data.size() > MAX_PACKAGE_BYTES:
-		return _failure("存档包超过大小上限（%d 字节）。" % MAX_PACKAGE_BYTES,
+	if data.size() > max_package:
+		return _failure("存档包超过大小上限（%d 字节）。" % max_package,
 			ERR_FILE_CORRUPT)
-	if data.size() < 8 or data.slice(0, 8).get_string_from_ascii() != PACKAGE_MAGIC:
+	if data.size() < 8 or data.slice(0, 8).get_string_from_ascii() != package_magic:
 		return _failure("存档包魔数无效。", ERR_FILE_CORRUPT)
 	var offset := 8
 	if offset + 4 > data.size():
 		return _failure("存档包被截断。", ERR_FILE_CORRUPT)
 	var global_length := data.decode_u32(offset)
 	offset += 4
-	if global_length == 0 or global_length > MAX_GLOBAL_BYTES:
-		return _failure("全局快照为空或超过大小上限（%d 字节）。" % MAX_GLOBAL_BYTES,
+	if global_length == 0 or global_length > max_global:
+		return _failure("全局快照为空或超过大小上限（%d 字节）。" % max_global,
 			ERR_FILE_CORRUPT)
 	if offset + global_length > data.size():
 		return _failure("存档包被截断。", ERR_FILE_CORRUPT)
@@ -239,8 +296,8 @@ static func parse_package(data: PackedByteArray) -> Dictionary:
 		return _failure("存档包被截断。", ERR_FILE_CORRUPT)
 	var chunk_count := data.decode_u32(offset)
 	offset += 4
-	if chunk_count > MAX_CHUNKS:
-		return _failure("存档区块数量超过上限（%d）。" % MAX_CHUNKS,
+	if chunk_count > max_chunks:
+		return _failure("存档区块数量超过上限（%d）。" % max_chunks,
 			ERR_FILE_CORRUPT)
 	var chunks: Array = []
 	for _index in chunk_count:
@@ -248,8 +305,8 @@ static func parse_package(data: PackedByteArray) -> Dictionary:
 			return _failure("存档包被截断。", ERR_FILE_CORRUPT)
 		var chunk_length := data.decode_u32(offset)
 		offset += 4
-		if chunk_length == 0 or chunk_length > MAX_CHUNK_BYTES:
-			return _failure("存档区块为空或超过大小上限（%d 字节）。" % MAX_CHUNK_BYTES,
+		if chunk_length == 0 or chunk_length > max_chunk:
+			return _failure("存档区块为空或超过大小上限（%d 字节）。" % max_chunk,
 				ERR_FILE_CORRUPT)
 		if offset + chunk_length > data.size():
 			return _failure("存档包被截断。", ERR_FILE_CORRUPT)
@@ -271,9 +328,15 @@ static func sha256_hex(data: PackedByteArray) -> String:
 
 
 static func _valid_snapshot(bytes: PackedByteArray) -> bool:
-	return bytes.size() >= 18 and bytes.size() <= MAX_GLOBAL_BYTES \
-		and bytes.slice(0, 8).get_string_from_ascii() == SNAPSHOT_MAGIC \
-		and (int(bytes[8]) | (int(bytes[9]) << 8)) == SNAPSHOT_VERSION
+	var c := get_contract()
+	if not bool(c.get("ok", false)):
+		return false
+	var max_global: int = c["max_global_bytes"]
+	var snapshot_magic: String = c["snapshot_magic"]
+	var snapshot_version: int = c["snapshot_version"]
+	return bytes.size() >= 18 and bytes.size() <= max_global \
+		and bytes.slice(0, 8).get_string_from_ascii() == snapshot_magic \
+		and (int(bytes[8]) | (int(bytes[9]) << 8)) == snapshot_version
 
 
 static func _append_u32_le(buffer: PackedByteArray, value: int) -> void:
