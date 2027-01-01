@@ -85,6 +85,7 @@ mod tests {
             prefetch: Default::default(),
             proposal_cache_bytes: 0,
             prefetch_backpressure_total: 0,
+            residency: Default::default(),
         });
         app.insert_resource(ResidencyStats {
             render_chunks: 9,

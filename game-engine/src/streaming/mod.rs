@@ -13,6 +13,7 @@ pub mod parallel;
 pub mod pending_unloads;
 pub mod prefetch;
 pub mod provider;
+pub mod residency_budget;
 pub mod work_queue;
 
 pub use demand::{DemandRequest, DemandSlot, PartitionDemand, ProviderId, RequestGeneration};
@@ -21,6 +22,7 @@ pub use parallel::bounded_ordered_map;
 pub use pending_unloads::{PendingUnloadCandidate, PendingUnloads};
 pub use prefetch::{PrefetchBudget, PrefetchDiagnostics, PrefetchLimits};
 pub use provider::{LoadResult, StreamProvider};
+pub use residency_budget::{ResidencyBudget, ResidencyBudgetDiagnostics, ResidencyBudgetLimits};
 pub use work_queue::DemandQueue;
 
 /// 体素流式数据模型；仅 `feature = "voxel"` 时编译。

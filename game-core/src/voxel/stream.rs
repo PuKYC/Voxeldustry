@@ -123,7 +123,8 @@ use game_engine::spatial::Size;
 use game_engine::streaming::voxel::{ChunkPersistence, ChunkRecord, GenState, ProposalRecord};
 use game_engine::streaming::{
     bounded_ordered_map, DemandQueue, KeyedStateTable, LoadResult, PendingUnloads, PrefetchBudget,
-    PrefetchDiagnostics, PrefetchLimits, StreamProvider,
+    PrefetchDiagnostics, PrefetchLimits, ResidencyBudget, ResidencyBudgetDiagnostics,
+    ResidencyBudgetLimits, StreamProvider,
 };
 use game_engine::voxel::{
     dec_ref_recursive, ChunkKey, Lod, MeshBlock, Neighbourhood, VoxTree, VoxVolume, VoxelBox,
@@ -183,6 +184,15 @@ pub struct VoxelStreamConfig {
     /// 满额时缺失条目不再写入缓存，仍在 `gather` 当步按需算出并使用；
     /// 已有键的替换不增加条目数，不受此上限阻塞。
     pub max_proposal_cache_entries: usize,
+    /// 统一驻留字节预算的权威确定性逻辑载荷硬上限。
+    ///
+    /// 只统计可确定、可复现的逻辑载荷（[`ProposalCache::payload_bytes`]、
+    /// [StagedChunks] 提案记录载荷与 [UnloadedVoxelEdits] 载荷的精确和），
+    /// 不含 RSS、节点池预分配或容器/分配器开销；`VoxelInterner::estimated_total_bytes`
+    /// 仅写入诊断 `estimate_bytes`，不参与准入。默认 `usize::MAX` 不限制，保持既有行为。
+    /// 达到上限只延后需要生成/预取的可延后新工作；已加载/已驻留/读失败/卸载取消
+    /// 与已接纳暂存块结算照常推进，请求不丢失、确定性不变。
+    pub max_residency_bytes: usize,
 }
 
 impl Default for VoxelStreamConfig {
@@ -194,6 +204,7 @@ impl Default for VoxelStreamConfig {
             max_neighbour_prefetch_items: 64,
             max_proposal_cache_bytes: 1024 * 1024,
             max_proposal_cache_entries: 4096,
+            max_residency_bytes: usize::MAX,
         }
     }
 }
@@ -229,6 +240,9 @@ pub struct StreamStats {
     /// 累计预取项上限 / 字节预算 / 缓存条目上限背压触发次数
     /// （含 `stage_chunk` 缓存保留被拒）。
     pub prefetch_backpressure_total: u64,
+    /// 最近一次驻留字节预算诊断：`used_bytes` 仅含确定逻辑载荷；
+    /// `estimate_bytes` 仅诊断（含节点池预分配估算，不是精确值/RSS，不参与准入）。
+    pub residency: ResidencyBudgetDiagnostics,
 }
 
 /// 即将卸载一个区块的**数据**（在**落盘确认之后、释放之前**发出）。
@@ -426,6 +440,7 @@ impl Plugin for VoxelStreamPlugin {
 
         app.init_resource::<VoxelStreamConfig>()
             .init_resource::<StreamStats>()
+            .init_resource::<ResidencyBudget>()
             .init_resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
             .init_resource::<ChunkPersistence>()
             .init_resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>()
@@ -524,8 +539,52 @@ pub struct StreamWriters<'w, 's> {
     pub staging: Staging<'w>,
     /// 统计计数。
     pub stats: ResMut<'w, StreamStats>,
+    /// 统一驻留字节预算（准入 + 统计）。
+    pub residency: ResMut<'w, ResidencyBudget>,
     /// 到达消息出口。
     pub reached: MessageWriter<'w, ChunkReached>,
+}
+
+/// 暂存块提案的记录载荷总和（暂存数量受 `max_staged_chunks` 约束，非全表扫描）。
+fn staged_proposal_payload_bytes(staging: &Staging<'_>) -> usize {
+    staging.staged.0.values().fold(0usize, |total, chunk| {
+        total.saturating_add(proposal_payload_bytes(&chunk.proposals))
+    })
+}
+
+/// 同步权威确定性逻辑载荷与仅诊断估算字节。
+///
+/// 不遍历已卸载编辑或提案缓存等大表：它们各自维护 O(1) 字节计数；只在达到
+/// 上限时抑制可延后新工作，不改变已加载数据或确定性。
+fn sync_residency_budget(
+    residency: &mut ResidencyBudget,
+    staging: &Staging<'_>,
+    interner: &VoxelInterner,
+    edits: Option<&UnloadedVoxelEdits>,
+    max_bytes: usize,
+) {
+    let used = staging
+        .cache
+        .payload_bytes()
+        .saturating_add(staged_proposal_payload_bytes(staging))
+        .saturating_add(edits.map_or(0, UnloadedVoxelEdits::payload_bytes));
+    residency.set_limits(ResidencyBudgetLimits::new(max_bytes));
+    residency.observe(used, interner.estimated_total_bytes());
+}
+
+/// 生成路径准入结果：只在真正需要生成时决定延后原因并保留请求。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GenerateGate {
+    Allowed,
+    StagedCap,
+    ResidencyBudget,
+}
+
+fn defer_for_gate(gate: GenerateGate) -> Resolution {
+    match gate {
+        GenerateGate::ResidencyBudget => Resolution::DeferredResidency,
+        GenerateGate::Allowed | GenerateGate::StagedCap => Resolution::DeferredStaged,
+    }
 }
 
 /// 系统 0：把体素节点池的已用 / 容量写进 [MemoryPressure]。
@@ -647,40 +706,59 @@ pub fn advance_proposals(
             state.fail_host(message);
         }
     }
-    let mut source = if compiled_active {
-        VoxelSource::Compiled {
-            edits: unloaded_edits.as_deref_mut(),
-            generator_version: config.generator_version,
-        }
-    } else {
-        VoxelSource::Injected {
-            persistence: &mut persistence,
-            generator_version: config.generator_version,
-        }
-    };
-
     for (pair, level) in keys {
-        // 暂存满额时仍允许解析已驻留 / 已加载 / 读失败等不占暂存名额的路径；
-        // 只有真正需要生成（暂存）的请求延后并留在队列里等待容量释放。
-        let allow_generate = io.staging.staged.0.len() < config.max_staged_chunks;
-        match resolve_request(
-            &mut io,
-            pair,
-            level,
-            &mut source,
-            Some(&mut entities_out),
-            allow_generate,
-        ) {
-            Resolution::Pending => pending_count += 1,
-            Resolution::Deferred => {}
-            Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
-            Resolution::Generate => stage_chunk(
+        sync_residency_budget(
+            &mut io.residency,
+            &io.staging,
+            &io.interner,
+            unloaded_edits.as_deref(),
+            config.max_residency_bytes,
+        );
+        // 暂存满额或驻留预算达到上限时，仍允许解析已驻留 / 已加载 / 读失败等
+        // 不占可延后新名额的路径；只有真正需要生成的请求延后并留在队列里。
+        let gate = if io.staging.staged.0.len() >= config.max_staged_chunks {
+            GenerateGate::StagedCap
+        } else if !io.residency.can_admit() {
+            GenerateGate::ResidencyBudget
+        } else {
+            GenerateGate::Allowed
+        };
+        let resolution = {
+            let mut source = if compiled_active {
+                VoxelSource::Compiled {
+                    edits: unloaded_edits.as_deref_mut(),
+                    generator_version: config.generator_version,
+                }
+            } else {
+                VoxelSource::Injected {
+                    persistence: &mut persistence,
+                    generator_version: config.generator_version,
+                }
+            };
+            resolve_request(
                 &mut io,
                 pair,
-                &world,
-                config.max_proposal_cache_bytes,
-                config.max_proposal_cache_entries,
-            ),
+                level,
+                &mut source,
+                Some(&mut entities_out),
+                gate,
+            )
+        };
+        match resolution {
+            Resolution::Pending => pending_count += 1,
+            Resolution::DeferredStaged => {}
+            Resolution::DeferredResidency => io.residency.note_deferred(),
+            Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
+            Resolution::Generate => {
+                io.residency.note_admitted();
+                stage_chunk(
+                    &mut io,
+                    pair,
+                    &world,
+                    config.max_proposal_cache_bytes,
+                    config.max_proposal_cache_entries,
+                );
+            }
             Resolution::Resident(raw) => finish_chunk(&mut io, pair, level, raw),
             Resolution::Loaded(raw) => {
                 finish_chunk(&mut io, pair, level, raw);
@@ -703,17 +781,27 @@ pub fn advance_proposals(
         }
     }
 
+    sync_residency_budget(
+        &mut io.residency,
+        &io.staging,
+        &io.interner,
+        unloaded_edits.as_deref(),
+        config.max_residency_bytes,
+    );
     io.stats.queued = io.wanted.len();
     io.stats.pending = pending_count;
     io.stats.staged = io.staging.staged.0.len();
     io.stats.proposal_cache_bytes = io.staging.cache.payload_bytes();
+    io.stats.residency = io.residency.diagnostics();
 }
 
 // 只在调用方修改队列。已驻留的块只补发完成消息，不计入存档命中。
 enum Resolution {
     Pending,
     /// 需要生成但暂存已达到上限：请求留在队列里，容量释放后重试。
-    Deferred,
+    DeferredStaged,
+    /// 需要生成但驻留字节预算达到上限：请求留在队列里，预算恢复后重试。
+    DeferredResidency,
     Drop,
     Generate,
     Resident(Option<Vec<u8>>),
@@ -810,7 +898,7 @@ fn resolve_request(
     level: Residency,
     provider: &mut impl StreamProvider<(BodyKey, ChunkKey), Output = ChunkRecord>,
     entities_out: Option<&mut MessageWriter<ChunkEntities>>,
-    allow_generate: bool,
+    gate: GenerateGate,
 ) -> Resolution {
     let (body, key) = pair;
 
@@ -829,7 +917,7 @@ fn resolve_request(
     }
     let record = match provider.load(pair) {
         LoadResult::Pending => return Resolution::Pending,
-        LoadResult::Miss if !allow_generate => return Resolution::Deferred,
+        LoadResult::Miss if gate != GenerateGate::Allowed => return defer_for_gate(gate),
         LoadResult::Miss => return Resolution::Generate,
         LoadResult::Corrupt { path, reason } | LoadResult::Failed { path, reason } => {
             return Resolution::Blocked { path, reason };
@@ -839,8 +927,8 @@ fn resolve_request(
     let Some(bytes) = record.content else {
         // 仅实体记录也走生成并占暂存名额：延后时不能先提交或发实体消息，
         // 否则容量释放前降档/重试会丢记录或重复恢复实体。
-        if !allow_generate {
-            return Resolution::Deferred;
+        if gate != GenerateGate::Allowed {
+            return defer_for_gate(gate);
         }
         provider.commit(pair);
         // 仅实体记录（content = None）：地形按当前生成器生成，但实体记录必须恢复，
@@ -1006,6 +1094,7 @@ impl std::fmt::Display for SettleError {
 pub struct SettleParams<'w, 's> {
     config: Res<'w, VoxelStreamConfig>,
     world: WorldInputs<'w>,
+    unloaded_edits: Option<Res<'w, UnloadedVoxelEdits>>,
     io: StreamWriters<'w, 's>,
 }
 
@@ -1020,8 +1109,20 @@ pub struct SettleParams<'w, 's> {
 /// 的提案都已存在」，本轮不排 tick 等待。
 pub fn settle_chunks(mut p: SettleParams) {
     // 先把所有暂存块标成「看见过」，再挑出上一次就已标记的来结算。
+    let max_residency_bytes = p.config.max_residency_bytes;
+    sync_residency_budget(
+        &mut p.io.residency,
+        &p.io.staging,
+        &p.io.interner,
+        p.unloaded_edits.as_deref(),
+        max_residency_bytes,
+    );
     let mut cache_entry_limit_hits = 0u64;
     let ready = collect_ready(&mut p.io.staging.staged, p.config.max_resolve_per_tick);
+    let residency_allows_prefetch = p.io.residency.can_admit();
+    if !residency_allows_prefetch && !ready.is_empty() {
+        p.io.residency.note_deferred();
+    }
     let (mut precomputed, mut prefetch_budget) = precompute_missing_neighbours(
         &ready,
         &p.io.staging.cache,
@@ -1032,11 +1133,19 @@ pub fn settle_chunks(mut p: SettleParams) {
             p.config.max_neighbour_prefetch_items,
             p.config.max_proposal_cache_bytes,
         ),
+        residency_allows_prefetch,
     );
     for pair in ready {
         let Some(staged_chunk) = p.io.staging.staged.0.remove(&pair) else {
             continue;
         };
+        sync_residency_budget(
+            &mut p.io.residency,
+            &p.io.staging,
+            &p.io.interner,
+            p.unloaded_edits.as_deref(),
+            max_residency_bytes,
+        );
         let StagedChunk {
             tree, proposals, ..
         } = staged_chunk;
@@ -1051,6 +1160,7 @@ pub fn settle_chunks(mut p: SettleParams) {
                 index: p.io.index.as_deref(),
                 max_cache_entries: p.config.max_proposal_cache_entries,
                 cache_entry_limit_hits: &mut cache_entry_limit_hits,
+                residency: &mut p.io.residency,
             };
             settle_one(
                 pair,
@@ -1074,11 +1184,19 @@ pub fn settle_chunks(mut p: SettleParams) {
         }
     }
 
+    sync_residency_budget(
+        &mut p.io.residency,
+        &p.io.staging,
+        &p.io.interner,
+        p.unloaded_edits.as_deref(),
+        max_residency_bytes,
+    );
     p.io.stats.queued = p.io.wanted.len();
     p.io.stats.staged = p.io.staging.staged.0.len();
     let diagnostics = prefetch_budget.diagnostics();
     p.io.stats.prefetch = diagnostics;
     p.io.stats.proposal_cache_bytes = p.io.staging.cache.payload_bytes();
+    p.io.stats.residency = p.io.residency.diagnostics();
     let hits = diagnostics
         .item_limit_hits
         .saturating_add(diagnostics.byte_limit_hits)
@@ -1119,6 +1237,7 @@ struct SettleCtx<'a> {
     index: Option<&'a StableEntityIndex>,
     max_cache_entries: usize,
     cache_entry_limit_hits: &'a mut u64,
+    residency: &'a mut ResidencyBudget,
 }
 
 /// 单块结算成功的产物：目标档位 + 该档位抽出的原始体素载荷。
@@ -1177,11 +1296,16 @@ fn precompute_missing_neighbours(
     volumes: &Query<&'static mut VoxVolume>,
     world: &WorldInputs<'_>,
     limits: PrefetchLimits,
+    residency_allows: bool,
 ) -> (NeighbourProposalMap, PrefetchBudget) {
     let mut budget = PrefetchBudget::with_used_bytes(limits, cache.payload_bytes());
     let (Some(registry), Some(seed)) = (world.registry.as_deref(), world.seed.as_deref()) else {
         return (NeighbourProposalMap::new(), budget);
     };
+    if !residency_allows {
+        // 预算达到上限只抑制可延后预取；结算仍由 gather 按需现算，结果不变。
+        return (NeighbourProposalMap::new(), budget);
+    }
     let mut missing = Vec::new();
     let mut queued = BTreeSet::new();
     for pair in pending {
@@ -1240,6 +1364,7 @@ fn gather_neighbour_proposals(
 ) -> Result<Vec<ProposalRecord>, SettleError> {
     let precomputed = &mut *ctx.precomputed;
     let cache_budget = &mut *ctx.cache_budget;
+    let residency = &mut *ctx.residency;
     let max_cache_entries = ctx.max_cache_entries;
     let cache_entry_limit_hits = &mut *ctx.cache_entry_limit_hits;
     let (body, key) = pair;
@@ -1287,11 +1412,22 @@ fn gather_neighbour_proposals(
         if !has_room {
             *cache_entry_limit_hits = (*cache_entry_limit_hits).saturating_add(1);
         }
-        let retain =
-            has_room && (reserved || cache_budget.retain_result(proposal_payload_bytes(&computed)));
+        let computed_bytes = proposal_payload_bytes(&computed);
+        let residency_allows = residency.can_admit_bytes(computed_bytes);
+        let retain = has_room
+            && residency_allows
+            && (reserved || cache_budget.retain_result(computed_bytes));
+        if has_room && !residency_allows {
+            residency.note_deferred();
+        }
         union.extend(computed.iter().copied());
         if retain {
             staging.cache.insert(neighbour_pair, computed);
+            let diagnostics = residency.diagnostics();
+            residency.observe(
+                diagnostics.used_bytes.saturating_add(computed_bytes),
+                diagnostics.estimate_bytes,
+            );
         }
     }
     Ok(union)
@@ -1639,6 +1775,7 @@ fn stage_chunk(
     // 缓存是邻居门的输入：先写自己的，等 settle 现算 26 邻时再补齐邻键。
     // 保留同时受缓存字节预算与条目总数硬上限约束；任一超限只跳过缓存，
     // 提案仍在暂存块里使用。
+    let proposal_bytes = proposal_payload_bytes(&proposals);
     let mut cache_budget = PrefetchBudget::with_used_bytes(
         PrefetchLimits::new(0, max_proposal_cache_bytes),
         w.staging.cache.payload_bytes(),
@@ -1647,7 +1784,15 @@ fn stage_chunk(
         .staging
         .cache
         .has_capacity_for(&pair, max_proposal_cache_entries);
-    if has_room && cache_budget.retain_result(proposal_payload_bytes(&proposals)) {
+    // 暂存块本身已被接纳（即使随后超出预算也必须能结算），只抑制可延后的
+    // 提案缓存保留；暂存提案与缓存副本都计入确定性载荷，故按两份之和检查。
+    let residency_allows_cache = w
+        .residency
+        .can_admit_bytes(proposal_bytes.saturating_mul(2));
+    if !residency_allows_cache {
+        w.residency.note_deferred();
+    }
+    if has_room && residency_allows_cache && cache_budget.retain_result(proposal_bytes) {
         w.staging.cache.insert(pair, proposals.clone());
     }
     let hits = cache_budget

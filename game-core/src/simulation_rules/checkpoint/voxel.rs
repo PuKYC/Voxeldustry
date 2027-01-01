@@ -200,6 +200,8 @@ fn validate_world_identity(
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnloadedVoxelEdits {
     entries: BTreeMap<(BodyKey, ChunkKey), Vec<u8>>,
+    /// 条目数和单条长度均至多 64 位，宽计数器使替换和移除也能精确记账。
+    payload_bytes: u128,
 }
 
 impl UnloadedVoxelEdits {
@@ -229,12 +231,18 @@ impl UnloadedVoxelEdits {
 
     /// 写入（或替换）某个已卸载块的导出字节，返回被替换的旧字节。
     pub fn insert(&mut self, body: BodyKey, key: ChunkKey, bytes: Vec<u8>) -> Option<Vec<u8>> {
-        self.entries.insert((body, key), bytes)
+        let added = bytes.len();
+        let old = self.entries.insert((body, key), bytes);
+        let removed = old.as_ref().map_or(0, Vec::len);
+        self.payload_bytes = self.payload_bytes - removed as u128 + added as u128;
+        old
     }
 
     /// 按键取回并移除已卸载块字节，返回给流式重载安装。
     pub fn take(&mut self, body: BodyKey, key: ChunkKey) -> Option<Vec<u8>> {
-        self.entries.remove(&(body, key))
+        let removed = self.entries.remove(&(body, key))?;
+        self.payload_bytes -= removed.len() as u128;
+        Some(removed)
     }
 
     /// 按键移除并返回已卸载块字节（[`take`](Self::take) 的别名）。
@@ -249,12 +257,18 @@ impl UnloadedVoxelEdits {
             .map(|(&key, bytes)| (key, bytes.as_slice()))
     }
 
+    /// 已保留编辑的实际载荷总字节数（正常路径每次增删维护，O(1) 读取）。
+    ///
+    /// 超过平台整数范围时饱和为 `usize::MAX`；准入方按超预算处理。
+    #[must_use]
+    pub fn payload_bytes(&self) -> usize {
+        self.checked_payload_bytes().unwrap_or(usize::MAX)
+    }
+
     /// 已保留编辑的实际载荷总字节数；溢出返回 `None`。
     #[must_use]
     pub fn checked_payload_bytes(&self) -> Option<usize> {
-        self.entries
-            .values()
-            .try_fold(0usize, |total, bytes| total.checked_add(bytes.len()))
+        usize::try_from(self.payload_bytes).ok()
     }
 }
 

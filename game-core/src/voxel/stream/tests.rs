@@ -2095,3 +2095,164 @@ fn unload_before_settle_releases_staged_tree() {
     );
     assert!(!harness.volume().contains_chunk(&key));
 }
+
+/// 低额驻留字节预算只接纳少量生成；被延后的请求保留在队列，暂存结算释放
+/// 确定性提案载荷后恢复推进，已接纳任务仍能完成两次结算。
+#[test]
+fn low_residency_budget_defers_generation_and_resumes_after_release() {
+    let keys = [chunk_key(30, 0, 0), chunk_key(31, 0, 0)];
+    let mut registry = WorldFeatureRegistry::default();
+    registry.register::<TreeFeature>().expect("注册测试物体");
+    let mut harness = harness_with_setup(vec![Answer::Miss], |app| {
+        let mut config = app.world().resource::<VoxelStreamConfig>().clone();
+        config.max_resolve_per_tick = 4;
+        config.max_residency_bytes = 1;
+        app.insert_resource(config);
+    });
+    harness.app.insert_resource(registry);
+    for &key in &keys {
+        harness.upgrade(key);
+    }
+
+    harness.tick();
+    assert_eq!(harness.stats().proposed, 1, "低额预算只接纳一个生成");
+    assert_eq!(harness.stats().generated, 1);
+    assert_eq!(harness.stats().staged, 1);
+    assert_eq!(
+        harness.stats().queued,
+        keys.len(),
+        "被预算延后的请求必须保留在队列里"
+    );
+    assert!(harness.reached().is_empty(), "新暂存块要到下一 tick 才结算");
+    let diagnostics = harness.stats().residency;
+    assert_eq!(diagnostics.max_bytes, 1);
+    assert!(diagnostics.used_bytes > 0, "暂存提案载荷计入权威字节");
+    assert!(diagnostics.estimate_bytes > 0, "interner 估算只作诊断");
+    assert!(diagnostics.deferred > 0);
+    assert!(diagnostics.limit_hits > 0);
+
+    let mut reached = Vec::new();
+    for _ in 0..12 {
+        harness.tick();
+        reached.extend(harness.reached());
+        if harness.stats().queued == 0 && harness.stats().staged == 0 {
+            break;
+        }
+    }
+    assert_eq!(harness.stats().staged, 0);
+    assert_eq!(harness.stats().queued, 0);
+    assert_eq!(harness.stats().generated, 2);
+    assert_eq!(harness.stats().proposed, 2);
+    assert_eq!(reached.len(), 2, "预算恢复后剩余请求必须推进");
+    for &key in &keys {
+        assert!(reached.iter().any(|message| message.key == key));
+        assert!(harness.volume().contains_chunk(&key));
+    }
+}
+
+/// 零预算只抑制可延后生成：已加载内容仍完成且不变，卸载在预算受限时仍推进；
+/// 提高预算后队列里的生成请求继续完成。
+#[test]
+fn residency_budget_zero_defers_generation_but_loaded_and_unload_progress() {
+    let loaded_key = chunk_key(32, 0, 0);
+    let deferred_key = chunk_key(33, 0, 0);
+    let (bytes, expected_hash) = generated_bytes(loaded_key);
+    let mut harness = harness_with_setup(vec![Answer::Hit(Some(bytes)), Answer::Miss], |app| {
+        let mut config = app.world().resource::<VoxelStreamConfig>().clone();
+        config.max_resolve_per_tick = 4;
+        config.max_residency_bytes = 0;
+        app.insert_resource(config);
+    });
+    harness.upgrade(loaded_key);
+    harness.upgrade(deferred_key);
+
+    harness.tick();
+    let reached = harness.reached();
+    assert_eq!(reached.len(), 1);
+    assert_eq!(
+        reached[0].key, loaded_key,
+        "零预算只抑制生成，不阻断已加载路径"
+    );
+    assert!(harness.volume().contains_chunk(&loaded_key));
+    assert_eq!(
+        harness.content_hash(&loaded_key),
+        expected_hash,
+        "已加载内容不得改变"
+    );
+    assert!(!harness.volume().contains_chunk(&deferred_key));
+    assert_eq!(harness.stats().loaded_from_store, 1);
+    assert_eq!(harness.stats().generated, 0);
+    assert_eq!(harness.stats().queued, 1, "延后的生成请求不得丢失");
+    assert!(harness.stats().residency.limit_hits > 0);
+
+    harness.demote(loaded_key);
+    harness.tick();
+    assert!(!harness.volume().contains_chunk(&loaded_key));
+    assert_eq!(harness.stats().unloaded, 1, "预算受限时卸载仍能推进");
+    assert_eq!(harness.stats().queued, 1);
+
+    harness
+        .app
+        .world_mut()
+        .resource_mut::<VoxelStreamConfig>()
+        .max_residency_bytes = usize::MAX;
+    let mut deferred_reached = false;
+    for _ in 0..4 {
+        harness.tick();
+        if harness
+            .reached()
+            .iter()
+            .any(|message| message.key == deferred_key)
+        {
+            deferred_reached = true;
+            break;
+        }
+    }
+    assert!(deferred_reached, "预算恢复后延后请求必须推进");
+    assert!(harness.volume().contains_chunk(&deferred_key));
+    assert_eq!(harness.stats().queued, 0);
+}
+
+/// 低额预算抑制可延后预取与缓存保留，但结算仍按需现算邻提案，权威结果不变。
+#[test]
+fn low_residency_budget_suppresses_prefetch_without_changing_settled_content() {
+    let key = chunk_key(34, 0, 0);
+    let mut baseline_registry = WorldFeatureRegistry::default();
+    baseline_registry
+        .register::<TreeFeature>()
+        .expect("注册测试物体");
+    let mut baseline = harness_with_registry(vec![Answer::Miss], baseline_registry);
+    baseline.upgrade(key);
+    baseline.settle_all();
+    let baseline_hash = baseline.content_hash(&key);
+
+    let mut registry = WorldFeatureRegistry::default();
+    registry.register::<TreeFeature>().expect("注册测试物体");
+    let mut harness = harness_with_setup(vec![Answer::Miss], |app| {
+        let mut config = app.world().resource::<VoxelStreamConfig>().clone();
+        config.max_residency_bytes = 1;
+        app.insert_resource(config);
+    });
+    harness.app.insert_resource(registry);
+    harness.upgrade(key);
+    harness.settle_all();
+
+    assert!(harness.volume().contains_chunk(&key), "请求不得丢失");
+    assert_eq!(harness.reached().len(), 1, "预取被抑制仍按需结算");
+    assert_eq!(
+        harness.content_hash(&key),
+        baseline_hash,
+        "权威结果必须与未限预算时一致"
+    );
+    assert!(
+        harness.app.world().resource::<ProposalCache>().0.is_empty(),
+        "低额预算不保留新提案缓存"
+    );
+    assert_eq!(
+        harness.stats().prefetch.admitted_items,
+        0,
+        "超出预算时不得接纳预取项"
+    );
+    assert!(harness.stats().residency.limit_hits > 0);
+    assert!(harness.stats().residency.deferred > 0);
+}
