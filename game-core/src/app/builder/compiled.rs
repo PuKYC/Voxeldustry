@@ -385,11 +385,6 @@ fn preflight_compiled_app(
         LegacyWorld,
         "WorldLoadRejectionHandle"
     );
-    reject_resource!(
-        crate::world::streaming::WorldLoadReport,
-        LegacyWorld,
-        "WorldLoadReport"
-    );
     reject_resource!(IslandRegistry, LegacyWorld, "IslandRegistry");
     reject_resource!(WorldSeed, LegacyWorld, "WorldSeed");
     reject_resource!(WorldRng, LegacyWorld, "WorldRng");

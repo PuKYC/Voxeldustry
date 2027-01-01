@@ -392,19 +392,20 @@
         },
         {
           "name": "boundary_voxel_edits_unload_reload_reopen",
-          "test": "game-core/src/voxel/stream/tests.rs::boundary_voxel_edits_survive_unload_reload_and_world_reopen",
-          "command": "cargo test --locked -p game-core --lib voxel::stream::tests::boundary_voxel_edits_survive_unload_reload_and_world_reopen -- --exact --nocapture",
+          "test": "game-core/src/world/streaming/compiled.rs::boundary_voxel_edits_survive_unload_reload_and_world_reopen",
+          "command": "cargo test --locked -p game-core --lib world::streaming::compiled::tests::boundary_voxel_edits_survive_unload_reload_and_world_reopen -- --exact --nocapture",
           "seed": "0x00C0FFEE",
-          "fixed_hz": null,
+          "seed_note": "CompiledStreamingConfig(seed=0x00C0FFEE, generator_version=1)；编译流式槽位 create/open",
+          "fixed_hz": 60,
           "inputs": [
-            "打开/新建槽位世界，加载左块 (-1,-1,0) 与右块 (0,-1,0)",
+            "create 编译流式世界，加载左块 (-1,-1,0) 与右块 (0,-1,0)",
             "左块边界 (31,7,11) 先 AIR 再 DIRT；右块边界 (0,7,11) 改为 AIR；对照 (…,7,12) 保持 STONE",
-            "落盘卸载两块后同会话回读，再新会话打开原目录",
-            "新会话把右块 (0,7,11) 改为 GRASS，仅卸载右块后再次新会话打开"
+            "槽位保存卸载两块后同会话由 UnloadedVoxelEdits 回读，再新会话 open 原槽位",
+            "新会话把右块 (0,7,11) 改为 GRASS，仅卸载右块并再次新会话 open"
           ],
           "expected": [
             "首次回读与新会话打开后的四格值均为 [DIRT,AIR,STONE,STONE]，两块哈希与编辑后一致",
-            "WorldLoadReport=(loaded_from_save=true, bodies=1, chunks=2, stale_chunks=0)，seed 保持 0x00C0FFEE",
+            "SurvivalSlot/CompiledStreamSlot 与 UnloadedVoxelEdits 恢复地形体、块编辑与 seed 0x00C0FFEE，不依赖旧 SaveRoot/WorldLoadReport",
             "第二次编辑后值 [DIRT,GRASS,STONE,STONE]；左块哈希不变、右块哈希变化并跨新会话保留"
           ]
         },

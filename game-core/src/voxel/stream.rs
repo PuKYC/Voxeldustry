@@ -32,8 +32,6 @@
 //!
 //! ## 每 tick 的流水线
 //!
-//! 卸载拆成**同 tick 顺序执行**的三段，保证数据**确认**写出去之后才释放：
-//!
 //! 0. [report_memory_pressure]：把 [VoxInterner](game_engine::voxel::VoxelInterner)
 //!    的 `alive_nodes` / `capacity` 覆盖写进 [MemoryPressure]，供驻留层判断
 //!    是否扣下升级（本插件只写、不读）。放在链首，同 tick 的后续系统看到最新值。
@@ -48,51 +46,32 @@
 //!      `to == None` 时只 `GenTable::cancel` 并把 `(pair, PendingUnload)`
 //!      记进 [PendingUnloads]（不发 [ChunkWillUnload]、不释放）；同一 pair
 //!      已在表里就什么都不再做（去重）。
-//! 2. [persist_pending_unloads]：只为 `version == None` 的条目 `capture` 一次
-//!    实体快照（同一块只提交一次，不每 tick 重写），把整块 content 与该块的
-//!    `Persist` 实体组装成
-//!    [ChunkRecord](game_engine::streaming::ChunkRecord) 写进
-//!    [SaveStore](game_engine::save::SaveStore)（空块改为 `delete`）；
-//!    `Ok(v)` 把版本记进条目，`Err` 只在本块首次失败时 `warn!` 并保留条目，
-//!    下一 tick 重试。没有存档资源（headless / 单测）时整个阶段跳过。
-//! 3. [release_pending_unloads]：逐条判断，只有「没有 [SaveStore]」、
-//!    「store 没有后台线程（永远不会确认落盘）」或「`version` 已确认落盘」才发
-//!    [ChunkWillUnload] 并真正释放（四份缓存 `unload_chunk`、
-//!    `GenTable::reset`、`stats.unloaded`）；未确认的条目留在表里，下一 tick
-//!    再看。
-//! 4. [resolve_chunks]（`Wanted` 键序，每 tick 最多
-//!    [VoxelStreamConfig::max_resolve_per_tick] 个）：问存档（见下节
-//!    「持久化来源」）：`Hit` 且有整块内容且版本匹配 → 装树，生成器零调用；
-//!    `Hit` 无内容（仅实体记录）→ 恢复实体并真正跑 [WorldGenerator]；
+//! 2. [release_pending_unloads]：无盘开发流式按驻留锁定复查后立即释放并发送
+//!    [ChunkWillUnload]；安装 `CompiledStreamSlot` 后此步跳过，由 `Last` 的
+//!    编译流式批次系统统一保存/释放。
+//! 3. [advance_proposals]（`Wanted` 键序，每 tick 最多
+//!    [VoxelStreamConfig::max_resolve_per_tick] 个）：按来源查询/生成：
+//!    编译流式只从 [UnloadedVoxelEdits] 安装（成功后才移除）；未安装适配器时
+//!    查询 [ChunkPersistence]（默认 NoStore）。`Hit` 且有整块内容且版本匹配 →
+//!    装树；`Hit` 无内容（仅实体记录）→ 恢复实体并真正跑 [WorldGenerator]；
 //!    已确认 `Miss` → 真正跑 [WorldGenerator]；`Pending` → 留在队列，下一 tick
 //!    再问；`Failed`（读失败/超时/损坏/有内容但版本不匹配）→ 留在队列并记入
 //!    [ReadFailures]，**阻止生成与覆盖**，直到显式调用 [retry_chunk_read]。
+//! 4. [settle_chunks]：邻提案门 → 全序裁决 → realize 落体素 → 装容器 → 定稿。
 //!
 //! ## 实体恢复
 //!
-//! v3 会话由世界检查点统一恢复实体，流式命中只装体素，避免旧记录复活已死亡主体。
-//! 其余会话存档命中且记录带实体时（含 `content = None` 的仅实体记录），
-//! [advance_proposals] 发一条 [ChunkEntities]；仅实体记录随后仍按当前版本生成地形，
-//! 实体记录不会丢。生成路径、空实体、intake 的「块已在容器」快路径不发——启动期
-//! 的实体已由 `load_world` 应用。真正的重建由 `WorldChunkPlugin` 的 Lifecycle
-//! 阶段消费这条消息完成，流式层只负责把记录递过去。
+//! 编译流式由检查点统一恢复实体，流式命中只装体素，不发旧 [ChunkEntities]。
+//! 其余无盘注入路径存档命中且记录带实体时（含 `content = None` 的仅实体记录），
+//! [advance_proposals] 发一条 [ChunkEntities]；仅实体记录随后仍按当前版本生成
+//! 地形，实体记录不会丢。生成路径、空实体、intake 的「块已在容器」快路径不发。
 //!
 //! ## 持久化来源
 //!
-//! 读路径有两个可能的来源，[resolve_chunks] 按下面的优先级选：
-//!
-//! 1. [SaveStore](game_engine::save::SaveStore)（生产）：`StreamingWorldPlugin`
-//!    在有 `SaveRoot` 时安装 `SavePlugin`，落盘（[persist_pending_unloads]）
-//!    与读档（本系统）都走同一个 store。只要这个资源存在就**只用它**；
-//! 2. [ChunkPersistence]（注入点）：没有 [SaveStore] 时才查它，默认是
-//!    `NoStore`（永远 `Miss`），保证流式层脱离存档也能单独运行。
-//!
-//! 为什么真实存档优先：`ChunkPersistence` 是测试 / 替换用的注入点，生产装配
-//! 里它一直是默认的 `NoStore`。历史上这里只查注入点，卸载时内容确实写进了
-//! [SaveStore]，同一会话里重新请求却 `Miss` → 重新生成，玩家编辑被地形覆盖，
-//! 下一次卸载又把生成结果写回去，永久盖掉磁盘上的编辑。两者同时存在时以真实
-//! 磁盘为准，测试替身就不能挡住生产读路径；要覆盖存档读路径的测试应该直接写
-//! [SaveStore]，而不是指望注入点优先。
+//! 编译流式适配器（[CompiledStreamSlot]）安装后走完全独立的
+//! [UnloadedVoxelEdits] 索引与 `Last` 批次保存路径，不读取任何旧的流式存档源。
+//! 未安装适配器时（开发无盘 / 测试注入）只查询 [ChunkPersistence] 注入点，默认
+//! 是 `NoStore`（永远 `Miss`），保证流式层脱离存档也能单独运行。
 //!
 //! ## 依赖
 //!
@@ -134,14 +113,10 @@ use game_engine::presentation::RenderTransform;
 use game_engine::residency::{
     ChunkReached, GameTickSet, MemoryPressure, Residency, ResidencyChanged,
 };
-use game_engine::save::{
-    capture, export_chunk, EntityRecord, OpaqueComponents, PersistRegistry, SaveStore,
-};
+use game_engine::save::EntityRecord;
 use game_engine::simulation::SimulationState;
 use game_engine::spatial::Size;
-use game_engine::streaming::{
-    ChunkPersistence, ChunkRecord, GenState, GenTable, ProposalRecord, StoreLookup,
-};
+use game_engine::streaming::{ChunkPersistence, GenState, GenTable, ProposalRecord, StoreLookup};
 use game_engine::voxel::{
     dec_ref_recursive, ChunkKey, Lod, MeshBlock, Neighbourhood, VoxTree, VoxVolume, VoxelBox,
     VoxelDirtySet, VoxelInterner,
@@ -213,11 +188,10 @@ pub struct StreamStats {
 
 /// 即将卸载一个区块的**数据**（在**落盘确认之后、释放之前**发出）。
 ///
-/// 与旧实现的区别：消息不再在登记卸载时发，而是等存档的
-/// [SaveStore::is_committed] 确认后才发。**注意**：同一个系统里紧接着就做释放，
-/// 所以后续系统读到这条消息时体素树已经从容器里拿走了——它只是一条「这个块的数据
-/// 要没了」的通知，不要把容器内容当作仍可读。需要内容的消费方应该读存档记录，
-/// 或者自己缓存（`WorldChunkPlugin` 的实体销毁只按 `ChunkAnchor` 走，不读体素）。
+/// 消息在真正释放前才发。**注意**：同一个系统里紧接着就做释放，所以后续系统读到
+/// 这条消息时体素树已经从容器里拿走了——它只是一条「这个块的数据要没了」的通知，
+/// 不要把容器内容当作仍可读。`WorldChunkPlugin` 的实体销毁只按 `ChunkAnchor` 走，
+/// 不读体素。
 ///
 /// 只有 `to == None` 的降档才发这个信息：`Render -> Data` 只是渲染档清理，
 /// 不属于本轮数据生命周期的卸载。
@@ -268,32 +242,22 @@ pub struct ReadFailure {
 #[derive(Resource, Debug, Default)]
 pub struct ReadFailures(pub BTreeMap<(BodyKey, ChunkKey), ReadFailure>);
 
-/// 显式重试一个因读取失败被阻止的区块：清除流式层失败缓存，并清除底层
-/// [SaveStore] 的读失败缓存；下一 tick 会重新发起读取。
+/// 显式重试一个因读取失败被阻止的区块：清除流式层失败缓存，下一 tick 会重新
+/// 发起查询/安装。
 ///
-/// 返回是否确实清掉了至少一处失败记录。
+/// 返回是否确实清掉了失败记录。
 pub fn retry_chunk_read(world: &mut World, body: BodyKey, key: ChunkKey) -> bool {
     let pair = (body, key);
-    let stream_retried = world
+    world
         .get_resource_mut::<ReadFailures>()
-        .is_some_and(|mut failures| failures.0.remove(&pair).is_some());
-    // 显式新版流式适配器安装后，读路径与旧 SaveStore 完全隔离，不触碰旧读缓存。
-    let store_retried = if world.contains_resource::<CompiledStreamSlot>() {
-        false
-    } else {
-        world
-            .get_resource::<SaveStore>()
-            .is_some_and(|store| store.retry_read(body, key))
-    };
-    stream_retried || store_retried
+        .is_some_and(|mut failures| failures.0.remove(&pair).is_some())
 }
 
 /// 一条待卸载登记。
 ///
-/// 生命周期：`version == None`（还没提交给存档）→
-/// [persist_pending_unloads] 写/删成功得到 `Some(v)` → 等
-/// [SaveStore::is_committed] 确认 v 落盘 → [release_pending_unloads] 释放。
-/// 写盘失败时 `failed` 置位（同一块只 `warn!` 一次），条目保留、下一 tick 重试。
+/// 编译流式适配器安装时由 `Last` 的批次保存/释放处理；未安装时由
+/// [release_pending_unloads] 释放。`version` / `failed` 仍供旧世界存档屏障读取，
+/// 随普通 `world/save` 清理一并收敛。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingUnload {
     /// 卸载前的驻留档位（释放时原样带进 [ChunkWillUnload]）。
@@ -304,12 +268,11 @@ pub struct PendingUnload {
     pub failed: bool,
 }
 
-/// 待落盘并释放的区块：`(body, key) -> PendingUnload`。
+/// 待释放的区块：`(body, key) -> PendingUnload`。
 ///
 /// 由 [intake_residency_changes] 的 `to == None` 分支记入（此时**不释放**
-/// 任何东西），[persist_pending_unloads] 把内容与实体提交给存档，由
-/// [release_pending_unloads] 在确认落盘后取走并真正释放。键序 =
-/// `(BodyKey, ChunkKey)` 升序，落盘与释放都按同一顺序，不依赖哈希。
+/// 任何东西）；编译流式由适配器在 `Last` 批次提交后释放，无盘流式由
+/// [release_pending_unloads] 取走并真正释放。键序 = `(BodyKey, ChunkKey)` 升序。
 #[derive(Resource, Debug, Default)]
 pub struct PendingUnloads(pub BTreeMap<(BodyKey, ChunkKey), PendingUnload>);
 
@@ -395,7 +358,6 @@ impl Plugin for VoxelStreamPlugin {
                 (
                     report_memory_pressure,
                     intake_residency_changes,
-                    persist_pending_unloads,
                     release_pending_unloads,
                     advance_proposals,
                     settle_chunks,
@@ -567,9 +529,7 @@ pub fn intake_residency_changes(
 #[allow(clippy::too_many_arguments)] // Bevy 系统参数由调度器注入。
 pub fn advance_proposals(
     config: Res<VoxelStreamConfig>,
-    save_store: Option<Res<SaveStore>>,
     compiled: Option<Res<CompiledStreamSlot>>,
-    session: Option<Res<crate::rules::RuleSaveSession>>,
     persistence: Res<ChunkPersistence>,
     mut unloaded_edits: Option<ResMut<UnloadedVoxelEdits>>,
     mut simulation: Option<ResMut<SimulationState>>,
@@ -594,12 +554,9 @@ pub fn advance_proposals(
         .collect();
     let mut pending_count = 0usize;
 
-    // 生产装配里落盘就是 SaveStore，ChunkPersistence 是测试 / 替换用的注入点；
-    // 两者同时存在时以真实磁盘为准，免得测试替身把生产读路径挡住（见模块文档
-    // 「持久化来源」）。SaveStore::lookup 是固有方法，优先于同名的 trait 方法，
-    // 不会递归。
-    // 新版适配器安装后走完全独立的 UnloadedVoxelEdits 路径：不读旧 SaveStore，
-    // 也不读 ChunkPersistence 注入源；未命中索引只生成，不发旧 ChunkEntities。
+    // 新版适配器安装后走完全独立的 UnloadedVoxelEdits 路径：不读任何旧持久化
+    // 或 ChunkPersistence 注入源；未命中索引只生成，不发旧 ChunkEntities。
+    // 未安装适配器（开发无盘 / 测试）才查询 ChunkPersistence 注入点，默认 NoStore。
     let compiled_active = compiled.is_some();
     if compiled_active && unloaded_edits.is_none() && !keys.is_empty() {
         let message = compiled::missing_index_message("加载");
@@ -612,16 +569,11 @@ pub fn advance_proposals(
         }
     }
     let lookup = |body: BodyKey, key: ChunkKey| {
-        let result = match save_store.as_deref() {
-            Some(store) => store.lookup(body, key),
-            None => persistence.lookup(body, key),
-        };
-        filter_store_version(result, key, config.generator_version)
+        filter_store_version(persistence.lookup(body, key), key, config.generator_version)
     };
     let mut compiled_edits = unloaded_edits.as_deref_mut();
 
     for (pair, level) in keys {
-        let restore = session.is_none().then_some(&mut entities_out);
         match resolve_request(
             &mut io,
             pair,
@@ -629,7 +581,7 @@ pub fn advance_proposals(
             compiled_active,
             compiled_edits.as_deref_mut(),
             lookup,
-            restore,
+            Some(&mut entities_out),
         ) {
             Resolution::Pending => pending_count += 1,
             Resolution::Drop => drop_request(&mut io.gen, &mut io.wanted, pair),
@@ -1151,8 +1103,8 @@ fn fail_staged(
 /// `(pair, PendingUnload { from, version: None, failed: false })` 记进
 /// [PendingUnloads]；第二次同样的消息在去重检查处直接返回——不重复登记。
 /// 此时**不发** [ChunkWillUnload]、**不**释放任何东西（树与实体都留着）。
-/// 真正的释放（缓存 / `GenTable::reset` / `stats.unloaded`）由
-/// [release_pending_unloads] 在 [persist_pending_unloads] 确认落盘之后做。
+/// 真正的释放（缓存 / `GenTable::reset` / `stats.unloaded`）由无盘
+/// [release_pending_unloads] 或编译流式 `Last` 批次系统在提交后做。
 ///
 /// `Render -> Data` 只销毁分组实体 + 失效四份表现层缓存，体素内容原样保留，
 /// 因此**不**进 [PendingUnloads]、**不**发卸载消息、**不**计 `unloaded`。
@@ -1211,8 +1163,7 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
     }
 
     // 去重：同一 pair 已经登记过（同一 tick 里的第二次降档）就什么都不再做。
-    // 释放要等 [persist_pending_unloads] 确认落盘，此时树还在容器里，所以
-    // `present` 仍然成立，第二次消息必须在这里被挡住。
+    // 释放前树还在容器里，`present` 仍成立；第二次消息必须在这里被挡住。
     if w.pending.0.contains_key(&pair) {
         return;
     }
@@ -1230,177 +1181,16 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
     );
 }
 
-/// 系统 2：把待卸载区块的整块内容与 `Persist` 实体提交给存档（exclusive）。
+/// 系统 3：释放 [PendingUnloads] 里可回收的区块（exclusive）。
 ///
-/// 顺序在 [intake_residency_changes] 之后、[release_pending_unloads] 之前：
-/// 提交先于释放，导出 content 时树还在容器里。
-///
-/// - 只处理 `version == None` 且不受世界检查点保护的条目；
-/// - 没有待提交条目，或没有 [SaveStore]（headless / 单测）→ 直接返回；
-/// - 只在存在待提交条目时 [capture] 一次实体快照，失败只 `warn!`，本 tick
-///   不写盘（条目保持 `version == None`，下一 tick 重试）；
-/// - 空块（content 与 entities 都空）不写记录，改为删除该块的旧记录：磁盘上可能
-///   还留着上一次的 `ChunkRecord`，静默跳过会让旧内容在重载后复活；
-/// - [SaveStore::write] / [SaveStore::delete] 的 `Ok(v)` 记进条目的
-///   `version`；`Err` 只在该块**第一次**失败时 `warn!`，置 `failed` 并保留
-///   条目，下一 tick 重试。
-pub fn persist_pending_unloads(world: &mut World) {
-    let needs_write = world
-        .get_resource::<PendingUnloads>()
-        .is_some_and(|pending| pending.0.values().any(|entry| entry.version.is_none()));
-    if !needs_write {
-        return;
-    }
-    // 新版模拟宿主安装后，旧卸载落盘路径必须 fail closed：它不采集新版逻辑实体，
-    // 写入会丢失实体的同时改坏旧槽位。新事务由 simulation_rules::checkpoint 负责。
-    if let Err(error) = crate::world::save::check_legacy_save_host(world) {
-        if !world.contains_resource::<SaveBlocked>() {
-            warn!("stream: 新版模拟宿主已安装，旧卸载落盘路径已禁用：{error}");
-            world.insert_resource(SaveBlocked);
-        }
-        return;
-    }
-    // 读档被拒绝（SaveBlocked）时磁盘上的档是玩家还要的：块卸载不能写、也不能
-    // 删（delete 同样会改档）。条目保持 version == None，释放阶段照常回收内存，
-    // 只是内容不进档。warn 每次有实际待写条目的 tick 一条：被拒绝的会话不会
-    // 再加载体、也不会产生新的卸载请求，正常情况下这条日志只出现极少数次。
-    if world.contains_resource::<SaveBlocked>() {
-        warn!("stream: 卸载落盘已禁用（读档被拒绝，原档保留），本 tick 不写盘");
-        return;
-    }
-    // 只读与副本角色：磁盘一个字都不能动。条目保持 version == None，释放阶段
-    // 照常回收内存（只读查看 / 副本不需要把块留在容器里）。
-    if crate::world::save::check_write_role(world).is_err() {
-        // 不写盘；[release_pending_unloads] 把条目当「无需确认」立即释放，内存不会
-        // 积压。刷屏风险高（走动时每 tick 都有卸载），用 debug。
-        debug!("stream: 只读或副本角色不写卸载块，本 tick 跳过落盘");
-        return;
-    }
-    // 没有存档（headless / 单测）：跳过写盘，释放阶段会立即释放。
-    if world.get_resource::<SaveStore>().is_none() {
-        return;
-    }
-
-    let pinned = crate::world::streaming::resident_chunks(world);
-    if world
-        .resource::<PendingUnloads>()
-        .0
-        .iter()
-        .all(|(pair, entry)| entry.version.is_some() || pinned.contains(pair))
-    {
-        return;
-    }
-
-    let snapshot = {
-        let world: &World = &*world;
-        let (Some(registry), Some(opaque)) = (
-            world.get_resource::<PersistRegistry>(),
-            world.get_resource::<OpaqueComponents>(),
-        ) else {
-            warn!("stream: 卸载落盘缺少 PersistRegistry / OpaqueComponents，本 tick 跳过写盘");
-            return;
-        };
-        match capture(world, registry, opaque) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                warn!("stream: 卸载落盘捕获实体快照失败，本 tick 跳过写盘：{error}");
-                return;
-            }
-        }
-    };
-
-    if world.get_resource::<VoxelInterner>().is_none() {
-        warn!("stream: 卸载落盘缺少 VoxelInterner，本 tick 跳过写盘");
-        return;
-    }
-    let generator_version = world.resource::<VoxelStreamConfig>().generator_version;
-
-    world.resource_scope::<PendingUnloads, _>(|world, mut pending| {
-        let world: &World = &*world;
-        let Some(store) = world.get_resource::<SaveStore>() else {
-            return;
-        };
-        let Some(interner) = world.get_resource::<VoxelInterner>() else {
-            return;
-        };
-        let index = world.get_resource::<StableEntityIndex>();
-        // 缺失时按「已编辑」处理（fail-safe）：宁可多存一份内容，也不静默丢编辑。
-        let dirty = world.get_resource::<VoxelDirtySet>();
-
-        for ((body, key), entry) in pending.0.iter_mut() {
-            if entry.version.is_some() || pinned.contains(&(*body, *key)) {
-                // 已经提交过：等确认，不要每 tick 重写。
-                continue;
-            }
-            let edited = dirty.is_none_or(|dirty| dirty.is_edited_for(Some(*body), key));
-            let content = if edited {
-                body_entity(index, *body)
-                    .and_then(|entity| world.get::<VoxVolume>(entity))
-                    .and_then(|volume| export_chunk(volume, *key, interner.inner()))
-            } else {
-                None
-            };
-            let entities = snapshot.for_chunk(*body, *key).to_vec();
-            let empty = content.is_none() && entities.is_empty();
-            let result = if empty {
-                // 空块：既没有整块内容也没有 Persist 实体，validate 会拒绝全空记录。
-                // 不能静默跳过：磁盘上可能还有这块的旧记录，必须显式删除，否则重载后
-                // 旧内容会复活。删除与写入一样只在 Flush 落盘，这里只标墓碑。
-                store.delete(*body, *key)
-            } else {
-                store.write(
-                    *body,
-                    *key,
-                    ChunkRecord {
-                        generator_version,
-                        content,
-                        proposals: Vec::new(),
-                        entities,
-                    },
-                )
-            };
-            match result {
-                Ok(version) => {
-                    entry.version = Some(version);
-                    entry.failed = false;
-                }
-                Err(error) => {
-                    if !entry.failed {
-                        if empty {
-                            warn!("stream: 卸载落盘删除空区块 {key:?} 失败（下一 tick 重试）：{error:?}");
-                        } else {
-                            warn!("stream: 卸载落盘写区块 {key:?} 失败（下一 tick 重试）：{error:?}");
-                        }
-                        entry.failed = true;
-                    }
-                }
-            }
-        }
-    });
-}
-
-/// 系统 3：真正释放 [PendingUnloads] 里**已确认落盘**的区块（exclusive）。
-///
-/// 驻留保护优先于所有释放条件，并使旧的提交版本失效。其余条目满足其一即可释放：
-///
-/// - 没有 [SaveStore]（headless / 单测）：立即释放；
-/// - `store.has_worker() == false`：没有后台线程就永远不会有确认（`flush` 直接
-///   返回 0），等了也是泄漏；这只可能出现在测试替身或 `shutdown_worker` 之后，
-///   此时释放是唯一能收敛的选择；
-/// - `version == Some(v)` 且 `store.is_committed(body, key, v)`：已落盘。
-///
-/// **有意的取舍**：后台持续写失败（磁盘满、权限）时条目会一直留在表里，块不释放、
-/// 内存不回收，但数据不会静默丢失；`StreamStats::pending_unloads` 是这条积压的
-/// 观测量，排查时看它是否持续增长。
-///
-/// 释放顺序固定：先发 [ChunkWillUnload]（纯通知，见该消息的文档）→ 四份缓存的
-/// [unload_chunk]（顺序与旧实现一致）→ [GenTable::reset] →
-/// `stats.unloaded += 1` → 从表里移除。未确认的条目留在表里，下一 tick 再看。
-/// 每次运行后把 `stats.pending_unloads` 刷成剩余条目数。
-///
-/// 新版模拟宿主安装后同样 fail closed：保留 pending 与统计，不发送
-/// [ChunkWillUnload]，也不销毁任何旧区块或实体。
+/// 编译流式适配器安装后由 `Last` 的 `persist_compiled_unloads` 独占批次处理，
+/// 这里直接返回；新版模拟宿主已安装但适配器缺失时 fail closed：保留 pending、
+/// 写入 [SaveBlocked]、不发送旧卸载消息。其余无盘流式在每次固定步按驻留锁定
+/// 复查后立即释放，并发送 [ChunkWillUnload]。
 pub fn release_pending_unloads(world: &mut World) {
+    if world.contains_resource::<CompiledStreamSlot>() {
+        return;
+    }
     if let Err(error) = crate::world::save::check_legacy_save_host(world) {
         if !world.contains_resource::<SaveBlocked>() {
             warn!("stream: 新版模拟宿主已安装，旧卸载释放路径已禁用：{error}");
@@ -1425,41 +1215,20 @@ pub fn release_pending_unloads(world: &mut World) {
         return;
     }
 
-    // 提交后、确认前主体可能移入；无 worker、无存档的立即释放路径也必须复查。
+    // 提交后、确认前主体可能移入；释放前必须复查驻留锁定。
     let pinned = crate::world::streaming::resident_chunks(world);
     let mut ready = Vec::new();
     let mut kept = BTreeMap::new();
-    {
-        let store = world.get_resource::<SaveStore>();
-        let has_worker = store.is_some_and(|store| store.has_worker());
-        // 只读/副本角色永远不会有写入确认（persist_pending_unloads 直接跳过），
-        // 不特殊处理的话条目永远留在表里、块永不释放，内存只增不减。
-        let read_only = crate::world::save::check_write_role(world).is_err();
-        for (pair, mut entry) in pending {
-            if pinned.contains(&pair) {
-                // 原版本没有覆盖驻留期间的变化。解除保护后必须重新采集。
-                entry.version = None;
-                kept.insert(pair, entry);
-                continue;
-            }
-            let release = match store {
-                _ if read_only => true,
-                // 没有存档 / 没有后台线程：永远不会确认，不能无限等。
-                None => true,
-                Some(_) if !has_worker => true,
-                Some(store) => entry
-                    .version
-                    .is_some_and(|version| store.is_committed(pair.0, pair.1, version)),
-            };
-            if release {
-                ready.push((pair, entry));
-            } else {
-                kept.insert(pair, entry);
-            }
+    for (pair, mut entry) in pending {
+        if pinned.contains(&pair) {
+            entry.version = None;
+            kept.insert(pair, entry);
+            continue;
         }
+        ready.push((pair, entry));
     }
 
-    // 先写回未确认的条目，再释放（释放会可变借用 world）。
+    // 先写回未释放的条目，再释放（释放会可变借用 world）。
     world.resource_mut::<PendingUnloads>().0 = kept;
     for ((body, key), entry) in ready {
         // 消息紧贴在释放之前发出；监听方读到它时树已经被取走（见类型文档）。

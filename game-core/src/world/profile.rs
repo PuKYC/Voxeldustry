@@ -273,8 +273,9 @@ fn build_terrain(app: &mut App) {
 }
 
 fn build_streaming(app: &mut App) {
-    // 只有装配方显式选了 TerrainMode::Streaming 才接整条管线；Eager 下
-    // 这个 profile 条目仍在序列里，但函数体不装任何插件（旧行为零变化）。
+    // 只有装配方显式选了 TerrainMode::Streaming 才接开发无盘流式管线；
+    // Eager 下这个 profile 条目仍在序列里，但函数体不装任何插件。
+    // 正式 API4 编译流式由流式编译装配显式安装，不经过本 profile 条目。
     if app.world().get_resource::<TerrainMode>().copied() == Some(TerrainMode::Streaming) {
         app.add_plugins(crate::world::StreamingWorldPlugin);
     }

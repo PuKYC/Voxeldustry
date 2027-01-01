@@ -18,7 +18,6 @@ pub use game_engine::residency::{MemoryPressure, ResidencyStats};
 
 use crate::voxel::StreamStats;
 use crate::world::load::WorldLoadDiff;
-use crate::world::streaming::WorldLoadReport;
 
 /// 流式世界的一帧诊断快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -29,11 +28,6 @@ pub struct StreamingDiagnostics {
     pub residency: Option<ResidencyStats>,
     /// 体素内存压力（由 `VoxelStreamPlugin` 每 tick 覆盖写）。
     pub memory: Option<MemoryPressure>,
-    /// 启动引导的读档结果（由 `StreamingWorldPlugin` 的 bootstrap 写）。
-    ///
-    /// 重进世界要看这里：`load_world` 直接把存档块装进容器，那些块不算流的
-    /// store 命中，所以 `stream.loaded_from_store` 在刚读档启动时恒为 0。
-    pub world: Option<WorldLoadReport>,
     /// 已编辑块数（`VoxelDirtySet::edited_len`）：卸载时「要不要把内容写进存档」
     /// 的唯一判据。测试用它确认编辑真的落进了体素容器，再断言存档行为。
     pub edited_chunks: Option<usize>,
@@ -54,7 +48,6 @@ impl GameDiagnostics for StreamingDiagnostics {
             stream: world.get_resource::<StreamStats>().cloned(),
             residency: world.get_resource::<ResidencyStats>().copied(),
             memory: world.get_resource::<MemoryPressure>().copied(),
-            world: world.get_resource::<WorldLoadReport>().copied(),
             edited_chunks: world
                 .get_resource::<VoxelDirtySet>()
                 .map(VoxelDirtySet::edited_len),

@@ -197,8 +197,8 @@ fn generate_terrain_volume(
 /// 两种调用方都把它 chain 在「容器出现」之后：
 /// - Eager：`build_terrain` 用 `Commands` spawn，executor 在运行 exclusive system
 ///   前会 flush 命令队列；
-/// - Streaming：`bootstrap_streaming_world` 要么读档恢复 body（已带稳定 ID，被
-///   `Without<StableEntityId>` 排除），要么直接 `world.spawn` 空容器。
+/// - Streaming：`bootstrap_streaming_world` 直接 `world.spawn` 空容器（无盘开发
+///   流式）；正式编译流式由显式装配创建地形体。
 ///
 /// 所以这里必须是 **exclusive system**（`&mut World`）。Eager 路径由
 /// `terrain_root_entity_is_a_registered_island_body` 实测（一次 `update()` 后体素

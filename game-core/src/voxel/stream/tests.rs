@@ -1,33 +1,19 @@
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use game_engine::identity::{StableEntityId, StableIdPlugin, StableIdWorldExt};
-use game_engine::math::FixedPoint;
+use game_engine::identity::{StableIdPlugin, StableIdWorldExt};
 use game_engine::presentation::voxel::raw_halo_has_solid_interior;
 use game_engine::residency::ChunkAnchor;
-use game_engine::save::{
-    export_chunk, read_region, write_world_meta, AttachTag, BodyKind as SaveBodyKind, BodyRecord,
-    EntityRecord, OpaqueComponents, Persist, PersistComponent, PersistRegistry, SaveConfig,
-    SavePaths, SavePlugin, SaveStore, StableTypeId, WorldMeta,
-};
+use game_engine::save::{EntityRecord, Persist, PersistComponent, StableTypeId};
 use game_engine::streaming::{ChunkRecord, ChunkStore, StoreLookup};
 use game_engine::voxel::{
-    body_voxel, chunk_content_hash, chunk_key, chunk_voxels_per_axis, set_voxel_for, MaxDepth,
-    VoxOpsBulkWrite, VoxOpsRead, CHUNK_DEPTH,
+    chunk_content_hash, chunk_key, MaxDepth, VoxOpsBulkWrite, VoxOpsRead, CHUNK_DEPTH,
 };
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::static_data::voxel::{
-    AIR_BLOCK, DEFAULT_VOXEL_SIZE, DIRT_BLOCK, GRASS_BLOCK, STONE_BLOCK,
-};
-use crate::voxel::terrain::{TerrainMode, TerrainPlugin};
+use crate::static_data::voxel::DEFAULT_VOXEL_SIZE;
 use crate::voxel::{ChunkSink, ProposalSpec, WorldFeature};
-use crate::world::save::WorldSlotMode;
-use crate::world::streaming::WorldLoadReport;
-use crate::world::{IslandRegistry, SaveRoot, StreamingWorldPlugin, WorldPlugin, WorldSaveConfig};
 
 /// 测试世界种子：与 `WorldSeed` 资源、`generated_bytes` 保持一致。
 const SEED: u64 = 0x00C0_FFEE;
@@ -295,263 +281,12 @@ impl Harness {
     }
 }
 
-/// 测试用临时目录：仓库没有 tempfile 依赖，用进程 id + 纳秒 + 序号拼唯一
-/// 目录名；TempDir 的 Drop 里整目录清理（测试 panic 也会走到）。
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("系统时钟早于 UNIX_EPOCH")
-            .as_nanos();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "game-core-stream-{}-{nanos}-{seq}-{label}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("创建临时目录");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 /// 测试用可存档组件：注册后它的负载会进 EntityRecord。
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct TestMarker(u32);
 
 impl PersistComponent for TestMarker {
     const STABLE_TYPE_ID: StableTypeId = StableTypeId::new(11);
-}
-
-/// 给 harness 装一套真实存档：临时目录 root + 注册了 TestMarker 的注册表。
-///
-/// 不装 SaveStore 的测试覆盖 headless 路径（跳过写盘、照常释放）。
-fn attach_save_store(harness: &mut Harness, root: &Path) {
-    let mut registry = PersistRegistry::new();
-    registry.register::<TestMarker>().expect("注册测试组件");
-    let world = harness.app.world_mut();
-    world.insert_resource(registry);
-    world.insert_resource(OpaqueComponents::default());
-    world.insert_resource(SaveStore::new(SaveConfig {
-        root: root.to_path_buf(),
-        write_budget_per_tick: 4,
-        ..SaveConfig::default()
-    }));
-}
-
-/// 把内存缓冲里的记录交给后台线程并轮询到落盘完成。
-fn flush_store(harness: &Harness) {
-    let store = harness.app.world().resource::<SaveStore>();
-    store.flush();
-    for _ in 0..1000 {
-        store.poll();
-        let stats = store.stats();
-        if stats.in_flight_writes == 0 && stats.dirty == 0 {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    panic!("SaveStore 在 1000 次轮询内没有写完");
-}
-
-/// 真实 SaveStore 的首次查询必然先返回 Pending：空 store 也要先发一次
-/// 后台读才知道是 Miss。生产里 SavePlugin 的 Poll 系统每 tick 收结果；
-/// 测试没有装那个插件，所以这里手动 poll，并把 tick 推进到块真的进容器。
-///
-/// 旧测试假设「请求后一 tick 就生成」，接上 SaveStore 后不再成立（异步读
-/// 至少多一 tick），这里统一处理，避免每个测试各写一遍轮询。
-fn resolve_with_store(harness: &mut Harness, key: ChunkKey) {
-    for _ in 0..1000 {
-        harness.tick();
-        if harness.volume().contains_chunk(&key) {
-            return;
-        }
-        let store = harness.app.world().resource::<SaveStore>();
-        store.poll();
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    panic!("块 {key:?} 在 1000 次 tick 内没有装进容器");
-}
-
-/// 从磁盘读回该 body 的 region，再取出目标块的记录。
-fn read_back(harness: &Harness, root: &Path, key: ChunkKey) -> Option<ChunkRecord> {
-    let paths = SavePaths::new(root);
-    let region = read_region(&paths, harness.body, key).expect("读回 region 失败");
-    region.and_then(|region| region.chunks.get(&key).cloned())
-}
-
-/// 走真实的新建/开档 Startup，但用固定 tick 和手动 flush 隔离观察者与自动存档。
-fn start_saved_streaming_world(root: &Path, mode: WorldSlotMode) -> Harness {
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        StableIdPlugin,
-        WorldPlugin,
-        crate::voxel::GameVoxelPlugin,
-    ));
-    app.insert_resource(TerrainConfig {
-        seed: SEED,
-        radius_blocks: 0,
-        max_lod: 0,
-        ..TerrainConfig::default()
-    });
-    app.insert_resource(TerrainMode::Streaming)
-        .insert_resource(mode)
-        .insert_resource(SaveRoot(root.to_path_buf()))
-        .insert_resource(WorldSaveConfig::default())
-        .add_plugins((
-            TerrainPlugin,
-            SavePlugin {
-                config: SaveConfig {
-                    root: root.to_path_buf(),
-                    // 只使用测试轮询的等待上限，不受模拟 tick 的读超时影响。
-                    read_timeout_ticks: u64::MAX,
-                    flush_interval_ticks: u64::MAX,
-                    ..SaveConfig::default()
-                },
-            },
-            StreamingWorldPlugin,
-        ));
-    app.finish();
-    app.cleanup();
-    let (entity, id) = {
-        let world = app.world_mut();
-        world.run_schedule(Startup);
-        let mut query = world.query_filtered::<Entity, With<VoxVolume>>();
-        let mut bodies = query.iter(world);
-        let entity = bodies.next().expect("启动后必须有地形 body");
-        assert!(bodies.next().is_none(), "只应有一个地形 body");
-        let id = *world
-            .get::<StableEntityId>(entity)
-            .expect("body 必须有稳定 ID");
-        (entity, id)
-    };
-    Harness {
-        app,
-        entity,
-        body: BodyKey::new(id),
-    }
-}
-
-fn voxel_at(harness: &Harness, key: ChunkKey, [x, y, z]: [i32; 3]) -> u8 {
-    let interner = harness.app.world().resource::<VoxelInterner>();
-    harness
-        .volume()
-        .get_chunk(&key)
-        .expect("读体素时区块必须已驻留")
-        .get(interner.inner(), IVec3::new(x, y, z))
-        .unwrap_or(AIR_BLOCK)
-}
-
-fn edit_voxel(harness: &mut Harness, voxel: [i32; 3], value: u8) {
-    let (entity, body) = (harness.entity, harness.body);
-    let changed =
-        harness
-            .app
-            .world_mut()
-            .resource_scope::<VoxelInterner, _>(|world, mut interner| {
-                world.resource_scope::<VoxelDirtySet, _>(|world, mut dirty| {
-                    let mut volume = world
-                        .get_mut::<VoxVolume>(entity)
-                        .expect("body 必须带体素容器");
-                    set_voxel_for(
-                        &mut volume,
-                        &mut interner,
-                        &mut dirty,
-                        Some(body),
-                        voxel,
-                        value,
-                    )
-                })
-            });
-    assert_eq!(
-        changed,
-        Ok(true),
-        "编辑 {body:?} 的 {voxel:?} 必须实际改变一格",
-    );
-}
-
-fn persist_and_unload_edited_chunks(harness: &mut Harness, root: &Path, keys: &[ChunkKey]) {
-    let snapshots: Vec<_> = keys
-        .iter()
-        .map(|&key| {
-            let interner = harness.app.world().resource::<VoxelInterner>();
-            let expected = export_chunk(harness.volume(), key, interner.inner())
-                .expect("待卸载的编辑块必须能导出");
-            (key, expected, read_back(harness, root, key))
-        })
-        .collect();
-    for &key in keys {
-        harness.demote(key);
-    }
-    harness.tick();
-    assert!(harness.will_unload().is_empty(), "确认落盘前不能发卸载消息");
-    assert_eq!(harness.stats().pending_unloads, keys.len());
-
-    let world = harness.app.world();
-    let pending = world.resource::<PendingUnloads>();
-    let store = world.resource::<SaveStore>();
-    let versions: Vec<_> = snapshots
-        .iter()
-        .map(|(key, _, previous)| {
-            assert!(
-                harness.volume().contains_chunk(key),
-                "确认前不能释放 {key:?}"
-            );
-            let version = pending.0[&(harness.body, *key)]
-                .version
-                .expect("卸载须向真实 SaveStore 提交写入");
-            assert!(!store.is_committed(harness.body, *key, version));
-            assert_eq!(
-                &read_back(harness, root, *key),
-                previous,
-                "确认前磁盘内容不变"
-            );
-            version
-        })
-        .collect();
-    flush_store(harness);
-    for ((key, expected, _), version) in snapshots.into_iter().zip(versions) {
-        assert!(
-            store.is_committed(harness.body, key, version),
-            "必须收到 {key:?} 写盘确认"
-        );
-        let record = read_back(harness, root, key).expect("写盘确认后 region 必须有这块");
-        assert_eq!(
-            record.content.as_deref(),
-            Some(expected.as_slice()),
-            "{key:?}"
-        );
-    }
-
-    harness.tick();
-    let unloaded = harness.will_unload();
-    assert_eq!(unloaded.len(), keys.len());
-    for &key in keys {
-        assert!(
-            !harness.volume().contains_chunk(&key),
-            "确认后必须释放 {key:?}"
-        );
-        assert!(unloaded.contains(&ChunkWillUnload {
-            body: harness.body,
-            key,
-            from: Residency::Data,
-            to: Residency::None,
-        }));
-    }
 }
 
 #[test]
@@ -598,6 +333,40 @@ fn miss_generates_chunk_and_reports_reached() {
     assert_eq!(harness.stats().generated, 1);
     assert_eq!(harness.stats().loaded_from_store, 0);
     assert_eq!(harness.stats().queued, 0);
+}
+
+#[test]
+fn store_hit_still_settles_without_propose() {
+    let key = chunk_key(21, 0, 21);
+    let (bytes, expected_hash) = generated_bytes(key);
+    let record = ChunkRecord {
+        generator_version: 1,
+        content: Some(bytes),
+        proposals: Vec::new(),
+        entities: Vec::new(),
+    };
+    let mut harness = harness(vec![Answer::Record(record)]);
+
+    harness.upgrade(key);
+    harness.tick();
+
+    assert!(
+        harness.volume().contains_chunk(&key),
+        "命中存档必须一 tick 装块"
+    );
+    assert_eq!(harness.content_hash(&key), expected_hash);
+    assert_eq!(harness.stats().loaded_from_store, 1);
+    assert_eq!(harness.stats().proposed, 0, "命中存档不得走提案路径");
+    assert_eq!(harness.stats().generated, 0);
+    assert_eq!(harness.stats().staged, 0);
+    assert_eq!(
+        harness
+            .app
+            .world()
+            .resource::<GenTable>()
+            .gen_state((harness.body, key)),
+        GenState::Determined
+    );
 }
 
 #[test]
@@ -1118,556 +887,6 @@ fn render_payload_matches_direct_extraction() {
 }
 
 #[test]
-fn unload_persists_chunk_content_to_store() {
-    let dir = TempDir::new("unload-content");
-    let key = chunk_key(20, 0, 20);
-    let (expected, _) = generated_bytes(key);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    assert!(harness.volume().contains_chunk(&key));
-    harness.mark_edited(key);
-
-    harness.demote(key);
-    harness.tick();
-
-    // 未确认落盘：树还在、无消息、不计数；记录只在内存缓冲里。
-    assert!(harness.volume().contains_chunk(&key), "未确认前不得释放");
-    assert!(harness.will_unload().is_empty(), "未确认前不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 1);
-    assert_eq!(
-        harness.app.world().resource::<SaveStore>().stats().buffered,
-        1,
-        "卸载必须把记录写进内存缓冲"
-    );
-    assert_eq!(
-        read_back(&harness, dir.path(), key),
-        None,
-        "还在缓冲，未落盘"
-    );
-
-    flush_store(&harness);
-    harness.tick();
-
-    assert!(!harness.volume().contains_chunk(&key), "确认落盘后才释放");
-    assert_eq!(harness.stats().unloaded, 1);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert_eq!(harness.will_unload().len(), 1);
-
-    let record = read_back(&harness, dir.path(), key).expect("卸载后存档里必须留下该块");
-    assert_eq!(
-        record.content.as_deref(),
-        Some(expected.as_slice()),
-        "content 必须与导出字节逐字节相等"
-    );
-    assert_eq!(record.generator_version, 1);
-    assert!(record.entities.is_empty());
-    assert!(record.proposals.is_empty());
-    assert_eq!(
-        harness.app.world().resource::<SaveStore>().stats().buffered,
-        0
-    );
-}
-
-#[test]
-fn boundary_voxel_edits_survive_unload_reload_and_world_reopen() {
-    let dir = TempDir::new("boundary-voxel-edits");
-    let root = dir.path().join("world");
-    let mut harness = start_saved_streaming_world(&root, WorldSlotMode::Create);
-    assert!(SavePaths::new(root.as_path()).world_meta().is_file());
-    let body = harness.body;
-
-    // 默认地形在 y < 0 的这两块是深层石头。共享面横跨 body 坐标 x=-1 与 x=0。
-    let left = chunk_key(-1, -1, 0);
-    let right = chunk_key(0, -1, 0);
-    let keys = [left, right];
-    let edge = chunk_voxels_per_axis() - 1;
-    let left_cell = [edge, 7, 11];
-    let right_cell = [0, 7, 11];
-    let left_edit = body_voxel(left, left_cell);
-    let right_edit = body_voxel(right, right_cell);
-    let values = |harness: &Harness| {
-        [
-            voxel_at(harness, left, left_cell),
-            voxel_at(harness, right, right_cell),
-            voxel_at(harness, left, [edge, 7, 12]),
-            voxel_at(harness, right, [0, 7, 12]),
-        ]
-    };
-    let hashes = |harness: &Harness| [harness.content_hash(&left), harness.content_hash(&right)];
-    let assert_restored = |harness: &Harness| {
-        let world = harness.app.world();
-        let report = world.resource::<WorldLoadReport>();
-        assert!(
-            report.loaded_from_save,
-            "新会话必须从原目录开档，不能重新生成"
-        );
-        assert_eq!(
-            (report.bodies, report.chunks, report.stale_chunks),
-            (1, 2, 0)
-        );
-        assert_eq!(harness.body, body);
-        assert_eq!(world.resource::<WorldSeed>().0, SEED);
-        assert_eq!(harness.volume().chunk_count(), keys.len());
-    };
-
-    for key in keys {
-        harness.upgrade(key);
-        resolve_with_store(&mut harness, key);
-    }
-    assert_eq!(values(&harness), [STONE_BLOCK; 4]);
-    let baseline = hashes(&harness);
-    let generated = harness.stats().generated;
-    assert_eq!(harness.stats().loaded_from_store, 0);
-
-    // 先腾空左格再放置泥土，破坏紧邻的右格；两边各有一格未编辑对照。
-    edit_voxel(&mut harness, left_edit, AIR_BLOCK);
-    assert_eq!(voxel_at(&harness, left, left_cell), AIR_BLOCK);
-    edit_voxel(&mut harness, left_edit, DIRT_BLOCK);
-    edit_voxel(&mut harness, right_edit, AIR_BLOCK);
-    let edited_values = [DIRT_BLOCK, AIR_BLOCK, STONE_BLOCK, STONE_BLOCK];
-    assert_eq!(values(&harness), edited_values);
-    let edited_hashes = hashes(&harness);
-    assert_ne!(edited_hashes[0], baseline[0]);
-    assert_ne!(edited_hashes[1], baseline[1]);
-    persist_and_unload_edited_chunks(&mut harness, &root, &keys);
-
-    for key in keys {
-        harness.upgrade(key);
-        resolve_with_store(&mut harness, key);
-    }
-    assert_eq!(harness.stats().loaded_from_store, 2);
-    assert_eq!(harness.stats().generated, generated);
-    assert_eq!(values(&harness), edited_values, "同会话回读");
-    assert_eq!(hashes(&harness), edited_hashes, "同会话回读");
-    drop(harness);
-
-    // 不加载旧缓存、不重放编辑、不主动请求块：只用原目录走新 App 的 Startup。
-    let mut reopened = start_saved_streaming_world(&root, WorldSlotMode::Open);
-    assert_restored(&reopened);
-    assert_eq!(values(&reopened), edited_values, "新会话开档");
-    assert_eq!(hashes(&reopened), edited_hashes, "新会话开档");
-
-    // 再编辑之前被挖掉的右格；只卸载右块，左块的编辑也必须留在原档。
-    edit_voxel(&mut reopened, right_edit, GRASS_BLOCK);
-    let second_values = [DIRT_BLOCK, GRASS_BLOCK, STONE_BLOCK, STONE_BLOCK];
-    assert_eq!(values(&reopened), second_values);
-    let second_hashes = hashes(&reopened);
-    assert_eq!(second_hashes[0], edited_hashes[0]);
-    assert_ne!(second_hashes[1], edited_hashes[1]);
-    persist_and_unload_edited_chunks(&mut reopened, &root, &[right]);
-    drop(reopened);
-
-    let reopened_again = start_saved_streaming_world(&root, WorldSlotMode::Open);
-    assert_restored(&reopened_again);
-    assert_eq!(values(&reopened_again), second_values, "再编辑后重新开档");
-    assert_eq!(hashes(&reopened_again), second_hashes, "再编辑后重新开档");
-}
-
-#[test]
-fn v3_actor_without_real_or_persist_keeps_its_chunk_without_a_store() {
-    let mut h = harness_with_setup(vec![Answer::Miss], |app| {
-        app.add_plugins(crate::actor::CoreActorPlugin);
-    });
-    let key = chunk_key(3, 0, 0);
-    h.upgrade(key);
-    h.settle_all();
-    let world = h.app.world_mut();
-    let archetype =
-        crate::actor::archetype_for_player(world.resource::<game_engine::actor::ActorRuntime>());
-    world.insert_resource(crate::rules::RuleSaveSession(None));
-    let (actor, _) = world.spawn_stable(ChunkAnchor::new(h.body, key));
-    crate::actor::attach_actor(world, actor, archetype).unwrap();
-    h.demote(key);
-    h.tick();
-    assert!(h.volume().contains_chunk(&key));
-    assert!(h.will_unload().is_empty());
-    h.app
-        .world_mut()
-        .entity_mut(actor)
-        .insert(ChunkAnchor::new(h.body, ChunkKey::ZERO));
-    h.tick();
-    assert_eq!(h.will_unload().len(), 1);
-}
-
-#[test]
-fn v3_pending_death_blocks_both_unload_write_and_release_until_cleanup() {
-    let dir = TempDir::new("resident");
-    let mut h = harness(vec![]);
-    attach_save_store(&mut h, dir.path());
-    let key = chunk_key(3, 0, 0);
-    h.upgrade(key);
-    resolve_with_store(&mut h, key);
-    h.mark_edited(key);
-    let world = h.app.world_mut();
-    world.insert_resource(crate::rules::RuleSaveSession(None));
-    let (subject, _) = world.spawn_stable((
-        Persist {
-            prototype_type_id: 7,
-        },
-        ChunkAnchor::new(h.body, key),
-        crate::gameplay::death::PendingDespawn,
-    ));
-    h.demote(key);
-    h.tick();
-    assert_eq!(h.app.world().resource::<SaveStore>().dirty_count(), 0);
-    assert!(h.volume().contains_chunk(&key));
-    assert!(h.will_unload().is_empty());
-    assert_eq!(h.stats().pending_unloads, 1);
-
-    h.app.world_mut().despawn(subject);
-    h.tick();
-    flush_store(&h);
-    h.tick();
-    assert_eq!(h.will_unload().len(), 1);
-    let record = read_back(&h, dir.path(), key).unwrap();
-    assert!(record.content.is_some() && record.entities.is_empty());
-}
-
-#[test]
-fn v3_pending_death_alone_pins_only_its_own_chunk_in_a_mixed_batch() {
-    let dir = TempDir::new("resident-mixed");
-    let mut h = harness(vec![]);
-    attach_save_store(&mut h, dir.path());
-    let pinned = chunk_key(1, 0, 0);
-    let other = chunk_key(2, 0, 0);
-    for key in [pinned, other] {
-        h.upgrade(key);
-        resolve_with_store(&mut h, key);
-        h.mark_edited(key);
-    }
-    h.app.insert_resource(crate::rules::RuleSaveSession(None));
-    h.app.world_mut().spawn_stable((
-        ChunkAnchor::new(h.body, pinned),
-        crate::gameplay::death::PendingDespawn,
-    ));
-    h.demote(pinned);
-    h.demote(other);
-    h.tick();
-    let pending = &h.app.world().resource::<PendingUnloads>().0;
-    assert_eq!(pending[&(h.body, pinned)].version, None);
-    assert!(pending[&(h.body, other)].version.is_some());
-    flush_store(&h);
-    h.tick();
-    let released = h.will_unload();
-    assert_eq!(released.len(), 1);
-    assert_eq!(released[0].key, other);
-    assert!(h.volume().contains_chunk(&pinned));
-    assert!(!h.volume().contains_chunk(&other));
-}
-
-#[test]
-fn v3_control_acquired_during_commit_invalidates_release_and_allows_revival() {
-    use crate::input::control::{ControlledBy, InputSourceId};
-    let dir = TempDir::new("resident-in-flight");
-    let mut h = harness(vec![]);
-    attach_save_store(&mut h, dir.path());
-    let key = chunk_key(2, 0, 1);
-    h.app
-        .world_mut()
-        .insert_resource(crate::rules::RuleSaveSession(None));
-    h.upgrade(key);
-    resolve_with_store(&mut h, key);
-    h.mark_edited(key);
-    h.demote(key);
-    h.tick();
-    let version =
-        |h: &Harness| h.app.world().resource::<PendingUnloads>().0[&(h.body, key)].version;
-    assert!(version(&h).is_some());
-    h.app.world_mut().spawn_stable((
-        ControlledBy {
-            source: InputSourceId(5),
-        },
-        ChunkAnchor::new(h.body, key),
-    ));
-    flush_store(&h);
-    h.tick();
-    assert_eq!(version(&h), None);
-    assert!(h.will_unload().is_empty());
-    h.upgrade(key);
-    h.tick();
-    assert!(h.volume().contains_chunk(&key));
-    assert_eq!(h.stats().pending_unloads, 0);
-}
-
-#[test]
-fn unload_persists_anchored_entities_in_same_record() {
-    let dir = TempDir::new("unload-entities");
-    let key = chunk_key(21, 0, 21);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    let body = harness.body;
-    let (_, entity_id) = harness.app.world_mut().spawn_stable((
-        TestMarker(3),
-        Persist {
-            prototype_type_id: 7,
-        },
-        ChunkAnchor::new(body, key),
-    ));
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    harness.mark_edited(key);
-    harness.demote(key);
-    harness.tick();
-
-    assert!(harness.volume().contains_chunk(&key), "未确认前不得释放");
-    assert!(harness.will_unload().is_empty(), "未确认前不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 1);
-
-    flush_store(&harness);
-    harness.tick();
-
-    assert!(!harness.volume().contains_chunk(&key), "确认落盘后才释放");
-    assert_eq!(harness.stats().unloaded, 1);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert_eq!(harness.will_unload().len(), 1);
-
-    let record = read_back(&harness, dir.path(), key).expect("卸载后存档里必须留下该块");
-    assert!(record.content.is_some(), "内容与实体必须落在同一条记录");
-    assert_eq!(record.entities.len(), 1, "该块只应有一条实体记录");
-    assert_eq!(record.entities[0].stable_entity_id, entity_id.0);
-    assert_eq!(record.entities[0].stable_type_id, 7);
-}
-
-#[test]
-fn unedited_chunk_unload_writes_no_content() {
-    let dir = TempDir::new("unload-unedited");
-    let key = chunk_key(32, 0, 32);
-    let (_, expected_hash) = generated_bytes(key);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    assert!(harness.volume().contains_chunk(&key));
-    assert!(
-        !harness
-            .app
-            .world()
-            .resource::<VoxelDirtySet>()
-            .is_edited_for(Some(harness.body), &key),
-        "生成器装进来的块默认不算已编辑"
-    );
-
-    // 不标编辑：卸载时没有可写的 content，空实体 → 墓碑。
-    harness.demote(key);
-    harness.tick();
-    flush_store(&harness);
-    harness.tick();
-
-    assert!(!harness.volume().contains_chunk(&key), "确认落盘后才释放");
-    assert_eq!(harness.stats().unloaded, 1);
-    let paths = SavePaths::new(dir.path());
-    assert!(
-        !paths.region(harness.body, key).exists(),
-        "未编辑且无实体的块不得留下 region 文件"
-    );
-    assert_eq!(
-        read_region(&paths, harness.body, key).expect("读回 region 失败"),
-        None,
-        "墓碑删除后 region 里不该有该块"
-    );
-    assert_eq!(read_back(&harness, dir.path(), key), None);
-
-    // 再请求：内容交给生成器逐字节重算，与第一次一致。
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    assert_eq!(harness.content_hash(&key), expected_hash);
-    assert_eq!(harness.stats().generated, 2);
-    assert_eq!(harness.stats().loaded_from_store, 0);
-}
-
-#[test]
-fn edited_chunk_unload_keeps_content() {
-    let dir = TempDir::new("unload-edited");
-    let key = chunk_key(33, 0, 33);
-    let (expected, expected_hash) = generated_bytes(key);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    harness.mark_edited(key);
-
-    harness.demote(key);
-    harness.tick();
-    flush_store(&harness);
-    harness.tick();
-
-    assert!(!harness.volume().contains_chunk(&key));
-    let record = read_back(&harness, dir.path(), key).expect("已编辑块必须落盘");
-    assert_eq!(record.content.as_deref(), Some(expected.as_slice()));
-    assert!(record.entities.is_empty());
-
-    // 重新请求：从存档装回同一份字节，不再走生成器。
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    assert!(harness.volume().contains_chunk(&key));
-    assert_eq!(harness.content_hash(&key), expected_hash);
-    assert_eq!(harness.stats().loaded_from_store, 1);
-    assert_eq!(harness.stats().generated, 1);
-}
-
-#[test]
-fn store_hit_marks_edited_so_content_survives_next_unload() {
-    let dir = TempDir::new("unload-hit-edited");
-    let key = chunk_key(34, 0, 34);
-    let (bytes, expected_hash) = solid_bytes(201);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness
-        .app
-        .world()
-        .resource::<SaveStore>()
-        .write(
-            harness.body,
-            key,
-            ChunkRecord {
-                generator_version: 1,
-                content: Some(bytes.clone()),
-                proposals: Vec::new(),
-                entities: Vec::new(),
-            },
-        )
-        .expect("预写存档记录");
-    flush_store(&harness);
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    assert_eq!(
-        harness.content_hash(&key),
-        expected_hash,
-        "必须装的是磁盘内容"
-    );
-    assert!(
-        harness
-            .app
-            .world()
-            .resource::<VoxelDirtySet>()
-            .is_edited_for(Some(harness.body), &key),
-        "存档命中的块必须标成已编辑"
-    );
-
-    harness.demote(key);
-    harness.tick();
-    flush_store(&harness);
-    harness.tick();
-
-    assert!(!harness.volume().contains_chunk(&key));
-    let record = read_back(&harness, dir.path(), key).expect("记录必须仍在");
-    assert_eq!(
-        record.content.as_deref(),
-        Some(bytes.as_slice()),
-        "下一次卸载不得把存档内容当未编辑删成墓碑"
-    );
-    assert_eq!(
-        harness
-            .app
-            .world()
-            .resource::<SaveStore>()
-            .stats()
-            .tombstones,
-        0,
-        "不得走墓碑删除"
-    );
-}
-
-#[test]
-fn entity_only_record_survives_unedited_unload() {
-    let dir = TempDir::new("unload-entity-only");
-    let key = chunk_key(35, 0, 35);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    let body = harness.body;
-    let (_, entity_id) = harness.app.world_mut().spawn_stable((
-        TestMarker(5),
-        Persist {
-            prototype_type_id: 7,
-        },
-        ChunkAnchor::new(body, key),
-    ));
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    // 不标编辑：内容可以丢，实体必须留。
-    harness.demote(key);
-    harness.tick();
-    flush_store(&harness);
-    harness.tick();
-
-    assert!(!harness.volume().contains_chunk(&key));
-    let record = read_back(&harness, dir.path(), key).expect("实体记录必须留在存档里");
-    assert_eq!(record.content, None, "未编辑块不得写 content");
-    assert_eq!(record.entities.len(), 1);
-    assert_eq!(record.entities[0].stable_entity_id, entity_id.0);
-    assert_eq!(record.entities[0].stable_type_id, 7);
-
-    // 造一份最小 meta，再用读档路径证明实体确实被恢复。
-    let mut meta = WorldMeta {
-        seed: SEED,
-        world_tick: 0,
-        next_stable_entity_id: body.as_u64().max(entity_id.0) + 1,
-        bodies: BTreeMap::new(),
-        mods: Vec::new(),
-        params: Vec::new(),
-        actions: Vec::new(),
-        plugins: Vec::new(),
-        saved_with: Default::default(),
-    };
-    meta.bodies.insert(
-        body,
-        BodyRecord {
-            id: body,
-            kind: SaveBodyKind::Island,
-            attach: AttachTag::Free,
-            biome: 0,
-            anchored: 0,
-            voxel_size: FixedPoint::from_num(1).to_bits(),
-            drift: [0; 3],
-            attach_to: BodyKey::INVALID,
-        },
-    );
-    let paths = SavePaths::new(dir.path());
-    write_world_meta(&paths, &meta).expect("写 meta");
-
-    let mut loaded = World::new();
-    loaded.insert_resource(WorldSeed(SEED));
-    loaded.insert_resource(IslandRegistry::new());
-    loaded.insert_resource(StableIdAllocator::default());
-    loaded.insert_resource(StableEntityIndex::default());
-    loaded.insert_resource(VoxelInterner::new(4 * 1024 * 1024));
-    loaded.insert_resource(VoxelDirtySet::default());
-    let mut registry = PersistRegistry::new();
-    registry.register::<TestMarker>().expect("注册测试组件");
-    loaded.insert_resource(registry);
-    loaded.insert_resource(OpaqueComponents::default());
-
-    let result = crate::world::load::load_world(&mut loaded, &paths, 1)
-        .expect("读档必须成功")
-        .expect("meta 存在时必须返回 LoadedWorld");
-    assert_eq!(result.stats.entities, 1, "实体记录必须被恢复");
-
-    let mut query = loaded.query::<(&StableEntityId, &TestMarker)>();
-    let restored: Vec<(StableEntityId, TestMarker)> = query
-        .iter(&loaded)
-        .map(|(id, marker)| (*id, *marker))
-        .collect();
-    assert_eq!(
-        restored,
-        vec![(entity_id, TestMarker(5))],
-        "恢复的实体必须保留稳定 ID 与组件负载"
-    );
-}
-
-#[test]
 fn unload_without_save_store_still_releases() {
     let key = chunk_key(22, 0, 22);
     let mut harness = harness(vec![Answer::Miss]);
@@ -1692,72 +911,6 @@ fn unload_without_save_store_still_releases() {
             .is_empty(),
         "释放后 pending 必须清空"
     );
-}
-
-#[test]
-fn runtime_role_switch_blocks_legacy_unload_write_and_reclaims_memory() {
-    for (role, tag) in [
-        (crate::rules::SimulationRole::ClientReplica, "role-replica"),
-        (crate::rules::SimulationRole::ReadOnly, "role-readonly"),
-    ] {
-        let dir = TempDir::new(tag);
-        let key = chunk_key(37, 0, 37);
-        let mut harness = harness(vec![Answer::Miss]);
-        attach_save_store(&mut harness, dir.path());
-        harness
-            .app
-            .world_mut()
-            .insert_resource(crate::rules::SimulationRole::OfflineAuthority);
-
-        harness.upgrade(key);
-        resolve_with_store(&mut harness, key);
-        harness.mark_edited(key);
-        let _ = harness.will_unload();
-
-        // 运行中从权威切到副本/只读：旧 SaveStore 写句柄仍然存在。
-        harness.app.world_mut().insert_resource(role);
-        harness.demote(key);
-        harness.tick();
-
-        let store = harness.app.world().resource::<SaveStore>();
-        assert_eq!(
-            store.dirty_count(),
-            0,
-            "角色切换后不得向旧 SaveStore 提交卸载写入"
-        );
-        assert_eq!(store.stats().buffered, 0, "不得进入内存写缓冲");
-        assert_eq!(store.stats().tombstones, 0, "不得提交卸载墓碑删除");
-        assert!(
-            !SavePaths::new(dir.path())
-                .region(harness.body, key)
-                .exists(),
-            "不得产生 region 文件"
-        );
-        assert_eq!(
-            harness.will_unload(),
-            vec![ChunkWillUnload {
-                body: harness.body,
-                key,
-                from: Residency::Data,
-                to: Residency::None,
-            }],
-            "不写盘但应保持只读/副本内存回收行为"
-        );
-        assert!(!harness.volume().contains_chunk(&key));
-        assert!(harness
-            .app
-            .world()
-            .resource::<PendingUnloads>()
-            .0
-            .is_empty());
-        assert_eq!(harness.stats().unloaded, 1);
-        assert_eq!(harness.stats().pending_unloads, 0);
-        harness
-            .app
-            .world_mut()
-            .resource_mut::<SaveStore>()
-            .shutdown_worker();
-    }
 }
 
 #[test]
@@ -1808,7 +961,7 @@ fn new_simulation_host_release_without_save_store_keeps_pending_and_blocks_unloa
         let pending = &harness.app.world().resource::<PendingUnloads>().0;
         assert!(
             pending.contains_key(&(body, key)),
-            "无 SaveStore 时 pending 也必须保留"
+            "新版宿主下 pending 必须保留"
         );
         assert_eq!(pending[&(body, key)].version, None);
         assert_eq!(harness.stats().unloaded, 0);
@@ -1822,49 +975,26 @@ fn new_simulation_host_release_without_save_store_keeps_pending_and_blocks_unloa
 }
 
 #[test]
-fn new_simulation_host_release_keeps_confirmed_pending_and_blocks_unload() {
+fn new_simulation_host_release_keeps_versioned_pending_and_blocks_unload() {
     for use_compiled_host in [false, true] {
-        let tag = if use_compiled_host {
-            "new-host-confirmed-compiled"
-        } else {
-            "new-host-confirmed-sim"
-        };
-        let dir = TempDir::new(tag);
         let key = chunk_key(36, 0, 36);
         let mut harness = harness(vec![Answer::Miss]);
-        attach_save_store(&mut harness, dir.path());
-        let body = harness.body;
-        let (entity, _) = harness.app.world_mut().spawn_stable((
-            TestMarker(4),
-            Persist {
-                prototype_type_id: 7,
-            },
-            ChunkAnchor::new(body, key),
-        ));
         harness.upgrade(key);
-        resolve_with_store(&mut harness, key);
-        harness.mark_edited(key);
-        harness.demote(key);
-        harness.tick();
-        let version = harness
+        harness.settle_all();
+        let body = harness.body;
+        harness
             .app
-            .world()
-            .resource::<PendingUnloads>()
+            .world_mut()
+            .resource_mut::<PendingUnloads>()
             .0
-            .get(&(body, key))
-            .and_then(|entry| entry.version)
-            .expect("卸载提交后应有版本号");
-        flush_store(&harness);
-        assert!(
-            harness
-                .app
-                .world()
-                .resource::<SaveStore>()
-                .is_committed(body, key, version),
-            "旧版本必须已经确认落盘"
-        );
-        let loaded_nodes = harness.alive_nodes();
-        let _ = harness.will_unload();
+            .insert(
+                (body, key),
+                PendingUnload {
+                    from: Residency::Data,
+                    version: Some(7),
+                    failed: false,
+                },
+            );
         if use_compiled_host {
             harness.app.world_mut().insert_resource(
                 crate::simulation_rules::CompiledSurvivalHost::builtin()
@@ -1876,490 +1006,29 @@ fn new_simulation_host_release_keeps_confirmed_pending_and_blocks_unload() {
                 .world_mut()
                 .insert_resource(game_engine::simulation::SimulationState::default());
         }
+        let loaded_nodes = harness.alive_nodes();
 
         harness.tick();
 
         assert!(
             harness.volume().contains_chunk(&key),
-            "旧已确认版本也不得在新版宿主下触发释放"
+            "旧已确认 pending 也不得在新版宿主下触发释放"
         );
         assert_eq!(harness.alive_nodes(), loaded_nodes);
         assert!(
             harness.will_unload().is_empty(),
             "不得发送 ChunkWillUnload 删除新版逻辑实体"
         );
-        assert!(harness.app.world().get_entity(entity).is_ok());
         let pending = &harness.app.world().resource::<PendingUnloads>().0;
         assert_eq!(
             pending.get(&(body, key)).and_then(|entry| entry.version),
-            Some(version),
+            Some(7),
             "已确认的 pending 与版本必须保留"
         );
         assert_eq!(harness.stats().unloaded, 0);
         assert_eq!(harness.stats().pending_unloads, 1);
         assert!(harness.app.world().contains_resource::<SaveBlocked>());
-        harness
-            .app
-            .world_mut()
-            .resource_mut::<SaveStore>()
-            .shutdown_worker();
     }
-}
-
-#[test]
-fn duplicate_demote_writes_once_and_emits_once() {
-    let dir = TempDir::new("unload-dedupe");
-    let key = chunk_key(23, 0, 23);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    harness.mark_edited(key);
-    let _ = harness.reached();
-
-    harness.demote(key);
-    harness.demote(key);
-    harness.tick();
-
-    // 未确认：只登记一次、只提交一次，不发消息也不释放。
-    assert!(
-        harness.will_unload().is_empty(),
-        "未确认落盘前不得发卸载消息"
-    );
-    assert_eq!(harness.stats().unloaded, 0, "未确认前不得释放");
-    assert_eq!(harness.stats().pending_unloads, 1, "重复降档只许登记一次");
-    assert!(harness.volume().contains_chunk(&key));
-    assert_eq!(
-        harness.app.world().resource::<SaveStore>().stats().buffered,
-        1,
-        "重复降档只许写一条记录"
-    );
-
-    // 再跑一 tick：version 已是 Some，不得重写。
-    harness.tick();
-    assert_eq!(
-        harness.app.world().resource::<SaveStore>().stats().buffered,
-        1,
-        "已提交的块不得每 tick 重写"
-    );
-
-    flush_store(&harness);
-    harness.tick();
-
-    assert_eq!(
-        harness.will_unload().len(),
-        1,
-        "确认后只许发一条 ChunkWillUnload"
-    );
-    assert_eq!(harness.stats().unloaded, 1, "重复降档只许释放一次");
-    assert!(!harness.volume().contains_chunk(&key));
-
-    let paths = SavePaths::new(dir.path());
-    let region = read_region(&paths, harness.body, key)
-        .expect("读回 region 失败")
-        .expect("region 文件必须存在");
-    assert_eq!(region.chunk_count(), 1, "同一块不得写出两条记录");
-    assert!(region.chunks.contains_key(&key));
-}
-
-#[test]
-fn empty_chunk_writes_no_record() {
-    let dir = TempDir::new("unload-empty");
-    let key = chunk_key(24, 0, 24);
-    let mut harness = harness(vec![Answer::Pending]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    harness.tick();
-    assert!(!harness.volume().contains_chunk(&key), "Pending 不得装块");
-    assert_eq!(harness.stats().pending, 1);
-
-    harness.demote(key);
-    harness.tick();
-
-    // 空块走 delete：墓碑也要等确认落盘才释放。
-    assert!(harness.will_unload().is_empty(), "未确认前不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 1);
-    assert_eq!(
-        harness.app.world().resource::<SaveStore>().stats().buffered,
-        0,
-        "无内容无实体的块不得写记录"
-    );
-    assert_eq!(
-        harness
-            .app
-            .world()
-            .resource::<SaveStore>()
-            .stats()
-            .tombstones,
-        1,
-        "空块必须标删除"
-    );
-
-    flush_store(&harness);
-    harness.tick();
-
-    assert_eq!(harness.stats().unloaded, 1);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert_eq!(harness.will_unload().len(), 1);
-    assert_eq!(
-        read_back(&harness, dir.path(), key),
-        None,
-        "空块不得在存档里留下记录"
-    );
-}
-
-#[test]
-fn unload_air_chunk_deletes_existing_record() {
-    let dir = TempDir::new("unload-air-delete");
-    let key = chunk_key(25, 0, 25);
-    // 读档走 ScriptedStore：Pending 保证卸载时块里没有树（= 空内容）。
-    let mut harness = harness(vec![Answer::Pending]);
-    attach_save_store(&mut harness, dir.path());
-
-    // 预置一条磁盘旧记录，模拟上一次卸载/编辑留下的内容。
-    {
-        let store = harness.app.world().resource::<SaveStore>();
-        store
-            .write(
-                harness.body,
-                key,
-                ChunkRecord {
-                    generator_version: 1,
-                    content: Some(vec![7; 4]),
-                    proposals: Vec::new(),
-                    entities: Vec::new(),
-                },
-            )
-            .expect("预写旧记录");
-    }
-    flush_store(&harness);
-    let paths = SavePaths::new(dir.path());
-    assert!(
-        paths.region(harness.body, key).is_file(),
-        "旧记录必须先在磁盘上"
-    );
-
-    harness.upgrade(key);
-    harness.tick();
-    assert!(!harness.volume().contains_chunk(&key), "Pending 不得装块");
-
-    harness.demote(key);
-    harness.tick();
-
-    // 删除只是墓碑：确认落盘前不释放、不发消息。
-    assert!(harness.will_unload().is_empty(), "未确认前不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 1);
-    {
-        let store = harness.app.world().resource::<SaveStore>();
-        assert_eq!(store.stats().buffered, 0, "空块不得写记录");
-        assert_eq!(store.stats().tombstones, 1, "空块必须标删除");
-        assert_eq!(store.lookup(harness.body, key), StoreLookup::Miss);
-    }
-
-    flush_store(&harness);
-    harness.tick();
-
-    assert_eq!(harness.stats().unloaded, 1);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert_eq!(harness.will_unload().len(), 1);
-    assert!(
-        read_back(&harness, dir.path(), key).is_none(),
-        "卸载空块必须删掉磁盘上的旧记录"
-    );
-    assert!(
-        !paths.region(harness.body, key).exists(),
-        "region 变空后文件必须删除"
-    );
-}
-
-#[test]
-fn unload_waits_for_commit_before_releasing() {
-    let dir = TempDir::new("unload-wait-commit");
-    let key = chunk_key(26, 0, 26);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    assert!(harness.volume().contains_chunk(&key));
-    harness.mark_edited(key);
-
-    harness.demote(key);
-    harness.tick();
-
-    assert!(
-        harness.volume().contains_chunk(&key),
-        "未确认落盘前树必须留在容器里"
-    );
-    assert!(harness.will_unload().is_empty(), "未确认前不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 1);
-    assert_eq!(
-        harness.app.world().resource::<SaveStore>().stats().buffered,
-        1,
-        "demote 后必须已经提交给存档（进内存缓冲）"
-    );
-    assert_eq!(
-        read_back(&harness, dir.path(), key),
-        None,
-        "还在缓冲，未落盘"
-    );
-
-    flush_store(&harness);
-    harness.tick();
-
-    assert!(!harness.volume().contains_chunk(&key), "确认落盘后必须释放");
-    assert_eq!(
-        harness.will_unload(),
-        vec![ChunkWillUnload {
-            body: harness.body,
-            key,
-            from: Residency::Data,
-            to: Residency::None,
-        }]
-    );
-    assert_eq!(harness.stats().unloaded, 1);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert!(
-        read_back(&harness, dir.path(), key).is_some(),
-        "落盘后必须能读回内容"
-    );
-}
-
-#[test]
-fn upgrade_before_commit_keeps_chunk_and_cancels_unload() {
-    let dir = TempDir::new("unload-revive-before-commit");
-    let key = chunk_key(27, 0, 27);
-    let (_, expected) = generated_bytes(key);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-    let generated_after_load = harness.stats().generated;
-
-    harness.demote(key);
-    harness.tick();
-    assert_eq!(harness.stats().pending_unloads, 1);
-    assert!(harness.volume().contains_chunk(&key));
-    let _ = harness.will_unload();
-
-    harness.upgrade(key);
-    harness.tick();
-
-    assert!(harness.volume().contains_chunk(&key), "复活后树必须还在");
-    assert!(harness.will_unload().is_empty(), "复活不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert_eq!(
-        harness.stats().generated,
-        generated_after_load,
-        "复活走快路径，不得重生成"
-    );
-    assert_eq!(harness.content_hash(&key), expected, "内容必须保持原样");
-
-    // 存档里那条未确认的写仍可落盘，但不得反过来触发释放。
-    flush_store(&harness);
-    harness.tick();
-    assert!(harness.volume().contains_chunk(&key), "落盘后树仍必须保留");
-    assert!(harness.will_unload().is_empty());
-    assert_eq!(harness.stats().pending_unloads, 0);
-}
-
-#[test]
-fn upgrade_after_commit_still_keeps_chunk() {
-    let dir = TempDir::new("unload-revive-after-commit");
-    let key = chunk_key(28, 0, 28);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-
-    harness.demote(key);
-    harness.tick();
-    assert!(harness.volume().contains_chunk(&key));
-    assert_eq!(harness.stats().pending_unloads, 1);
-
-    // 已 committed，但还没到 release 阶段就被升档撤回。
-    flush_store(&harness);
-    let _ = harness.will_unload();
-
-    harness.upgrade(key);
-    harness.tick();
-
-    assert!(
-        harness.volume().contains_chunk(&key),
-        "已 committed 但还没释放时升档必须保留块"
-    );
-    assert!(harness.will_unload().is_empty(), "复活不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 0);
-
-    harness.tick();
-    assert!(harness.volume().contains_chunk(&key));
-    assert!(harness.will_unload().is_empty());
-    assert_eq!(harness.stats().unloaded, 0);
-}
-
-#[test]
-fn failed_write_does_not_release() {
-    let dir = TempDir::new("unload-failed-write");
-    let key = chunk_key(29, 0, 29);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    resolve_with_store(&mut harness, key);
-
-    // 用目录占住 region 文件路径：后台写必然失败。
-    let region = SavePaths::new(dir.path()).region(harness.body, key);
-    std::fs::create_dir_all(&region).expect("创建占位目录");
-
-    harness.demote(key);
-    harness.tick();
-
-    {
-        let store = harness.app.world().resource::<SaveStore>();
-        store.flush();
-        for _ in 0..1000 {
-            store.poll();
-            if store.stats().in_flight_writes == 0 && store.stats().dirty > 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(store.stats().in_flight_writes, 0, "写盘请求必须已回收");
-        assert!(store.stats().dirty > 0, "失败的写必须重新标脏");
-        let entry = harness
-            .app
-            .world()
-            .resource::<PendingUnloads>()
-            .0
-            .get(&(harness.body, key))
-            .expect("条目必须保留");
-        let version = entry.version.expect("失败前必须已经提交过版本");
-        assert!(
-            !store.is_committed(harness.body, key, version),
-            "写盘失败不得算 committed"
-        );
-    }
-
-    assert!(
-        harness.volume().contains_chunk(&key),
-        "写盘失败时树必须保留"
-    );
-    assert!(harness.will_unload().is_empty(), "写盘失败不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 1);
-
-    // 清掉占位目录后重试，落盘成功才释放。
-    std::fs::remove_dir_all(&region).expect("删除占位目录");
-    flush_store(&harness);
-    harness.tick();
-
-    assert!(!harness.volume().contains_chunk(&key), "确认落盘后才释放");
-    assert_eq!(harness.stats().unloaded, 1);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert_eq!(harness.will_unload().len(), 1);
-}
-
-#[test]
-fn air_chunk_delete_waits_for_commit_before_releasing() {
-    let dir = TempDir::new("unload-air-wait-commit");
-    let key = chunk_key(30, 0, 30);
-    let mut harness = harness(vec![Answer::Pending]);
-    attach_save_store(&mut harness, dir.path());
-
-    // 预置一条磁盘旧记录并落盘。
-    harness
-        .app
-        .world()
-        .resource::<SaveStore>()
-        .write(
-            harness.body,
-            key,
-            ChunkRecord {
-                generator_version: 1,
-                content: Some(vec![7; 4]),
-                proposals: Vec::new(),
-                entities: Vec::new(),
-            },
-        )
-        .expect("预写旧记录");
-    flush_store(&harness);
-    let paths = SavePaths::new(dir.path());
-    assert!(
-        paths.region(harness.body, key).is_file(),
-        "旧记录必须先在磁盘上"
-    );
-
-    harness.upgrade(key);
-    harness.tick();
-    assert!(!harness.volume().contains_chunk(&key), "Pending 不得装块");
-
-    harness.demote(key);
-    harness.tick();
-
-    // 删除只是墓碑：确认落盘前不释放、不发消息。
-    assert!(harness.will_unload().is_empty(), "未确认前不得发卸载消息");
-    assert_eq!(harness.stats().unloaded, 0);
-    assert_eq!(harness.stats().pending_unloads, 1);
-    assert_eq!(
-        harness
-            .app
-            .world()
-            .resource::<SaveStore>()
-            .stats()
-            .tombstones,
-        1,
-        "空块必须标删除"
-    );
-
-    flush_store(&harness);
-    harness.tick();
-
-    assert_eq!(harness.stats().unloaded, 1);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert_eq!(harness.will_unload().len(), 1);
-    assert!(
-        read_back(&harness, dir.path(), key).is_none(),
-        "卸载空块必须删掉磁盘上的旧记录"
-    );
-    assert!(
-        !paths.region(harness.body, key).exists(),
-        "region 变空后文件必须删除"
-    );
-}
-
-#[test]
-fn pending_unloads_release_only_once() {
-    let dir = TempDir::new("unload-once");
-    let key = chunk_key(31, 0, 31);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    harness.upgrade(key);
-    harness.tick();
-    harness.demote(key);
-    harness.tick();
-    flush_store(&harness);
-    harness.tick();
-
-    assert_eq!(harness.stats().unloaded, 1);
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert_eq!(harness.will_unload().len(), 1);
-
-    // 再 tick 两次：不得重复释放、不得重复发消息。
-    harness.tick();
-    harness.tick();
-    assert_eq!(harness.stats().unloaded, 1, "同一块只许释放一次");
-    assert_eq!(harness.stats().pending_unloads, 0);
-    assert!(harness.will_unload().is_empty(), "不得重复发卸载消息");
 }
 
 #[test]
@@ -2397,28 +1066,6 @@ fn hit_with_entities_emits_chunk_entities() {
     assert!(harness.volume().contains_chunk(&key));
     assert_eq!(harness.stats().loaded_from_store, 1);
     assert_eq!(harness.stats().generated, 0);
-}
-
-#[test]
-fn v3_store_hit_loads_terrain_without_replaying_old_subjects() {
-    let key = chunk_key(3, 0, 3);
-    let (bytes, _) = solid_bytes(STONE_BLOCK);
-    let mut h = harness(vec![Answer::Record(ChunkRecord {
-        generator_version: 1,
-        content: Some(bytes),
-        proposals: Vec::new(),
-        entities: vec![EntityRecord {
-            stable_entity_id: 7,
-            stable_type_id: 11,
-            payload: vec![1],
-        }],
-    })]);
-    h.app.insert_resource(crate::rules::RuleSaveSession(None));
-    h.upgrade(key);
-    h.tick();
-    assert_eq!(h.stats().loaded_from_store, 1);
-    assert!(h.volume().contains_chunk(&key));
-    assert!(h.chunk_entities().is_empty());
 }
 
 #[test]
@@ -2615,89 +1262,6 @@ fn matching_record_is_installed() {
     assert_eq!(emitted[0].body, harness.body);
     assert_eq!(emitted[0].key, key);
     assert_eq!(emitted[0].entities, entities);
-}
-
-/// 两者同时存在时，读路径以真实 SaveStore 为准，测试替身不许挡路。
-///
-/// 走完整链路：写入真 store → flush 确认落盘（buffer 被清掉）→ 第一次
-/// resolve 只能拿到 Pending 并发起后台读 → poll 等到 ready → 下一次
-/// resolve 装磁盘内容。这样才真正验证「优先读 SaveStore」，而不是只验证
-/// 内存缓冲。
-#[test]
-fn resolve_prefers_save_store_over_scripted_store() {
-    let root = TempDir::new("prefer-save-store");
-    let key = chunk_key(7, 0, 7);
-    let (scripted, scripted_hash) = solid_bytes(9);
-    let (real, real_hash) = solid_bytes(200);
-    assert_ne!(scripted_hash, real_hash, "两份内容必须不同才有判别力");
-
-    // 假存档给一个「明显不同」的答案；若读路径错误地用了它，哈希会对上。
-    let mut harness = harness(vec![Answer::Hit(Some(scripted))]);
-    attach_save_store(&mut harness, root.path());
-
-    // 写入真 store 并确认落盘。落盘后 apply_write 会清掉内存缓冲，之后
-    // 的 lookup 必须走后台读，正好覆盖生产里的「卸载后再请求」。
-    {
-        let store = harness.app.world().resource::<SaveStore>();
-        store
-            .write(
-                harness.body,
-                key,
-                ChunkRecord {
-                    generator_version: 1,
-                    content: Some(real),
-                    proposals: Vec::new(),
-                    entities: Vec::new(),
-                },
-            )
-            .expect("写入 SaveStore 缓冲");
-        store.flush();
-    }
-    flush_store(&harness);
-    {
-        let store = harness.app.world().resource::<SaveStore>();
-        assert!(
-            store.is_committed(harness.body, key, 1),
-            "前置条件：记录必须已确认落盘"
-        );
-        assert_eq!(store.stats().buffered, 0, "落盘后内存缓冲应已清空");
-    }
-
-    // 第一次 resolve：磁盘命中要等后台读，先 Pending。
-    harness.upgrade(key);
-    harness.tick();
-    assert_eq!(harness.stats().pending, 1, "首次查询应等后台读");
-    assert_eq!(harness.stats().loaded_from_store, 0);
-
-    // 轮询后台结果直到记录进入 ready（没有 SavePlugin 的 Poll 系统，手动推进）。
-    let ready = {
-        let store = harness.app.world().resource::<SaveStore>();
-        let mut ready = false;
-        for _ in 0..1000 {
-            store.poll();
-            if store.stats().ready_hits > 0 {
-                ready = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        ready
-    };
-    assert!(ready, "SaveStore 没有把磁盘记录读回 ready 队列");
-
-    // 第二次 resolve：从 ready 交付，装的是磁盘内容。
-    harness.tick();
-    assert_eq!(harness.stats().loaded_from_store, 1);
-    assert_eq!(harness.stats().generated, 0);
-    assert_eq!(harness.content_hash(&key), real_hash, "应装真 store 的内容");
-    assert_ne!(
-        harness.content_hash(&key),
-        scripted_hash,
-        "假存档的答案不得被用"
-    );
-
-    let mut store = harness.app.world_mut().resource_mut::<SaveStore>();
-    store.shutdown_worker();
 }
 
 // ---- 两段流水线：提案 → 邻门 → 裁决 → realise ----
@@ -3004,51 +1568,4 @@ fn unload_before_settle_releases_staged_tree() {
         "未定稿的块不走落盘/卸载消息"
     );
     assert!(!harness.volume().contains_chunk(&key));
-}
-
-#[test]
-fn store_hit_still_settles_without_propose() {
-    let dir = TempDir::new("store-hit-settles");
-    let key = chunk_key(21, 0, 21);
-    let (bytes, expected) = generated_bytes(key);
-    let mut harness = harness(vec![Answer::Miss]);
-    attach_save_store(&mut harness, dir.path());
-
-    // 预写一条 content=Some 的记录并留在写缓冲里：lookup 会同步命中它。
-    {
-        let store = harness.app.world().resource::<SaveStore>();
-        store
-            .write(
-                harness.body,
-                key,
-                ChunkRecord {
-                    generator_version: 1,
-                    content: Some(bytes),
-                    proposals: Vec::new(),
-                    entities: Vec::new(),
-                },
-            )
-            .expect("写入 SaveStore 写缓冲");
-    }
-
-    harness.upgrade(key);
-    harness.tick();
-
-    assert!(
-        harness.volume().contains_chunk(&key),
-        "命中存档必须一 tick 装块"
-    );
-    assert_eq!(harness.content_hash(&key), expected);
-    assert_eq!(harness.stats().loaded_from_store, 1);
-    assert_eq!(harness.stats().proposed, 0, "命中存档不得走提案路径");
-    assert_eq!(harness.stats().generated, 0);
-    assert_eq!(harness.stats().staged, 0);
-    assert_eq!(
-        harness
-            .app
-            .world()
-            .resource::<GenTable>()
-            .gen_state((harness.body, key)),
-        GenState::Determined
-    );
 }

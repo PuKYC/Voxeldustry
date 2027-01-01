@@ -1,27 +1,25 @@
-//! `StreamingWorldPlugin` 内部的二级模块计划。
+//! `StreamingWorldPlugin` 内部的二级模块计划（开发无盘流式）。
 //!
-//! 外部 `streaming` profile 条目、`ActivePlugins` 与存档身份保持不变；这里只把
-//! 流式宿主真正安装的能力单元拆开，并让 [`HostModule`] 的依赖、可用性与角色
-//! 描述实际装配约束：
+//! 外部 `streaming` profile 条目与 `ActivePlugins` 不变；这里只把无盘流式宿主
+//! 真正安装的能力单元拆开，并让 [`HostModule`] 的依赖、可用性与角色描述实际
+//! 装配约束：
 //!
-//! - `streaming_persist`：读档与落盘共用的 `PersistPlugin`；
-//! - `streaming_residency`：驻留表、配置与引导诊断资源；
+//! - `streaming_residency`：驻留表与配置；
 //! - `streaming_stream`：体素流式加载与生成管线；
 //! - `streaming_chunk`：世界区块计数与实体生命周期（依赖前面两者的消息）；
 //! - `streaming_generation`：世界物体注册表与默认树；
-//! - `streaming_lifecycle`：全局 tick 顺序、卸载写盘闸门与 Startup 引导；
-//! - `streaming_actor_admission`：旧准入模块计划；
+//! - `streaming_lifecycle`：全局 tick 顺序与无盘 Startup 空地形引导；
+//! - `streaming_actor_admission`：准入模块计划；
 //! - `streaming_view`：本地玩家观察者与视图目标同步；
-//! - `streaming_view_physics`：仅 `physics` cfg 可用的观察者瞬移；
-//! - `streaming_save`：按 `SaveRoot` 可选补装的存档层（含只读隔离）。
+//! - `streaming_view_physics`：权威角色的观察者瞬移。
 //!
-//! 全部模块都允许 `Authority` / `Replica` / `ReadOnly`：只读流式仍跑完整管线，
-//! 只是存档层按只读会话建立只读路径并由 `SaveBlocked` 挡住写入。
+//! 全部模块都允许 `Authority` / `Replica` / `ReadOnly`：只读流式仍跑完整管线。
+//! 旧 `streaming_persist` / `streaming_save` 传统存档与旧规则存档绑定已删除；
+//! 正式持久化由 `streaming::compiled` / `SurvivalSlot` 显式装配。
 
 use bevy::prelude::*;
 use game_engine::modules::ModuleRole;
 use game_engine::residency::{GameTickSet, ResidencyPlugin, ResidencySet};
-use game_engine::save::{PersistPlugin, SaveConfig, SavePlugin, SaveStore};
 
 use crate::input::ReadOnlySession;
 use crate::voxel::stream::VoxelStreamPlugin;
@@ -36,16 +34,13 @@ use crate::world::modules::plan_host_modules;
 use crate::world::modules::{
     install_host_modules, role_available_selection, HostModule, ALL_HOST_ROLES, NO_DEPENDENCIES,
 };
-use crate::world::save_plugin::{SaveRoot, WorldSaveConfig, WorldSavePlugin};
 use crate::world::streaming::{
-    block_unsafe_unloads, bootstrap_streaming_world, configure_tick_sets, persist_new_slot,
-    track_entity_chunks, StreamingPlayerConfig, StreamingViewTarget, WorldLoadReport,
+    bootstrap_streaming_world, configure_tick_sets, StreamingPlayerConfig, StreamingViewTarget,
 };
 use crate::world::streaming::{follow_observer_streaming_player, ObserverDrivenStreamingPlayer};
 #[cfg(test)]
 use game_engine::modules::ModulePlanError;
 
-const STREAMING_PERSIST_MODULE: &str = "streaming_persist";
 const STREAMING_RESIDENCY_MODULE: &str = "streaming_residency";
 const STREAMING_STREAM_MODULE: &str = "streaming_stream";
 const STREAMING_CHUNK_MODULE: &str = "streaming_chunk";
@@ -54,9 +49,7 @@ const STREAMING_LIFECYCLE_MODULE: &str = "streaming_lifecycle";
 const STREAMING_ACTOR_ADMISSION_MODULE: &str = "streaming_actor_admission";
 const STREAMING_VIEW_MODULE: &str = "streaming_view";
 const STREAMING_VIEW_PHYSICS_MODULE: &str = "streaming_view_physics";
-const STREAMING_SAVE_MODULE: &str = "streaming_save";
 
-const STREAMING_RESIDENCY_REQUIRES: &[&str] = &[STREAMING_PERSIST_MODULE];
 const STREAMING_STREAM_REQUIRES: &[&str] = &[STREAMING_RESIDENCY_MODULE];
 const STREAMING_CHUNK_REQUIRES: &[&str] = &[STREAMING_RESIDENCY_MODULE, STREAMING_STREAM_MODULE];
 const STREAMING_GENERATION_REQUIRES: &[&str] = &[STREAMING_STREAM_MODULE];
@@ -66,11 +59,9 @@ const STREAMING_ACTOR_ADMISSION_REQUIRES: &[&str] = &[STREAMING_RESIDENCY_MODULE
 const STREAMING_VIEW_REQUIRES: &[&str] =
     &[STREAMING_RESIDENCY_MODULE, STREAMING_ACTOR_ADMISSION_MODULE];
 const STREAMING_VIEW_PHYSICS_REQUIRES: &[&str] = &[STREAMING_VIEW_MODULE];
-const STREAMING_SAVE_REQUIRES: &[&str] = &[STREAMING_PERSIST_MODULE, STREAMING_LIFECYCLE_MODULE];
 const AUTHORITY_ONLY: &[ModuleRole] = &[ModuleRole::Authority];
 
 const STREAMING_MODULE_IDS: &[&str] = &[
-    STREAMING_PERSIST_MODULE,
     STREAMING_RESIDENCY_MODULE,
     STREAMING_STREAM_MODULE,
     STREAMING_CHUNK_MODULE,
@@ -79,21 +70,13 @@ const STREAMING_MODULE_IDS: &[&str] = &[
     STREAMING_ACTOR_ADMISSION_MODULE,
     STREAMING_VIEW_MODULE,
     STREAMING_VIEW_PHYSICS_MODULE,
-    STREAMING_SAVE_MODULE,
 ];
 
-/// 流式宿主的内部二级模块注册表，顺序即同层安装顺序。
+/// 无盘流式宿主的内部二级模块注册表，顺序即同层安装顺序。
 pub(crate) static STREAMING_MODULES: &[HostModule] = &[
     HostModule::new(
-        STREAMING_PERSIST_MODULE,
-        NO_DEPENDENCIES,
-        true,
-        ALL_HOST_ROLES,
-        install_streaming_persist,
-    ),
-    HostModule::new(
         STREAMING_RESIDENCY_MODULE,
-        STREAMING_RESIDENCY_REQUIRES,
+        NO_DEPENDENCIES,
         true,
         ALL_HOST_ROLES,
         install_streaming_residency,
@@ -147,13 +130,6 @@ pub(crate) static STREAMING_MODULES: &[HostModule] = &[
         AUTHORITY_ONLY,
         install_streaming_view_physics,
     ),
-    HostModule::new(
-        STREAMING_SAVE_MODULE,
-        STREAMING_SAVE_REQUIRES,
-        true,
-        ALL_HOST_ROLES,
-        install_streaming_save,
-    ),
 ];
 
 pub(crate) fn streaming_module_selection(role: ModuleRole) -> Vec<&'static str> {
@@ -170,11 +146,10 @@ const COMPILED_STREAMING_MODULE_IDS: &[&str] = &[
     STREAMING_VIEW_PHYSICS_MODULE,
 ];
 
-/// 编译生存流式宿主使用的独立模块计划：不拉入旧 `streaming_persist`、
-/// `streaming_save` 或带旧启动引导/首次落盘的 `streaming_lifecycle`。
+/// 编译生存流式宿主使用的独立模块计划：不拉入带无盘 Startup 空地形引导的
+/// `streaming_lifecycle`，也不安装旧持久化模块。
 ///
-/// 依赖关系只覆盖本计划内需要的模块，因此不会通过 `streaming_residency`
-/// 间接带出旧 `PersistPlugin`。
+/// 依赖关系只覆盖本计划内需要的模块；调用方显式创建/恢复地形体并绑定新槽位。
 pub(crate) static COMPILED_STREAMING_MODULES: &[HostModule] = &[
     HostModule::new(
         STREAMING_RESIDENCY_MODULE,
@@ -237,8 +212,8 @@ pub(crate) fn compiled_streaming_module_selection(role: ModuleRole) -> Vec<&'sta
 
 /// 安装编译流式权威的模块子集并固定 `GameTickSet` 链顺序。
 ///
-/// 旧启动加载、旧 Persist 与旧 WorldSave 不在本计划内；调用方负责显式创建/
-/// 恢复地形体与新一代槽位。
+/// 无盘 Startup 引导与旧存档/持久化模块不在本计划内；调用方负责显式创建/
+/// 恢复地形体并绑定新一代槽位。
 pub(crate) fn install_compiled_streaming_plan(app: &mut App) {
     let role = crate::world::modules::module_role_from_app(app);
     let selection = compiled_streaming_module_selection(role);
@@ -261,19 +236,8 @@ pub(crate) fn install_streaming_plan(app: &mut App, selection: &[&str]) {
         .expect("内置 Streaming 二级模块计划必须可解析");
 }
 
-fn install_streaming_persist(app: &mut App) {
-    // 读档要求 PersistRegistry / OpaqueComponents，落盘也会用它们；WorldSavePlugin
-    // 自己不装 PersistPlugin。重复添加会让 register::<Persist>() 撞同一类型 ID
-    // 而 panic，所以先判重（上层测试可能已经装过）。
-    if !app.is_plugin_added::<PersistPlugin>() {
-        app.add_plugins(PersistPlugin);
-    }
-}
-
 fn install_streaming_residency(app: &mut App) {
     app.init_resource::<StreamingPlayerConfig>();
-    // 诊断快照读它：重进世界时「是否从档恢复」只有这里知道。
-    app.init_resource::<WorldLoadReport>();
     app.add_plugins(ResidencyPlugin::default());
 }
 
@@ -305,33 +269,11 @@ fn install_streaming_generation(app: &mut App) {
 
 fn install_streaming_lifecycle(app: &mut App) {
     configure_tick_sets(app);
-    app.add_systems(
-        FixedUpdate,
-        block_unsafe_unloads
-            .after(GameTickSet::Residency)
-            .before(GameTickSet::Streaming)
-            .run_if(crate::simulation_rules::gate::new_host_fixed_healthy),
-    );
-    app.init_resource::<crate::world::save::EntityChunks>()
-        .add_systems(
-            FixedUpdate,
-            track_entity_chunks
-                .after(GameTickSet::Streaming)
-                .before(GameTickSet::WorldChunk)
-                .run_if(crate::simulation_rules::gate::new_host_fixed_healthy),
-        );
-
-    // Streaming 的地形体创建已从 TerrainPlugin 挪到这里：有档读档、无档建空
-    // 容器，再由 attach_terrain_body 挂 body 身份。chain 保证顺序，与插件添加
-    // 顺序无关（CoreGame 先加 TerrainPlugin）。
+    // Streaming 的地形体创建：无盘 Startup 建空容器，再由 attach_terrain_body
+    // 挂 body 身份。chain 保证顺序，与插件添加顺序无关（CoreGame 先加 TerrainPlugin）。
     app.add_systems(
         Startup,
-        (
-            bootstrap_streaming_world,
-            attach_terrain_body,
-            persist_new_slot,
-        )
-            .chain(),
+        (bootstrap_streaming_world, attach_terrain_body).chain(),
     );
 }
 
@@ -371,55 +313,6 @@ fn install_streaming_view_physics(app: &mut App) {
     );
 }
 
-fn install_streaming_save(app: &mut App) {
-    // 存档可选：SaveRoot 是装配方的显式选择；没有它就不碰磁盘。
-    let save_root = app
-        .world()
-        .get_resource::<SaveRoot>()
-        .map(|root| root.0.clone());
-    let Some(root) = save_root else {
-        return;
-    };
-    // 两部分分开判断：重复装 SavePlugin 会重复注册系统与后台线程；重复装
-    // WorldSavePlugin 会同时跑两套存档系统。只判断 SaveStore 的话，
-    //「上层自己装了存档层、却没装世界存档」会让世界存档被静默关掉。
-    let has_save_layer =
-        app.world().contains_resource::<SaveStore>() || app.is_plugin_added::<SavePlugin>();
-    let has_world_save = app.is_plugin_added::<WorldSavePlugin>();
-    if has_save_layer && has_world_save {
-        debug!("StreamingWorldPlugin：已有存档层与世界存档插件，跳过重复装配");
-        return;
-    }
-    // 生产默认开自动存档：崩服最多丢一个周期内的编辑。WorldSavePlugin::build
-    // 会把自己的 config 插入成资源、覆盖已有值，所以必须在 add_plugins 之前
-    // 先读上层可能插入的 WorldSaveConfig，再原样传回去（允许上层覆盖默认值）。
-    let save_config = app
-        .world()
-        .get_resource::<WorldSaveConfig>()
-        .cloned()
-        .unwrap_or(WorldSaveConfig {
-            autosave_interval_ticks: Some(super::STREAMING_AUTOSAVE_TICKS),
-        });
-    // 只读会话：存档层建只读路径（写操作在 store 层直接拒绝），自动存档仍然
-    // 会跑，但每次都被闸门挡下，不会产生任何磁盘写入。
-    let read_only = app.world().contains_resource::<ReadOnlySession>()
-        || crate::world::save::check_save_session(app.world()).is_err();
-    if !has_save_layer {
-        app.add_plugins(SavePlugin {
-            config: SaveConfig {
-                root,
-                read_only,
-                ..SaveConfig::default()
-            },
-        });
-    }
-    if !has_world_save {
-        app.add_plugins(WorldSavePlugin {
-            config: save_config,
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -436,18 +329,12 @@ mod tests {
     use crate::world::chunk::RegionIndex;
 
     #[test]
-    fn compiled_streaming_selection_is_independent_from_legacy_persist_save_and_lifecycle() {
+    fn compiled_streaming_selection_is_independent_from_diskless_lifecycle() {
         let selection = compiled_streaming_module_selection(ModuleRole::Authority);
-        for excluded in [
-            STREAMING_PERSIST_MODULE,
-            STREAMING_LIFECYCLE_MODULE,
-            STREAMING_SAVE_MODULE,
-        ] {
-            assert!(
-                !selection.contains(&excluded),
-                "编译流式选择不得包含旧模块 {excluded}"
-            );
-        }
+        assert!(
+            !selection.contains(&STREAMING_LIFECYCLE_MODULE),
+            "编译流式选择不得包含无盘启动引导模块"
+        );
         for required in [
             STREAMING_RESIDENCY_MODULE,
             STREAMING_STREAM_MODULE,
@@ -469,16 +356,10 @@ mod tests {
         )
         .expect("编译流式独立计划必须可解析");
         let ids: Vec<&str> = plan.iter().map(|module| module.id).collect();
-        for excluded in [
-            STREAMING_PERSIST_MODULE,
-            STREAMING_LIFECYCLE_MODULE,
-            STREAMING_SAVE_MODULE,
-        ] {
-            assert!(
-                !ids.contains(&excluded),
-                "依赖闭包不得带回旧模块 {excluded}"
-            );
-        }
+        assert!(
+            !ids.contains(&STREAMING_LIFECYCLE_MODULE),
+            "依赖闭包不得带回无盘启动引导模块"
+        );
         assert!(ids.contains(&STREAMING_STREAM_MODULE));
     }
 
@@ -504,7 +385,6 @@ mod tests {
 
         let expected_for = |role: ModuleRole| -> Vec<&'static str> {
             let mut expected = vec![
-                STREAMING_PERSIST_MODULE,
                 STREAMING_RESIDENCY_MODULE,
                 STREAMING_STREAM_MODULE,
                 STREAMING_CHUNK_MODULE,
@@ -516,7 +396,6 @@ mod tests {
             if role == ModuleRole::Authority {
                 expected.push(STREAMING_VIEW_PHYSICS_MODULE);
             }
-            expected.push(STREAMING_SAVE_MODULE);
             expected
         };
 
@@ -553,12 +432,11 @@ mod tests {
                 .map(|module| module.id)
                 .collect::<Vec<_>>(),
             [
-                STREAMING_PERSIST_MODULE,
                 STREAMING_RESIDENCY_MODULE,
                 STREAMING_STREAM_MODULE,
                 STREAMING_CHUNK_MODULE,
             ],
-            "区块模块必须先补齐流式、驻留与持久化依赖"
+            "区块模块必须先补齐流式与驻留依赖"
         );
 
         let generation_only = plan_streaming_modules(&[STREAMING_GENERATION_MODULE], None).unwrap();
@@ -568,7 +446,6 @@ mod tests {
                 .map(|module| module.id)
                 .collect::<Vec<_>>(),
             [
-                STREAMING_PERSIST_MODULE,
                 STREAMING_RESIDENCY_MODULE,
                 STREAMING_STREAM_MODULE,
                 STREAMING_GENERATION_MODULE,
@@ -583,7 +460,6 @@ mod tests {
         assert_eq!(
             view_only.iter().map(|module| module.id).collect::<Vec<_>>(),
             [
-                STREAMING_PERSIST_MODULE,
                 STREAMING_RESIDENCY_MODULE,
                 STREAMING_ACTOR_ADMISSION_MODULE,
                 STREAMING_VIEW_MODULE,
@@ -625,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_plan_installs_actual_pipeline_and_save_is_optional() {
+    fn streaming_plan_installs_diskless_pipeline_without_save_layer() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.add_plugins(StableIdPlugin);
@@ -643,7 +519,6 @@ mod tests {
         assert!(world.contains_resource::<RegionIndex>());
         assert!(world.contains_resource::<PendingUnloads>());
         assert!(world.contains_resource::<StreamingPlayerConfig>());
-        assert!(world.contains_resource::<WorldLoadReport>());
         assert!(world.contains_resource::<StreamingViewTarget>());
         assert!(world.contains_resource::<crate::world::actor::ActorSpawnQueue>());
         assert!(world
@@ -655,9 +530,10 @@ mod tests {
         );
         assert_eq!(lookup, game_engine::streaming::StoreLookup::Miss);
         assert!(
-            !world.contains_resource::<SaveStore>(),
-            "没有 SaveRoot 时模块计划不得偷偷安装存档层"
+            !world.contains_resource::<game_engine::save::SaveStore>(),
+            "无盘模块计划不得安装旧存档层"
         );
+        assert!(!app.is_plugin_added::<game_engine::save::PersistPlugin>());
     }
 
     #[test]
@@ -697,12 +573,11 @@ mod tests {
             assert!(world.contains_resource::<GenTable>());
             assert!(world.contains_resource::<RegionIndex>());
             assert!(world.contains_resource::<StreamingPlayerConfig>());
-            assert!(world.contains_resource::<WorldLoadReport>());
             assert!(world.contains_resource::<StreamingViewTarget>());
             assert!(world
                 .resource::<WorldFeatureRegistry>()
                 .contains(TreeFeature::TYPE_ID));
-            assert!(!world.contains_resource::<SaveStore>());
+            assert!(!world.contains_resource::<game_engine::save::SaveStore>());
         }
     }
 

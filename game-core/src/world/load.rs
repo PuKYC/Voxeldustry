@@ -597,9 +597,9 @@ fn log_saved_with(saved: &SavedWith) {
 
 /// 回收孤儿 region：删掉 `world.meta.bodies` 里没有的 body 目录。
 ///
-/// 只在读档**成功之后**由 [StreamingWorldPlugin](crate::world::StreamingWorldPlugin)
-/// 按 [OrphanPolicy](crate::world::OrphanPolicy) 调用：读档失败时一份坏档旁边可能
-/// 还有可以手工抢救的目录，这时候不该做破坏性操作。
+/// 旧流式引导中的孤儿回收调用已随传统存档引导删除；保留给后续普通
+/// world/save 清理。仍只在读档成功之后按 [OrphanPolicy](crate::world::OrphanPolicy)
+/// 处理：坏档旁边可能还有可手工抢救的目录，不能做破坏性操作。
 ///
 /// 这里重新读一次 world.meta（几十字节），换取 [load_world] 签名不变——
 /// 它的 14 个调用点没有理由为一个清理策略多传一个参数。

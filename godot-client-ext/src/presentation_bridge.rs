@@ -37,7 +37,6 @@ use game_core::spec::SessionTables;
 use game_core::static_data::item;
 use game_core::static_data::ObjectTables;
 use game_core::voxel::StreamStats;
-use game_core::world::streaming::WorldLoadReport;
 
 /// 动作表 → `Array[Dictionary]`，每项 `{ name, bit, channel? }`。
 ///
@@ -980,10 +979,6 @@ pub fn streaming_diagnostics_to_dictionary(snapshot: &StreamingDiagnostics) -> V
         "memory",
         &memory_pressure_to_dictionary(snapshot.memory.as_ref()),
     );
-    out.set(
-        "world",
-        &world_load_report_to_dictionary(snapshot.world.as_ref()),
-    );
     // 缺失时给 -1：0 是「没有任何编辑」的合法值，不能拿它表示「没装配」。
     out.set(
         "edited_chunks",
@@ -1035,19 +1030,6 @@ fn memory_pressure_to_dictionary(pressure: Option<&MemoryPressure>) -> VarDictio
     out.set("used_nodes", pressure.used_nodes as i64);
     out.set("capacity_nodes", pressure.capacity_nodes as i64);
     out.set("fill_percent", i64::from(pressure.fill_percent()));
-    out
-}
-
-fn world_load_report_to_dictionary(report: Option<&WorldLoadReport>) -> VarDictionary {
-    let mut out = VarDictionary::new();
-    let Some(report) = report else {
-        return out;
-    };
-    out.set("loaded", report.loaded_from_save);
-    out.set("bodies", report.bodies as i64);
-    out.set("chunks", report.chunks as i64);
-    out.set("entities", report.entities as i64);
-    out.set("stale_chunks", report.stale_chunks as i64);
     out
 }
 

@@ -80,9 +80,9 @@ pub enum TerrainMode {
     /// 急切：Startup 生成全部块 + 全部渲染组（旧路径）。
     #[default]
     Eager,
-    /// 流式：地形体由 [StreamingWorldPlugin](crate::world::StreamingWorldPlugin) 的
-    /// 启动引导创建（有档走 load_world 恢复，无档/坏档才建**空**容器）；本插件
-    /// 不再注册 Startup，块与渲染组交给驻留/流式管线。
+    /// 流式：开发无盘流式的地形体由
+    /// [StreamingWorldPlugin](crate::world::StreamingWorldPlugin) 的启动引导创建
+    /// **空**容器；本插件不再注册 Startup，块与渲染组交给驻留/流式管线。
     Streaming,
 }
 
@@ -115,7 +115,7 @@ impl Plugin for TerrainPlugin {
 /// - [TerrainMode::Eager]：Startup 生成全部块 + 全部组，Update 继续跑旧 LOD 重划分；
 /// - [TerrainMode::Streaming]：本插件**不注册 Startup**：地形体由
 ///   [StreamingWorldPlugin](crate::world::StreamingWorldPlugin) 的引导系统创建
-///   （有档读档、无档/坏档建空容器），块由驻留/流式管线装。这里也**不**注册
+///   无盘空容器（正式编译流式由显式装配创建），块由驻留/流式管线装。这里也**不**注册
 ///   stream_terrain_lod——它和流式层会同时读写同一批块缓存，造成「旧系统把
 ///   流式装进来的块又覆盖/回滚」的竞态。
 pub(crate) fn register_systems(app: &mut App, mode: TerrainMode) {
@@ -152,9 +152,8 @@ pub(crate) fn register_systems(app: &mut App, mode: TerrainMode) {
                 .add_systems(Update, stream_terrain_lod);
         }
         TerrainMode::Streaming => {
-            // Startup 不在这里注册：地形体由 StreamingWorldPlugin 的引导系统创建
-            // （有档 load_world 恢复、无档/坏档建空容器）。两边都注册会在读档成功
-            // 后多出一个空地形体，违背「有档不生成」。
+            // Startup 不在这里注册：地形体由 StreamingWorldPlugin 的无盘引导创建
+            // 空容器（正式编译流式由显式装配创建）。两边都注册会多出一个空地形体。
             //
             // 也不注册 stream_terrain_lod：它和流式层会同时读写同一批块缓存，
             // 造成「旧系统把流式装进来的块又覆盖/回滚」的竞态。

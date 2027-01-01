@@ -87,19 +87,17 @@ const QUIESCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// 装配方显式给出的世界存档根目录。
 ///
 /// 存档根目录属于「部署 / 会话选择」，不是世界状态，所以不塞进
-/// [WorldSaveConfig]（后者是世界语义配置）。[StreamingWorldPlugin] 只在**看到
-/// 本资源**时才装 [SavePlugin] / [WorldSavePlugin]；没有它就保持 `ChunkPersistence`
-/// 的默认 `NoStore`——流式层照常装卸，只是不落盘（headless / 单测）。
-///
-/// [StreamingWorldPlugin]: crate::world::StreamingWorldPlugin
+/// [WorldSaveConfig]（后者是世界语义配置）。旧 `StreamingWorldPlugin` 的自动
+/// 存档装配已删除；目前只有显式装旧存档的普通 world/save 调用方与测试使用本资源，
+/// 待后续普通世界存档清理一并处理。流式开关保持 `ChunkPersistence` 默认 NoStore。
 #[derive(Resource, Debug, Clone)]
 pub struct SaveRoot(pub PathBuf);
 
 /// 世界存盘配置（由装配方插入，也可作为 [WorldSavePlugin] 的构造参数）。
 ///
 /// 生成器版本**不在这里**：它只有一个来源
-/// [VoxelStreamConfig::generator_version]。存档插件与流式卸载落盘共用同一个值，
-/// 磁盘上同一个块才不会出现两个互相矛盾的版本号。
+/// [VoxelStreamConfig::generator_version]，避免磁盘上同一个块出现两个互相矛盾的
+/// 版本号。旧流式卸载落盘已删除，本配置仅由普通 world/save 插件读取。
 #[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorldSaveConfig {
     /// 自动存档周期（tick）；None = 关闭。Some(0) / Some(1) = 每个 tick。
@@ -856,7 +854,7 @@ mod tests {
         assert!(!root.exists(), "发布失败不能留下最终槽或空槽");
 
         fs::create_dir(&root).unwrap();
-        super::super::streaming::persist_new_slot(app.world_mut());
+        super::perform_save(app.world_mut(), 0);
         assert_eq!(app.world().resource::<WorldSaveStatus>().saves, 1);
         assert!(paths.region(body, key).exists());
         let read = || {
@@ -1009,7 +1007,7 @@ mod tests {
         app.insert_resource(WorldSlotMode::Create)
             .insert_resource(SaveRoot(root.clone()));
         let (body, key) = spawn_island_with_chunk(app.world_mut());
-        super::super::streaming::persist_new_slot(app.world_mut());
+        super::perform_save(app.world_mut(), 0);
         let status = app.world().resource::<WorldSaveStatus>();
         assert_eq!(status.saves, 1);
         assert_eq!(status.last_error, None);
@@ -1055,43 +1053,6 @@ mod tests {
     }
 
     #[test]
-    fn no_rules_create_failure_cleans_placeholder_and_blocks_start() {
-        let parent = TempDir::new("no_rules_placeholder");
-        let root = parent.path().join("slot");
-        let mut app = build_app(&root, None, None);
-        app.world_mut().init_resource::<Messages<AppExit>>();
-        app.insert_resource(WorldSlotMode::Create)
-            .insert_resource(SaveRoot(root.clone()));
-        fs::create_dir(&root).unwrap();
-        spawn_island_with_chunk(app.world_mut());
-        app.world_mut().remove_resource::<PersistRegistry>();
-        super::super::streaming::persist_new_slot(app.world_mut());
-        assert!(!root.exists(), "失败必须清理 Create 占位空槽");
-        assert!(fs::read_dir(parent.path()).unwrap().next().is_none());
-        assert!(app.world().contains_resource::<SaveBlocked>());
-        assert!(app
-            .world()
-            .get_resource::<crate::world::WorldLoadRejection>()
-            .is_some());
-        let status = app.world().resource::<WorldSaveStatus>();
-        assert_eq!(status.saves, 0);
-        assert!(status
-            .last_error
-            .as_deref()
-            .is_some_and(|message| message.contains("PersistRegistry")));
-        let exits: Vec<AppExit> = app
-            .world_mut()
-            .resource_mut::<Messages<AppExit>>()
-            .drain()
-            .collect();
-        assert_eq!(
-            exits,
-            vec![AppExit::error()],
-            "首帧失败必须请求退出且不 Started"
-        );
-    }
-
-    #[test]
     fn create_failure_does_not_touch_existing_slot() {
         use crate::rules::RuleSaveSession;
 
@@ -1106,19 +1067,13 @@ mod tests {
         let original = save_tree(&root);
 
         let mut app = build_app(&root, None, Some(RuleSaveSession(None)));
-        app.world_mut().init_resource::<Messages<AppExit>>();
-        app.insert_resource(WorldSlotMode::Create)
-            .insert_resource(SaveRoot(root.clone()));
         spawn_island_with_chunk(app.world_mut());
-        super::super::streaming::persist_new_slot(app.world_mut());
-        assert!(app.world().contains_resource::<SaveBlocked>());
-        assert_eq!(app.world().resource::<WorldSaveStatus>().saves, 0);
-        let exits: Vec<AppExit> = app
-            .world_mut()
-            .resource_mut::<Messages<AppExit>>()
-            .drain()
-            .collect();
-        assert_eq!(exits, vec![AppExit::error()]);
+        let capture = capture_world(app.world_mut(), 0, GENERATOR_VERSION).unwrap();
+        let error = publish_initial_slot(&paths, &capture, None, |stage| {
+            write_capture(stage, &capture)
+        })
+        .unwrap_err();
+        assert_eq!(error.kind().code(), "save.io");
         assert_eq!(save_tree(&root), original, "已有槽不得被覆盖或触碰");
         let names: Vec<_> = fs::read_dir(parent.path())
             .unwrap()

@@ -4,7 +4,7 @@
 //! - 先用无体素编译生存 profile 安装可信 API4 宿主，再显式补装 `GameVoxelPlugin`、
 //!   世界语义资源与编译流式模块子集；
 //! - 不安装旧 `PersistPlugin` / `WorldSavePlugin` / `SavePlugin`，也不安装旧
-//!   `StreamingWorldPlugin` 的启动读档与首次落盘引导；
+//!   `StreamingWorldPlugin`（其传统存档引导与落盘模块已删除）；
 //! - `create` 只创建唯一稳定地形体、绑定点新一代 `SurvivalSlot` 并完成首次保存；
 //! - `open` 只从已有新槽位恢复：缺失、损坏或旧格式目录一律拒绝，绝不自动回退建档；
 //! - `VoxelCheckpointConfig` 与 `TerrainConfig` / `WorldSeed` / `VoxelStreamConfig`
@@ -393,16 +393,17 @@ mod tests {
     use bevy::math::IVec3;
     use game_engine::body_key::BodyKey;
     use game_engine::identity::StableIdWorldExt;
-    use game_engine::residency::{BodyRef, ChunkAnchor, Residency};
+    use game_engine::residency::{BodyRef, ChunkAnchor, Residency, ResidencyChanged};
     use game_engine::save::{PersistPlugin, SavePlugin, SaveStore};
     use game_engine::snapshot::SnapshotSlotStore;
     use game_engine::voxel::{
-        ChunkKey, MaxDepth, VoxOpsRead, VoxOpsWrite, VoxTree, VoxelBox, VoxelDirtySet,
-        VoxelInterner, CHUNK_DEPTH,
+        body_voxel, chunk_content_hash, chunk_voxels_per_axis, set_voxel_for, ChunkKey, MaxDepth,
+        VoxOpsRead, VoxOpsWrite, VoxTree, VoxelBox, VoxelDirtySet, VoxelInterner, CHUNK_DEPTH,
     };
 
     use crate::input::control::LocalPlayer;
     use crate::simulation_rules::{CompiledSurvivalHost, SurvivalSaveOwnership};
+    use crate::static_data::voxel::{AIR_BLOCK, DIRT_BLOCK, GRASS_BLOCK, STONE_BLOCK};
     use crate::voxel::stream::{
         CompiledStreamSlot, PendingUnload, PendingUnloads, StreamStats, VoxelStreamConfig,
     };
@@ -542,6 +543,193 @@ mod tests {
         walk(root, root, &mut out);
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    fn request_generated_chunk(app: &mut App, body: BodyKey, key: ChunkKey) {
+        app.world_mut().write_message(ResidencyChanged {
+            body,
+            key,
+            from: Residency::None,
+            to: Residency::Data,
+        });
+        for _ in 0..200 {
+            app.world_mut().run_schedule(FixedUpdate);
+            let (terrain, _) = only_terrain(app.world_mut());
+            if app
+                .world()
+                .get::<VoxVolume>(terrain)
+                .expect("地形 VoxVolume")
+                .contains_chunk(&key)
+            {
+                return;
+            }
+        }
+        panic!("区块 {key:?} 未在 200 tick 内生成");
+    }
+
+    fn edit_voxel(app: &mut App, body: BodyKey, voxel: [i32; 3], value: u8) {
+        let (entity, _) = only_terrain(app.world_mut());
+        let changed = app
+            .world_mut()
+            .resource_scope::<VoxelInterner, _>(|world, mut interner| {
+                world.resource_scope::<VoxelDirtySet, _>(|world, mut dirty| {
+                    let mut volume = world
+                        .get_mut::<VoxVolume>(entity)
+                        .expect("地形体必须带 VoxVolume");
+                    set_voxel_for(
+                        &mut volume,
+                        &mut interner,
+                        &mut dirty,
+                        Some(body),
+                        voxel,
+                        value,
+                    )
+                })
+            });
+        assert_eq!(changed, Ok(true), "编辑 {voxel:?} 必须实际改变一格");
+    }
+
+    fn voxel_value(app: &mut App, key: ChunkKey, [x, y, z]: [i32; 3]) -> u8 {
+        let entity = {
+            let (terrain, _) = only_terrain(app.world_mut());
+            terrain
+        };
+        let world = app.world();
+        let interner = world.resource::<VoxelInterner>();
+        world
+            .get::<VoxVolume>(entity)
+            .expect("地形 VoxVolume")
+            .get_chunk(&key)
+            .expect("读体素时区块必须已驻留")
+            .get(interner.inner(), IVec3::new(x, y, z))
+            .unwrap_or(AIR_BLOCK)
+    }
+
+    fn chunk_hash(app: &mut App, key: ChunkKey) -> u64 {
+        let entity = {
+            let (terrain, _) = only_terrain(app.world_mut());
+            terrain
+        };
+        let world = app.world();
+        let interner = world.resource::<VoxelInterner>();
+        chunk_content_hash(
+            interner.inner(),
+            world
+                .get::<VoxVolume>(entity)
+                .expect("地形 VoxVolume")
+                .get_chunk(&key)
+                .expect("读哈希时区块必须已驻留"),
+        )
+    }
+
+    fn save_pending_chunks(app: &mut App, body: BodyKey, keys: &[ChunkKey]) {
+        for &key in keys {
+            app.world_mut().resource_mut::<PendingUnloads>().0.insert(
+                (body, key),
+                PendingUnload {
+                    from: Residency::Data,
+                    version: None,
+                    failed: false,
+                },
+            );
+        }
+        app.world_mut().run_schedule(Last);
+        assert!(
+            app.world().resource::<PendingUnloads>().0.is_empty(),
+            "新版流式保存成功后必须清掉 pending"
+        );
+        crate::voxel::stream::save_compiled_stream(app.world_mut())
+            .expect("保存卸载后的槽位与索引");
+    }
+
+    #[test]
+    fn boundary_voxel_edits_survive_unload_reload_and_world_reopen() {
+        const SEED: u64 = 0x00C0_FFEE;
+        let cfg = CompiledStreamingConfig::new(SEED, 1);
+        let dir = TempDir::new("boundary-voxel-edits");
+        let mut app = create(dir.path(), cfg).expect("创建编译流式世界");
+        let (_, stable) = only_terrain(app.world_mut());
+        let body = BodyKey::new(stable);
+
+        // 深层 y < 0 的相邻两块是石头；共享面横跨 body 坐标 x=-1 与 x=0。
+        let left = ChunkKey::new(-1, -1, 0);
+        let right = ChunkKey::new(0, -1, 0);
+        let keys = [left, right];
+        let edge = chunk_voxels_per_axis() - 1;
+        let left_cell = [edge, 7, 11];
+        let right_cell = [0, 7, 11];
+        let left_edit = body_voxel(left, left_cell);
+        let right_edit = body_voxel(right, right_cell);
+        for key in keys {
+            request_generated_chunk(&mut app, body, key);
+        }
+        let values = |app: &mut App| {
+            [
+                voxel_value(app, left, left_cell),
+                voxel_value(app, right, right_cell),
+                voxel_value(app, left, [edge, 7, 12]),
+                voxel_value(app, right, [0, 7, 12]),
+            ]
+        };
+        let hashes = |app: &mut App| [chunk_hash(app, left), chunk_hash(app, right)];
+        assert_eq!(values(&mut app), [STONE_BLOCK; 4]);
+        let baseline = hashes(&mut app);
+        assert_eq!(app.world().resource::<StreamStats>().loaded_from_store, 0);
+
+        // 先腾空左格再放置泥土，破坏紧邻的右格；两边各有一格未编辑对照。
+        edit_voxel(&mut app, body, left_edit, AIR_BLOCK);
+        edit_voxel(&mut app, body, left_edit, DIRT_BLOCK);
+        edit_voxel(&mut app, body, right_edit, AIR_BLOCK);
+        let edited_values = [DIRT_BLOCK, AIR_BLOCK, STONE_BLOCK, STONE_BLOCK];
+        assert_eq!(values(&mut app), edited_values);
+        let edited_hashes = hashes(&mut app);
+        assert_ne!(edited_hashes[0], baseline[0]);
+        assert_ne!(edited_hashes[1], baseline[1]);
+        save_pending_chunks(&mut app, body, &keys);
+
+        for key in keys {
+            request_generated_chunk(&mut app, body, key);
+        }
+        assert_eq!(app.world().resource::<StreamStats>().loaded_from_store, 2);
+        assert_eq!(app.world().resource::<StreamStats>().generated, 2);
+        assert_eq!(values(&mut app), edited_values, "同会话回读");
+        assert_eq!(hashes(&mut app), edited_hashes, "同会话回读");
+        drop(app);
+
+        // 新会话只从同一槽位打开并重新请求块，恢复编辑后的地形。
+        let mut reopened = open(dir.path(), cfg).expect("打开新槽位应成功");
+        let (_, restored_stable) = only_terrain(reopened.world_mut());
+        assert_eq!(BodyKey::new(restored_stable), body);
+        for key in keys {
+            request_generated_chunk(&mut reopened, body, key);
+        }
+        assert_eq!(values(&mut reopened), edited_values, "新会话开档");
+        assert_eq!(hashes(&mut reopened), edited_hashes, "新会话开档");
+
+        // 再编辑之前被挖掉的右格；只卸载右块，左块的编辑也必须留在槽位。
+        edit_voxel(&mut reopened, body, right_edit, GRASS_BLOCK);
+        let second_values = [DIRT_BLOCK, GRASS_BLOCK, STONE_BLOCK, STONE_BLOCK];
+        assert_eq!(values(&mut reopened), second_values);
+        let second_hashes = hashes(&mut reopened);
+        assert_eq!(second_hashes[0], edited_hashes[0]);
+        assert_ne!(second_hashes[1], edited_hashes[1]);
+        save_pending_chunks(&mut reopened, body, &[right]);
+        drop(reopened);
+
+        let mut reopened_again = open(dir.path(), cfg).expect("再次打开新槽位应成功");
+        for key in keys {
+            request_generated_chunk(&mut reopened_again, body, key);
+        }
+        assert_eq!(
+            values(&mut reopened_again),
+            second_values,
+            "再编辑后重新开档"
+        );
+        assert_eq!(
+            hashes(&mut reopened_again),
+            second_hashes,
+            "再编辑后重新开档"
+        );
     }
 
     #[test]

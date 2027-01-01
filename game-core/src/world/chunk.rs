@@ -457,8 +457,8 @@ pub fn restore_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkE
 /// 系统 4：区块降到 `None` 时销毁块内要存档的实体（exclusive）。
 ///
 /// 顺序由 [GameTickSet] 决定（`Residency -> Streaming -> WorldChunk -> ...`），
-/// 本系统在 [WorldChunkSet::Lifecycle]，所以这些块的内容与实体**已经**由
-/// Streaming 的 `persist_pending_unloads` 写进存档，这里只做销毁。恢复端由
+/// 本系统在 [WorldChunkSet::Lifecycle]；旧流式保存路径已删除，本系统仍属于待后续
+/// 清理的普通世界/存档路径，保留对旧 [ChunkWillUnload] 消息的处理。恢复端由
 /// 同一 chain 里的 [restore_members] 负责。
 ///
 /// - 只认 `to == Residency::None`：`Render -> Data` 是渲染档清理，实体不销毁；
