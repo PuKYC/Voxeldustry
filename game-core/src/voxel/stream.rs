@@ -440,8 +440,17 @@ impl Plugin for VoxelStreamPlugin {
 
         app.init_resource::<VoxelStreamConfig>()
             .init_resource::<StreamStats>()
-            .init_resource::<ResidencyBudget>()
-            .init_resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
+            .init_resource::<ResidencyBudget>();
+        // 首个诊断快照可能早于 FixedUpdate，装配时就同步配置。
+        let limit = app
+            .world()
+            .resource::<VoxelStreamConfig>()
+            .max_residency_bytes;
+        let mut budget = app.world_mut().resource_mut::<ResidencyBudget>();
+        budget.set_limits(ResidencyBudgetLimits::new(limit));
+        let initial = budget.diagnostics();
+        app.world_mut().resource_mut::<StreamStats>().residency = initial;
+        app.init_resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
             .init_resource::<ChunkPersistence>()
             .init_resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>()
             .init_resource::<ReadFailures>()

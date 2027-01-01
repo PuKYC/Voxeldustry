@@ -35,7 +35,7 @@ impl Default for ResidencyBudgetLimits {
 }
 
 /// 驻留字节预算统计与背压诊断。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidencyBudgetDiagnostics {
     /// 当前配置的权威字节上限（`usize::MAX` 表示不限制）。
     pub max_bytes: usize,
@@ -51,6 +51,20 @@ pub struct ResidencyBudgetDiagnostics {
     pub deferred: u64,
     /// 触发预算限制的累计次数（含延后与缓存保留被拒）。
     pub limit_hits: u64,
+}
+
+impl Default for ResidencyBudgetDiagnostics {
+    fn default() -> Self {
+        Self {
+            max_bytes: ResidencyBudgetLimits::default().max_bytes,
+            used_bytes: 0,
+            estimate_bytes: 0,
+            peak_used_bytes: 0,
+            admitted: 0,
+            deferred: 0,
+            limit_hits: 0,
+        }
+    }
 }
 
 /// 可复用驻留字节预算记账器。
@@ -210,6 +224,7 @@ mod tests {
     #[test]
     fn default_is_unbounded() {
         let mut budget = ResidencyBudget::default();
+        assert_eq!(ResidencyBudgetDiagnostics::default(), budget.diagnostics());
         assert_eq!(budget.limits().max_bytes, usize::MAX);
         budget.observe(1 << 40, 0);
         assert!(budget.can_admit());
