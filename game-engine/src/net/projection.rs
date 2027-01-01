@@ -1504,7 +1504,7 @@ fn receive_projection_downstream(
         if !matches!(client_state.get(), ClientState::Connected) {
             continue;
         }
-        let (upstream, sample) = client.handle_downstream(&message);
+        let (upstream, sample) = client.handle_downstream(message);
         if let Some(upstream) = upstream {
             outgoing.write(upstream);
         }
