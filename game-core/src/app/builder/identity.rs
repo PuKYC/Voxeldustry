@@ -3,6 +3,7 @@
 //! 编码只包含决定模拟结果的有序数据；不包含注释、空白、绝对路径、调试
 //! 字符串、哈希表迭代顺序或运行期句柄。
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::FrozenCore;

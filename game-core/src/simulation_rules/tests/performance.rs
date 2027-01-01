@@ -286,9 +286,10 @@ fn measure(n: usize, load: Load, samples: usize) {
         for e in entities {
             assert_eq!(health(&sim, e), hp);
             let starving = sim.world().get::<Hunger>(e).unwrap().current() == 0;
+            let stable = sim.world().get::<StableEntityId>(e).unwrap();
             let active = sim_state(sim.world())
                 .unwrap()
-                .due(e, STARVATION_RULE_ID)
+                .due(stable.0, STARVATION_RULE_ID)
                 .is_some();
             assert_eq!(active, starving);
         }

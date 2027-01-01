@@ -299,10 +299,10 @@ mod tests {
         gameplay::death::{DamageEvent, Deaths},
         input::ReadOnlySession,
         privacy::ExactHealth,
-        simulation_rules::SimulationState,
         world::ActivePlugins,
     };
     use game_engine::identity::StableEntityId;
+    use game_engine::simulation::SimulationState;
 
     fn minimal_app() -> App {
         let mut app = App::new();

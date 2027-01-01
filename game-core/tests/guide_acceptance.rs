@@ -21,7 +21,7 @@ use game_core::{
     mods::CoreMods,
     privacy::ExactHealth,
     simulation_rules::{
-        packages::SurvivalPackagesError, slot::SurvivalSlot, CompiledSurvivalHost, SimulationState,
+        packages::SurvivalPackagesError, slot::SurvivalSlot, CompiledSurvivalHost,
         STARVATION_RULE_ID,
     },
     spec::{ClientBridge, CoreSpec},
@@ -32,7 +32,7 @@ use game_engine::{
     identity::{StableEntityId, StableEntityIndex, StableIdAllocator},
     input::{events::InputActionPressed, ResolvedActions},
     modding::{Mod, ModManifest, PackageSourceError},
-    simulation::{state as sim_state, Budget},
+    simulation::{state as sim_state, Budget, SimulationState},
 };
 
 fn base_app() -> App {
