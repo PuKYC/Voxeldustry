@@ -423,6 +423,18 @@ impl<S: 'static> RequiredPerceptionQueryExt<S> for Query<'_, '_, &RequiredPercep
 
 // ─────────────────── 业务层隐私清单声明宏 ───────────────────
 
+// 宏在宿主 crate 展开，网络能力必须由 game-engine 自身的 feature 决定。
+#[doc(hidden)]
+#[cfg(feature = "net")]
+pub fn register_privacy_filter<S: FilterScope + 'static>(app: &mut App) {
+    use bevy_replicon::prelude::AppVisibilityExt as _;
+    app.add_visibility_filter::<RequiredPerception<S>>();
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "net"))]
+pub fn register_privacy_filter<S: 'static>(_: &mut App) {}
+
 /// 一次性声明「本游戏的全部隐私组件」，并生成组件级可见性接线。
 ///
 /// 调用形如：
@@ -456,16 +468,8 @@ macro_rules! define_privacy_components {
         /// 注册组件级可见性 filter（net）+ Debug 自检系统。
         ///
         /// 客户端与服务端必须以同样的顺序调用，复用「两端注册顺序一致」的约束。
-        ///
-        /// 非 net 的 release 构建里两个 cfg 块都被裁掉、app 参数无人使用，
-        /// 这里显式 allow，避免业务层编译出现 no-op 警告。
-        #[allow(unused_variables)]
         pub fn register_component_visibility(app: &mut ::bevy::prelude::App) {
-            #[cfg(feature = "net")]
-            {
-                use ::bevy_replicon::prelude::AppVisibilityExt as _;
-                app.add_visibility_filter::<$crate::perception::RequiredPerception<$scope>>();
-            }
+            $crate::perception::register_privacy_filter::<$scope>(app);
 
             // 在 Debug 模式下启用自检系统，防止"忘挂/误删 RequiredPerception 导致隐私裸奔"。
             // 放在 PostUpdate 确保本帧所有 Commands 都已 flush。

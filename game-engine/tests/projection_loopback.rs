@@ -126,7 +126,7 @@ fn default_client_app() -> App {
 fn pump(server: &mut App, clients: &mut [&mut App]) {
     server.update();
     for client in clients {
-        server.exchange_with_client(&mut **client);
+        server.exchange_with_client(client);
         client.update();
     }
 }
@@ -375,11 +375,11 @@ fn two_clients_receive_real_thermal_projection_and_revocation_transfer() {
     for _ in 0..12 {
         pump(&mut host.app, &mut [&mut alice, &mut bob]);
         let alice_updated = client_entity(&alice, stable)
-            .and_then(|entity| thermal(&entity).map(|component| component.clone()))
+            .and_then(|entity| thermal(&entity).cloned())
             .and_then(|component| replication(&component, "current_mc").map(|field| field.value))
             == Some(ProjectedValue::I32(20250));
         let bob_updated = client_entity(&bob, stable)
-            .and_then(|entity| thermal(&entity).map(|component| component.clone()))
+            .and_then(|entity| thermal(&entity).cloned())
             .and_then(|component| replication(&component, "current_mc").map(|field| field.value))
             == Some(ProjectedValue::I32(20250));
         if alice_updated && bob_updated {

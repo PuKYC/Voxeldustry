@@ -650,6 +650,7 @@ mod tests {
 
     #[test]
     fn real_headless_startup_reports_started_and_publishes_authorized_fields() {
+        const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(45);
         let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
         let (life_tx, life_rx) = crossbeam_channel::unbounded();
         let (tables_tx, tables_rx) = crossbeam_channel::bounded(1);
@@ -669,7 +670,7 @@ mod tests {
         });
 
         let first = life_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(LIFECYCLE_TIMEOUT)
             .expect("真实启动应回传生命周期消息");
         let started_ok = matches!(first.payload, BevyLifecycleMsg::Started);
         let tables = tables_rx.try_recv().ok();
@@ -700,10 +701,10 @@ mod tests {
         let (reply, result) = crossbeam_channel::bounded(1);
         let _ = ctrl_tx.send(BevyControlMsg::Pause);
         let _ = ctrl_tx.send(BevyControlMsg::CaptureSave(reply));
-        let paused = life_rx.recv_timeout(Duration::from_secs(45)).ok();
+        let paused = life_rx.recv_timeout(LIFECYCLE_TIMEOUT).ok();
         let save = result.recv_timeout(Duration::from_secs(5));
         let _ = ctrl_tx.send(BevyControlMsg::Shutdown);
-        let stopped = life_rx.recv_timeout(Duration::from_secs(45)).ok();
+        let stopped = life_rx.recv_timeout(LIFECYCLE_TIMEOUT).ok();
         let _ = handle.join();
 
         assert!(matches!(

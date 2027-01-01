@@ -192,12 +192,12 @@ fn replay_inputs(
     }
     let mut current = baseline;
     let mut verified = base_tick;
-    let mut steps = 0usize;
     for (tick, input) in inputs
         .inputs_from(base_tick.wrapping_add(1))
         .take_while(|(t, _)| tick_delta(now, *t) >= 0)
+        .take(max_steps)
     {
-        if verified.wrapping_add(1) != tick || steps >= max_steps {
+        if verified.wrapping_add(1) != tick {
             break;
         }
         let Some(next) = step(tick, current, input) else {
@@ -208,7 +208,6 @@ fn replay_inputs(
         }
         current = next;
         verified = tick;
-        steps += 1;
     }
     if verified == now {
         (current, Correction::Replayed)

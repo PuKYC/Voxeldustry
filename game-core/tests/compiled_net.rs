@@ -222,7 +222,7 @@ fn client_fixture_with_hz(compiled: &CompiledSimulation, hz: f64) -> ClientFixtu
 fn pump_clients(server: &mut App, clients: &mut [&mut App]) {
     server.update();
     for client in clients {
-        server.exchange_with_client(&mut **client);
+        server.exchange_with_client(client);
         client.update();
     }
 }
