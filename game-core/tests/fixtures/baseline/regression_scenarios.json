@@ -10,7 +10,7 @@
         "run_id": 52951599951,
         "event": "schedule",
         "conclusion": "success",
-        "note": "同提交 13 个 job 全部成功，含 Test (linux/windows/macos)、GDExtension debug 构建、Godot headless 冒烟、Rule trace and compiled survival snapshot、In-memory world streaming check。"
+        "note": "同提交 13 个 job 全部成功，含 Test (linux/windows/macos)、GDExtension debug 构建、Godot headless 冒烟、Compiled survival snapshot、In-memory world streaming check。"
       },
       {
         "run_id": 52828843136,
@@ -638,12 +638,12 @@
           "status": "supplementary-unverified",
           "seed": "none",
           "inputs": [
-            "当前 session id=7，trace 开启，accepting_input=true，bridge 存在",
+            "当前 session id=7，accepting_input=true，bridge 存在",
             "候选 session id=8 发送 Error{code:save.invalid}"
           ],
           "expected": [
-            "错误消息透传，候选被丢弃；当前 id 仍为 7，input/bridge/trace 保留",
-            "request_shutdown 后 trace 关闭"
+            "错误消息透传，候选被丢弃；当前 id 仍为 7，input/bridge 保留",
+            "request_shutdown 后当前会话停止接收输入，id 仍为 7"
           ],
           "note": "godot-client-ext 默认被 workspace 测试排除（依赖 Godot 运行时），本代理未执行；作为切换世界会话隔离的代码样本，需主代理在可用环境补验。"
         },

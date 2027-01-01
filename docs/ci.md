@@ -90,7 +90,7 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
 | `android-apk` | `Android arm64` | `build/android/game.apk`（export_format 0） |
 | `android-aab` | `Android arm64` | `build/android/game.aab`（export_format 1） |
 
-导出前各腿执行 headless 检查：`gen_class_cache.gd`、`voxel_material_check.gd`、`voxel_shader_check.gd`、`voxel_binding_check.gd`；`linux-x86_64` 腿另执行 `compiled_survival_smoke.gd` 与 `bash tools/ui_check.sh --snapshot`（独立用户数据目录内跑静态 UI 检查、`rule_trace_check.gd` 与 `compiled_survival_snapshot_test.gd`）。各腿最后重跑材质 bake 并比对 `godot-project/bevy_client/voxel_material` 无差异。
+导出前各腿执行 headless 检查：`gen_class_cache.gd`、`voxel_material_check.gd`、`voxel_shader_check.gd`、`voxel_binding_check.gd`；`linux-x86_64` 腿另执行 `compiled_survival_smoke.gd` 与 `bash tools/ui_check.sh --snapshot`（独立用户数据目录内跑静态 UI 检查与 `compiled_survival_snapshot_test.gd`）。各腿最后重跑材质 bake 并比对 `godot-project/bevy_client/voxel_material` 无差异。
 
 **流式存档探针**是独立 job `streaming`（不挂在 debug 导出链路上）：
 

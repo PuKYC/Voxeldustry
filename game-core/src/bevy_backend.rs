@@ -16,7 +16,6 @@ use game_engine::residency::MemorySoftLimitHandle;
 use crate::app::{CoreGameBuilder, GameDefinition};
 use crate::dev::demo::DemoPlugin;
 use crate::mods::{default_core_mods, CoreMods};
-use crate::rules::RuleTraceHandle;
 use crate::spec::{ClientBridge, CoreSpec, SessionTables};
 use crate::static_data::ObjectTablesHandle;
 use crate::voxel::terrain::{TerrainConfig, TerrainMode, VoxelLodHandle, VoxelLodRuntime};
@@ -94,10 +93,6 @@ pub struct BevyBackendConfig {
     /// Some 时空列表表示「一个可选插件都不装」，不是「用默认」；未知 id 在启动阶段
     /// 结构化失败（ModuleBuildFailure + bev_error），不会 panic。
     pub plugins: Option<Vec<String>>,
-    /// 运行期规则诊断的控制/快照句柄（Godot 写、Bevy 在 `Last` 同步）。
-    ///
-    /// None 时默认关闭：不插入 `RuleTrace`、不记录任何诊断条目。
-    pub rule_trace: Option<RuleTraceHandle>,
 }
 
 impl Default for BevyBackendConfig {
@@ -118,7 +113,6 @@ impl Default for BevyBackendConfig {
             object_tables: None,
             mods: default_core_mods(),
             plugins: None,
-            rule_trace: None,
         }
     }
 }
@@ -173,11 +167,6 @@ impl BevyBackendConfig {
         // 静态表句柄必须早于 CoreGame.build：StaticDataPlugin 的 init_resource
         // 不会覆盖已有资源，启动表会直接发布进 Godot 持有的这份句柄。
         if let Some(handle) = &self.object_tables {
-            app.insert_resource(handle.clone());
-        }
-        // 诊断控制/快照句柄必须在 CoreGame.build 之前插入：trace::install 注册的
-        // Last 同步系统会读取它，默认关闭时不创建 RuleTrace。
-        if let Some(handle) = &self.rule_trace {
             app.insert_resource(handle.clone());
         }
         // 仅 dev 流式入口允许相机请求远端地形并在就绪后移动测试玩家。

@@ -532,7 +532,7 @@ jobs:
         timeout-minutes: 3
         run: godot --headless --path godot-project --script res://test/compiled_survival_smoke.gd
 
-      - name: Rule trace and compiled survival snapshot check (headless)
+      - name: Compiled survival snapshot check (headless)
         if: matrix.name == 'linux-x86_64'
         timeout-minutes: 15
         run: bash tools/ui_check.sh --snapshot

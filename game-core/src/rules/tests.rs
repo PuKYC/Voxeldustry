@@ -277,6 +277,33 @@ fn timeline_100_160_220_221() {
 }
 
 #[test]
+fn external_and_starvation_damage_settle_death_once() {
+    let program = source::with_options(source::Options {
+        survival: Some(true),
+        interval_ticks: Some(1),
+        damage_amount: Some(1),
+    })
+    .unwrap()
+    .program;
+    let mut app = app(
+        Some(PreparedRules::new(program, true)),
+        SimulationRole::OfflineAuthority,
+    );
+    let entity = player(&mut app);
+    hungry(&mut app, entity, 0);
+    step(&mut app, 1);
+    app.world_mut()
+        .write_message(DamageEvent { entity, amount: 1 });
+    step(&mut app, 1);
+    assert_eq!(health(&app, entity), 0);
+    assert!(app.world().get::<PendingDespawn>(entity).is_some());
+    assert_eq!(app.world().resource::<Deaths>().count, 0);
+    step(&mut app, 1);
+    assert!(app.world().get_entity(entity).is_err());
+    assert_eq!(app.world().resource::<Deaths>().count, 1);
+}
+
+#[test]
 fn cancel_on_due_tick_and_reenter_with_custom_interval() {
     let program = source::with_options(source::Options {
         survival: Some(true),

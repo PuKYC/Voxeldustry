@@ -33,9 +33,6 @@ use game_core::presentation::{
     Audience, FieldBatch, FieldCatalog, FieldCatalogEntry, PresentationCommand, PresentationFrame,
     SampleMethod, SampleResolution, ValueType, ViewValueType,
 };
-use game_core::rules::{
-    Action, Attribute, RuleTraceSnapshot, TraceEntry, TraceEvent, TracePhase, TraceSubject, Trigger,
-};
 use game_core::spec::SessionTables;
 use game_core::static_data::item;
 use game_core::static_data::ObjectTables;
@@ -523,12 +520,15 @@ struct FieldCatalogContract {
     fields: Vec<FieldCatalogEntryContract>,
 }
 
+fn u64_to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 fn field_catalog_contract(catalog: &FieldCatalog) -> FieldCatalogContract {
     let public_version = catalog.public_catalog_version();
     FieldCatalogContract {
         version: i64::from(catalog.version().get()),
-        public_catalog_version: public_version
-            .map_or(-1, |version| rule_trace_u64_to_i64(version.get())),
+        public_catalog_version: public_version.map_or(-1, |version| u64_to_i64(version.get())),
         // 只有从逐连接授权公共目录构造的短目录才能跨到 Godot；冻结全目录（无公共
         // 版本）即使误传也失败关闭为空字段，绝不泄漏其中的私有别名。
         fields: if public_version.is_some() {
@@ -604,22 +604,22 @@ struct FieldBatchContract {
 
 fn field_batch_contract(batch: &FieldBatch) -> FieldBatchContract {
     FieldBatchContract {
-        observer: rule_trace_u64_to_i64(batch.observer.get()),
+        observer: u64_to_i64(batch.observer.get()),
         session: batch
             .session
-            .map_or(-1, |session| rule_trace_u64_to_i64(session.get())),
+            .map_or(-1, |session| u64_to_i64(session.get())),
         catalog_version: i64::from(batch.catalog_version.get()),
         public_catalog_version: batch
             .public_catalog_version
-            .map_or(-1, |version| rule_trace_u64_to_i64(version.get())),
+            .map_or(-1, |version| u64_to_i64(version.get())),
         render_tick: batch.render_tick,
         samples: batch
             .samples
             .iter()
             .map(|sample| FieldSampleContract {
-                entity: rule_trace_u64_to_i64(sample.entity.0),
+                entity: u64_to_i64(sample.entity.0),
                 field: i64::from(sample.field.get()),
-                generation: rule_trace_u64_to_i64(sample.generation.get()),
+                generation: u64_to_i64(sample.generation.get()),
                 value: sample.value,
                 resolution: field_resolution_code(sample.resolution),
             })
@@ -628,9 +628,9 @@ fn field_batch_contract(batch: &FieldBatch) -> FieldBatchContract {
             .expired
             .iter()
             .map(|field| ExpiredFieldContract {
-                entity: rule_trace_u64_to_i64(field.entity.0),
+                entity: u64_to_i64(field.entity.0),
                 field: i64::from(field.field.get()),
-                generation: rule_trace_u64_to_i64(field.generation.get()),
+                generation: u64_to_i64(field.generation.get()),
             })
             .collect(),
     }
@@ -1051,335 +1051,17 @@ fn world_load_report_to_dictionary(report: Option<&WorldLoadReport>) -> VarDicti
     out
 }
 
-/// 规则跟踪快照 → Godot 字典的机械转换。
-///
-/// 顶层键固定为：
-/// `{ enabled: bool, limit: int, subject: int, rule: String, phase: String,
-///    entries: Array[Dictionary] }`。
-/// - `subject`：过滤器的稳定实体 ID；无过滤（或本地实体过滤）时为 `-1`。
-/// - `rule` / `phase`：无过滤时为空串。
-///
-/// 每条 entry 的公共键：
-/// - `tick`：u64 溢出时夹到 `i64::MAX`；
-/// - `subject_kind`：`"stable"` / `"local"`；`stable_id` 为稳定 ID（本地实体为 `-1`）；
-/// - `subject`：稳定契约字符串 `"stable:<id>"` / `"local:<entity_bits>"`；
-/// - `phase`：`"collect"` / `"pre_combat"` / `"combat"` / `"reaction"` / `"cleanup"`；
-/// - `rule`：规则 ID 或 `""`；
-/// - `event_kind`：`"evaluation"` / `"combat"` / `"death_accepted"` /
-///   `"actor_die_sent"` / `"despawned"`。
-///
-/// 事件附加键（仅对应 `event_kind` 出现）：
-/// - evaluation：`condition`（`"<attribute> <= <lte>"`）、`condition_attribute`、
-///   `condition_lte`、`value`（无值 `-1`）、`value_present`、`trigger`
-///   （`"on_enter"` / `"interval"`）、`trigger_ticks`（无 `-1`）、`matched`、
-///   `due`（无 `-1`）、`next_due`（无 `-1`）、`operation_index`（无 `-1`）、
-///   `operation_action`（无 `""`）、`operation_amount`（无 `0`）、
-///   `operation_amount_present`、`operation_message`（无 `-1`）；
-/// - combat：`message`、`amount`、`before`、`after`（无 `-1`）、`after_present`；
-/// - death_accepted：`delivery_due`（无 `-1`）；
-/// - actor_die_sent / despawned：无附加键。
-pub fn rule_trace_to_dictionary(snapshot: &RuleTraceSnapshot) -> VarDictionary {
-    let contract = rule_trace_contract(snapshot);
-    let mut out = VarDictionary::new();
-    out.set("enabled", contract.enabled);
-    out.set("limit", contract.limit);
-    out.set("subject", contract.subject);
-    out.set("rule", contract.rule.as_str());
-    out.set("phase", contract.phase);
-    let mut entries: Array<VarDictionary> = Array::new();
-    for entry in &contract.entries {
-        entries.push(&rule_trace_entry_to_dictionary(entry));
-    }
-    out.set("entries", &entries);
-    out
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct RuleTraceContract {
-    enabled: bool,
-    limit: i64,
-    subject: i64,
-    rule: String,
-    phase: &'static str,
-    entries: Vec<RuleTraceEntryContract>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct RuleTraceEntryContract {
-    tick: i64,
-    subject_kind: &'static str,
-    stable_id: i64,
-    subject: String,
-    phase: &'static str,
-    rule: String,
-    event: RuleTraceEventContract,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum RuleTraceEventContract {
-    Evaluation {
-        condition: String,
-        attribute: &'static str,
-        lte: i64,
-        value: Option<i64>,
-        trigger: &'static str,
-        trigger_ticks: Option<i64>,
-        matched: bool,
-        due: Option<i64>,
-        next_due: Option<i64>,
-        operation: Option<RuleTraceOperationContract>,
-    },
-    Combat {
-        message: i64,
-        amount: i64,
-        before: i64,
-        after: Option<i64>,
-    },
-    DeathAccepted {
-        delivery_due: Option<i64>,
-    },
-    ActorDieSent,
-    Despawned,
-}
-
-impl RuleTraceEventContract {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Evaluation { .. } => "evaluation",
-            Self::Combat { .. } => "combat",
-            Self::DeathAccepted { .. } => "death_accepted",
-            Self::ActorDieSent => "actor_die_sent",
-            Self::Despawned => "despawned",
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct RuleTraceOperationContract {
-    index: i64,
-    action: String,
-    amount: Option<i64>,
-    message: i64,
-}
-
-fn rule_trace_u64_to_i64(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-fn rule_trace_usize_to_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-fn rule_trace_phase_code(phase: TracePhase) -> &'static str {
-    match phase {
-        TracePhase::Collect => "collect",
-        TracePhase::PreCombat => "pre_combat",
-        TracePhase::Combat => "combat",
-        TracePhase::Reaction => "reaction",
-        TracePhase::Cleanup => "cleanup",
-    }
-}
-
-fn rule_trace_attribute_code(attribute: Attribute) -> &'static str {
-    match attribute {
-        Attribute::Health => "core:health",
-        Attribute::Hunger => "core:hunger",
-    }
-}
-
-fn rule_trace_action_code(action: Action) -> (&'static str, Option<i64>) {
-    match action {
-        Action::Damage { amount } => ("core:damage", Some(i64::from(amount))),
-        Action::RequestDeath => ("core:request_death", None),
-    }
-}
-
-fn rule_trace_subject_parts(subject: TraceSubject) -> (&'static str, i64, String) {
-    match subject {
-        TraceSubject::Stable(id) => ("stable", rule_trace_u64_to_i64(id), format!("stable:{id}")),
-        TraceSubject::Local(entity) => ("local", -1, format!("local:{}", entity.to_bits())),
-    }
-}
-
-fn rule_trace_filter_subject(subject: Option<TraceSubject>) -> i64 {
-    match subject {
-        Some(TraceSubject::Stable(id)) => rule_trace_u64_to_i64(id),
-        Some(TraceSubject::Local(_)) | None => -1,
-    }
-}
-
-fn rule_trace_entry_contract(entry: &TraceEntry) -> RuleTraceEntryContract {
-    let (subject_kind, stable_id, subject) = rule_trace_subject_parts(entry.subject);
-    let event = match &entry.event {
-        TraceEvent::Evaluation {
-            condition,
-            value,
-            trigger,
-            matched,
-            due,
-            next_due,
-            operation,
-        } => {
-            let attribute = rule_trace_attribute_code(condition.attribute);
-            let condition_text = format!("{attribute} <= {}", condition.lte);
-            let (trigger_code, trigger_ticks) = match trigger {
-                Trigger::OnEnter => ("on_enter", None),
-                Trigger::Interval { ticks } => ("interval", Some(i64::from(*ticks))),
-            };
-            let operation = operation.as_ref().map(|operation| {
-                let (index, action, message) = *operation;
-                let (action_code, amount) = rule_trace_action_code(action);
-                RuleTraceOperationContract {
-                    index: rule_trace_usize_to_i64(index),
-                    action: action_code.to_string(),
-                    amount,
-                    message: rule_trace_usize_to_i64(message),
-                }
-            });
-            RuleTraceEventContract::Evaluation {
-                condition: condition_text,
-                attribute,
-                lte: i64::from(condition.lte),
-                value: (*value).map(i64::from),
-                trigger: trigger_code,
-                trigger_ticks,
-                matched: *matched,
-                due: (*due).map(rule_trace_u64_to_i64),
-                next_due: (*next_due).map(rule_trace_u64_to_i64),
-                operation,
-            }
-        }
-        TraceEvent::Combat {
-            message,
-            amount,
-            before,
-            after,
-        } => RuleTraceEventContract::Combat {
-            message: rule_trace_usize_to_i64(*message),
-            amount: i64::from(*amount),
-            before: i64::from(*before),
-            after: (*after).map(i64::from),
-        },
-        TraceEvent::DeathAccepted { delivery_due } => RuleTraceEventContract::DeathAccepted {
-            delivery_due: (*delivery_due).map(rule_trace_u64_to_i64),
-        },
-        TraceEvent::ActorDieSent => RuleTraceEventContract::ActorDieSent,
-        TraceEvent::Despawned => RuleTraceEventContract::Despawned,
-    };
-    RuleTraceEntryContract {
-        tick: rule_trace_u64_to_i64(entry.tick),
-        subject_kind,
-        stable_id,
-        subject,
-        phase: rule_trace_phase_code(entry.phase),
-        rule: entry.rule.clone().unwrap_or_default(),
-        event,
-    }
-}
-
-fn rule_trace_contract(snapshot: &RuleTraceSnapshot) -> RuleTraceContract {
-    RuleTraceContract {
-        enabled: snapshot.enabled,
-        limit: rule_trace_usize_to_i64(snapshot.limit),
-        subject: rule_trace_filter_subject(snapshot.filter.subject),
-        rule: snapshot.filter.rule.clone().unwrap_or_default(),
-        phase: snapshot
-            .filter
-            .phase
-            .map(rule_trace_phase_code)
-            .unwrap_or(""),
-        entries: snapshot
-            .entries
-            .iter()
-            .map(rule_trace_entry_contract)
-            .collect(),
-    }
-}
-
-fn rule_trace_entry_to_dictionary(entry: &RuleTraceEntryContract) -> VarDictionary {
-    let mut row = VarDictionary::new();
-    row.set("tick", entry.tick);
-    row.set("subject_kind", entry.subject_kind);
-    row.set("stable_id", entry.stable_id);
-    row.set("subject", entry.subject.as_str());
-    row.set("phase", entry.phase);
-    row.set("rule", entry.rule.as_str());
-    row.set("event_kind", entry.event.kind());
-    match &entry.event {
-        RuleTraceEventContract::Evaluation {
-            condition,
-            attribute,
-            lte,
-            value,
-            trigger,
-            trigger_ticks,
-            matched,
-            due,
-            next_due,
-            operation,
-        } => {
-            row.set("condition", condition.as_str());
-            row.set("condition_attribute", *attribute);
-            row.set("condition_lte", *lte);
-            row.set("value", (*value).unwrap_or(-1));
-            row.set("value_present", value.is_some());
-            row.set("trigger", *trigger);
-            row.set("trigger_ticks", (*trigger_ticks).unwrap_or(-1));
-            row.set("matched", *matched);
-            row.set("due", (*due).unwrap_or(-1));
-            row.set("next_due", (*next_due).unwrap_or(-1));
-            let operation = operation.as_ref();
-            row.set("operation_index", operation.map_or(-1, |op| op.index));
-            row.set(
-                "operation_action",
-                operation.map_or("", |op| op.action.as_str()),
-            );
-            row.set(
-                "operation_amount",
-                operation.and_then(|op| op.amount).unwrap_or(0),
-            );
-            row.set(
-                "operation_amount_present",
-                operation.and_then(|op| op.amount).is_some(),
-            );
-            row.set("operation_message", operation.map_or(-1, |op| op.message));
-        }
-        RuleTraceEventContract::Combat {
-            message,
-            amount,
-            before,
-            after,
-        } => {
-            row.set("message", *message);
-            row.set("amount", *amount);
-            row.set("before", *before);
-            row.set("after", (*after).unwrap_or(-1));
-            row.set("after_present", after.is_some());
-        }
-        RuleTraceEventContract::DeathAccepted { delivery_due } => {
-            row.set("delivery_due", (*delivery_due).unwrap_or(-1));
-        }
-        RuleTraceEventContract::ActorDieSent | RuleTraceEventContract::Despawned => {}
-    }
-    row
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         field_audience_code, field_batch_contract, field_catalog_contract, field_display_type_code,
         field_entry_contract, field_resolution_code, field_sample_code, field_value_type_code,
-        rule_trace_contract, voxel_table_data, FieldCatalogEntryContract, RuleTraceEventContract,
-        RuleTraceOperationContract, VOXEL_TABLE_KEYS,
+        voxel_table_data, FieldCatalogEntryContract, VOXEL_TABLE_KEYS,
     };
     use game_core::presentation::FieldId;
     use game_core::presentation::{
         Audience, FieldBatch, FieldCatalog, FieldCatalogEntry, FieldShortId, ObserverId,
         SampleMethod, SampleResolution, StableTypeId, ValueType, ViewValueType,
-    };
-    use game_core::rules::{
-        Action, Attribute, Condition, RuleTraceSnapshot, TraceEntry, TraceEvent, TraceFilter,
-        TracePhase, TraceSubject, Trigger,
     };
 
     /// 导出契约的纯数据面：键集合恰为两项、block_names 长度 256、名字契约。
@@ -1436,178 +1118,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rule_trace_default_contract_is_disabled_and_empty() {
-        let contract = rule_trace_contract(&RuleTraceSnapshot::default());
-        assert!(!contract.enabled);
-        assert_eq!(contract.limit, 4096);
-        assert_eq!(contract.subject, -1);
-        assert_eq!(contract.rule, "");
-        assert_eq!(contract.phase, "");
-        assert!(contract.entries.is_empty());
-    }
-
-    #[test]
-    fn rule_trace_contract_maps_metadata_and_all_event_kinds() {
-        let snapshot = RuleTraceSnapshot {
-            enabled: true,
-            limit: 7,
-            filter: TraceFilter {
-                subject: Some(TraceSubject::Stable(42)),
-                rule: Some("core:starvation".into()),
-                phase: Some(TracePhase::PreCombat),
-            },
-            latest_tick: Some(9),
-            entries: vec![
-                TraceEntry {
-                    tick: 2,
-                    subject: TraceSubject::Stable(42),
-                    phase: TracePhase::PreCombat,
-                    rule: Some("core:starvation".into()),
-                    event: TraceEvent::Evaluation {
-                        condition: Condition {
-                            attribute: Attribute::Hunger,
-                            lte: 0,
-                        },
-                        value: Some(0),
-                        trigger: Trigger::Interval { ticks: 1 },
-                        matched: true,
-                        due: Some(2),
-                        next_due: Some(3),
-                        operation: Some((0, Action::Damage { amount: 1 }, 5)),
-                    },
-                },
-                TraceEntry {
-                    tick: 2,
-                    subject: TraceSubject::Stable(42),
-                    phase: TracePhase::Combat,
-                    rule: Some("core:starvation".into()),
-                    event: TraceEvent::Combat {
-                        message: 5,
-                        amount: 1,
-                        before: 2,
-                        after: Some(1),
-                    },
-                },
-                TraceEntry {
-                    tick: 3,
-                    subject: TraceSubject::Stable(42),
-                    phase: TracePhase::Reaction,
-                    rule: Some("core:death".into()),
-                    event: TraceEvent::DeathAccepted {
-                        delivery_due: Some(4),
-                    },
-                },
-                TraceEntry {
-                    tick: 4,
-                    subject: TraceSubject::Stable(42),
-                    phase: TracePhase::Collect,
-                    rule: Some("core:death".into()),
-                    event: TraceEvent::ActorDieSent,
-                },
-                TraceEntry {
-                    tick: 4,
-                    subject: TraceSubject::Stable(42),
-                    phase: TracePhase::Cleanup,
-                    rule: Some("core:death".into()),
-                    event: TraceEvent::Despawned,
-                },
-                TraceEntry {
-                    tick: 5,
-                    subject: TraceSubject::Stable(42),
-                    phase: TracePhase::PreCombat,
-                    rule: None,
-                    event: TraceEvent::Evaluation {
-                        condition: Condition {
-                            attribute: Attribute::Health,
-                            lte: 1,
-                        },
-                        value: None,
-                        trigger: Trigger::OnEnter,
-                        matched: false,
-                        due: None,
-                        next_due: None,
-                        operation: None,
-                    },
-                },
-            ],
-        };
-        let contract = rule_trace_contract(&snapshot);
-        assert!(contract.enabled);
-        assert_eq!(contract.limit, 7);
-        assert_eq!(contract.subject, 42);
-        assert_eq!(contract.rule, "core:starvation");
-        assert_eq!(contract.phase, "pre_combat");
-        assert_eq!(contract.entries.len(), 6);
-
-        let first = &contract.entries[0];
-        assert_eq!(first.tick, 2);
-        assert_eq!(first.subject_kind, "stable");
-        assert_eq!(first.stable_id, 42);
-        assert_eq!(first.subject, "stable:42");
-        assert_eq!(first.phase, "pre_combat");
-        assert_eq!(first.rule, "core:starvation");
-        assert_eq!(
-            first.event,
-            RuleTraceEventContract::Evaluation {
-                condition: "core:hunger <= 0".into(),
-                attribute: "core:hunger",
-                lte: 0,
-                value: Some(0),
-                trigger: "interval",
-                trigger_ticks: Some(1),
-                matched: true,
-                due: Some(2),
-                next_due: Some(3),
-                operation: Some(RuleTraceOperationContract {
-                    index: 0,
-                    action: "core:damage".into(),
-                    amount: Some(1),
-                    message: 5,
-                }),
-            }
-        );
-        assert_eq!(
-            contract.entries[1].event,
-            RuleTraceEventContract::Combat {
-                message: 5,
-                amount: 1,
-                before: 2,
-                after: Some(1),
-            }
-        );
-        assert_eq!(
-            contract.entries[2].event,
-            RuleTraceEventContract::DeathAccepted {
-                delivery_due: Some(4),
-            }
-        );
-        assert_eq!(contract.entries[3].phase, "collect");
-        assert_eq!(
-            contract.entries[3].event,
-            RuleTraceEventContract::ActorDieSent
-        );
-        assert_eq!(contract.entries[4].phase, "cleanup");
-        assert_eq!(contract.entries[4].event, RuleTraceEventContract::Despawned);
-
-        let last = &contract.entries[5];
-        assert_eq!(last.rule, "");
-        assert_eq!(
-            last.event,
-            RuleTraceEventContract::Evaluation {
-                condition: "core:health <= 1".into(),
-                attribute: "core:health",
-                lte: 1,
-                value: None,
-                trigger: "on_enter",
-                trigger_ticks: None,
-                matched: false,
-                due: None,
-                next_due: None,
-                operation: None,
-            }
-        );
-    }
     #[test]
     fn field_catalog_entry_contract_maps_metadata_without_business_logic() {
         let entry = FieldCatalogEntry {

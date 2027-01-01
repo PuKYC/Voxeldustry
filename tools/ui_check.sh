@@ -5,7 +5,7 @@
 #   tools/ui_check.sh               # 静态 UI 检查（秒级）
 #   tools/ui_check.sh --gameplay    # 追加场景游玩探针（需已构建扩展）
 #   tools/ui_check.sh --streaming   # 追加纯内存流式 / 驻留 / 压力探针（需优化版扩展）
-#   tools/ui_check.sh --snapshot    # 追加规则跟踪 / 编译生存快照集成探针（需已构建扩展）
+#   tools/ui_check.sh --snapshot    # 追加编译生存快照集成探针（需已构建扩展）
 #   GODOT_BIN=/path/to/godot tools/ui_check.sh
 #
 # 做的事情：
@@ -76,8 +76,7 @@ if [ "${1:-}" = "--streaming" ]; then
     "$GODOT_BIN" --headless --path "$PROJECT_DIR" res://test/streaming_check.tscn
 fi
 
-# 可选：真实扩展运行时探针（规则跟踪 + 编译生存快照保存 / 恢复，需已构建扩展）。
+# 可选：真实扩展运行时探针（编译生存快照保存 / 恢复，需已构建扩展）。
 if [ "${1:-}" = "--snapshot" ]; then
-    run_test rule_trace_check.gd
     run_test compiled_survival_snapshot_test.gd
 fi

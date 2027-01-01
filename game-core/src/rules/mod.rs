@@ -13,7 +13,6 @@ mod schema;
 pub mod source;
 #[cfg(test)]
 mod tests;
-pub mod trace;
 
 use bevy::prelude::*;
 use std::sync::Arc;
@@ -34,10 +33,6 @@ pub use persistence::RuleStateV1;
 pub use planner::{plan_new, validate_saved, Batch, Kernel, Node, Plan};
 pub use runtime::{RuleFault, RuleMetrics, RuleTick};
 pub use schema::{Action, Attribute, Condition, Phase, Program, Rule};
-pub use trace::{
-    RuleTrace, RuleTraceConfig, RuleTraceHandle, RuleTraceSnapshot, TraceEntry, TraceEvent,
-    TraceFilter, TracePhase, TraceSubject,
-};
 
 /// 只由显式的 v3 会话安装。已存在的档保留准备期预读的冻结状态。
 #[derive(Resource, Clone)]
