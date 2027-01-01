@@ -178,6 +178,12 @@ impl BevyAppManager {
         );
     }
 
+    /// 编译生存存档包协议契约（包/快照魔数、版本与大小限额），Rust 为唯一来源。
+    #[func]
+    fn get_world_save_contract() -> VarDictionary {
+        presentation_bridge::world_save_contract_to_variant()
+    }
+
     /// 恢复由 Godot 读取的快照；冻结定义与参数全部来自存档，不读取当前内容包。
     #[func]
     fn restore_bevy_compiled_survival(&mut self, data: PackedByteArray) {

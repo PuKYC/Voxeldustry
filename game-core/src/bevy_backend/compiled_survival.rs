@@ -53,7 +53,7 @@ use crate::static_data::prototype::{Prototype, PrototypeId, PROTOTYPE_PLAYER};
 use crate::static_data::ObjectTablesHandle;
 
 mod local_world;
-mod packet;
+pub mod packet;
 
 /// 编译生存启动固定步频与渲染帧频（官方 60 Hz）。
 pub const COMPILED_SURVIVAL_HZ: f64 = 60.0;
