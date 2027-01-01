@@ -321,7 +321,8 @@ mod tests {
     use game_engine::identity::StableIdPlugin;
     use game_engine::modules::ModuleRole;
     use game_engine::residency::{ChunkReached, ResidencyTable};
-    use game_engine::streaming::voxel::{ChunkPersistence, GenTable};
+    use game_engine::streaming::voxel::{ChunkPersistence, GenState};
+    use game_engine::streaming::KeyedStateTable;
     use game_engine::voxel::ChunkKey;
 
     use crate::voxel::stream::{ChunkEntities, ChunkWillUnload, PendingUnloads};
@@ -515,7 +516,10 @@ mod tests {
         assert!(world.contains_resource::<Messages<ChunkWillUnload>>());
         assert!(world.contains_resource::<Messages<ChunkEntities>>());
         assert!(world.contains_resource::<ResidencyTable>());
-        assert!(world.contains_resource::<GenTable>());
+        assert!(world.contains_resource::<KeyedStateTable<
+            (game_engine::body_key::BodyKey, game_engine::voxel::ChunkKey),
+            GenState,
+        >>());
         assert!(world.contains_resource::<RegionIndex>());
         assert!(world.contains_resource::<PendingUnloads>());
         assert!(world.contains_resource::<StreamingPlayerConfig>());
@@ -570,7 +574,10 @@ mod tests {
             let world = app.world();
             assert!(world.contains_resource::<Messages<ChunkReached>>());
             assert!(world.contains_resource::<ResidencyTable>());
-            assert!(world.contains_resource::<GenTable>());
+            assert!(world.contains_resource::<KeyedStateTable<
+                (game_engine::body_key::BodyKey, game_engine::voxel::ChunkKey),
+                GenState,
+            >>());
             assert!(world.contains_resource::<RegionIndex>());
             assert!(world.contains_resource::<StreamingPlayerConfig>());
             assert!(world.contains_resource::<StreamingViewTarget>());

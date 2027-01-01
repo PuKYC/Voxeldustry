@@ -419,7 +419,8 @@ mod tests {
         BodyRef, ChunkAnchor, ChunkReached, LogicPos, Observer, ResidencyTable,
     };
     use game_engine::save::{PersistPlugin, SaveConfig, SavePlugin, SaveStore};
-    use game_engine::streaming::voxel::{ChunkPersistence, GenTable, StoreLookup};
+    use game_engine::streaming::voxel::{ChunkPersistence, GenState, StoreLookup};
+    use game_engine::streaming::KeyedStateTable;
     use game_engine::voxel::{chunk_key, VoxVolume};
 
     use crate::input::control::LocalPlayer;
@@ -588,7 +589,10 @@ mod tests {
         assert!(world.contains_resource::<Messages<ChunkWillUnload>>());
         assert!(world.contains_resource::<Messages<ChunkEntities>>());
         assert!(world.contains_resource::<ResidencyTable>());
-        assert!(world.contains_resource::<GenTable>());
+        assert!(world.contains_resource::<KeyedStateTable<
+            (game_engine::body_key::BodyKey, game_engine::voxel::ChunkKey),
+            GenState,
+        >>());
         assert!(world.contains_resource::<RegionIndex>());
         assert!(world.contains_resource::<PendingUnloads>());
 

@@ -1,9 +1,10 @@
-//! 体素流式插件的核心类型与生成状态机。
+//! 体素流式插件的核心类型与具体内容态。
 //!
-//! 本子模块只做**体素专用数据模型**：生成状态（`GenState` / `WorkState` / `GenTable`）、
+//! 本子模块只做**体素专用数据模型**：区块内容态（`GenState`）、
 //! 区块存档记录（`ChunkRecord`）、读档查询（`StoreLookup` / `ChunkStore`）。
+//! 通用键控状态机（`KeyedStateTable` / `WorkState`）与空间 / 体素无关的
+//! 分区需求聚合在父模块 [`super::keyed_state`] / [`super::demand`] 中。
 //! 不做系统、不注册 `Plugin`、不碰渲染 / 网格 / 体素存储。
-//! 与空间 / 体素无关的分区需求聚合在父模块 [`super::demand`] 中。
 //!
 //! 权威文档：
 //!
@@ -15,10 +16,10 @@
 //!
 //! 编译门：整个子模块由 `#[cfg(feature = "voxel")]` 门控（`ChunkKey` 来自可选依赖 `voxel`）。
 
-mod gen_table;
+mod gen_state;
 mod types;
 
-pub use gen_table::{GenError, GenState, GenTable, Slot, WorkState};
+pub use gen_state::GenState;
 pub use types::{
     ChunkPersistence, ChunkRecord, ChunkStore, EntityRecord, NoStore, ProposalRecord, RecordError,
     StoreLookup, MAX_PROPOSAL_EXTENT,

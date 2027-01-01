@@ -17,7 +17,8 @@ use game_engine::identity::StableEntityIndex;
 use game_engine::residency::{
     BodyRef, GameTickSet, PinRequests, Residency, ResidencySet, ResidencyTable,
 };
-use game_engine::streaming::voxel::{GenState, GenTable};
+use game_engine::streaming::voxel::GenState;
+use game_engine::streaming::KeyedStateTable;
 use game_engine::voxel::{chunk_voxels_per_axis, ChunkKey, VoxVolume, VoxelSet};
 use game_engine::voxel::{
     Collider, ColliderDisabled, ColliderOf, RigidBody, RigidBodyDisabled, VoxelCollider,
@@ -103,7 +104,7 @@ pub(super) fn grid_floor(position: DVec3, span: f64) -> Option<IVec3> {
 struct ActorTerrain<'w, 's> {
     index: Option<Res<'w, StableEntityIndex>>,
     residency: Option<Res<'w, ResidencyTable>>,
-    generation: Option<Res<'w, GenTable>>,
+    generation: Option<Res<'w, KeyedStateTable<ChunkPair, GenState>>>,
     unloading: Option<Res<'w, PendingUnloads>>,
     staged: Option<Res<'w, StagedChunks>>,
     volumes: Query<'w, 's, &'static VoxVolume>,
@@ -132,7 +133,7 @@ impl ActorTerrain<'_, '_> {
         }) && self
             .generation
             .as_ref()
-            .is_some_and(|gen| gen.gen_state(pair) == GenState::Determined)
+            .is_some_and(|gen| gen.content_state(pair) == GenState::Determined)
             && self
                 .unloading
                 .as_ref()

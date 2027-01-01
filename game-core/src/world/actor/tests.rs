@@ -38,7 +38,7 @@ impl Arena {
             ActorAdmissionPlugin,
         ))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
-        .init_resource::<GenTable>()
+        .init_resource::<KeyedStateTable<ChunkPair, GenState>>()
         .init_resource::<PendingUnloads>()
         .init_resource::<StagedChunks>()
         .configure_sets(
@@ -68,7 +68,7 @@ impl Arena {
             volume.insert_chunk(key, VoxTree::new(MaxDepth::new(CHUNK_DEPTH)));
         }
         world
-            .resource_mut::<GenTable>()
+            .resource_mut::<KeyedStateTable<ChunkPair, GenState>>()
             .advance((self.body, key), state)
             .unwrap();
         world

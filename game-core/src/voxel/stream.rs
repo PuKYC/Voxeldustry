@@ -37,13 +37,13 @@
 //!    是否扣下升级（本插件只写、不读）。放在链首，同 tick 的后续系统看到最新值。
 //! 1. [intake_residency_changes]：消费 [ResidencyChanged]。
 //!    - 升档：先撤销同 pair 的 [PendingUnloads] 登记（复活；树还在容器里，
-//!      绝不释放、绝不再发卸载消息），再 `GenTable::enqueue` + 记入
+//!      绝不释放、绝不再发卸载消息），再 `KeyedStateTable::enqueue` + 记入
 //!      [StreamWanted]；若块**已经在** `VoxVolume` 里且生成态是
 //!      `Undetermined`（地形 Startup 已生成 / 上一轮装载留下的数据），或这是
 //!      一次复活，直接结算并发 [ChunkReached]，不重生成、不查存档；
 //!    - 降档（`to == None`，或 `Render -> Data`）：只有「请求还在队列里」或
 //!      「块真的还在容器里」才动作，因此重复的降档消息既不二次释放也不二次计数。
-//!      `to == None` 时只 `GenTable::cancel` 并把 `(pair, PendingUnload)`
+//!      `to == None` 时只 `KeyedStateTable::cancel` 并把 `(pair, PendingUnload)`
 //!      记进 [PendingUnloads]（不发 [ChunkWillUnload]、不释放）；同一 pair
 //!      已在表里就什么都不再做（去重）。
 //! 2. [release_pending_unloads]：无盘开发流式按驻留锁定复查后立即释放并发送
@@ -82,7 +82,7 @@
 //! ## 顺序与确定性
 //!
 //! 队列是 [BTreeMap]：键序 = `(BodyKey, ChunkKey)` 升序，预算裁剪按同一顺序，
-//! 不依赖哈希/墙钟。`GenTable` 的两条轴分工明确：调度轴（`enqueue` / `begin` /
+//! 不依赖哈希/墙钟。`KeyedStateTable` 的两条轴分工明确：调度轴（`enqueue` / `begin` /
 //! `finish` / `cancel` / `reset`）由流式系统维护；内容态（`Unloaded` /
 //! `Undetermined` / `Determined`）由 [advance_proposals] 与 [settle_chunks]
 //! 推进。[finish_chunk] 是所有「数据已进容器」路径的统一出口，它负责把内容态
@@ -116,9 +116,8 @@ use game_engine::residency::{
 use game_engine::save::EntityRecord;
 use game_engine::simulation::SimulationState;
 use game_engine::spatial::Size;
-use game_engine::streaming::voxel::{
-    ChunkPersistence, GenState, GenTable, ProposalRecord, StoreLookup,
-};
+use game_engine::streaming::voxel::{ChunkPersistence, GenState, ProposalRecord, StoreLookup};
+use game_engine::streaming::KeyedStateTable;
 use game_engine::voxel::{
     dec_ref_recursive, ChunkKey, Lod, MeshBlock, Neighbourhood, VoxTree, VoxVolume, VoxelBox,
     VoxelDirtySet, VoxelInterner,
@@ -336,7 +335,7 @@ impl Plugin for VoxelStreamPlugin {
 
         app.init_resource::<VoxelStreamConfig>()
             .init_resource::<StreamStats>()
-            .init_resource::<GenTable>()
+            .init_resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
             .init_resource::<ChunkPersistence>()
             .init_resource::<StreamWanted>()
             .init_resource::<ReadFailures>()
@@ -407,7 +406,7 @@ pub struct StreamWriters<'w, 's> {
     /// 命令缓冲（spawn/despawn 分组实体）。
     pub commands: Commands<'w, 's>,
     /// 生成调度表。
-    pub gen: ResMut<'w, GenTable>,
+    pub gen: ResMut<'w, KeyedStateTable<(BodyKey, ChunkKey), GenState>>,
     /// 排队中的目标档位。
     pub wanted: ResMut<'w, StreamWanted>,
     /// 读取失败、阻止生成与覆盖的区块诊断。
@@ -501,7 +500,7 @@ pub fn intake_residency_changes(
         // 上一轮装载留下的数据）**或者**这是一次复活（demote 已把 work 置为
         // Cancelled，内容态可能是任意值；树就在容器里，不该再查存档/重生成）。
         if !volume.contains_chunk(&key)
-            || (io.gen.gen_state(pair) != GenState::Undetermined && !revived)
+            || (io.gen.content_state(pair) != GenState::Undetermined && !revived)
         {
             continue;
         }
@@ -1085,7 +1084,7 @@ fn fail_staged(
     pair: (BodyKey, ChunkKey),
     tree: VoxTree<u8>,
     interner: &mut VoxelInterner,
-    gen: &mut GenTable,
+    gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>,
     wanted: &mut StreamWanted,
     staging: &mut Staging,
 ) {
@@ -1100,7 +1099,7 @@ fn fail_staged(
 /// `(pair, PendingUnload { from })` 记进 [PendingUnloads]；第二次同样的消息在
 /// 去重检查处直接返回——不重复登记。
 /// 此时**不发** [ChunkWillUnload]、**不**释放任何东西（树与实体都留着）。
-/// 真正的释放（缓存 / `GenTable::reset` / `stats.unloaded`）由无盘
+/// 真正的释放（缓存 / `KeyedStateTable::reset` / `stats.unloaded`）由无盘
 /// [release_pending_unloads] 或编译流式 `Last` 批次系统在提交后做。
 ///
 /// `Render -> Data` 只销毁分组实体 + 失效四份表现层缓存，体素内容原样保留，
@@ -1254,7 +1253,9 @@ fn release_unloaded_chunk(world: &mut World, body: BodyKey, key: ChunkKey, from:
         // 正常的「排队中就被撤回」：没有树可释放，缓存已失效。
         debug!("stream: 区块 {key:?}（{from:?} -> None）卸载时容器里没有树（请求被撤回）");
     }
-    let _ = world.resource_mut::<GenTable>().reset((body, key));
+    let _ = world
+        .resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
+        .reset((body, key));
     world.resource_mut::<StreamStats>().unloaded += 1;
     // 块已离开内存，编辑标记不再需要；缺资源就跳过（下一次写入会重新标）。
     if let Some(mut dirty) = world.get_resource_mut::<VoxelDirtySet>() {
@@ -1521,7 +1522,7 @@ fn refresh_render_groups(groups: &RenderGroups, stats: &mut StreamStats) {
 fn voxel_size_f32() -> f32 {
     DEFAULT_VOXEL_SIZE.to_num::<f32>()
 }
-/// 把 `GenTable` 从任意工作态干净地结算回 `Idle`，并把内容态**定稿**。
+/// 把 `KeyedStateTable` 从任意工作态干净地结算回 `Idle`，并把内容态**定稿**。
 ///
 /// `finish` 只接受 `Running`，所以固定先 `begin` 再 `finish`；
 /// 两个结果都容忍（`Idle` / `Running` 都能收敛）。
@@ -1530,14 +1531,18 @@ fn voxel_size_f32() -> f32 {
 /// [finish_chunk] 出去，所以这是内容定稿的唯一出口。`Unloaded -> Determined`
 /// 与 `Undetermined -> Determined` 都是文档允许的跳级；已经是 `Determined`
 /// 时 `advance` 返回 `Ok(false)`，忽略即可。
-fn settle(gen: &mut GenTable, pair: (BodyKey, ChunkKey)) {
+fn settle(gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>, pair: (BodyKey, ChunkKey)) {
     let _ = gen.begin(pair);
     let _ = gen.finish(pair);
     let _ = gen.advance(pair, GenState::Determined);
 }
 
 /// 放弃一个请求：取消 → 复位调度态 → 出队（失败路径统一走这里，不重试）。
-fn drop_request(gen: &mut GenTable, wanted: &mut StreamWanted, pair: (BodyKey, ChunkKey)) {
+fn drop_request(
+    gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>,
+    wanted: &mut StreamWanted,
+    pair: (BodyKey, ChunkKey),
+) {
     gen.cancel(pair);
     let _ = gen.reset(pair);
     wanted.0.remove(&pair);

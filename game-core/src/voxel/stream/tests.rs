@@ -354,8 +354,8 @@ fn store_hit_still_settles_without_propose() {
         harness
             .app
             .world()
-            .resource::<GenTable>()
-            .gen_state((harness.body, key)),
+            .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
+            .content_state((harness.body, key)),
         GenState::Determined
     );
 }
@@ -416,7 +416,7 @@ fn existing_chunk_is_not_regenerated() {
     harness
         .app
         .world_mut()
-        .resource_mut::<GenTable>()
+        .resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
         .advance((harness.body, key), GenState::Undetermined)
         .expect("Unloaded -> Undetermined 是合法推进");
 
@@ -660,7 +660,7 @@ fn air_chunk_still_gets_a_group_entity() {
     harness
         .app
         .world_mut()
-        .resource_mut::<GenTable>()
+        .resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
         .advance((harness.body, key), GenState::Undetermined)
         .expect("Unloaded -> Undetermined 是合法推进");
 
@@ -1341,8 +1341,8 @@ fn miss_stages_then_settles_in_two_ticks() {
         harness
             .app
             .world()
-            .resource::<GenTable>()
-            .gen_state((harness.body, key)),
+            .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
+            .content_state((harness.body, key)),
         GenState::Undetermined
     );
     assert!(harness
@@ -1360,8 +1360,8 @@ fn miss_stages_then_settles_in_two_ticks() {
         harness
             .app
             .world()
-            .resource::<GenTable>()
-            .gen_state((harness.body, key)),
+            .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
+            .content_state((harness.body, key)),
         GenState::Determined
     );
     assert_eq!(

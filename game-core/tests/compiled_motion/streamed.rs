@@ -15,7 +15,7 @@ use game_engine::{
     identity::StableEntityIndex,
     input::{InputSourceId, LocalPlayer, SimulationTick},
     residency::{BodyRef, ChunkReached, Residency, ResidencyTable},
-    streaming::{GenState, GenTable},
+    streaming::{voxel::GenState, KeyedStateTable},
     voxel::{
         chunk_voxels_per_axis, ChunkKey, LinearVelocity, MaxDepth, RigidBody, VoxOpsWrite, VoxTree,
         VoxVolume, VoxelInterner, CHUNK_DEPTH,
@@ -153,7 +153,7 @@ impl Session {
             .unwrap()
             .insert_chunk(key, tree);
         world
-            .resource_mut::<GenTable>()
+            .resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
             .advance((self.body, key), GenState::Determined)
             .unwrap();
         world.write_message(ChunkReached {
