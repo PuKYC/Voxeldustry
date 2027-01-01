@@ -1154,11 +1154,10 @@ fn new_simulation_host_release_without_save_store_keeps_pending_and_blocks_unloa
             .app
             .world()
             .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>();
-        assert!(
-            pending.contains_key(&(body, key)),
-            "新版宿主下 pending 必须保留"
-        );
-        assert_eq!(pending[&(body, key)].from, Residency::Data);
+        let entry = pending
+            .get(&(body, key))
+            .expect("新版宿主下 pending 必须保留");
+        assert_eq!(entry.from, Residency::Data);
         assert_eq!(harness.stats().unloaded, 0);
         assert_eq!(
             harness.stats().pending_unloads,
