@@ -19,7 +19,6 @@ pub use attack::AttackExecuted;
 #[cfg(test)]
 pub use block_edit::BlockEditConfig;
 pub use block_edit::BlockEditPlugin;
-#[cfg(feature = "net")]
 pub(crate) use camera::ensure_facing_plugin;
 pub use camera::{
     camera_system, spawn_camera_rig, CameraFlag, CameraPlugin, CameraView, Facing, LOOK_SENSITIVITY,

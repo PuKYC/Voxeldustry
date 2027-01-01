@@ -190,7 +190,7 @@ const AOI_REQUIRES: &[&str] = &[SPATIAL_MODULE];
 ///
 /// 默认 `spatial` / `aoi` profile 条目经此安装，保持旧插件与装配顺序；
 /// AOI 显式依赖空间索引，安装函数自带判重。网络 AOI 桥仍只在
-/// `feature = "net"` 的网络插件里安装，不进入核心模块计划。
+/// 显式网络插件里安装，不进入核心模块计划。
 pub(crate) static SPATIAL_MODULES: &[HostModule] = &[
     HostModule::new(
         SPATIAL_MODULE,

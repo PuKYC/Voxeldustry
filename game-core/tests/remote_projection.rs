@@ -4,8 +4,6 @@
 //! 回环验证：同渲染帧多 tick 推进与插值、重复 tick 仅刷新授权、目录变化无样本
 //! 立即清历史、断线清理与旧会话禁止重入，以及服务器时间插值延迟与上界。
 
-#![cfg(feature = "net")]
-
 use std::time::Duration;
 
 use bevy::{prelude::*, state::app::StatesPlugin, time::TimeUpdateStrategy};

@@ -4,7 +4,7 @@
 //! - 宿主通过 [`install_field_publish`] 把 [`FieldPublishTarget`] 与发布系统装配
 //!   到 `Last`：本地投影的 `PostUpdate` 同步与远端投影的 `PostUpdate` 同步都在
 //!   此之前完成，因此断开、撤权、目录切换能在当帧被观察并替换旧展示；
-//! - 当前来源优先 [`LocalProjection`]，其次（`net` feature）[`RemoteProjection`]；
+//! - 当前来源优先 [`LocalProjection`]，其次（显式安装时）[`RemoteProjection`]；
 //!   两者都不存在时立即向单槽写入显式清空帧；
 //! - 任何错误、断线、未授权（无会话/无公共目录版本/目录与批次不一致）都立即
 //!   把单槽替换为 [`FieldFrame::clear`] 显式清空帧，不发布未授权状态；
@@ -19,7 +19,6 @@ use game_engine::projection::ObserverId;
 
 use super::field_bridge::FieldBatch;
 use super::local_projection::LocalProjection;
-#[cfg(feature = "net")]
 use super::remote_projection::RemoteProjection;
 
 /// 字段发布目标资源：持有与 `ClientBridge` 共享的字段单槽句柄。
@@ -104,7 +103,6 @@ impl FieldFrameSource for LocalProjection {
 /// 从 [`RemoteProjection`] 当前授权状态采样并构造一帧。
 ///
 /// 断线/失败关闭/未授权或采样期间目录变化都返回 `None`，调用方必须撤销旧帧。
-#[cfg(feature = "net")]
 pub fn remote_projection_frame(remote: &mut RemoteProjection) -> Option<FieldFrame> {
     if remote.last_error().is_some() {
         return None;
@@ -124,7 +122,6 @@ pub fn remote_projection_frame(remote: &mut RemoteProjection) -> Option<FieldFra
     frame_from_field_batch(catalog, batch, None)
 }
 
-#[cfg(feature = "net")]
 impl FieldFrameSource for RemoteProjection {
     fn sample_field_frame(&mut self) -> Option<FieldFrame> {
         remote_projection_frame(self)
@@ -160,17 +157,6 @@ pub fn publish_local_projection(
     }
 }
 
-#[cfg(not(feature = "net"))]
-fn publish_field_frames(target: Res<FieldPublishTarget>, local: Option<ResMut<LocalProjection>>) {
-    match local {
-        Some(mut local) => {
-            publish_field_frame_source(&target.0, &mut *local);
-        }
-        None => target.0.revoke(),
-    }
-}
-
-#[cfg(feature = "net")]
 fn publish_field_frames(
     target: Res<FieldPublishTarget>,
     local: Option<ResMut<LocalProjection>>,
@@ -457,7 +443,6 @@ mod tests {
         assert!(f.bridge.take_field_frame().is_some());
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn remote_projection_source_emits_explicit_clear_when_disconnected() {
         use std::time::Duration;

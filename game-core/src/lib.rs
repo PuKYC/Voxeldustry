@@ -1,7 +1,8 @@
 //! game-core：确定性 ECS 模拟核心（无渲染）。
 //!
-//! - 单人模式：本地权威直跑（无网络）。
-//! - 网络模式（可选 `net` 功能）：权威服务器 + 客户端预测副本，复用同一套系统。
+//! - 单人模式：本地权威直跑（无网络，不安装任何网络插件）。
+//! - 网络模式：权威服务器 + 客户端预测副本，复用同一套系统；网络能力固定编入，
+//!   但插件仍须由宿主显式选择安装。
 //!
 //! **边界铁律**：本 crate 不依赖 `godot` crate。跨边界类型要么在本 crate
 //! 定义（业务内容 / 载荷实例 / 组件），要么从 `game_engine` 取出（机制）；
@@ -23,7 +24,7 @@
 //! | [`static_data`] | 静态数据（prototype / item / voxel 数值 + WorldTables） |
 //! | `voxel` | 体素世界层（Body / 停靠 / LOD / 地形；GameVoxelPlugin + TerrainPlugin） |
 //! | `world` | 世界确定性状态（Island / WorldSeed / WorldRng） |
-//! | `net`（`feature = "net"`） | API4 编译网络投影、运动输入/预测与流式玩家准入 |
+//! | `net` | API4 编译网络投影、运动输入/预测与流式玩家准入（显式插件装配） |
 //! | `dev` | 仅开发 / 演示场景（生产可整体删除） |
 
 /// 游戏版本字符串（取自 `Cargo.toml` 的 workspace 版本）。
@@ -58,6 +59,5 @@ pub mod voxel;
 /// 游戏世界语义：Island / WorldSeed / WorldRng（极简确定性状态）。
 pub mod world;
 
-/// 网络适配（API4 编译网络投影、运动输入/预测、流式玩家准入）；仅 feature = "net" 编译。
-#[cfg(feature = "net")]
+/// 网络适配（API4 编译网络投影、运动输入/预测、流式玩家准入）；始终编译，插件需显式安装。
 pub mod net;

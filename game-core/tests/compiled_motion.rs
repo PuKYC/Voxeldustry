@@ -1,7 +1,5 @@
 //! API4 新版运动插件的真实双端回环验收。
 
-#![cfg(feature = "net")]
-
 use std::{
     fs,
     panic::AssertUnwindSafe,

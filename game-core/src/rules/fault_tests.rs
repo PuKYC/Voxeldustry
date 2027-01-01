@@ -652,7 +652,6 @@ fn new_host_streaming_pause_resume_and_fault_freeze_residency_timers_and_sets() 
     }
 }
 
-#[cfg(feature = "net")]
 #[test]
 fn new_host_streaming_actor_timeout_freezes_on_pause_and_fault() {
     use crate::world::actor::{ActorFootprint, ActorSpawnQueue, ActorSpawnRequest};

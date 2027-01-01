@@ -67,12 +67,11 @@ debug 与 release 分目录存放，避免同名互相覆盖。`godot-project/bi
   `cargo check --locked --workspace --all-targets --exclude godot-client-ext` 作为基础编译；PR/main/`ci/*` 验收分支 push/夜间由测试矩阵覆盖。
 - `test`（矩阵：`linux-x86_64`/`ubuntu-24.04`、`windows-x86_64`/`windows-2022`、`macos-arm64`/`macos-latest`）：
   仅在非文档代码变更且为 PR、`main` push、`ci/*` 验收分支 push 或夜间时运行；普通开发分支 push 不跑测试矩阵。
-  每个平台保留 `cargo test --locked --no-fail-fast --workspace --exclude godot-client-ext`。Linux x86_64 同一项内在 `simulation` 变更或 `main`/夜间时追加：
-  - `cargo test --locked -p game-core --all-features --lib --tests`（`game-core` 物理已固定，`--all-features` 只额外启用 `net`；单元与集成测试，不跑基准）；
-  - `cargo test --locked -p game-engine --no-default-features --features net,jit --lib --test projection_loopback`；
-  - `cargo check --locked -p game-core --no-default-features`（只关闭可选 `net`，物理保持启用）、`cargo check --locked -p game-engine --no-default-features --all-targets`、
+  每个平台保留 `cargo test --locked --no-fail-fast --workspace --exclude godot-client-ext`；`game-core` 不再定义 Cargo Feature，固定编入 physics/voxel/actor/net，其 `compiled_net`、`compiled_motion`、`remote_projection` 等网络集成测试随这一默认 workspace 测试在三平台执行，不再有单独的 `game-core --all-features` 步骤或等价的 `--no-default-features` 重复子集。Linux x86_64 同一项内在 `simulation` 变更或 `main`/夜间时追加：
+  - `cargo test --locked -p game-engine --no-default-features --features net,jit --lib --test projection_loopback`（保留 `game-engine` 独立可选 `net` 验证）；
+  - `cargo check --locked -p game-engine --no-default-features --all-targets`、
     `cargo test --locked -p game-engine --no-default-features --lib backend_contract`、
-    `cargo test --locked -p game-engine --no-default-features --features jit --lib`、`bash tools/spatial_free_host.sh` 及 `game-core` 无可选特性子集测试；
+    `cargo test --locked -p game-engine --no-default-features --features jit --lib`、`bash tools/spatial_free_host.sh`（`game-engine` 最小构建与可选 feature 隔离）；
   - API4 诊断/执行计划/schema 检查、snapshot CLI 备份/回滚演练。
   所有平台的 `Replay saved rules with 1, 2, 4 and 8 threads` 同样在 `simulation` 变更或 `main`/夜间运行。
 - `gdext`（矩阵，仅在 `extension` 变更且为 PR、`main` push、`ci/*` 验收分支 push 或夜间时运行；普通开发分支 push 不构建扩展）：
@@ -225,9 +224,9 @@ python3 tools/support_matrix_check.py
 Linux 附加检查（流式示例以 x86_64 为例，Godot 项目已导入）：
 
 ```bash
-cargo test --locked -p game-core --all-features --lib --tests
-# game-core 固定启用物理；--no-default-features 只关闭可选 net。
-cargo check --locked -p game-core --no-default-features
+cargo test --locked -p game-core --test compiled_motion streamed::streamed_owner_turns_locally_and_walks_and_jumps_on_authority -- --exact --nocapture
+# game-core 不再定义 Cargo Feature；物理与网络固定编入，网络测试随默认 workspace 测试执行。
+cargo test --locked --no-fail-fast --workspace --exclude godot-client-ext
 
 bash ./build.sh --release --target x86_64-unknown-linux-gnu
 mkdir -p godot-project/bin/debug

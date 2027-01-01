@@ -11,14 +11,11 @@ pub mod event;
 pub mod field_bridge;
 pub mod field_publish;
 pub mod local_projection;
-#[cfg(feature = "net")]
 pub mod owner_visual;
 mod synced_components;
 pub use synced_components::register_synced_components;
 pub mod payload;
-#[cfg(feature = "net")]
 pub mod remote;
-#[cfg(feature = "net")]
 pub mod remote_projection;
 pub mod semantics;
 pub mod sync;

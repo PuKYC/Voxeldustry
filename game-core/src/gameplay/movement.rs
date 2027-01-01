@@ -9,14 +9,11 @@ use crate::input::control::LocalPlayer;
 use crate::spec::CoreSpec;
 use crate::world::actor::{ActorFootprint, ActorMotionGate};
 
-#[cfg(feature = "net")]
 type GenericBody = (
     Without<LocalPlayer>,
     Without<crate::net::NetworkPlayer>,
     Without<super::death::PendingDespawn>,
 );
-#[cfg(not(feature = "net"))]
-type GenericBody = (Without<LocalPlayer>, Without<super::death::PendingDespawn>);
 
 pub fn integrate_position(translation: Vec3, velocity: Vec3, dt: f32) -> Vec3 {
     translation + velocity * dt

@@ -80,7 +80,6 @@ impl ActorSpawnRequest {
     }
 
     /// Drop the intent if its lifetime entity is despawned before admission.
-    #[cfg(feature = "net")]
     pub(crate) fn while_alive(mut self, lifetime: Entity) -> Self {
         self.lifetime = Some(lifetime);
         self
@@ -101,7 +100,6 @@ impl ActorSpawnRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ActorRequestKey {
-    #[cfg(feature = "net")]
     Player(Entity),
     Ordinary(u64),
 }
@@ -141,7 +139,6 @@ impl ActorSpawnQueue {
             .insert(ticket.id, PendingActor { request, ticket });
     }
 
-    #[cfg(feature = "net")]
     pub(crate) fn begin_player(
         &mut self,
         client: Entity,
@@ -152,7 +149,6 @@ impl ActorSpawnQueue {
             .ok()
     }
 
-    #[cfg(feature = "net")]
     pub(crate) fn attach(&mut self, ticket: ActorAdmissionTicket, request: ActorSpawnRequest) {
         if self.admission.state(&ticket) != Some(AdmissionState::Pending) {
             return;
@@ -161,7 +157,6 @@ impl ActorSpawnQueue {
             .insert(ticket.id, PendingActor { request, ticket });
     }
 
-    #[cfg(feature = "net")]
     pub(crate) fn cancel_player(&mut self, client: Entity) -> bool {
         let key = ActorRequestKey::Player(client);
         let Some(ticket) = self.admission.active_ticket(&key) else {
@@ -406,10 +401,8 @@ pub(super) fn spawn_ready_actors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "net")]
     use game_engine::identity::StableEntityId;
 
-    #[cfg(feature = "net")]
     fn request() -> ActorSpawnRequest {
         ActorSpawnRequest::try_new(
             BodyKey::new(StableEntityId(1)),
@@ -424,7 +417,6 @@ mod tests {
         assert_eq!(ActorAdmissionConfig::default().player_timeout_ticks, None);
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn ordinary_player_and_ordinary_commit_in_admission_id_order() {
         let mut world = World::new();
@@ -449,7 +441,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn reconnect_same_entity_increments_generation_and_rejects_stale_ticket() {
         let mut world = World::new();
@@ -478,7 +469,6 @@ mod tests {
         assert_eq!(queue.requests.len(), 1);
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn stale_attach_after_cancel_is_ignored_and_readmission_is_clean() {
         let mut world = World::new();
@@ -499,7 +489,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn cancelling_many_players_removes_every_terminal_slot() {
         let mut world = World::new();
@@ -520,7 +509,6 @@ mod tests {
         assert_eq!(queue.admission.len(), 0);
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn unbounded_player_request_survives_ticks_until_explicit_timeout() {
         let mut world = World::new();

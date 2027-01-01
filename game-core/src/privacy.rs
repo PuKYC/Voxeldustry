@@ -90,7 +90,6 @@ mod tests {
     use super::*;
 
     // 补充：直接验证 VisibilityFilter Trait 的 Fail-Closed 行为。
-    #[cfg(feature = "net")]
     #[test]
     fn test_visibility_filter_trait_fail_closed() {
         use bevy_replicon::prelude::VisibilityFilter;
@@ -194,13 +193,9 @@ mod integration_tests {
         let mut app = App::new();
         app.add_plugins(bevy::prelude::MinimalPlugins);
 
-        // 初始化 Replicon 必需的 Registry（仅 net 构建）。
-        #[cfg(feature = "net")]
-        {
-            app.init_resource::<bevy_replicon::server::visibility::registry::FilterRegistry>();
-            app.init_resource::<bevy_replicon::shared::replication::registry::ReplicationRegistry>(
-            );
-        }
+        // 初始化 Replicon 必需的 Registry。
+        app.init_resource::<bevy_replicon::server::visibility::registry::FilterRegistry>();
+        app.init_resource::<bevy_replicon::shared::replication::registry::ReplicationRegistry>();
 
         register_component_visibility(&mut app);
         app

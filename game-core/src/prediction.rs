@@ -10,11 +10,8 @@
 //!
 //! 网络模式由 `NetPredictionPlugin` 在下一个逻辑 tick 前采纳权威基线并重演输入。
 
-#[cfg(feature = "net")]
 mod reconciliation;
-#[cfg(feature = "net")]
 pub(crate) use reconciliation::MotionHistory;
-#[cfg(feature = "net")]
 pub use reconciliation::NetPredictionPlugin;
 
 use bevy::prelude::*;
@@ -33,12 +30,11 @@ use crate::input::SimulationTick;
 use game_engine::actor::{ActorInstance, ActorRuntime, MovementIntent};
 
 /// 预测快照：回滚的基线（参与预测的组件状态）。
-#[cfg_attr(feature = "net", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Snapshot {
-    #[cfg_attr(feature = "net", serde(with = "vec3_wire"))]
+    #[serde(with = "vec3_wire")]
     pub translation: Vec3,
-    #[cfg_attr(feature = "net", serde(with = "vec3_wire"))]
+    #[serde(with = "vec3_wire")]
     pub velocity: Vec3,
     /// 朝向 yaw（弧度）。移动方向由它决定，回滚重演必须带上，否则重演出的位移会偏。
     /// pitch 不影响位移，不进快照。
@@ -46,7 +42,6 @@ pub struct Snapshot {
 }
 
 // Keep the packet layout independent of Bevy serialization features.
-#[cfg(feature = "net")]
 mod vec3_wire {
     use super::Vec3;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -95,7 +90,6 @@ pub const MOTION_REPLAY_CONTRACT: ReplayContract = ReplayContract {
 };
 
 /// `ServerOnly` 预测模型：位置与速度完全服从权威快照，仅允许预测本地 yaw。
-#[cfg(feature = "net")]
 pub const SERVER_ONLY_REPLAY_CONTRACT: ReplayContract = ReplayContract {
     model: "core.motion.server_only.v1",
     inputs: &[MOTION_LOOK_YAW_INPUT, MOTION_LOOK_PITCH_INPUT],
@@ -110,7 +104,6 @@ pub const SERVER_ONLY_REPLAY_CONTRACT: ReplayContract = ReplayContract {
     side_effects: ReplaySideEffects::None,
 };
 
-#[cfg(feature = "net")]
 pub fn motion_replay_contract(motion: crate::net::AvatarMotion) -> Option<&'static ReplayContract> {
     match motion {
         crate::net::AvatarMotion::Planar => Some(&MOTION_REPLAY_CONTRACT),
@@ -119,7 +112,6 @@ pub fn motion_replay_contract(motion: crate::net::AvatarMotion) -> Option<&'stat
 }
 
 /// 只把契约允许的字段从预测结果写回；未授权字段保持权威基线。
-#[cfg(feature = "net")]
 pub(crate) fn restrict_to_replay_fields(
     contract: &ReplayContract,
     baseline: Snapshot,
@@ -305,14 +297,11 @@ pub fn resimulate(
     state
 }
 
-#[cfg(feature = "net")]
 pub(crate) type LocalMotionFilter = (
     With<LocalPlayer>,
     Without<crate::net::NetworkPlayer>,
     Without<crate::net::ServerDrivenPlayer>,
 );
-#[cfg(not(feature = "net"))]
-pub(crate) type LocalMotionFilter = With<LocalPlayer>;
 
 type ControlledActors<'w, 's, F> = Query<
     'w,
@@ -905,7 +894,6 @@ mod tests {
         assert!(MOTION_REPLAY_CONTRACT.requires_dependency(MOTION_DECISIONS_DEPENDENCY));
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn motion_replay_contracts_declare_surface_and_authorize_only_known_models() {
         use crate::net::AvatarMotion;

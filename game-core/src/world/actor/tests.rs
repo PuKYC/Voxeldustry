@@ -457,7 +457,6 @@ fn deferred_commit_rechecks_role_changed_after_ready_candidate() {
     );
 }
 
-#[cfg(feature = "net")]
 #[test]
 fn forbidden_roles_do_not_advance_timeout_or_consume_player_request() {
     let mut arena = Arena::new();

@@ -76,27 +76,15 @@ def check_manifests() -> list[str]:
     core = load_toml("game-core/Cargo.toml")
     core_features = core.get("features", {})
     require(
-        not core_features.get("default"),
-        "game-core must not define default features",
-    )
-    require(
-        "physics" not in core_features,
-        "game-core physics must be fixed via game-engine/physics",
-    )
-    require(
-        set(core_features) == {"net"},
-        "game-core must keep only the optional net feature",
-    )
-    require(
-        "scripting" not in core_features,
-        "game-core scripting feature must stay removed",
+        not core_features,
+        "game-core must not define its own Cargo features",
     )
     core_deps = core.get("dependencies", {})
     require("godot" not in core_deps, "game-core must not depend on godot")
     engine_dep = core_deps.get("game-engine", {})
     require(
-        {"physics", "voxel", "actor"} <= set(engine_dep.get("features", [])),
-        "game-core must keep fixed physics plus voxel/actor engine features",
+        {"physics", "voxel", "actor", "net"} <= set(engine_dep.get("features", [])),
+        "game-core must keep fixed physics/net plus voxel/actor engine features",
     )
     for path in sorted((ROOT / "game-core").rglob("*.rs")):
         text = path.read_text(encoding="utf-8")
@@ -104,16 +92,20 @@ def check_manifests() -> list[str]:
             re.search(r'feature\s*=\s*"physics"', text) is None,
             f"game-core must not branch on a physics feature: {path.relative_to(ROOT)}",
         )
+        require(
+            re.search(r'feature\s*=\s*"net"', text) is None,
+            f"game-core must not branch on a net feature: {path.relative_to(ROOT)}",
+        )
     require(
         "bevy_replicon" in core_deps
-        and core_deps["bevy_replicon"].get("optional") is True,
-        "game-core net dependency must stay optional",
+        and core_deps["bevy_replicon"].get("optional") is not True,
+        "game-core net dependency must be fixed on",
     )
     require(
         "bevy_mod_scripting" not in core_deps,
         "game-core must not depend on bevy_mod_scripting",
     )
-    messages.append("game-core fixed physics and optional net match matrix")
+    messages.append("game-core fixed physics/net match matrix")
 
     ext = load_toml("godot-client-ext/Cargo.toml")
     ext_deps = ext.get("dependencies", {})
@@ -209,6 +201,16 @@ def check_workflows() -> list[str]:
     require(
         "core.quotepath=false" in ci_text,
         "ci.yml classification must disable git path quoting for non-ASCII paths",
+    )
+    require(
+        "-p game-core --all-features" not in ci_text
+        and "-p game-core --no-default-features" not in ci_text
+        and "-p game-core --features net" not in ci_text,
+        "ci.yml must not run duplicate game-core feature combinations",
+    )
+    require(
+        "-p game-engine --no-default-features --features net,jit" in ci_text,
+        "ci.yml must keep the explicit game-engine net,jit projection loopback test",
     )
     require(
         "--no-renames" in ci_text,

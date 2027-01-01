@@ -4,8 +4,6 @@
 //! 撤权/转移/重复所有者在无固定步帧生效、`ClientBridge` 字段帧取用、原始隐私
 //! 组件不被复制、副本不安装规则运行时，以及拒绝旧规则运行时混用。
 
-#![cfg(feature = "net")]
-
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;

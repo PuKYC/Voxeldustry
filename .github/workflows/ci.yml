@@ -160,30 +160,20 @@ jobs:
       - name: Test
         run: cargo test --locked --no-fail-fast --workspace --exclude godot-client-ext
 
-      - name: Test game-core with all features
-        if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
-        run: cargo test --no-fail-fast --locked -p game-core --all-features --lib --tests
-
-      # game-core 固定启用 physics，只保留可选 net；--no-default-features 验证
-      # 不启用可选特性（net 关闭），下列子集测试必须继续命中用例。
+      # game-core 固定编入 physics/voxel/actor/net，不再定义自己的 Cargo Feature；
+      # 网络集成测试随上面的默认 workspace 测试在所有平台执行。这里只保留
+      # game-engine 独立可选 net 与最小构建验证。
       - name: Test game-engine with explicit net and JIT
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: cargo test --locked -p game-engine --no-default-features --features net,jit --lib --test projection_loopback
 
-      - name: Check game-core without optional features
+      - name: Check game-engine minimal features
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}
         run: |
-          cargo check --locked -p game-core --no-default-features
           cargo check --locked -p game-engine --no-default-features --all-targets
           cargo test --locked -p game-engine --no-default-features --lib backend_contract
           cargo test --locked -p game-engine --no-default-features --features jit --lib
           bash tools/spatial_free_host.sh
-          cargo test --locked -p game-core --no-default-features \
-            --test guide_acceptance --test survival_rules \
-            --test compiled_survival \
-            --test simulation_packages --test dynamic_survival \
-            --test survival_storage_parity --test in_flight_death_exclusion \
-            --test compiled_builder --test local_projection
 
       - name: Check API4 diagnostics, execution plans and schema
         if: ${{ !cancelled() && matrix.name == 'linux-x86_64' && (github.ref == 'refs/heads/main' || needs.scope.outputs.simulation == 'true') }}

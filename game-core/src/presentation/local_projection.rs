@@ -129,7 +129,6 @@ fn authority_role(world: &World) -> Result<(), LocalProjectionError> {
     if world.contains_resource::<ReadOnlySession>() {
         return Err(LocalProjectionError::ReadOnlySession);
     }
-    #[cfg(feature = "net")]
     if world.contains_resource::<game_engine::net::ProjectionReplicaRole>() {
         return Err(LocalProjectionError::RoleNotAuthority(
             SimulationRole::ClientReplica,

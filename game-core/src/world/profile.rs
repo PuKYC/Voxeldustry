@@ -910,7 +910,6 @@ mod tests {
             .is_none());
     }
 
-    #[cfg(feature = "net")]
     #[test]
     fn core_aoi_profile_keeps_network_bridge_isolated() {
         let app = install_profile(&["aoi"], None);
