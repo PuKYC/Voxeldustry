@@ -2,7 +2,9 @@
 //! [`crate::streaming::KeyedStateTable`]。
 //!
 //! 内容态只允许单向推进 `Unloaded -> Undetermined -> Determined`；回到
-//! `Unloaded` 必须走 `cancel` + `reset`。调度进度（`WorkState`）与内容态互不影响。
+//! `Unloaded` 必须走 `cancel` + `reset`。已定稿槽在驻留生命周期安全结束后由
+//! 通用 `KeyedStateTable::retire` 显式移除（缺键读到的仍是默认 `Unloaded`）。
+//! 调度进度（`WorkState`）与内容态互不影响。
 
 use crate::streaming::ContentState;
 

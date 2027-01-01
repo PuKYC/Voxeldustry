@@ -32,9 +32,10 @@
 //!
 //! `StateSlot` 带一个同键单调递增的票号 `epoch`（见 [`KeyedStateTable::epoch`]）：
 //! `Queued` / `Running -> Cancelled` 必取新票；空闲槽被 [`KeyedStateTable::reclaim`]
-//! 回收后，同键重建会取更高的新票。后台任务在入队 / 开始时记下 epoch，回写结果前
-//! 用 [`KeyedStateTable::is_stale`] 判定——epoch 不一致、该槽已被取消或键不存在，
-//! 结果必须丢弃。旧票不会因回收后同键复用而重新有效。
+//! 回收或被 [`KeyedStateTable::retire`] 结束生命周期后，同键重建会取更高的新票。
+//! 后台任务在入队 / 开始时记下 epoch，回写结果前用 [`KeyedStateTable::is_stale`]
+//! 判定——epoch 不一致、该槽已被取消或键不存在，结果必须丢弃。旧票不会因回收 /
+//! 移除后同键复用而重新有效。
 //!
 //! 本文件只做类型与状态机，不做系统、不注册 Plugin。
 
@@ -293,8 +294,9 @@ where
     /// 安全回收一个槽：仅当调度为 `Idle` 且内容态已回到 [`ContentState`] 的默认值时移除。
     ///
     /// 排队 / 在跑 / 已取消的槽不会被回收；非默认内容态（例如已定稿、不可回退的
-    /// 内容）视为仍需保留，也不会被回收。回收会推高表内票号下限，之后同键重建
-    /// 使用更高的新 epoch，所有旧 epoch 继续失效。
+    /// 内容）视为仍需保留，也不会被回收；已完成槽的显式生命周期结束走
+    /// [`Self::retire`]。回收会推高表内票号下限，之后同键重建使用更高的新 epoch，
+    /// 所有旧 epoch 继续失效。
     pub fn reclaim(&mut self, key: K) -> bool {
         let Some(slot) = self.slots.get(&key) else {
             return false;
@@ -302,10 +304,28 @@ where
         if slot.work != WorkState::Idle || slot.content != C::default() {
             return false;
         }
-        let next = slot
-            .epoch
-            .checked_add(1)
-            .expect("状态票号溢出，无法安全回收");
+        self.remove_with_next_ticket(key, slot.epoch)
+    }
+
+    /// 显式结束一个已完成分区的驻留生命周期：仅当调度为 `Idle` 时移除槽。
+    ///
+    /// 与 [`Self::reclaim`] 不同，允许删除非默认内容态（例如已定稿、不可回退的
+    /// 内容）。调用方必须确认该键的权威数据已安全提交 / 移交且真正离开内存后才
+    /// 调用；排队、在跑、已取消（尚未 `reset`）的槽一律拒绝并保持原样。
+    /// 移除会推高表内票号下限，之后同键重建使用更高的新 epoch，所有旧票继续失效。
+    pub fn retire(&mut self, key: K) -> bool {
+        let Some(slot) = self.slots.get(&key) else {
+            return false;
+        };
+        if slot.work != WorkState::Idle {
+            return false;
+        }
+        self.remove_with_next_ticket(key, slot.epoch)
+    }
+
+    /// 删除槽并把票号下限推到至少 `epoch + 1`。
+    fn remove_with_next_ticket(&mut self, key: K, epoch: u64) -> bool {
+        let next = epoch.checked_add(1).expect("状态票号溢出，无法安全移除");
         self.recycle_floor = self.recycle_floor.max(next);
         self.slots.remove(&key);
         true
@@ -788,5 +808,42 @@ mod tests {
         assert_eq!(table.advance(4, TestContent::Determined), Ok(true));
         assert!(!table.reclaim(4), "已定稿内容不可回收");
         assert_eq!(table.content_state(4), TestContent::Determined);
+    }
+
+    /// 显式结束驻留生命周期：只接受 Idle 的已完成槽，移除后同键重建拒绝旧票。
+    #[test]
+    fn retire_releases_idle_completed_slot_and_rejects_unfinished_work() {
+        let key = 7;
+        let mut table = TestTable::new();
+        assert_eq!(table.advance(key, TestContent::Determined), Ok(true));
+        let old_epoch = table.epoch(key);
+        assert!(!table.is_stale(key, old_epoch));
+
+        assert!(table.retire(key), "已完成且空闲的槽可以结束生命周期");
+        assert_eq!(table.len(), 0, "安全结束后槽必须删除");
+        assert_eq!(table.content_state(key), TestContent::Unloaded);
+        assert!(table.is_stale(key, old_epoch), "槽不存在时旧票必须过期");
+
+        // 同键重建拿到更高票号；旧票继续被拒绝。
+        assert_eq!(table.enqueue(key), Ok(true));
+        let rebuilt = table.epoch(key);
+        assert!(rebuilt > old_epoch, "重建必须取比旧槽更高的票号");
+        assert!(!table.is_stale(key, rebuilt));
+        assert!(table.is_stale(key, old_epoch));
+
+        // 排队 / 运行 / 已取消（复位的窗口）都不得被误回收。
+        assert!(!table.retire(key), "排队中的槽不能结束生命周期");
+        assert_eq!(table.begin(key), Ok(true));
+        assert!(!table.retire(key), "运行中的槽不能结束生命周期");
+        assert!(table.cancel(key));
+        assert!(!table.retire(key), "已取消但未收敛的槽不能结束生命周期");
+        assert!(table.slot(key).is_some());
+        let cancelled = table.epoch(key);
+        assert_eq!(table.reset(key), Ok(true));
+        assert_eq!(table.work_state(key), WorkState::Idle);
+        assert!(table.retire(key), "复位收敛后的已完成槽可以结束生命周期");
+        assert_eq!(table.len(), 0);
+        assert!(table.is_stale(key, cancelled));
+        assert!(table.is_stale(key, rebuilt));
     }
 }

@@ -1500,6 +1500,10 @@ pub fn release_pending_unloads(world: &mut World) {
 }
 
 /// 释放单个已登记卸载的区块（exclusive 版本，语义与旧 demote 收尾一致）。
+///
+/// 调用方必须先完成安全提交与必要编辑移交（编译流式在插入
+/// [`UnloadedVoxelEdits`] 之后调用，无盘路径无待持久化编辑）。本函数从容器
+/// 真正取回并释放树后，才显式 `retire` 已定稿槽，避免长期移动累积状态槽。
 fn release_unloaded_chunk(world: &mut World, body: BodyKey, key: ChunkKey, from: Residency) {
     // 防御：暂存块在 demote 时已经丢弃，这里再清一次，避免异常路径残留树。
     let pair = (body, key);
@@ -1522,7 +1526,14 @@ fn release_unloaded_chunk(world: &mut World, body: BodyKey, key: ChunkKey, from:
     }
     let mut generation = world.resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
     let _ = generation.reset((body, key));
-    generation.reclaim((body, key));
+    if freed {
+        // 调用点已完成安全提交与编辑移交，树也已从容器移除：显式结束该键的
+        // 驻留生命周期并删除已定稿槽；同键重建会取更高票号，旧结果继续失效。
+        generation.retire((body, key));
+    } else {
+        // 请求撤回等没有树可释放的路径：内容应已回退到默认，按普通回收清理。
+        generation.reclaim((body, key));
+    }
     world.resource_mut::<StreamStats>().unloaded += 1;
     // 块已离开内存，编辑标记不再需要；缺资源就跳过（下一次写入会重新标）。
     if let Some(mut dirty) = world.get_resource_mut::<VoxelDirtySet>() {

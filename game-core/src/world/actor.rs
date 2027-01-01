@@ -126,15 +126,16 @@ impl ActorTerrain<'_, '_> {
         Some((root, self.volumes.get(root).ok()?))
     }
 
-    fn data_ready(&self, body: BodyKey, key: ChunkKey) -> bool {
+    fn data_ready(&self, body: BodyKey, key: ChunkKey, volume: &VoxVolume) -> bool {
         let pair = (body, key);
         self.residency.as_ref().is_some_and(|table| {
             table.target(body, key) >= Residency::Data
                 && table.reached(body, key) >= Residency::Data
-        }) && self
-            .generation
-            .as_ref()
-            .is_some_and(|gen| gen.content_state(pair) == GenState::Determined)
+        }) && volume.contains_chunk(&key)
+            && self
+                .generation
+                .as_ref()
+                .is_some_and(|gen| gen.content_state(pair) == GenState::Determined)
             && self
                 .unloading
                 .as_ref()
@@ -147,9 +148,7 @@ impl ActorTerrain<'_, '_> {
 
     fn ready(&self, body: BodyKey, root: Entity, volume: &VoxVolume, range: ChunkRange) -> bool {
         range.keys().all(|key| {
-            self.data_ready(body, key)
-                && volume.contains_chunk(&key)
-                && self.collision_ready(root, volume, key)
+            self.data_ready(body, key, volume) && self.collision_ready(root, volume, key)
         })
     }
 

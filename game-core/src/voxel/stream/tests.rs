@@ -1105,6 +1105,69 @@ fn unload_without_save_store_still_releases() {
     );
 }
 
+/// 已定稿区块卸载提交后必须删除空闲槽；同键重载拿新票，旧结果继续被拒绝。
+#[test]
+fn unload_retires_determined_slot_and_reload_rejects_old_ticket() {
+    let key = chunk_key(23, 0, 4);
+    let (bytes, expected_hash) = generated_bytes(key);
+    let record = ChunkRecord {
+        generator_version: 1,
+        content: Some(bytes),
+        proposals: Vec::new(),
+        entities: Vec::new(),
+    };
+    let mut harness = harness(vec![Answer::Record(record.clone()), Answer::Record(record)]);
+    let pair = (harness.body, key);
+
+    harness.upgrade(key);
+    harness.tick();
+    assert!(harness.volume().contains_chunk(&key));
+    assert_eq!(harness.content_hash(&key), expected_hash);
+    let old_epoch = {
+        let table = harness
+            .app
+            .world()
+            .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
+        assert_eq!(table.content_state(pair), GenState::Determined);
+        assert_eq!(table.len(), 1);
+        let epoch = table.epoch(pair);
+        assert!(!table.is_stale(pair, epoch));
+        epoch
+    };
+
+    harness.demote(key);
+    harness.tick();
+    assert!(!harness.volume().contains_chunk(&key));
+    {
+        let table = harness
+            .app
+            .world()
+            .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
+        assert!(table.is_empty(), "安全卸载后不得保留已定稿槽");
+        assert_eq!(table.slot(pair), None);
+        assert_eq!(table.content_state(pair), GenState::Unloaded);
+        assert!(
+            table.is_stale(pair, old_epoch),
+            "生命周期结束后旧票必须过期"
+        );
+    }
+
+    harness.upgrade(key);
+    harness.tick();
+    assert!(harness.volume().contains_chunk(&key), "同键必须能重新加载");
+    assert_eq!(harness.content_hash(&key), expected_hash);
+    let table = harness
+        .app
+        .world()
+        .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
+    assert_eq!(table.content_state(pair), GenState::Determined);
+    assert_eq!(table.len(), 1, "重载后仍只保留一个槽");
+    let rebuilt = table.epoch(pair);
+    assert!(rebuilt > old_epoch, "同键重建必须取更高票号");
+    assert!(!table.is_stale(pair, rebuilt));
+    assert!(table.is_stale(pair, old_epoch), "旧结果必须继续被拒绝");
+}
+
 #[test]
 fn new_simulation_host_release_without_save_store_keeps_pending_and_blocks_unload() {
     for use_compiled_host in [false, true] {

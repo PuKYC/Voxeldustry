@@ -555,8 +555,8 @@ mod tests {
     };
     use game_engine::save::export_chunk;
     use game_engine::snapshot::SnapshotSlotStore;
-    use game_engine::streaming::voxel::{ChunkPersistence, ChunkRecord, EntityRecord};
-    use game_engine::streaming::{LoadResult, StreamProvider};
+    use game_engine::streaming::voxel::{ChunkPersistence, ChunkRecord, EntityRecord, GenState};
+    use game_engine::streaming::{KeyedStateTable, LoadResult, StreamProvider, WorkState};
     use game_engine::voxel::{
         MaxDepth, VoxInterner, VoxOpsBulkWrite, VoxOpsRead, VoxOpsWrite, VoxTree, VoxelBox,
         CHUNK_DEPTH,
@@ -1588,6 +1588,122 @@ mod tests {
             );
             assert_eq!(disk_generation(&root), None);
         }
+    }
+
+    #[test]
+    fn failed_or_cancelled_unload_keeps_determined_slot_until_safe_commit() {
+        let temp = temp_root("determined-retained");
+        let root = temp.0.clone();
+        let key = ChunkKey::new(16, 0, 0);
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        install_edit(&mut app, entity, body, key, 19);
+        let pair = (body, key);
+        app.world_mut()
+            .resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
+            .advance(pair, GenState::Determined)
+            .expect("Unloaded -> Determined 是合法推进");
+        let slot = SurvivalSlot::create(&root, app.world_mut()).expect("创建槽位");
+        install_compiled_stream_slot(&mut app, slot).expect("安装适配器");
+        let old_epoch = app
+            .world()
+            .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
+            .epoch(pair);
+
+        // 保存失败：保留 pending 与活区块，已定稿槽不得被回收或结束生命周期。
+        demote(&mut app, body, key);
+        app.world_mut()
+            .insert_resource(SimulationRole::ClientReplica);
+        last(&mut app);
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .contains_key(&pair));
+        {
+            let table = app
+                .world()
+                .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
+            assert_eq!(table.content_state(pair), GenState::Determined);
+            assert!(table.slot(pair).is_some(), "失败不得删除已定稿槽");
+            assert_eq!(table.work_state(pair), WorkState::Idle);
+            assert!(
+                !table.is_stale(pair, old_epoch),
+                "未结束生命周期前槽保持有效"
+            );
+        }
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 0);
+        assert_eq!(disk_generation(&root), None);
+
+        // 取消卸载（提交前复活）：撤销 pending，槽与体素树保持有效。
+        let _ = app.world_mut().remove_resource::<SimulationRole>();
+        upgrade(&mut app, body, key);
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
+            .is_empty());
+        {
+            let table = app
+                .world()
+                .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
+            assert_eq!(table.content_state(pair), GenState::Determined);
+            assert!(table.slot(pair).is_some(), "取消卸载不得回收槽");
+            let active = table.epoch(pair);
+            assert!(!table.is_stale(pair, active));
+        }
+        last(&mut app);
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 0);
+        assert_eq!(disk_generation(&root), None);
+
+        // 真正提交成功：移交编辑、移除体素树后显式删除已定稿槽。
+        demote(&mut app, body, key);
+        last(&mut app);
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(!app.world().resource::<UnloadedVoxelEdits>().is_empty());
+        {
+            let table = app
+                .world()
+                .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
+            assert!(table.is_empty(), "安全卸载后不得保留已定稿槽");
+            assert_eq!(table.slot(pair), None);
+            assert!(table.is_stale(pair, old_epoch));
+        }
+        assert_eq!(app.world().resource::<StreamStats>().unloaded, 1);
+        assert_eq!(disk_generation(&root), Some(1));
+
+        // 同键重载从卸载编辑索引恢复，拿到更高票号并拒绝旧票。
+        upgrade(&mut app, body, key);
+        assert!(app
+            .world()
+            .get::<VoxVolume>(entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        let table = app
+            .world()
+            .resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>();
+        assert_eq!(table.content_state(pair), GenState::Determined);
+        let rebuilt = table.epoch(pair);
+        assert!(rebuilt > old_epoch, "同键重建必须取更高票号");
+        assert!(!table.is_stale(pair, rebuilt));
+        assert!(table.is_stale(pair, old_epoch), "重载后旧结果必须被拒绝");
     }
 
     #[test]
