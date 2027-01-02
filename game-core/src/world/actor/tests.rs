@@ -471,6 +471,8 @@ fn deferred_commit_rechecks_role_changed_after_ready_candidate() {
 #[test]
 fn forbidden_roles_do_not_advance_timeout_or_consume_player_request() {
     let mut arena = Arena::new();
+    // resolve 会运行一个权威 FixedUpdate 取得驻留代次，须在创建单步超时请求前完成。
+    arena.resolve(0, GenState::Determined);
     let calls = Arc::new(AtomicUsize::new(0));
     let request = counting_request(&arena, calls.clone());
     let client = arena.app.world_mut().spawn_empty().id();
@@ -485,7 +487,6 @@ fn forbidden_roles_do_not_advance_timeout_or_consume_player_request() {
         .world_mut()
         .resource_mut::<ActorSpawnQueue>()
         .attach(ticket, request);
-    arena.resolve(0, GenState::Determined);
 
     arena
         .app
