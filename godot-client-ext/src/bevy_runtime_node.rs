@@ -254,7 +254,7 @@ impl BevyAppManager {
     /// 启动性能测试场景：生成 `entity_count` 个每 tick 移动的实体（取代 demo）。
     ///
     /// 用于量化「模拟 → 收集 → 编码 → 发布」各段耗时；Godot 侧可配合
-    /// `parse_packed_frame_header()` 读 `command_count` 与 `render_clock_ms`。
+    /// `take_packed_streams()` 读 `command_count` 与 `render_clock_ms`。
     #[func]
     fn start_bevy_perf_test(&mut self, fixed_hz: f64, runner_hz: f64, entity_count: i64) {
         let count = usize::try_from(entity_count).unwrap_or(1).max(1);
@@ -465,28 +465,23 @@ impl BevyAppManager {
 
     // ───────────────────── 表现通道（game-core → Godot） ─────────────────────
 
-    /// 一次取走最新表现帧。
+    /// 一次取走最新表现帧的 SoA 平行数组（直接快通道，零解码）。
     ///
     /// 返回空 `Dictionary` 表示**没有新帧**（正常情况，不是错误）。
     #[func]
-    fn take_presentation_frame(&mut self) -> VarDictionary {
+    fn take_packed_streams(&mut self) -> VarDictionary {
         let Some(bridge) = self.session.bridge() else {
             return VarDictionary::new();
         };
-
-        match bridge.take_presentation_frame() {
-            Some(frame) => {
-                self.last_tick_clock_ms = frame.render_clock_ms;
-                self.last_timestep_ms = frame.timestep_ms;
-                presentation_bridge::frame_to_dictionary(&frame)
-            }
-            None => VarDictionary::new(),
-        }
+        let Some((header, streams)) = bridge.take_streams() else {
+            return VarDictionary::new();
+        };
+        self.last_tick_clock_ms = header.render_clock_ms;
+        self.last_timestep_ms = header.timestep_ms;
+        presentation_bridge::streams_to_dictionary(&header, &streams)
     }
 
-    // ─────────────── GPF1 二进制打包（SoA 快通道） ───────────────
-
-    /// 一次取走最新表现字段帧（独立通道，不影响现有表现帧 / GPF 通道）。
+    /// 一次取走最新表现字段帧（独立通道，不影响表现帧通道）。
     ///
     /// 返回 `{ catalog, batch }`，分别由授权短目录与批量采样结果机械转换而来。
     /// 空 `Dictionary` 只表示**没有新帧**；撤权 / 断线等清空帧仍会返回非空字典，
@@ -514,46 +509,6 @@ impl BevyAppManager {
         out.set("catalog", &catalog);
         out.set("batch", &batch);
         out
-    }
-
-    /// 一次取走最新表现帧的 GPF1 打包字节。
-    ///
-    /// 与 `take_presentation_frame()` **互斥**：一帧只能走一条通道。
-    /// 返回空 `PackedByteArray` 表示没有新帧（正常情况）。
-    #[func]
-    fn take_packed_presentation_frame(&mut self) -> PackedByteArray {
-        let Some(bridge) = self.session.bridge() else {
-            return PackedByteArray::new();
-        };
-        let Some(bytes) = bridge.take_packed_presentation_frame() else {
-            return PackedByteArray::new();
-        };
-
-        // 顺带更新插值时钟：只读 44 字节定长头，O(1) 无分配。
-        if let Ok(header) = game_core::presentation::packed::decode_header(&bytes) {
-            self.last_tick_clock_ms = header.render_clock_ms;
-            self.last_timestep_ms = header.timestep_ms;
-        }
-
-        PackedByteArray::from(&bytes[..])
-    }
-
-    /// 解析 GPF1 打包帧为 SoA 平行数组（快通道，不逐实体构造 Dictionary）。
-    #[func]
-    fn parse_packed_presentation_streams(&self, data: PackedByteArray) -> VarDictionary {
-        presentation_bridge::packed_frame_to_streams(&data)
-    }
-
-    /// 解析 GPF1 打包帧为完整 Dictionary（兼容旧通道）。
-    #[func]
-    fn parse_packed_presentation_frame(&self, data: PackedByteArray) -> VarDictionary {
-        presentation_bridge::packed_frame_to_dictionary(&data)
-    }
-
-    /// 只解析 GPF1 打包帧头部（O(1)）。
-    #[func]
-    fn parse_packed_frame_header(&self, data: PackedByteArray) -> VarDictionary {
-        presentation_bridge::packed_header_to_dictionary(&data)
     }
 
     /// 当前渲染时刻的插值 alpha。

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use crate::input::control::InputSourceId;
 use crate::input::raw::RawInputFrame;
 use crate::input::staging::InputStaging;
-use crate::presentation::command::{PresentationFrame, PresentationSlot};
+use crate::presentation::command::PresentationSlot;
 use crate::presentation::event::{PresentationEventQueue, TimedPresentationEvent};
 use crate::presentation::field_samples::{FieldCatalog, SampleBatch};
 use crate::presentation::packed::{FrameStreams, PackedHeader};
@@ -283,25 +283,6 @@ impl<S: GameSpec> ClientBridge<S> {
         self.input.set_suspended(suspended);
     }
 
-    /// Godot 侧：取走最新表现帧（没有则 None）。
-    pub fn take_presentation_frame(&self) -> Option<Arc<PresentationFrame<S::Payload>>> {
-        let frame = self.slot.take()?;
-        if frame.session != self.session {
-            return None;
-        }
-        Some(frame)
-    }
-
-    /// Godot 侧：取走最新表现帧的 GPF1 打包字节（兼容通道，惰性编码）。
-    pub fn take_packed_presentation_frame(&self) -> Option<Arc<[u8]>> {
-        let entry = self.slot.take_entry()?;
-        if entry.frame.session != self.session {
-            return None;
-        }
-        let bytes = crate::presentation::packed::encode_frame::<S::Payload>(&entry.frame);
-        Some(Arc::from(bytes.into_boxed_slice()))
-    }
-
     /// Godot 侧：取走最新表现帧的 SoA 流 + 帧头（快通道，零解码）。
     pub fn take_streams(&self) -> Option<(PackedHeader, FrameStreams)> {
         let (header, streams) = self.slot.take_streams()?;
@@ -400,7 +381,7 @@ mod tests {
     use super::*;
     use crate::identity::StableEntityId;
     use crate::input::actions::EmptyActions;
-    use crate::presentation::command::PresentationCommand;
+    use crate::presentation::command::{PresentationCommand, PresentationFrame};
     use crate::spec::DefaultSpec;
 
     #[test]
@@ -417,7 +398,7 @@ mod tests {
             }]
             .into(),
         }));
-        assert!(bridge.take_presentation_frame().is_none());
+        assert!(bridge.take_streams().is_none());
     }
 
     #[test]
@@ -431,11 +412,10 @@ mod tests {
             timestep_ms: 16.6,
             commands: Vec::new().into(),
         }));
-        let frame = bridge
-            .take_presentation_frame()
-            .expect("本 session 的帧应可取走");
-        assert_eq!(frame.seq, 2);
-        assert_eq!(frame.tick, 9);
+        let (header, streams) = bridge.take_streams().expect("本 session 的帧应可取走");
+        assert_eq!(header.seq, 2);
+        assert_eq!(header.tick, 9);
+        assert_eq!(streams.command_count(), 0);
     }
 
     #[test]

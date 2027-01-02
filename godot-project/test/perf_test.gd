@@ -1,5 +1,5 @@
 extends Node
-## 性能测试：启动 N 实体场景，统计「每帧命令数」与「GDScript 侧取帧 + 解析」耗时。
+## 性能测试：启动 N 实体场景，统计「每帧命令数」与「GDScript 侧取帧」耗时。
 ##
 ## 用法：
 ## 1. 场景里放一个 BevyAppManager（默认路径 ^"../BevyAppManager"）；
@@ -7,7 +7,7 @@ extends Node
 ## 3. 运行后看控制台平均值，并与 game-core 的
 ##    dev::perf::tests::bench_presentation_pipeline_1000_entities 对照。
 ##
-## use_packed_streams = true 走 GPF1 SoA 快通道；false 走旧 Dictionary 通道。
+## 直接消费 take_packed_streams 的 SoA 平行数组，测量真实取帧路径。
 
 @export var manager_path: NodePath = ^"../BevyAppManager"
 @export var entity_count: int = 1000
@@ -15,7 +15,6 @@ extends Node
 @export var runner_hz: float = 60.0
 @export var warmup_frames: int = 60
 @export var measure_frames: int = 600
-@export var use_packed_streams: bool = true
 
 var _manager: Node
 var _frame: int = 0
@@ -35,7 +34,7 @@ func _ready() -> void:
 
 	_manager.bev_started.connect(_on_bev_started)
 	_manager.bev_stopped.connect(_on_bev_stopped)
-	print("[perf_test] 启动中：entity_count=%d, packed_streams=%s" % [entity_count, use_packed_streams])
+	print("[perf_test] 启动中：entity_count=%d" % entity_count)
 	_manager.start_bevy_perf_test(fixed_hz, runner_hz, entity_count)
 
 
@@ -77,18 +76,10 @@ func _process(_delta: float) -> void:
 
 
 func _consume() -> bool:
-	if use_packed_streams:
-		var packed: PackedByteArray = _manager.take_packed_presentation_frame()
-		if packed.is_empty():
-			return false
-		var streams: Dictionary = _manager.parse_packed_presentation_streams(packed)
-		_commands += int(streams.get("command_count", 0))
-		return true
-
-	var frame: Dictionary = _manager.take_presentation_frame()
-	if frame.is_empty():
+	var streams: Dictionary = _manager.take_packed_streams()
+	if streams.is_empty():
 		return false
-	_commands += (frame["commands"] as Array).size()
+	_commands += int(streams.get("command_count", 0))
 	return true
 
 
@@ -98,9 +89,8 @@ func _report() -> void:
 	var elapsed_ms := (Time.get_ticks_usec() - _start_usec) / 1000.0
 	var apply_ms := float(_total_apply_usec) / 1000.0
 	print(
-		"[perf_test] 通道=%s | 总 %.1f ms / %d 帧 = %.3f ms/帧 | 取帧+解析 %.3f ms/帧 | 取到帧 %d/%d | 命令 %d (%.1f/帧) | diag=%s"
+		"[perf_test] take_packed_streams | 总 %.1f ms / %d 帧 = %.3f ms/帧 | 取帧 %.3f ms/帧 | 取到帧 %d/%d | 命令 %d (%.1f/帧) | diag=%s"
 		% [
-			"packed_streams" if use_packed_streams else "dictionary",
 			elapsed_ms,
 			measure_frames,
 			elapsed_ms / measured_frames,

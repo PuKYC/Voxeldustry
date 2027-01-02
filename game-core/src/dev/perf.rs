@@ -1,7 +1,6 @@
 //! 性能测试 demo：把「大量实体 + 每 tick 全量变化」的负载灌进表现管线。
 //!
-//! 目的不是玩法，而是**测量**：模拟 → 收集 → 编码 → 发布 各段耗时，
-//! 以及旧 Dictionary 通道与 GPF1 SoA 快通道的差距。
+//! 目的不是玩法，而是**测量**：模拟 → 收集 → 编码 → 发布 各段耗时。
 //!
 //! 挂载方式：
 //! - Godot 侧调用 BevyAppManager.start_bevy_perf_test(fixed_hz, runner_hz, count)；

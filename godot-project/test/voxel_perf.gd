@@ -61,7 +61,6 @@ func _enter_tree() -> void:
 	_client.set("manager_path", ^"../BevyAppManager")
 	_client.set("entity_parent", ^"..")
 	_client.set("mode", 2)  # BevyClient.Mode.VOXEL_PERF
-	_client.set("channel", 2)  # PACKED_STREAMS（体素 RAWVOXELS 只走快通道）
 	_client.set("autostart", true)
 	_client.set("fixed_hz", fixed_hz)
 	_client.set("runner_hz", runner_hz)

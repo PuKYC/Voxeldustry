@@ -17,8 +17,7 @@
 //! - `u64` 没有 `ToGodot`，跨 FFI 一律用 `i64`。
 
 use godot::builtin::{
-    Array, PackedByteArray, PackedFloat32Array, PackedInt32Array, PackedInt64Array,
-    PackedStringArray, VarDictionary,
+    Array, PackedFloat32Array, PackedInt32Array, PackedInt64Array, PackedStringArray, VarDictionary,
 };
 use godot::prelude::*;
 
@@ -26,12 +25,12 @@ use game_core::diagnostics::{MemoryPressure, ResidencyStats, StreamingDiagnostic
 use game_core::input::control::InputSourceId;
 use game_core::input::raw::RawInputFrame;
 use game_core::presentation::event::{PresentationEvent, TimedPresentationEvent};
-use game_core::presentation::packed;
-use game_core::presentation::payload::{ExtField, ExtValue, ModFieldVis, SyncPayload};
+use game_core::presentation::packed::{FrameStreams, PackedHeader};
+use game_core::presentation::payload::ModFieldVis;
 use game_core::presentation::semantics;
 use game_core::presentation::{
-    Audience, FieldBatch, FieldCatalog, FieldCatalogEntry, PresentationCommand, PresentationFrame,
-    SampleMethod, SampleResolution, ValueType, ViewValueType,
+    Audience, FieldBatch, FieldCatalog, FieldCatalogEntry, SampleMethod, SampleResolution,
+    ValueType, ViewValueType,
 };
 use game_core::spec::SessionTables;
 use game_core::static_data::item;
@@ -388,54 +387,6 @@ pub fn source_id_from_i64(value: i64) -> InputSourceId {
     InputSourceId(u64::try_from(value).unwrap_or(1))
 }
 
-/// 表现帧 → `Dictionary`。
-///
-/// ```text
-/// { session, seq, tick, render_clock_ms, timestep_ms, commands: [ { kind, ... } ] }
-/// ```
-///
-/// alpha 不在帧里：Godot 每帧用 `BevyAppManager.render_alpha()` 在真正的
-/// 渲染时刻采样（见 `game_core::presentation::sample_alpha`）。
-pub fn frame_to_dictionary(frame: &PresentationFrame) -> VarDictionary {
-    let mut commands: Array<VarDictionary> = Array::new();
-    for command in frame.commands.iter() {
-        commands.push(&command_to_dictionary(command));
-    }
-
-    let mut out = VarDictionary::new();
-    out.set("session", frame.session as i64);
-    out.set("seq", frame.seq as i64);
-    out.set("tick", i64::from(frame.tick));
-    out.set("render_clock_ms", frame.render_clock_ms as i64);
-    out.set("timestep_ms", frame.timestep_ms);
-    out.set("commands", &commands);
-    out
-}
-
-fn command_to_dictionary(command: &PresentationCommand) -> VarDictionary {
-    let mut out = VarDictionary::new();
-    out.set("kind", command.kind_str());
-
-    match command {
-        PresentationCommand::Attach { id } => {
-            out.set("id", id.0 as i64);
-        }
-        PresentationCommand::Add { id, payload } | PresentationCommand::Update { id, payload } => {
-            out.set("id", id.0 as i64);
-            out.set("payload", &payload_to_dictionary(payload));
-        }
-        PresentationCommand::Remove { id, kind } => {
-            out.set("id", id.0 as i64);
-            out.set("payload_kind", kind.as_str());
-        }
-        PresentationCommand::Detach { id } | PresentationCommand::Despawn { id } => {
-            out.set("id", id.0 as i64);
-        }
-    }
-
-    out
-}
-
 // ─────────────── 通用批量表现字段桥（目录 / 批量采样结果的机械转换） ───────────────
 //
 // 授权过滤、短 ID 分配、采样/插值、撤权重置全部在 game-engine/game-core；本文件只把
@@ -675,146 +626,6 @@ pub fn field_batch_to_dictionary(batch: &FieldBatch) -> VarDictionary {
     out
 }
 
-/// 表现载荷 → `VarDictionary`（**兼容通道，不承诺扩展**）。
-///
-/// 边界（b）：
-/// - 主推通道是 GPF1 packed（`FrameStreams` SoA），新载荷**只保证**走那里；
-/// - 本 `match` **故意不写 `_ =>` 兜底**：新增载荷时编译器会强制在这里补一个
-///   分支。按策略补「显式不支持」（`godot_warn!` / 置空）即可，不必实现真正的
-///   `VarDictionary` 组装。
-fn payload_to_dictionary(payload: &SyncPayload) -> VarDictionary {
-    let mut out = VarDictionary::new();
-    out.set("type", payload.type_name());
-
-    match payload {
-        SyncPayload::Prototype(value) => {
-            out.set("value", i64::from(value.0));
-        }
-
-        SyncPayload::Camera(value) => {
-            out.set("yaw", value.yaw);
-            out.set("pitch", value.pitch);
-        }
-
-        SyncPayload::RawVoxels(_) => {
-            // 原始体素 halo 只走 GPF1 紧凑通道（Godot 侧调 gdext mesher 现算）；
-            // Dictionary 兼容通道不支持。
-        }
-
-        SyncPayload::RawVoxelGroups(_) => {
-            // 原始体素分组同样只走 GPF1 紧凑通道（Godot 侧合并 MultiMesh）；
-            // Dictionary 兼容通道不支持。
-        }
-
-        SyncPayload::InputCaps(value) => {
-            // u64 没有 ToGodot，按位转 i64（掩码只用低位，语义不变）。
-            out.set("present", value.present as i64);
-            out.set("available", value.available as i64);
-            out.set("source", value.source as i64);
-            out.set("local", value.local);
-            out.set("look", value.look);
-        }
-
-        SyncPayload::Transform(sample) => {
-            // `PackedArray` 是 ByRef 类型，必须传引用（`&x`）。
-            // 下发插值两端点，Godot 在渲染时刻按帧上的 `alpha` 采样。
-            out.set(
-                "prev_position",
-                &PackedFloat32Array::from(&sample.prev.position[..]),
-            );
-            out.set("prev_yaw", sample.prev.yaw);
-            out.set(
-                "curr_position",
-                &PackedFloat32Array::from(&sample.curr.position[..]),
-            );
-            out.set("curr_yaw", sample.curr.yaw);
-            out.set(
-                "correction",
-                &PackedFloat32Array::from(&sample.curr.correction[..]),
-            );
-        }
-        SyncPayload::Presentation(value) => {
-            out.set("locomotion_state", i64::from(value.locomotion_state));
-            out.set("action_state", i64::from(value.action_state));
-            let tags: Vec<i32> = value.overlay_tags.iter().map(|tag| *tag as i32).collect();
-            out.set("overlay_tags", &PackedInt32Array::from(&tags[..]));
-        }
-        SyncPayload::Health(value) => {
-            out.set("current", value.current);
-            out.set("max", value.max);
-        }
-        SyncPayload::Visibility(value) => {
-            out.set("visible", value.visible);
-        }
-        SyncPayload::Interaction(value) => {
-            out.set("action", i64::from(value.action.0));
-            out.set("enabled", value.enabled);
-            // 目标类型：0 = 无、1 = 实体、2 = 方块（见 game-core 的
-            // INTERACTION_TARGET_* 常量）。
-            out.set("target", i64::from(value.target));
-        }
-        SyncPayload::VoxelTarget(value) => {
-            out.set("active", value.active);
-            for (key, [x, y, z]) in [
-                ("origin", value.origin),
-                ("edge_x", value.edge_x),
-                ("edge_y", value.edge_y),
-                ("edge_z", value.edge_z),
-            ] {
-                out.set(key, Vector3::new(x, y, z));
-            }
-        }
-        SyncPayload::Extension(value) => {
-            // 兼容通道：整袋字段 → Array[{ key, tag, value }]；tag 与 GPF1 线格式一致
-            // （0=i32、1=bool、2=tags），value 分别装 int / bool / PackedInt32Array。
-            out.set("fields", &ext_fields_to_array(value.fields()));
-        }
-        SyncPayload::Custom(value) => {
-            // 兼容通道：整包 → { groups: [ { sub_kind, fields: [ { key, tag, value } ] } ] }。
-            // 组序 / 字段序已由 CustomPayload 规范化为升序，tag 语义与扩展袋一致。
-            let mut groups: Array<VarDictionary> = Array::new();
-            for group in value.groups() {
-                let mut row = VarDictionary::new();
-                row.set("sub_kind", i64::from(group.sub_kind));
-                row.set("fields", &ext_fields_to_array(&group.fields));
-                groups.push(&row);
-            }
-            out.set("groups", &groups);
-        }
-    }
-
-    out
-}
-
-/// 扩展字段 → `Array[Dictionary]`，每项 `{ key, tag, value }`。
-///
-/// tag 与 GPF1 线格式一致（0=i32、1=bool、2=tags）：扩展袋与 mod 表现载荷共用，
-/// 避免两处各维护一份 tag 语义。
-fn ext_fields_to_array(fields: &[ExtField]) -> Array<VarDictionary> {
-    let mut out: Array<VarDictionary> = Array::new();
-    for field in fields {
-        let mut row = VarDictionary::new();
-        row.set("key", i64::from(field.key));
-        match &field.value {
-            ExtValue::I32(v) => {
-                row.set("tag", 0i64);
-                row.set("value", i64::from(*v));
-            }
-            ExtValue::Bool(value) => {
-                row.set("tag", 1i64);
-                row.set("value", *value);
-            }
-            ExtValue::Tags(tags) => {
-                row.set("tag", 2i64);
-                let packed: Vec<i32> = tags.iter().map(|tag| *tag as i32).collect();
-                row.set("value", &PackedInt32Array::from(&packed[..]));
-            }
-        }
-        out.push(&row);
-    }
-    out
-}
-
 /// 表现事件 → `Array[Dictionary]`（保序）。
 pub fn events_to_array(events: &[TimedPresentationEvent]) -> Array<VarDictionary> {
     let mut out: Array<VarDictionary> = Array::new();
@@ -850,7 +661,7 @@ pub fn events_to_array(events: &[TimedPresentationEvent]) -> Array<VarDictionary
     out
 }
 
-// ─────────────── GPF1 二进制打包帧解析（SoA 快通道） ───────────────
+// ─────────────── 表现帧 SoA 平行数组（直接快通道） ───────────────
 //
 // 布局知识全部在 game-core::presentation::packed；本文件只做
 // 「纯数据 → Godot Packed 数组 / Dictionary」的机械搬运。
@@ -867,84 +678,40 @@ fn u32_to_packed(values: &[u32]) -> PackedInt64Array {
     PackedInt64Array::from(&converted[..])
 }
 
-/// 只解析打包帧头部 → 小 Dictionary（O(1)、不构造命令）。
-///
-/// 键：session / seq / tick / render_clock_ms / timestep_ms / command_count。
-pub fn packed_header_to_dictionary(data: &PackedByteArray) -> VarDictionary {
-    let mut out = VarDictionary::new();
-    match packed::decode_header(data.as_slice()) {
-        Ok(header) => {
-            out.set("session", header.session as i64);
-            out.set("seq", header.seq as i64);
-            out.set("tick", i64::from(header.tick));
-            out.set("render_clock_ms", header.render_clock_ms as i64);
-            out.set("timestep_ms", header.timestep_ms);
-            out.set("command_count", i64::from(header.command_count));
-        }
-        Err(error) => {
-            godot_warn!("[presentation_bridge] 打包帧头部解析失败：{error}");
-        }
-    }
-    out
-}
-
-/// 解析打包帧 → **SoA 平行数组**（主推快通道）。
+/// 表现帧 SoA 流 → **SoA 平行数组**（直接快通道，零解码）。
 ///
 /// 返回的 Dictionary：
 /// - 元数据：session / seq / tick / render_clock_ms / timestep_ms / command_count
-/// - 每命令一条：kinds / entity_ids / prototype_ids / payload_kinds
+/// - 每命令一条：kinds / entity_ids / payload_kinds
 /// - 载荷池：f32_pool / i32_pool，配合 f32_offsets/f32_counts、i32_offsets/i32_counts
 ///
 /// GDScript 一次取出 Packed 数组后按下标索引，**不产生每实体的 Dictionary**。
-pub fn packed_frame_to_streams(data: &PackedByteArray) -> VarDictionary {
+pub fn streams_to_dictionary(header: &PackedHeader, streams: &FrameStreams) -> VarDictionary {
     let mut out = VarDictionary::new();
-    match packed::decode_streams::<SyncPayload>(data.as_slice()) {
-        Ok((header, streams)) => {
-            out.set("session", header.session as i64);
-            out.set("seq", header.seq as i64);
-            out.set("tick", i64::from(header.tick));
-            out.set("render_clock_ms", header.render_clock_ms as i64);
-            out.set("timestep_ms", header.timestep_ms);
-            out.set("command_count", i64::from(header.command_count));
+    out.set("session", header.session as i64);
+    out.set("seq", header.seq as i64);
+    out.set("tick", i64::from(header.tick));
+    out.set("render_clock_ms", header.render_clock_ms as i64);
+    out.set("timestep_ms", header.timestep_ms);
+    out.set("command_count", i64::from(header.command_count));
 
-            let kinds: Vec<i32> = streams.kinds.iter().map(|k| i32::from(*k)).collect();
-            out.set("kinds", &PackedInt32Array::from(&kinds[..]));
-            out.set("entity_ids", &u64_to_packed(&streams.entity_ids));
-            let payload_kinds: Vec<i32> = streams
-                .payload_kinds
-                .iter()
-                .map(|k| i32::from(*k))
-                .collect();
-            out.set("payload_kinds", &PackedInt32Array::from(&payload_kinds[..]));
+    let kinds: Vec<i32> = streams.kinds.iter().map(|k| i32::from(*k)).collect();
+    out.set("kinds", &PackedInt32Array::from(&kinds[..]));
+    out.set("entity_ids", &u64_to_packed(&streams.entity_ids));
+    let payload_kinds: Vec<i32> = streams
+        .payload_kinds
+        .iter()
+        .map(|k| i32::from(*k))
+        .collect();
+    out.set("payload_kinds", &PackedInt32Array::from(&payload_kinds[..]));
 
-            out.set("f32_offsets", &u32_to_packed(&streams.f32_offsets));
-            out.set("f32_counts", &u32_to_packed(&streams.f32_counts));
-            out.set("i32_offsets", &u32_to_packed(&streams.i32_offsets));
-            out.set("i32_counts", &u32_to_packed(&streams.i32_counts));
-            out.set("f32_pool", &PackedFloat32Array::from(&streams.f32_pool[..]));
-            out.set("i32_pool", &PackedInt64Array::from(&streams.i32_pool[..]));
-        }
-        Err(error) => {
-            godot_warn!("[presentation_bridge] 打包帧解析失败：{error}");
-        }
-    }
+    out.set("f32_offsets", &u32_to_packed(&streams.f32_offsets));
+    out.set("f32_counts", &u32_to_packed(&streams.f32_counts));
+    out.set("i32_offsets", &u32_to_packed(&streams.i32_offsets));
+    out.set("i32_counts", &u32_to_packed(&streams.i32_counts));
+    out.set("f32_pool", &PackedFloat32Array::from(&streams.f32_pool[..]));
+    out.set("i32_pool", &PackedInt64Array::from(&streams.i32_pool[..]));
     out
-}
-
-/// 解析打包帧 → 完整 Dictionary（兼容旧通道，逐命令构造）。
-///
-/// 用于 A/B 对比与旧脚本回退；解析失败返回空 Dictionary 并 warning。
-pub fn packed_frame_to_dictionary(data: &PackedByteArray) -> VarDictionary {
-    match packed::decode_frame::<SyncPayload>(data.as_slice()) {
-        Ok((header, commands)) => {
-            let frame = packed::assemble_frame::<SyncPayload>(header, commands);
-            frame_to_dictionary(&frame)
-        }
-        Err(error) => {
-            godot_warn!("[presentation_bridge] 打包帧解析失败：{error}");
-            VarDictionary::new()
-        }
-    }
 }
 
 // ─────────────── 流式 / 驻留诊断快照（跨线程只读） ───────────────

@@ -3,7 +3,6 @@ extends RefCounted
 ## 唯一认识 BevyAppManager 的地方：取帧 / 取事件 / 采样 alpha / 授权表现字段。
 
 var _mgr: Object
-var channel: int = BevyEnums.Channel.PACKED_STREAMS
 
 ## 当前授权字段值：稳定主体 ID -> { 别名 -> 值 }。
 var _field_values: Dictionary = {}
@@ -14,25 +13,14 @@ var _field_public_catalog_version: int = -1
 func _init(mgr: Object) -> void:
 	_mgr = mgr
 
-## 空字典 = 本 tick 无新帧（先 take 再判空，避免对空字节 parse 刷 warning）。
+## 空字典 = 本 tick 无新帧；扩展直接返回 SoA 平行数组 + 帧头。
 func take_frame() -> Dictionary:
-	if channel == BevyEnums.Channel.DICTIONARY:
-		return _mgr.take_presentation_frame()
-	# 快通道：新扩展直接给 SoA + 帧头，省掉字节拷贝与解码。
-	if channel == BevyEnums.Channel.PACKED_STREAMS and _mgr.has_method("take_packed_streams"):
-		return _mgr.take_packed_streams()
-	var b: PackedByteArray = _mgr.take_packed_presentation_frame()
-	if b.is_empty():
-		return {}
-	if channel == BevyEnums.Channel.PACKED_DICTIONARY:
-		return _mgr.parse_packed_presentation_frame(b)
-	return _mgr.parse_packed_presentation_streams(b)
+	return _mgr.take_packed_streams()
 
 ## 独立字段帧通道：消费最新 { catalog, batch } 并原子替换授权目录与样本。
 ## 返回空字典 = 本 tick 无新帧且保留当前值；显式清空帧仍是非空字典并清空当前值。
-## 旧扩展没有 take_field_frame() 时返回 {}，不影响现有 GPF 通道。
 func take_field_frame() -> Dictionary:
-	if _mgr == null or not _mgr.has_method("take_field_frame"):
+	if _mgr == null:
 		return {}
 	var raw: Variant = _mgr.take_field_frame()
 	if typeof(raw) != TYPE_DICTIONARY:

@@ -675,7 +675,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(45);
         while started_ok && Instant::now() < deadline {
             if frame.is_none() {
-                frame = bridge.take_presentation_frame();
+                frame = bridge.take_streams();
             }
             if let Some(candidate) = bridge.take_field_frame() {
                 let has_hunger = candidate
@@ -722,21 +722,25 @@ mod tests {
             objects.current().is_some(),
             "Started 时对象表句柄必须已发布真实对象表"
         );
-        let frame = frame.expect("真实启动后应发布表现帧");
-        assert_eq!(frame.session, 17);
+        let (header, streams) = frame.expect("真实启动后应发布表现帧");
+        assert_eq!(header.session, 17);
         let mut attached_entity = false;
         let mut visible_payload = false;
         let mut leaked_health = false;
-        for command in frame.commands.iter() {
-            match command {
-                crate::presentation::PresentationCommand::Attach { id } if id.0 != 0 => {
+        let health_code = crate::presentation::PayloadKind::Health.code();
+        for index in 0..streams.command_count() {
+            let command_kind = streams.kinds[index];
+            let entity_id = streams.entity_ids[index];
+            let payload_kind = streams.payload_kinds[index];
+            match command_kind {
+                game_engine::presentation::packed::kind::ATTACH if entity_id != 0 => {
                     attached_entity = true;
                 }
-                crate::presentation::PresentationCommand::Add { payload, .. }
-                | crate::presentation::PresentationCommand::Update { payload, .. } => {
-                    if matches!(payload, crate::presentation::SyncPayload::Health(_)) {
+                game_engine::presentation::packed::kind::ADD
+                | game_engine::presentation::packed::kind::UPDATE => {
+                    if payload_kind == health_code {
                         leaked_health = true;
-                    } else {
+                    } else if payload_kind != game_engine::presentation::packed::PAYLOAD_NONE {
                         visible_payload = true;
                     }
                 }

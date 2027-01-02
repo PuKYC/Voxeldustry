@@ -47,6 +47,7 @@ func run() -> void:
 	for method in [
 		"start_bevy_compiled_survival_with_options", "restore_bevy_compiled_survival",
 		"request_save_bytes", "take_save_bytes", "take_field_frame",
+		"take_packed_streams",
 		"get_action_table", "get_mod_payload_table",
 		"request_stop", "stop_bevy", "is_bevy_running",
 	]:
@@ -58,6 +59,9 @@ func run() -> void:
 		"scan_mod_packages", "verify_mod", "verify_mods", "get_param_schema",
 		"get_world_param_schema", "preview_bevy_survival",
 		"preview_bevy_survival_with_options", "get_active_mod_ui",
+		"take_presentation_frame", "take_packed_presentation_frame",
+		"parse_packed_presentation_streams", "parse_packed_presentation_frame",
+		"parse_packed_frame_header",
 	]:
 		_check(not _manager.has_method(removed_method),
 			"native node no longer exposes legacy %s()" % removed_method)

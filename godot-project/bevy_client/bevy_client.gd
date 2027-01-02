@@ -1,6 +1,6 @@
 extends Node
 ## Bevy 表现层客户端：组合根 + 唯一 _process 驱动。
-## 只走 PACKED_STREAMS；所有载荷经 schema 驱动的 PayloadCodec 解码，客户端不特判任何组件。
+## 直接消费 take_packed_streams 的 SoA 平行数组；所有载荷经 schema 驱动的 PayloadCodec 解码，客户端不特判任何组件。
 ##
 ## 唯一认识 BevyAppManager 取帧 / 取事件 / 采样 alpha 的地方是 BevyBridge；
 ## 本脚本只做装配：输入采集、静态表、codec / view_layer 构造、信号转发、可选的事件自动表现。
@@ -20,8 +20,6 @@ enum Mode {
 ## 实体 / 音效 / VFX 的挂载父节点；留空 = 本节点。
 @export var entity_parent: NodePath = ^""
 @export var scenes: Dictionary[int, PackedScene] = {}
-## 表现消费路径。默认 PACKED_STREAMS（最快）；其余仅用于对照调试。
-@export_enum("Dictionary", "Packed Dictionary", "Packed Streams") var channel: int = BevyEnums.Channel.PACKED_STREAMS
 
 @export_group("Mode")
 ## 启动模式：demo=实体演示；voxel_demo=路径 B 体素演示；voxel_perf=体素性能场景。
@@ -144,7 +142,6 @@ func _ready() -> void:
 		_container = self
 
 	_bridge = BevyBridge.new(_mgr)
-	_bridge.channel = channel
 	tables = StaticTables.new(_mgr)
 	if not semantic_overrides.is_empty():
 		tables.apply_overrides(semantic_overrides)
@@ -560,7 +557,7 @@ func _sync_gameplay_input_enabled() -> void:
 func _process(_dt: float) -> void:
 	input.collect_and_submit()
 
-	# 字段通道独立于 GPF：每帧都要消费，空字典保留当前授权值；清空帧清空。
+	# 字段通道独立于表现帧：每帧都要消费，空字典保留当前授权值；清空帧清空。
 	_bridge.take_field_frame()
 
 	var frame := _bridge.take_frame()
@@ -580,7 +577,7 @@ func get_entity(id: int) -> EntityData:
 
 
 ## 只读批量查读当前授权表现值：{ 稳定主体 ID: { 表现别名: 值 } }。
-## 与 GPF 通道独立，每帧由 _bridge 消费字段帧；未授权/过期/清空/停止后不返回。
+## 与表现帧通道独立，每帧由 _bridge 消费字段帧；未授权/过期/清空/停止后不返回。
 func field_values(entities: Variant, aliases: Variant) -> Dictionary:
 	if _bridge == null:
 		return {}

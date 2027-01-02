@@ -75,7 +75,6 @@ func _enter_tree() -> void:
 		client.set("manager_path", ^"../BevyAppManager")
 		client.set("entity_parent", ^"..")
 		client.set("mode", 4) # Mode.STREAMING
-		client.set("channel", 2) # PACKED_STREAMS
 		client.set("autostart", true)
 		client.set("enable_demo", false)
 

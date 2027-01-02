@@ -1,5 +1,5 @@
 extends SceneTree
-## PACKED_STREAMS 接收端验收：SoA 夹具驱动生产分发、解码、实体记录和显示。
+## take_packed_streams SoA 接收端验收：夹具驱动生产分发、解码、实体记录和显示。
 
 const CLIENT := preload("res://bevy_client/bevy_client.gd")
 const HEALTH_BAR := preload("res://ui/widgets/health_bar.tscn")
@@ -26,7 +26,6 @@ func _run() -> void:
 	_manager.name = "StreamFixture"
 	root.add_child(_manager)
 	_client.manager_path = _manager.get_path()
-	_client.channel = BevyEnums.Channel.PACKED_STREAMS
 	_client.autostart = false
 	_client.enable_input = false
 	root.add_child(_client)
@@ -292,12 +291,6 @@ func _field_frame(fields: Array, session: int, catalog_version: int,
 
 
 func _test_bridge_field_channel() -> void:
-	# 旧扩展没有 take_field_frame()：返回空字典，不影响现有通道。
-	var legacy := Node.new()
-	var old_bridge := BevyBridge.new(legacy)
-	_check(old_bridge.take_field_frame().is_empty(), "field bridge: old extension returns empty")
-	legacy.free()
-
 	if ClassDB.class_exists("BevyAppManager"):
 		var native = ClassDB.instantiate("BevyAppManager")
 		_check(native != null and native.has_method("take_field_frame"),
@@ -357,7 +350,7 @@ func _test_client_field_channel() -> void:
 	_client._process(0.0)
 	_check(_client.field_values([ENTITY_ID], ["hunger_current", "hunger_max"])
 		== {ENTITY_ID: {"hunger_current": 7.0, "hunger_max": 10.0}},
-		"field client: main loop consumes hunger view independently of GPF")
+		"field client: main loop consumes hunger view independently of presentation frames")
 	_manager.next_field_frame = {}
 	_client._process(0.0)
 	_check(_client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
@@ -500,7 +493,6 @@ func _test_compiled_survival_mode() -> void:
 	old_client.manager_path = old_manager.get_path()
 	old_client.autostart = false
 	old_client.enable_input = false
-	old_client.channel = BevyEnums.Channel.PACKED_STREAMS
 	old_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
 	root.add_child(old_client)
 	old_client.set_process(false)

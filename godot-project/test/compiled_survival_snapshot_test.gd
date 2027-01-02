@@ -57,6 +57,7 @@ func run() -> void:
 	for method in [
 		"start_bevy_compiled_survival_with_options", "restore_bevy_compiled_survival",
 		"request_save_bytes", "take_save_bytes", "take_field_frame",
+		"take_packed_streams",
 		"pause_bevy", "request_stop", "stop_bevy", "is_bevy_running",
 	]:
 		_check(_manager.has_method(method), "native node exposes %s()" % method)
@@ -74,7 +75,6 @@ func run() -> void:
 	_client.mode = CLIENT.Mode.COMPILED_SURVIVAL
 	_client.autostart = false
 	_client.enable_input = false
-	_client.channel = BevyEnums.Channel.PACKED_STREAMS
 	root.add_child(_client)
 	# 由探针主动从 manager 取字段帧并控制节奏，不让 _process 抢先消费。
 	_client.set_process(false)

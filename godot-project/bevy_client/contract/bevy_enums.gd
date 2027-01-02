@@ -5,15 +5,8 @@ class_name BevyEnums
 ## - Cmd 对应 game_core::presentation::packed::kind
 ## - Payload 对应 game_core::presentation::payload::PayloadKind（sync_payloads! 是
 ##   唯一真值源；packed::tests::godot_payload_enum_matches_rust_registry 会校验）
-## - Channel 是 BevyBridge 选择的表现消费路径
 ##
 ## 本文件是 Rust <-> Godot 的共享契约，不依赖 bevy_client 的任何其它脚本。
-
-enum Channel {
-	DICTIONARY,        ## take_presentation_frame() -> Dictionary
-	PACKED_DICTIONARY, ## GPF1 -> parse_packed_presentation_frame()
-	PACKED_STREAMS,    ## GPF1 -> take_packed_streams()（默认，最快）
-}
 
 ## 节点被回收的原因。detach 与 despawn 语义完全不同。
 enum RemovalReason {
