@@ -72,7 +72,7 @@ pub fn axis_to_fixed(axis: AxisI16) -> FixedPoint {
 /// 一个采集周期的原始输入（Godot 侧产出，`game-core` 消费）。
 ///
 /// 注意：这是「原始」层，**还没经过能力过滤**。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RawInputFrame {
     /// 采集序号，单调递增（Godot 每次 flush +1），用于诊断与丢帧统计。
     pub seq: u64,

@@ -10,7 +10,11 @@
 pub mod actions;
 pub mod adapter;
 mod bindings;
+pub mod protocol;
 pub use bindings::InputBindingPlan;
+pub use protocol::{
+    decode_input_frame, encode_input_frame, DecodedInputFrame, InputFrameBatch, InputFrameError,
+};
 
 // 面向 FFI 的有意重导出：godot-client-ext 只依赖 game-core。
 pub use game_engine::input::{control, events, raw, snapshot, staging, ReadOnlySession};
