@@ -603,22 +603,11 @@ func _input_state() -> Dictionary:
 	}
 
 
-func _same_input_state(before: Dictionary, after: Dictionary) -> bool:
-	return int(before.get("session", -1)) == int(after.get("session", -1)) \
-		and int(before.get("input_seq", -1)) == int(after.get("input_seq", -1)) \
-		and int(before.get("submitted_frames", -1))
-			== int(after.get("submitted_frames", -1)) \
-		and int(before.get("unknown_actions", -1))
-			== int(after.get("unknown_actions", -1)) \
-		and bool(before.get("input_suspended", false))
-			== bool(after.get("input_suspended", false))
-
-
 func _submit_rejected(label: String, packet: PackedByteArray) -> void:
 	var before := _input_state()
 	_manager.submit_input_frame(packet)
 	var after := _input_state()
-	_check(_same_input_state(before, after),
+	_check(before == after,
 		"%s is rejected without side effects (before=%s after=%s)"
 		% [label, before, after])
 
@@ -739,7 +728,7 @@ func _validate_bevy_input_path(session: int, first_name: String,
 	var rejected_before := _input_state()
 	input.collect_and_submit()
 	var rejected_after := _input_state()
-	_check(_same_input_state(rejected_before, rejected_after),
+	_check(rejected_before == rejected_after,
 		"BevyInput non-finite look frame is rejected without side effects")
 	input.discard_gameplay_input()
 
