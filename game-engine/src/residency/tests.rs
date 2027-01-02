@@ -112,9 +112,13 @@ impl Harness {
     }
 
     fn send_reached(&mut self, body: BodyKey, key: ChunkKey, level: Residency) {
-        self.app
-            .world_mut()
-            .write_message(ChunkReached { body, key, level });
+        let generation = self.table().partition_generation(body, key);
+        self.app.world_mut().write_message(ChunkReached {
+            body,
+            key,
+            level,
+            generation,
+        });
     }
 
     fn awaiting(&self, entity: Entity) -> bool {
@@ -341,6 +345,7 @@ fn upgrade_is_immediate_and_emits_none_to_data() {
         harness.table().target(body(10), key(0, 0, 0)),
         Residency::Data
     );
+    let generation = harness.table().partition_generation(body(10), key(0, 0, 0));
     let changes = harness.take_changes();
     assert_eq!(
         changes,
@@ -349,6 +354,7 @@ fn upgrade_is_immediate_and_emits_none_to_data() {
             key: key(0, 0, 0),
             from: Residency::None,
             to: Residency::Data,
+            generation,
         }]
     );
 }
@@ -608,6 +614,36 @@ fn gate_lags_one_tick_behind_chunk_reached() {
 }
 
 #[test]
+fn same_target_extra_holder_keeps_generation_and_accepts_inflight_ticket() {
+    let mut harness = Harness::with_grace(5);
+    let b = body(201);
+    let k = key(6, 0, 0);
+    {
+        let mut pins = harness.app.world_mut().resource_mut::<PinRequests>();
+        pins.pin(1, 1, b, k, Residency::Render);
+    }
+    harness.tick();
+    let first = harness.table().partition_generation(b, k);
+    assert!(!first.is_none());
+
+    // 同目标新增另一持有者：聚合目标不变，旧在途票号保持有效，不饿死。
+    {
+        let mut pins = harness.app.world_mut().resource_mut::<PinRequests>();
+        pins.pin(2, 2, b, k, Residency::Render);
+    }
+    harness.tick();
+    assert_eq!(harness.table().partition_generation(b, k), first);
+    harness.app.world_mut().write_message(ChunkReached {
+        body: b,
+        key: k,
+        level: Residency::Render,
+        generation: first,
+    });
+    harness.tick();
+    assert_eq!(harness.table().reached(b, k), Residency::Render);
+}
+
+#[test]
 fn chunk_reached_at_rejects_none_and_accepts_current_generation() {
     let mut harness = Harness::with_grace(5);
     let id = 32;
@@ -617,8 +653,8 @@ fn chunk_reached_at_rejects_none_and_accepts_current_generation() {
     assert!(!current.is_none());
     assert!(harness.awaiting(entity));
 
-    // NONE 不能绕过代次校验（旧 set_reached 创建的空槽也不得误通过）。
-    harness.app.world_mut().write_message(ChunkReachedAt {
+    // NONE 不能绕过代次校验。
+    harness.app.world_mut().write_message(ChunkReached {
         body: body(id),
         key: key(0, 0, 0),
         level: Residency::Data,
@@ -632,7 +668,7 @@ fn chunk_reached_at_rejects_none_and_accepts_current_generation() {
     assert!(harness.awaiting(entity));
 
     // 当前代次在固定步 Collect 接纳，Gate 仍按原时序放行。
-    harness.app.world_mut().write_message(ChunkReachedAt {
+    harness.app.world_mut().write_message(ChunkReached {
         body: body(id),
         key: key(0, 0, 0),
         level: Residency::Data,
@@ -668,7 +704,7 @@ fn chunk_reached_at_rejects_old_generation_after_request_change() {
     let second = harness.table().partition_generation(b, k);
     assert!(second > first);
 
-    harness.app.world_mut().write_message(ChunkReachedAt {
+    harness.app.world_mut().write_message(ChunkReached {
         body: b,
         key: k,
         level: Residency::Data,
@@ -677,7 +713,7 @@ fn chunk_reached_at_rejects_old_generation_after_request_change() {
     harness.tick();
     assert_eq!(harness.table().reached(b, k), Residency::None);
 
-    harness.app.world_mut().write_message(ChunkReachedAt {
+    harness.app.world_mut().write_message(ChunkReached {
         body: b,
         key: k,
         level: Residency::Data,
@@ -746,6 +782,8 @@ fn demote_waits_for_grace_ticks() {
     );
     assert!(harness.take_changes().is_empty());
 
+    let generation = harness.table().partition_generation(body(id), key(0, 0, 0));
+
     // 第 2 tick：到点，降一档（Data -> None）。
     harness.tick();
     assert_eq!(
@@ -759,6 +797,7 @@ fn demote_waits_for_grace_ticks() {
             key: key(0, 0, 0),
             from: Residency::Data,
             to: Residency::None,
+            generation,
         }]
     );
 }
@@ -788,6 +827,7 @@ fn demote_steps_one_level_per_grace() {
         harness.table().target(body(id), key(0, 0, 0)),
         Residency::Data
     );
+    let generation = harness.table().partition_generation(body(id), key(0, 0, 0));
     assert_eq!(
         harness.take_changes(),
         vec![ResidencyChanged {
@@ -795,6 +835,7 @@ fn demote_steps_one_level_per_grace() {
             key: key(0, 0, 0),
             from: Residency::Render,
             to: Residency::Data,
+            generation,
         }]
     );
 
@@ -810,6 +851,7 @@ fn demote_steps_one_level_per_grace() {
             key: key(0, 0, 0),
             from: Residency::Data,
             to: Residency::None,
+            generation,
         }]
     );
 }
@@ -843,6 +885,67 @@ fn request_after_grace_deadline_cancels_demotion() {
 }
 
 // ───────────────────────────── 钉住与未存档编辑 ─────────────────────────────
+
+#[test]
+fn cancel_and_re_request_same_target_refreshes_ticket_once() {
+    let mut harness = Harness::with_grace(5);
+    let b = body(202);
+    let k = key(7, 0, 0);
+    {
+        let mut pins = harness.app.world_mut().resource_mut::<PinRequests>();
+        pins.pin(1, 1, b, k, Residency::Data);
+    }
+    harness.tick();
+    let first = harness.table().partition_generation(b, k);
+    let first_changes = harness.take_changes();
+    assert_eq!(
+        first_changes,
+        vec![ResidencyChanged {
+            body: b,
+            key: k,
+            from: Residency::None,
+            to: Residency::Data,
+            generation: first,
+        }]
+    );
+
+    // 防抖期内取消：目标未变，不发降级消息但代次推进。
+    harness
+        .app
+        .world_mut()
+        .resource_mut::<PinRequests>()
+        .unpin_all(1, 1);
+    harness.tick();
+    assert!(harness.take_changes().is_empty());
+    assert_eq!(harness.table().target(b, k), Residency::Data);
+    let second = harness.table().partition_generation(b, k);
+    assert!(second > first);
+
+    // 重回同目标：只补发一条同目标刷新把新票号带出，不重复降级/升级副作用。
+    harness
+        .app
+        .world_mut()
+        .resource_mut::<PinRequests>()
+        .pin(1, 1, b, k, Residency::Data);
+    harness.tick();
+    let third = harness.table().partition_generation(b, k);
+    assert!(third > second);
+    assert_eq!(
+        harness.take_changes(),
+        vec![ResidencyChanged {
+            body: b,
+            key: k,
+            from: Residency::Data,
+            to: Residency::Data,
+            generation: third,
+        }]
+    );
+    assert_eq!(harness.table().target(b, k), Residency::Data);
+
+    // 后续 tick 代次不变，不得重复发送同目标刷新。
+    harness.tick();
+    assert!(harness.take_changes().is_empty());
+}
 
 #[test]
 fn pin_namespaces_do_not_collide() {
@@ -926,6 +1029,9 @@ fn unsaved_edit_mark_and_clear_hold_data_level() {
         harness.table().requests_of(RequestSource::UnsavedEdit),
         &[(body(102), key(3, 0, 0))]
     );
+    let first_generation = harness
+        .table()
+        .partition_generation(body(102), key(3, 0, 0));
 
     harness.app.world_mut().write_message(UnsavedEditClear {
         body: body(102),
@@ -941,22 +1047,30 @@ fn unsaved_edit_mark_and_clear_hold_data_level() {
         harness.table().target(body(102), key(3, 0, 0)),
         Residency::None
     );
+    let changes = harness.take_changes();
+    assert_eq!(changes.len(), 2);
     assert_eq!(
-        harness.take_changes(),
-        vec![
-            ResidencyChanged {
-                body: body(102),
-                key: key(3, 0, 0),
-                from: Residency::None,
-                to: Residency::Data,
-            },
-            ResidencyChanged {
-                body: body(102),
-                key: key(3, 0, 0),
-                from: Residency::Data,
-                to: Residency::None,
-            },
-        ]
+        changes[0],
+        ResidencyChanged {
+            body: body(102),
+            key: key(3, 0, 0),
+            from: Residency::None,
+            to: Residency::Data,
+            generation: first_generation,
+        }
+    );
+    assert_eq!(
+        (
+            changes[1].body,
+            changes[1].key,
+            changes[1].from,
+            changes[1].to
+        ),
+        (body(102), key(3, 0, 0), Residency::Data, Residency::None)
+    );
+    assert!(
+        changes[1].generation > changes[0].generation,
+        "清除请求必须换新代次"
     );
 }
 
@@ -1063,15 +1177,14 @@ fn deferred_upgrades_resume_once_in_body_order() {
 
     h.set_pressure(79, 100);
     h.tick();
-    assert_eq!(
-        h.take_changes(),
-        [81, 82].map(|id| ResidencyChanged {
-            body: body(id),
-            key: key(0, 0, 0),
-            from: Residency::None,
-            to: Residency::Data,
-        })
-    );
+    let expected = [81, 82].map(|id| ResidencyChanged {
+        body: body(id),
+        key: key(0, 0, 0),
+        from: Residency::None,
+        to: Residency::Data,
+        generation: h.table().partition_generation(body(id), key(0, 0, 0)),
+    });
+    assert_eq!(h.take_changes(), expected);
     assert_eq!(h.stats().none_chunks, 0);
     assert_eq!(h.stats().data_chunks, 2);
     h.tick();
@@ -1104,6 +1217,7 @@ fn upgrade_resumes_after_pressure_clears() {
         harness.table().target(body(71), key(0, 0, 0)),
         Residency::Data
     );
+    let generation = harness.table().partition_generation(body(71), key(0, 0, 0));
     assert_eq!(
         harness.take_changes(),
         vec![ResidencyChanged {
@@ -1111,6 +1225,7 @@ fn upgrade_resumes_after_pressure_clears() {
             key: key(0, 0, 0),
             from: Residency::None,
             to: Residency::Data,
+            generation,
         }]
     );
     assert_eq!(harness.stats().deferred_upgrades, 1, "兑现本身不再计数");
@@ -1145,6 +1260,7 @@ fn demotion_is_not_blocked_by_pressure() {
         harness.table().target(body(74), key(0, 0, 0)),
         Residency::Data
     );
+    let generation = harness.table().partition_generation(body(74), key(0, 0, 0));
     assert_eq!(
         harness.take_changes(),
         vec![ResidencyChanged {
@@ -1152,6 +1268,7 @@ fn demotion_is_not_blocked_by_pressure() {
             key: key(0, 0, 0),
             from: Residency::Render,
             to: Residency::Data,
+            generation,
         }]
     );
     assert_eq!(harness.stats().deferred_upgrades, 0, "压力不阻止降级");
@@ -1169,6 +1286,7 @@ fn no_pressure_resource_keeps_upgrading() {
         harness.table().target(body(75), key(0, 0, 0)),
         Residency::Data
     );
+    let generation = harness.table().partition_generation(body(75), key(0, 0, 0));
     assert_eq!(
         harness.take_changes(),
         vec![ResidencyChanged {
@@ -1176,6 +1294,7 @@ fn no_pressure_resource_keeps_upgrading() {
             key: key(0, 0, 0),
             from: Residency::None,
             to: Residency::Data,
+            generation,
         }]
     );
     assert_eq!(harness.stats().deferred_upgrades, 0);
@@ -1200,6 +1319,7 @@ fn queue_pressure_defers_new_demands_then_resumes_in_key_order() {
     // 压力回落一格：只放行键序最前的 81，其余保持请求与目标不丢失。
     h.set_queue(1);
     h.tick();
+    let generation = h.table().partition_generation(body(81), key(0, 0, 0));
     assert_eq!(
         h.take_changes(),
         vec![ResidencyChanged {
@@ -1207,6 +1327,7 @@ fn queue_pressure_defers_new_demands_then_resumes_in_key_order() {
             key: key(0, 0, 0),
             from: Residency::None,
             to: Residency::Data,
+            generation,
         }]
     );
     assert_eq!(h.stats().deferred_upgrades, 5);
@@ -1220,23 +1341,14 @@ fn queue_pressure_defers_new_demands_then_resumes_in_key_order() {
     // 队列清空后剩余目标按稳定键序一次补齐。
     h.set_queue(0);
     h.tick();
-    assert_eq!(
-        h.take_changes(),
-        [
-            ResidencyChanged {
-                body: body(82),
-                key: key(0, 0, 0),
-                from: Residency::None,
-                to: Residency::Data,
-            },
-            ResidencyChanged {
-                body: body(83),
-                key: key(0, 0, 0),
-                from: Residency::None,
-                to: Residency::Data,
-            },
-        ]
-    );
+    let expected = [82, 83].map(|id| ResidencyChanged {
+        body: body(id),
+        key: key(0, 0, 0),
+        from: Residency::None,
+        to: Residency::Data,
+        generation: h.table().partition_generation(body(id), key(0, 0, 0)),
+    });
+    assert_eq!(h.take_changes(), expected);
     assert_eq!(h.stats().deferred_upgrades, 7, "兑现本身不再计数");
     for id in [81, 82, 83] {
         assert_eq!(h.table().target(body(id), key(0, 0, 0)), Residency::Data);
@@ -1263,6 +1375,7 @@ fn queue_pressure_allows_queued_updates_without_blocking_new_demands() {
     h.tick();
 
     // 已在队列中的 (body 91) 目标更新为 Render 不占新增名额；新键 92 被扣下。
+    let generation = h.table().partition_generation(body(91), key(0, 0, 0));
     assert_eq!(
         h.take_changes(),
         vec![ResidencyChanged {
@@ -1270,6 +1383,7 @@ fn queue_pressure_allows_queued_updates_without_blocking_new_demands() {
             key: key(0, 0, 0),
             from: Residency::Data,
             to: Residency::Render,
+            generation,
         }]
     );
     assert_eq!(h.stats().deferred_upgrades, 1);
@@ -1297,6 +1411,7 @@ fn queue_pressure_does_not_block_demotion_or_pending_unload_revival() {
         .resource_mut::<PinRequests>()
         .unpin_all(7, 7);
     h.tick();
+    let generation = h.table().partition_generation(body(93), key(0, 0, 0));
     assert_eq!(
         h.take_changes(),
         vec![ResidencyChanged {
@@ -1304,6 +1419,7 @@ fn queue_pressure_does_not_block_demotion_or_pending_unload_revival() {
             key: key(0, 0, 0),
             from: Residency::Render,
             to: Residency::Data,
+            generation,
         }]
     );
     h.tick();
@@ -1314,6 +1430,7 @@ fn queue_pressure_does_not_block_demotion_or_pending_unload_revival() {
             key: key(0, 0, 0),
             from: Residency::Data,
             to: Residency::None,
+            generation,
         }]
     );
 
@@ -1326,6 +1443,7 @@ fn queue_pressure_does_not_block_demotion_or_pending_unload_revival() {
         Residency::Data,
     );
     h.tick();
+    let generation = h.table().partition_generation(body(93), key(0, 0, 0));
     assert_eq!(
         h.take_changes(),
         vec![ResidencyChanged {
@@ -1333,6 +1451,7 @@ fn queue_pressure_does_not_block_demotion_or_pending_unload_revival() {
             key: key(0, 0, 0),
             from: Residency::None,
             to: Residency::Data,
+            generation,
         }]
     );
     assert_eq!(h.stats().deferred_upgrades, 0);

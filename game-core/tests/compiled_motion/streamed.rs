@@ -14,7 +14,7 @@ use game_engine::{
     body_key::BodyKey,
     identity::StableEntityIndex,
     input::{InputSourceId, LocalPlayer, SimulationTick},
-    residency::{BodyRef, ChunkReached, Residency, ResidencyTable},
+    residency::{BodyRef, ChunkReached, PinRequests, Residency, ResidencyTable},
     streaming::{voxel::GenState, KeyedStateTable},
     voxel::{
         chunk_voxels_per_axis, ChunkKey, LinearVelocity, MaxDepth, RigidBody, VoxOpsWrite, VoxTree,
@@ -156,10 +156,25 @@ impl Session {
             .resource_mut::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
             .advance((self.body, key), GenState::Determined)
             .unwrap();
+        // 手工注入的地形也走真实驻留票号：先建立请求并让 Residency Collect 发号。
+        world
+            .resource_mut::<PinRequests>()
+            .pin(u32::MAX, 0, self.body, key, Residency::Data);
+        if world
+            .resource::<ResidencyTable>()
+            .partition_generation(self.body, key)
+            .is_none()
+        {
+            world.run_schedule(FixedUpdate);
+        }
+        let generation = world
+            .resource::<ResidencyTable>()
+            .partition_generation(self.body, key);
         world.write_message(ChunkReached {
             body: self.body,
             key,
             level: Residency::Data,
+            generation,
         });
     }
 

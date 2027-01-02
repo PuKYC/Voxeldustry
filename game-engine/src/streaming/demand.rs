@@ -9,7 +9,7 @@
 //! - 每个槽位按持有者保存请求级别，目标级别由所有有效请求的最大值聚合；
 //! - `by_holder` 让来源消失时按持有者整体清理，避免“先清空再逐条加”的假卸载；
 //! - `dirty` 只记录本轮请求集合变化的槽位；
-//! - 请求集合发生有效变化时递增槽位代次，迟到结果可用 [`PartitionDemand::accept_result`]
+//! - 最高需求级别发生变化时递增槽位代次，迟到结果可用 [`PartitionDemand::accept_result`]
 //!   校验并拒绝。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,15 +98,13 @@ pub struct DemandSlot<L, H> {
     requests: BTreeMap<H, L>,
     /// 持有者 → 优先级。与 `requests` 同步增删。
     priorities: BTreeMap<H, i32>,
-    /// 持有者 → 该持有者请求的代次。
-    request_generations: BTreeMap<H, RequestGeneration>,
     /// 聚合后的目标级别；`L::default()` 表示无需求。
     target: L,
     /// 提供者汇报的实际到达级别；`L::default()` 表示未到达。
     reached: L,
     /// 防抖计时锚点。
     last_requested_tick: u64,
-    /// 分区级代次；有效请求集合变化时递增。
+    /// 分区级代次；聚合需求级别变化时递增，所有持有者共享。
     generation: RequestGeneration,
 }
 
@@ -115,7 +113,6 @@ impl<L: Default, H> Default for DemandSlot<L, H> {
         Self {
             requests: BTreeMap::new(),
             priorities: BTreeMap::new(),
-            request_generations: BTreeMap::new(),
             target: L::default(),
             reached: L::default(),
             last_requested_tick: 0,
@@ -150,7 +147,9 @@ where
     /// 某个持有者当前请求的代次。
     #[must_use]
     pub fn holder_generation(&self, holder: &H) -> Option<RequestGeneration> {
-        self.request_generations.get(holder).copied()
+        self.requests
+            .contains_key(holder)
+            .then_some(self.generation)
     }
 
     /// 当前聚合目标级别；无目标时为 `L::default()`。
@@ -325,7 +324,7 @@ where
             level,
             holder: holder.clone(),
             priority: slot.priority_of(holder),
-            generation: slot.holder_generation(holder)?,
+            generation: slot.generation,
         })
     }
 
@@ -345,64 +344,45 @@ where
         priority: i32,
         tick: u64,
     ) {
-        let old = self.by_holder.remove(&holder).unwrap_or_default();
-
-        for key in &old {
-            let Some(slot) = self.slots.get_mut(key) else {
-                continue;
-            };
-            let new_level = snapshot.get(key).copied();
-            let unchanged = new_level == slot.requests.get(&holder).copied()
-                && new_level.is_some()
-                && slot.priorities.get(&holder).copied() == Some(priority);
-            if unchanged {
-                // 最终态相同：保留申请代次，但仍按现有语义标脏。
-                self.dirty.insert(key.clone());
-                continue;
+        let old_keys = self.by_holder.remove(&holder).unwrap_or_default();
+        let mut affected = BTreeSet::new();
+        affected.extend(old_keys);
+        for (key, &level) in &snapshot {
+            if level != L::default() {
+                affected.insert(key.clone());
             }
-
-            let removed = slot.requests.remove(&holder).is_some();
-            slot.priorities.remove(&holder);
-            slot.request_generations.remove(&holder);
-            if removed {
-                let generation = allocate_generation(&mut self.next_generation);
-                slot.generation = generation;
-            }
-            if slot.requests.is_empty() {
-                slot.last_requested_tick = tick;
-            }
-            self.dirty.insert(key.clone());
         }
+        let mut kept = Vec::with_capacity(affected.len());
 
-        if snapshot.is_empty() {
-            return;
-        }
-
-        let mut keys = Vec::with_capacity(snapshot.len());
-        for (key, level) in snapshot {
-            if level == L::default() {
-                continue;
-            }
+        for key in affected {
+            let requested = snapshot
+                .get(&key)
+                .copied()
+                .filter(|&level| level != L::default());
             let slot = self.slots.entry(key.clone()).or_default();
-            let already_current = slot.requests.get(&holder) == Some(&level)
-                && slot.priorities.get(&holder).copied() == Some(priority)
-                && slot.request_generations.contains_key(&holder);
-            if !already_current {
-                let request_generation = allocate_generation(&mut self.next_generation);
+            let old_desired = slot.desired();
+            if let Some(level) = requested {
                 slot.requests.insert(holder.clone(), level);
                 slot.priorities.insert(holder.clone(), priority);
-                slot.request_generations
-                    .insert(holder.clone(), request_generation);
-                slot.generation = request_generation;
+                kept.push(key.clone());
+            } else {
+                slot.requests.remove(&holder);
+                slot.priorities.remove(&holder);
             }
-            slot.last_requested_tick = tick;
-            self.dirty.insert(key.clone());
-            keys.push(key);
+            let new_desired = slot.desired();
+            if new_desired != old_desired {
+                // 只有聚合目标变化才是有效变化。同目标的其它持有者增删/改级
+                // 保留原代次，避免让已在途结果因无关持有者抖动而失效。
+                slot.generation = allocate_generation(&mut self.next_generation);
+            }
+            if requested.is_some() || slot.requests.is_empty() {
+                slot.last_requested_tick = tick;
+            }
+            self.dirty.insert(key);
         }
 
-        if !keys.is_empty() {
-            // `snapshot` 来自 BTreeMap 遍历，`keys` 天然升序。
-            self.by_holder.insert(holder, keys);
+        if !kept.is_empty() {
+            self.by_holder.insert(holder, kept);
         }
     }
 
@@ -415,27 +395,17 @@ where
             let Some(slot) = self.slots.get_mut(&key) else {
                 continue;
             };
+            let old_desired = slot.desired();
             let removed = slot.requests.remove(holder).is_some();
             slot.priorities.remove(holder);
-            slot.request_generations.remove(holder);
-            if removed {
-                let generation = allocate_generation(&mut self.next_generation);
-                slot.generation = generation;
+            if removed && slot.desired() != old_desired {
+                slot.generation = allocate_generation(&mut self.next_generation);
             }
             if slot.requests.is_empty() {
                 slot.last_requested_tick = tick;
             }
             self.dirty.insert(key);
         }
-    }
-
-    /// 写入提供者汇报的实际到达级别（兼容未携带代次的旧报告）。
-    ///
-    /// 仅供体素驻留适配器内部兼容旧的无代次到达消息；通用提供者应使用
-    /// [`Self::accept_result`] 并校验请求代次。
-    #[cfg(feature = "voxel")]
-    pub(crate) fn set_reached(&mut self, key: &K, level: L) {
-        self.slots.entry(key.clone()).or_default().reached = level;
     }
 
     /// 按代次接纳提供者结果；旧代次或 [`RequestGeneration::NONE`] 返回 `false`
@@ -692,14 +662,42 @@ mod tests {
         assert_eq!(table.reached(&1), Level::Low);
     }
 
-    #[cfg(feature = "voxel")]
     #[test]
-    fn legacy_empty_slot_rejects_none_generation() {
+    fn priority_change_keeps_the_inflight_partition_generation() {
+        let mut table = PartitionDemand::new("navigation");
+        let key = String::from("north");
+        let pages = BTreeMap::from([(key.clone(), Level::Low)]);
+        table.apply_snapshot_with_priority("agent", pages.clone(), 1, 1);
+        let ticket = table.generation(&key);
+        table.apply_snapshot_with_priority("agent", pages, 5, 2);
+        assert_eq!(table.request(&key, &"agent").unwrap().priority, 5);
+        assert!(table.accept_result(&key, ticket, Level::Low));
+    }
+
+    #[test]
+    fn same_target_holder_changes_keep_generation() {
         let mut table = table();
-        table.set_reached(&1, Level::Low);
-        assert_eq!(table.generation(&1), RequestGeneration::NONE);
-        assert!(!table.is_current(&1, RequestGeneration::NONE));
-        assert!(!table.accept_result(&1, RequestGeneration::NONE, Level::High));
-        assert_eq!(table.reached(&1), Level::Low);
+        table.apply_snapshot("a", snapshot(&[(1, Level::High)]), 1);
+        let generation = table.generation(&1);
+        assert!(table.accept_result(&1, generation, Level::High));
+
+        // 另一持有者加入同一目标（低级别不改变聚合 High）：代次保持稳定。
+        table.apply_snapshot("b", snapshot(&[(1, Level::Low)]), 2);
+        assert_eq!(table.generation(&1), generation);
+        assert_eq!(table.request_generation(&1, &"b"), Some(generation));
+        assert!(table.accept_result(&1, generation, Level::High));
+
+        // 移除低级别持有者，聚合目标仍是 High：仍不失效。
+        table.apply_snapshot("b", snapshot(&[]), 3);
+        assert_eq!(table.generation(&1), generation);
+        assert!(table.is_current(&1, generation));
+
+        // 移除决定性持有者使聚合目标降到 Low：才换新代次并拒绝旧票号。
+        table.apply_snapshot("a", snapshot(&[]), 4);
+        let next = table.generation(&1);
+        assert!(next > generation);
+        assert!(!table.is_current(&1, generation));
+        assert!(!table.accept_result(&1, generation, Level::High));
+        assert!(table.accept_result(&1, next, Level::Low));
     }
 }

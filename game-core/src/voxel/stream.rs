@@ -117,7 +117,8 @@ use game_engine::identity::{StableEntityIndex, StableIdAllocator};
 use game_engine::presentation::voxel::{extract_raw_halo, WrappedBlockCache, RAW_VOXELS};
 use game_engine::presentation::RenderTransform;
 use game_engine::residency::{
-    ChunkReached, GameTickSet, MemoryPressure, QueuePressure, Residency, ResidencyChanged,
+    ChunkReached, GameTickSet, MemoryPressure, QueuePressure, RequestGeneration, Residency,
+    ResidencyChanged, ResidencyTable,
 };
 use game_engine::save::EntityRecord;
 use game_engine::simulation::SimulationState;
@@ -319,6 +320,17 @@ pub fn retry_chunk_read(world: &mut World, body: BodyKey, key: ChunkKey) -> bool
 pub struct PendingUnload {
     /// 卸载前的驻留档位（释放时原样带进 [ChunkWillUnload]）。
     pub from: Residency,
+    /// 降档到 None 时保留的请求代次（释放时带回 [ChunkReached]）。
+    pub generation: RequestGeneration,
+}
+
+/// 排队中的流式加载目标：档位与派发时保留的请求代次。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WantedChunk {
+    /// 目标档位。
+    pub level: Residency,
+    /// 任务派发时保留的请求代次。
+    pub generation: RequestGeneration,
 }
 
 /// 已到达 [Residency::Render] 的块 -> 分组实体。
@@ -454,7 +466,7 @@ impl Plugin for VoxelStreamPlugin {
         app.world_mut().resource_mut::<StreamStats>().residency = initial;
         app.init_resource::<KeyedStateTable<(BodyKey, ChunkKey), GenState>>()
             .init_resource::<ChunkPersistence>()
-            .init_resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>()
+            .init_resource::<DemandQueue<(BodyKey, ChunkKey), WantedChunk>>()
             .init_resource::<ReadFailures>()
             .init_resource::<WrappedBlockCache>()
             .init_resource::<TerrainGeneratedBlocks>()
@@ -526,8 +538,8 @@ pub struct StreamWriters<'w, 's> {
     pub commands: Commands<'w, 's>,
     /// 生成调度表。
     pub gen: ResMut<'w, KeyedStateTable<(BodyKey, ChunkKey), GenState>>,
-    /// 排队中的目标档位。
-    pub wanted: ResMut<'w, DemandQueue<(BodyKey, ChunkKey), Residency>>,
+    /// 排队中的目标档位与派发票号。
+    pub wanted: ResMut<'w, DemandQueue<(BodyKey, ChunkKey), WantedChunk>>,
     /// 读取失败、阻止生成与覆盖的区块诊断。
     pub failures: ResMut<'w, ReadFailures>,
     /// 等待落盘确认的卸载登记。
@@ -614,15 +626,19 @@ pub fn report_memory_pressure(interner: Res<VoxelInterner>, mut pressure: ResMut
 /// 放在 Streaming 链尾，汇总本 tick 入队 / 结算 / 降档后的真实队列长度；
 /// 覆盖写而不是累加。只用于驻留层的新增需求准入，不截断已经排队的请求。
 pub fn report_queue_pressure(
-    wanted: Res<DemandQueue<(BodyKey, ChunkKey), Residency>>,
+    wanted: Res<DemandQueue<(BodyKey, ChunkKey), WantedChunk>>,
     mut pressure: ResMut<QueuePressure>,
 ) {
     *pressure = QueuePressure::new(wanted.len());
 }
 
 /// 系统 1：把 [ResidencyChanged] 折成队列状态、渲染分组与真正的卸载。
+///
+/// 从消息携带的派发票号保留到结算/卸载，不在完成时反查最新代次；
+/// 若消息已过期（与驻留表当前代次不一致）直接拒绝，不补发新票。
 pub fn intake_residency_changes(
     mut changes: MessageReader<ResidencyChanged>,
+    table: Option<Res<ResidencyTable>>,
     mut io: StreamWriters,
 ) {
     for change in changes.read() {
@@ -631,13 +647,23 @@ pub fn intake_residency_changes(
             key,
             from,
             to,
+            generation,
         } = *change;
         let pair = (body, key);
+        if let Some(table) = table.as_deref() {
+            let current = table.partition_generation(body, key);
+            if generation != current {
+                debug!(
+                    "stream: 忽略过期的 ResidencyChanged({body:?}, {key:?})：消息代次 {generation:?} != 当前 {current:?}"
+                );
+                continue;
+            }
+        }
 
         // 降档：`to == None` 是真卸载；`Render -> Data` 只是渲染档清理
         //（体素内容保留）。两者都交给 demote，由它按 from/to 分流。
         if to == Residency::None || (from == Residency::Render && to != Residency::Render) {
-            demote(&mut io, pair, from, to);
+            demote(&mut io, pair, from, to, generation);
             continue;
         }
 
@@ -646,20 +672,30 @@ pub fn intake_residency_changes(
         // 这一步必须早于下面的 Render 幂等检查，否则一次「Render -> None 未确认
         // 就重新升 Render」的请求会被当成重复 Render 丢掉。
         let revived = io.pending.cancel(&pair);
+        let refreshed = from == to;
 
         // 幂等：该块已经到过 Render（恒有分组实体）时，重复的 Render 请求
-        // 不再入队、不再发第二条 Render 消息。
-        if to == Residency::Render && io.groups.0.contains_key(&pair) {
+        // 不再入队、不再发第二条 Render 消息；同目标刷新仍需补发新票号。
+        if to == Residency::Render && io.groups.0.contains_key(&pair) && !refreshed {
             continue;
         }
 
         // 升档：入队（已存在的 Err 不是错误——同一块重复请求是常态），
         // 再用「Wanted 是否新插入」判定这是不是一次新请求，避免重复发
-        // ChunkReached。
+        // ChunkReached。同键已有在途任务时直接换新目标与票号。
         if let Err(error) = io.gen.enqueue(pair) {
             debug!("stream: enqueue({body:?}, {key:?}) 被拒绝：{error:?}");
         }
-        let is_new = io.wanted.insert(pair, to).is_none();
+        let is_new = io
+            .wanted
+            .insert(
+                pair,
+                WantedChunk {
+                    level: to,
+                    generation,
+                },
+            )
+            .is_none();
         if !is_new {
             continue;
         }
@@ -671,10 +707,11 @@ pub fn intake_residency_changes(
             continue;
         };
         // 快路径条件：树在容器里，且生成态是 Undetermined（地形 Startup /
-        // 上一轮装载留下的数据）**或者**这是一次复活（demote 已把 work 置为
-        // Cancelled，内容态可能是任意值；树就在容器里，不该再查存档/重生成）。
+        // 上一轮装载留下的数据）、这是一次复活（demote 已把 work 置为
+        // Cancelled，内容态可能是任意值；树就在容器里，不该再查存档/重生成），
+        // 或同目标刷新需要按新票号补发到达消息。
         if !volume.contains_chunk(&key)
-            || (io.gen.content_state(pair) != GenState::Undetermined && !revived)
+            || (io.gen.content_state(pair) != GenState::Undetermined && !revived && !refreshed)
         {
             continue;
         }
@@ -682,7 +719,7 @@ pub fn intake_residency_changes(
         // 数据已在容器里：直接结算，不重生成、不查存档。
         // 快路径同样走 finish_chunk，Render 档才会拿到分组实体。
         let raw = extract_block_raw(volume, &io.interner, key, to);
-        finish_chunk(&mut io, pair, to, raw);
+        finish_chunk(&mut io, pair, to, raw, generation, refreshed);
     }
 
     io.stats.staged = io.staging.staged.0.len();
@@ -730,7 +767,8 @@ pub fn advance_proposals(
             state.fail_host(message);
         }
     }
-    for (pair, level) in keys {
+    for (pair, wanted) in keys {
+        let level = wanted.level;
         sync_residency_budget(
             &mut io.residency,
             &io.staging,
@@ -783,9 +821,11 @@ pub fn advance_proposals(
                     config.max_proposal_cache_entries,
                 );
             }
-            Resolution::Resident(raw) => finish_chunk(&mut io, pair, level, raw),
+            Resolution::Resident(raw) => {
+                finish_chunk(&mut io, pair, level, raw, wanted.generation, false)
+            }
             Resolution::Loaded(raw) => {
-                finish_chunk(&mut io, pair, level, raw);
+                finish_chunk(&mut io, pair, level, raw, wanted.generation, false);
                 io.stats.loaded_from_store += 1;
             }
             Resolution::Blocked { path, reason } => {
@@ -1198,7 +1238,11 @@ pub fn settle_chunks(mut p: SettleParams) {
         };
 
         match settled {
-            Ok(Settled { level, raw }) => finish_chunk(&mut p.io, pair, level, raw),
+            Ok(Settled {
+                level,
+                raw,
+                generation,
+            }) => finish_chunk(&mut p.io, pair, level, raw, generation, false),
             Err(error) => {
                 // 树一定还在槽里：装容器是 settle_one 的最后一步。
                 if let Some(tree) = tree.take() {
@@ -1257,7 +1301,7 @@ struct SettleCtx<'a> {
     /// 预取/缓存保留预算：预取阶段已计入记录字节，gather 现算的结果也在这里判。
     cache_budget: &'a mut PrefetchBudget,
     interner: &'a mut VoxelInterner,
-    wanted: &'a DemandQueue<(BodyKey, ChunkKey), Residency>,
+    wanted: &'a DemandQueue<(BodyKey, ChunkKey), WantedChunk>,
     index: Option<&'a StableEntityIndex>,
     max_cache_entries: usize,
     cache_entry_limit_hits: &'a mut u64,
@@ -1268,6 +1312,7 @@ struct SettleCtx<'a> {
 struct Settled {
     level: Residency,
     raw: Option<Vec<u8>>,
+    generation: RequestGeneration,
 }
 
 /// 并行预取的邻块提案表：键与 [ProposalCache] 相同，值只是纯 `propose_chunk` 结果。
@@ -1301,10 +1346,18 @@ fn settle_one(
     let union = gather_neighbour_proposals(pair, proposals, staging, world, ctx)?;
     arbitrate_and_realize(key, &union, tree, world, ctx.interner)?;
 
-    let level = ctx.wanted.get(&pair).copied().unwrap_or(Residency::Data);
+    let wanted = ctx.wanted.get(&pair).copied().unwrap_or(WantedChunk {
+        level: Residency::Data,
+        generation: RequestGeneration::NONE,
+    });
+    let level = wanted.level;
     let owned = tree.take().expect("装容器之前树必须还在槽里");
     let raw = install_chunk(&mut volume, key, owned, ctx.interner, level);
-    Ok(Settled { level, raw })
+    Ok(Settled {
+        level,
+        raw,
+        generation: wanted.generation,
+    })
 }
 
 /// 预取本步会进入邻居门的区块缺失的邻块提案（受硬上限与字节预算约束）。
@@ -1521,7 +1574,7 @@ fn fail_staged(
     tree: VoxTree<u8>,
     interner: &mut VoxelInterner,
     gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>,
-    wanted: &mut DemandQueue<(BodyKey, ChunkKey), Residency>,
+    wanted: &mut DemandQueue<(BodyKey, ChunkKey), WantedChunk>,
     staging: &mut Staging,
 ) {
     staging.cache.remove(&pair);
@@ -1540,7 +1593,13 @@ fn fail_staged(
 ///
 /// `Render -> Data` 只销毁分组实体 + 失效四份表现层缓存，体素内容原样保留，
 /// 因此**不**进 [PendingUnloads]、**不**发卸载消息、**不**计 `unloaded`。
-fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to: Residency) {
+fn demote(
+    w: &mut StreamWriters,
+    pair: (BodyKey, ChunkKey),
+    from: Residency,
+    to: Residency,
+    generation: RequestGeneration,
+) {
     let (body, key) = pair;
 
     // 1) 渲染档先退：实体销毁 + 四份表现层缓存失效（体素内容保留）。
@@ -1564,10 +1623,11 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
             .invalidate_covered(w.interner.inner_mut(), key);
     }
 
-    // Render -> Data 只撤表现。还在生成/读盘也要继续，更新最终目标即可。
+    // Render -> Data 只撤表现。还在生成/读盘也要继续，更新最终目标与票号。
     if to != Residency::None {
-        if let Some(level) = w.wanted.get_mut(&pair) {
-            *level = to;
+        if let Some(wanted) = w.wanted.get_mut(&pair) {
+            wanted.level = to;
+            wanted.generation = generation;
         }
         return;
     }
@@ -1597,7 +1657,7 @@ fn demote(w: &mut StreamWriters, pair: (BodyKey, ChunkKey), from: Residency, to:
     // 去重：同一 pair 已经登记过（同一 tick 里的第二次降档）就什么都不再做。
     // 释放前树还在容器里，`present` 仍成立；第二次消息必须在这里被挡住。
     // register 只在首次登记生效，保留首次元数据且不覆盖。
-    if !w.pending.register(pair, PendingUnload { from }) {
+    if !w.pending.register(pair, PendingUnload { from, generation }) {
         return;
     }
 
@@ -1851,6 +1911,8 @@ fn finish_chunk(
     pair: (BodyKey, ChunkKey),
     level: Residency,
     raw: Option<Vec<u8>>,
+    generation: RequestGeneration,
+    report_existing_render: bool,
 ) {
     let (body, key) = pair;
     w.failures.0.remove(&pair);
@@ -1860,6 +1922,7 @@ fn finish_chunk(
         body,
         key,
         level: Residency::Data,
+        generation,
     });
     w.wanted.remove(&pair);
 
@@ -1879,15 +1942,19 @@ fn finish_chunk(
         &mut w.commands,
         &mut w.groups,
     ) {
-        Ok(true) => {
-            refresh_render_groups(&w.groups, &mut w.stats);
-            w.reached.write(ChunkReached {
-                body,
-                key,
-                level: Residency::Render,
-            });
+        Ok(created) => {
+            if created || report_existing_render {
+                refresh_render_groups(&w.groups, &mut w.stats);
+                w.reached.write(ChunkReached {
+                    body,
+                    key,
+                    level: Residency::Render,
+                    generation,
+                });
+            } else {
+                debug!("stream: 区块 {key:?} 已有渲染分组，跳过重复产出");
+            }
         }
-        Ok(false) => debug!("stream: 区块 {key:?} 已有渲染分组，跳过重复产出"),
         Err(error) => error!("stream: 区块 {key:?} 无法产出渲染分组：{error}"),
     }
 }
@@ -2010,7 +2077,7 @@ fn settle(gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>, pair: (BodyK
 /// 放弃一个请求：取消 → 复位调度态 → 出队（失败路径统一走这里，不重试）。
 fn drop_request(
     gen: &mut KeyedStateTable<(BodyKey, ChunkKey), GenState>,
-    wanted: &mut DemandQueue<(BodyKey, ChunkKey), Residency>,
+    wanted: &mut DemandQueue<(BodyKey, ChunkKey), WantedChunk>,
     pair: (BodyKey, ChunkKey),
 ) {
     gen.cancel(pair);

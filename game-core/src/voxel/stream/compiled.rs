@@ -37,7 +37,7 @@ use bevy::prelude::*;
 use game_engine::backend::BackendShutdown;
 use game_engine::body_key::BodyKey;
 use game_engine::identity::StableEntityIndex;
-use game_engine::residency::{ChunkReached, Residency, ResidencyTable};
+use game_engine::residency::{ChunkReached, RequestGeneration, Residency, ResidencyTable};
 use game_engine::save::export_chunk;
 use game_engine::simulation::SimulationState;
 use game_engine::snapshot::MAX_MODULE_PAYLOAD_BYTES;
@@ -50,7 +50,7 @@ use crate::simulation_rules::slot::SurvivalSlot;
 use crate::world::chunk::{region_of, RegionIndex, WorldChunkConfig, WorldChunkUnloading};
 use crate::world::streaming::{check_write_role, resident_chunks};
 
-use super::{body_entity, PendingUnload, StreamStats};
+use super::{body_entity, PendingUnload, StreamStats, WantedChunk};
 
 /// 已显式安装的新版流式持久化句柄资源。
 ///
@@ -261,12 +261,18 @@ fn escalate_exit_failure(world: &mut World) {
     }
 }
 
-fn notify_chunk_released(world: &mut World, body: BodyKey, key: ChunkKey) {
+fn notify_chunk_released(
+    world: &mut World,
+    body: BodyKey,
+    key: ChunkKey,
+    generation: RequestGeneration,
+) {
     if let Some(mut reached) = world.get_resource_mut::<Messages<ChunkReached>>() {
         reached.write(ChunkReached {
             body,
             key,
             level: Residency::None,
+            generation,
         });
     }
 }
@@ -358,7 +364,7 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
             update_pending_stat(world);
             return;
         };
-        let wanted = world.get_resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>();
+        let wanted = world.get_resource::<DemandQueue<(BodyKey, ChunkKey), WantedChunk>>();
         let residency = world.get_resource::<ResidencyTable>();
         pending.select_ready(|&pair, _| {
             let (body, key) = pair;
@@ -521,7 +527,7 @@ fn persist_compiled_unloads(world: &mut World, mut app_exits: Local<MessageCurso
                     }
                     super::release_unloaded_chunk(world, body, key, entry.from);
                     note_region_unloaded(world, body, key);
-                    notify_chunk_released(world, body, key);
+                    notify_chunk_released(world, body, key, entry.generation);
                 });
             },
         );
@@ -726,21 +732,31 @@ mod tests {
     }
 
     fn demote(app: &mut App, body: BodyKey, key: ChunkKey) {
+        let generation = app
+            .world()
+            .resource::<ResidencyTable>()
+            .partition_generation(body, key);
         app.world_mut().write_message(ResidencyChanged {
             body,
             key,
             from: Residency::Data,
             to: Residency::None,
+            generation,
         });
         fixed(app);
     }
 
     fn upgrade(app: &mut App, body: BodyKey, key: ChunkKey) {
+        let generation = app
+            .world()
+            .resource::<ResidencyTable>()
+            .partition_generation(body, key);
         app.world_mut().write_message(ResidencyChanged {
             body,
             key,
             from: Residency::None,
             to: Residency::Data,
+            generation,
         });
         fixed(app);
     }
@@ -966,7 +982,7 @@ mod tests {
         );
         assert!(
             app.world()
-                .resource::<DemandQueue<(BodyKey, ChunkKey), Residency>>()
+                .resource::<DemandQueue<(BodyKey, ChunkKey), WantedChunk>>()
                 .contains_key(&(body, key)),
             "失败必须留在队列阻止生成"
         );
@@ -991,6 +1007,109 @@ mod tests {
     }
 
     #[test]
+    fn stale_reached_ticket_is_rejected_and_refresh_reports_current_ticket() {
+        let mut app = stream_app();
+        app.insert_resource(ResidencyConfig {
+            demote_grace_ticks: 5,
+            ..ResidencyConfig::default()
+        });
+        let (_entity, body) = spawn_body(&mut app);
+        let key = ChunkKey::new(7, 0, 0);
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .pin(1, 1, body, key, Residency::Data);
+
+        // tick 1：Residency 发出 Data（票号 first），Streaming 生成并暂存。
+        fixed(&mut app);
+        let first = app
+            .world()
+            .resource::<ResidencyTable>()
+            .partition_generation(body, key);
+        assert!(!first.is_none());
+
+        // tick 2：防抖期内取消请求（目标仍 Data，代次已变）；旧暂存仍按 first 结算。
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .unpin_all(1, 1);
+        fixed(&mut app);
+        let second = app
+            .world()
+            .resource::<ResidencyTable>()
+            .partition_generation(body, key);
+        assert!(second > first);
+        let stale = {
+            let messages = app.world().resource::<Messages<ChunkReached>>();
+            messages
+                .get_cursor()
+                .read(messages)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert!(stale
+            .iter()
+            .any(|m| m.key == key && m.level == Residency::Data && m.generation == first));
+
+        // tick 3：旧票号被拒绝；重新请求恢复同目标并拿到新票号，刷新消息让流式层补报。
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .pin(1, 1, body, key, Residency::Data);
+        fixed(&mut app);
+        let current = app
+            .world()
+            .resource::<ResidencyTable>()
+            .partition_generation(body, key);
+        assert!(current > second);
+        assert_eq!(
+            app.world().resource::<ResidencyTable>().reached(body, key),
+            Residency::None,
+            "旧票号必须在 Collect 被拒绝，不能把 reached 写成 Data"
+        );
+        let refreshed = {
+            let messages = app.world().resource::<Messages<ChunkReached>>();
+            messages
+                .get_cursor()
+                .read(messages)
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            refreshed
+                .iter()
+                .any(|m| m.key == key && m.level == Residency::Data && m.generation == current),
+            "刷新必须携带当前票号而不是旧票号：{refreshed:?}"
+        );
+
+        // tick 4：当前票号被接纳。
+        fixed(&mut app);
+        let table = app.world().resource::<ResidencyTable>();
+        assert_eq!(table.reached(body, key), Residency::Data);
+        let _ = drain_reached(&mut app);
+
+        // 延迟送达的旧 Data -> None 消息必须被 intake 拒绝：不卸载、不发新票。
+        app.world_mut().write_message(ResidencyChanged {
+            body,
+            key,
+            from: Residency::Data,
+            to: Residency::None,
+            generation: first,
+        });
+        fixed(&mut app);
+        let table = app.world().resource::<ResidencyTable>();
+        assert_eq!(table.target(body, key), Residency::Data);
+        assert_eq!(table.reached(body, key), Residency::Data);
+        assert!(app
+            .world()
+            .get::<VoxVolume>(_entity)
+            .expect("body volume")
+            .contains_chunk(&key));
+        assert!(will_unloads(&mut app).is_empty());
+        assert!(
+            drain_reached(&mut app).is_empty(),
+            "被拒绝的旧消息不得产生新的到达汇报或票号"
+        );
+    }
+
+    #[test]
     fn compiled_batch_skips_re_requested_and_resident_locked_chunks() {
         let temp = temp_root("skip-locked");
         let root = temp.0.clone();
@@ -1009,8 +1128,14 @@ mod tests {
             demote(&mut app, body, key);
         }
         app.world_mut()
-            .resource_mut::<DemandQueue<(BodyKey, ChunkKey), Residency>>()
-            .insert((body, re_requested), Residency::Data);
+            .resource_mut::<DemandQueue<(BodyKey, ChunkKey), WantedChunk>>()
+            .insert(
+                (body, re_requested),
+                WantedChunk {
+                    level: Residency::Data,
+                    generation: RequestGeneration::NONE,
+                },
+            );
         // 真实稳定身份 + ChunkAnchor，不借助旧存档层模拟驻留锁定。
         app.world_mut().spawn_stable(ChunkAnchor::new(body, locked));
 

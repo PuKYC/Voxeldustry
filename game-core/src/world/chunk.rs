@@ -47,7 +47,9 @@ use bevy::ecs::message::MessageCursor;
 use bevy::prelude::*;
 use game_engine::body_key::BodyKey;
 use game_engine::identity::{StableEntityId, StableEntityIndex};
-use game_engine::residency::{ChunkAnchor, ChunkReached, GameTickSet, Real, Residency};
+use game_engine::residency::{
+    ChunkAnchor, ChunkReached, GameTickSet, Real, Residency, ResidencyTable,
+};
 use game_engine::save::{OpaqueComponents, Persist, PersistRegistry};
 use game_engine::voxel::ChunkKey;
 
@@ -329,6 +331,7 @@ impl Plugin for WorldChunkPlugin {
 /// 幂等（同块重复到达不加计数、重复卸载不重复发消息）。
 pub fn apply_residency_changes(
     mut reached: MessageReader<ChunkReached>,
+    table: Option<Res<ResidencyTable>>,
     mut will_unload: MessageReader<ChunkWillUnload>,
     config: Res<WorldChunkConfig>,
     mut index: ResMut<RegionIndex>,
@@ -338,7 +341,11 @@ pub fn apply_residency_changes(
     let region_size = config.region_size;
 
     for message in reached.read() {
-        if message.level < Residency::Data {
+        if message.level < Residency::Data
+            || table.as_ref().is_some_and(|table| {
+                message.generation != table.partition_generation(message.body, message.key)
+            })
+        {
             continue;
         }
         if index.chunk_loaded(message.body, message.key, region_size) {
@@ -537,6 +544,7 @@ pub fn unload_members(world: &mut World, mut cursor: Local<MessageCursor<ChunkWi
 mod tests {
     use super::*;
     use game_engine::identity::StableEntityId;
+    use game_engine::residency::RequestGeneration;
     use game_engine::save::{capture, EntityRecord, PersistComponent, StableTypeId};
     use serde::{Deserialize, Serialize};
 
@@ -738,11 +746,13 @@ mod tests {
             body: b,
             key,
             level: Residency::Data,
+            generation: RequestGeneration::NONE,
         });
         app.world_mut().write_message(ChunkReached {
             body: b,
             key,
             level: Residency::Data,
+            generation: RequestGeneration::NONE,
         });
         app.world_mut().run_schedule(FixedUpdate);
 
@@ -762,6 +772,7 @@ mod tests {
             body: b,
             key,
             level: Residency::Render,
+            generation: RequestGeneration::NONE,
         });
         app.world_mut().run_schedule(FixedUpdate);
         assert_eq!(
@@ -777,6 +788,7 @@ mod tests {
             body: b,
             key,
             level: Residency::None,
+            generation: RequestGeneration::NONE,
         });
         app.world_mut().run_schedule(FixedUpdate);
         assert_eq!(

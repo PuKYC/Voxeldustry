@@ -172,6 +172,7 @@ impl Harness {
             key,
             from: Residency::None,
             to: Residency::Data,
+            generation: RequestGeneration::NONE,
         });
     }
 
@@ -181,6 +182,7 @@ impl Harness {
             key,
             from: Residency::Data,
             to: Residency::None,
+            generation: RequestGeneration::NONE,
         });
     }
 
@@ -242,6 +244,7 @@ impl Harness {
             key,
             from,
             to,
+            generation: RequestGeneration::NONE,
         });
     }
 
@@ -306,6 +309,7 @@ fn hit_with_content_installs_chunk_and_reports_reached() {
             body: harness.body,
             key,
             level: Residency::Data,
+            generation: RequestGeneration::NONE,
         }]
     );
     assert!(harness.volume().contains_chunk(&key));
@@ -813,11 +817,13 @@ fn render_request_creates_group_entity_and_reports_render() {
                 body: harness.body,
                 key,
                 level: Residency::Data,
+                generation: RequestGeneration::NONE,
             },
             ChunkReached {
                 body: harness.body,
                 key,
                 level: Residency::Render,
+                generation: RequestGeneration::NONE,
             },
         ],
         "同一块必须先发 Data、再发 Render"
@@ -914,6 +920,7 @@ fn data_only_request_creates_no_render_entity() {
             body: harness.body,
             key,
             level: Residency::Data,
+            generation: RequestGeneration::NONE,
         }]
     );
     assert!(
@@ -1248,6 +1255,7 @@ fn new_simulation_host_release_keeps_existing_pending_and_blocks_unload() {
                 (body, key),
                 PendingUnload {
                     from: Residency::Data,
+                    generation: RequestGeneration::NONE,
                 },
             );
         if use_compiled_host {
@@ -1677,6 +1685,7 @@ fn miss_stages_then_settles_in_two_ticks() {
             body: harness.body,
             key,
             level: Residency::Data,
+            generation: RequestGeneration::NONE,
         }]
     );
 }

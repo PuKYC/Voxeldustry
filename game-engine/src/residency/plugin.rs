@@ -11,10 +11,9 @@ use bevy::{ecs::system::SystemParam, prelude::*};
 use super::Observer as ObserverTag;
 use super::{
     body_key_for, chunk_of, observer_chunks, AwaitingChunks, BodyRef, ChunkAnchor, ChunkReached,
-    ChunkReachedAt, GameTickSet, LogicPos, MemoryPressure, MemorySoftLimitOverride, PathCorridor,
-    PinRequests, QueuePressure, Real, RequestSource, Residency, ResidencyChanged, ResidencyConfig,
-    ResidencySet, ResidencySlot, ResidencyStats, ResidencyTable, UnsavedEditClear, UnsavedEditMark,
-    WorkSites,
+    GameTickSet, LogicPos, MemoryPressure, MemorySoftLimitOverride, PathCorridor, PinRequests,
+    QueuePressure, Real, RequestSource, Residency, ResidencyChanged, ResidencyConfig, ResidencySet,
+    ResidencySlot, ResidencyStats, ResidencyTable, UnsavedEditClear, UnsavedEditMark, WorkSites,
 };
 use crate::body_key::BodyKey;
 use crate::identity::StableEntityId;
@@ -38,7 +37,6 @@ impl Plugin for ResidencyPlugin {
             .init_resource::<ResidencyStats>()
             .add_message::<ResidencyChanged>()
             .add_message::<ChunkReached>()
-            .add_message::<ChunkReachedAt>()
             .add_message::<UnsavedEditMark>()
             .add_message::<UnsavedEditClear>()
             .configure_sets(
@@ -114,18 +112,11 @@ fn update_anchors(mut anchors: Query<AnchorUpdateData, AnchorUpdateFilter>) {
 fn apply_chunk_reached(
     mut table: ResMut<ResidencyTable>,
     mut reached: MessageReader<ChunkReached>,
-    mut reached_at: MessageReader<ChunkReachedAt>,
 ) {
     // 同一 tick 多条消息时按 (body, key) 稳定排序；同键多条仍保持发送顺序（后者覆盖）。
     let mut messages: Vec<ChunkReached> = reached.read().copied().collect();
     messages.sort_by_key(|m| (m.body, m.key));
     for message in messages {
-        table.set_reached(message.body, message.key, message.level);
-    }
-
-    let mut tagged: Vec<ChunkReachedAt> = reached_at.read().copied().collect();
-    tagged.sort_by_key(|m| (m.body, m.key));
-    for message in tagged {
         table.accept_reached(message.body, message.key, message.level, message.generation);
     }
 }
@@ -386,7 +377,24 @@ fn resolve_levels(
             blocked || queue_blocked,
         );
         match decision {
-            SlotDecision::Stable => {}
+            SlotDecision::Stable => {
+                // 目标未变但代次已变（典型是防抖期内取消后重请求）：补发一条
+                // 同目标刷新消息把新票号交给流式层；同目标多持有者变化不会改代次。
+                let from = slot.target();
+                let generation = table.demand.generation(&key);
+                if from != Residency::None
+                    && table.emitted_generations.get(&key).copied() != Some(generation)
+                {
+                    table.emitted_generations.insert(key, generation);
+                    table.pending_changes.push(ResidencyChanged {
+                        body: key.0,
+                        key: key.1,
+                        from,
+                        to: from,
+                        generation,
+                    });
+                }
+            }
             SlotDecision::Blocked => {
                 stats.deferred_upgrades = stats.deferred_upgrades.saturating_add(1);
                 table.demand.mark_dirty(&key);
@@ -402,11 +410,14 @@ fn resolve_levels(
                 if retry {
                     table.demand.mark_dirty(&key);
                 }
+                let generation = table.demand.generation(&key);
+                table.emitted_generations.insert(key, generation);
                 table.pending_changes.push(ResidencyChanged {
                     body: key.0,
                     key: key.1,
                     from,
                     to,
+                    generation,
                 });
             }
         }
@@ -504,6 +515,7 @@ fn refresh_and_count(table: &mut ResidencyTable, stats: &mut ResidencyStats) {
     }
     for key in prune {
         table.demand.prune_inactive(&key);
+        table.emitted_generations.remove(&key);
     }
 }
 

@@ -393,7 +393,9 @@ mod tests {
     use bevy::math::IVec3;
     use game_engine::body_key::BodyKey;
     use game_engine::identity::StableIdWorldExt;
-    use game_engine::residency::{BodyRef, ChunkAnchor, Residency, ResidencyChanged};
+    use game_engine::residency::{
+        BodyRef, ChunkAnchor, RequestGeneration, Residency, ResidencyChanged, ResidencyTable,
+    };
     use game_engine::save::{PersistPlugin, SavePlugin, SaveStore};
     use game_engine::snapshot::SnapshotSlotStore;
     use game_engine::streaming::PendingUnloads;
@@ -515,6 +517,7 @@ mod tests {
                 (body, EDIT_KEY),
                 PendingUnload {
                     from: Residency::Data,
+                    generation: RequestGeneration::NONE,
                 },
             );
         app.world_mut().run_schedule(Last);
@@ -547,11 +550,18 @@ mod tests {
     }
 
     fn request_generated_chunk(app: &mut App, body: BodyKey, key: ChunkKey) {
+        let generation = app
+            .world()
+            .get_resource::<ResidencyTable>()
+            .map_or(RequestGeneration::NONE, |table| {
+                table.partition_generation(body, key)
+            });
         app.world_mut().write_message(ResidencyChanged {
             body,
             key,
             from: Residency::None,
             to: Residency::Data,
+            generation,
         });
         for _ in 0..200 {
             app.world_mut().run_schedule(FixedUpdate);
@@ -631,6 +641,7 @@ mod tests {
                     (body, key),
                     PendingUnload {
                         from: Residency::Data,
+                        generation: RequestGeneration::NONE,
                     },
                 );
         }

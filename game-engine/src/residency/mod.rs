@@ -337,6 +337,8 @@ pub struct ResidencyTable {
     demand: PartitionDemand<(BodyKey, ChunkKey), Residency, RequestSource>,
     /// `Resolve` 判定出的档位变化，等 `Emit` 按序写出。
     pending_changes: Vec<ResidencyChanged>,
+    /// 最近一次已发布的目标代次；目标未变但代次因取消/重请求变化时补发刷新。
+    emitted_generations: BTreeMap<(BodyKey, ChunkKey), RequestGeneration>,
 }
 
 impl Default for ResidencyTable {
@@ -344,6 +346,7 @@ impl Default for ResidencyTable {
         Self {
             demand: PartitionDemand::new(VOXEL_CHUNKS_PROVIDER),
             pending_changes: Vec::new(),
+            emitted_generations: BTreeMap::new(),
         }
     }
 }
@@ -437,16 +440,6 @@ impl ResidencyTable {
         self.demand.clear_source(&source);
     }
 
-    /// 流式汇报的实际档位（兼容未携带代次的旧报告）。
-    pub(crate) fn set_reached(&mut self, body: BodyKey, chunk: ChunkKey, level: Residency) {
-        if !body.is_valid() {
-            debug_assert!(false, "ChunkReached 带 BodyKey::INVALID");
-            warn!("residency: ChunkReached 带无效 BodyKey，已忽略（chunk={chunk:?}）");
-            return;
-        }
-        self.demand.set_reached(&(body, chunk), level);
-    }
-
     /// 按请求代次接纳到达档位；旧代次返回 `false` 且不写 `reached`。
     pub(crate) fn accept_reached(
         &mut self,
@@ -456,8 +449,8 @@ impl ResidencyTable {
         generation: RequestGeneration,
     ) -> bool {
         if !body.is_valid() {
-            debug_assert!(false, "ChunkReachedAt 带 BodyKey::INVALID");
-            warn!("residency: ChunkReachedAt 带无效 BodyKey，已忽略（chunk={chunk:?}）");
+            debug_assert!(false, "ChunkReached 带 BodyKey::INVALID");
+            warn!("residency: ChunkReached 带无效 BodyKey，已忽略（chunk={chunk:?}）");
             return false;
         }
         self.demand.accept_result(&(body, chunk), generation, level)
@@ -749,25 +742,17 @@ pub struct ResidencyChanged {
     pub from: Residency,
     /// 变化后档位。
     pub to: Residency,
+    /// 派发时捕获的请求代次；流式层据此保留票号，过期消息会被拒绝。
+    pub generation: RequestGeneration,
 }
 
-/// 流式汇报的实际到达档位（输入消息）。
+/// 流式汇报的实际到达档位（输入消息），必须携带任务派发时取得的请求代次。
+///
+/// 生产端在发出 [`ResidencyChanged`] 时开始保留 [`ResidencyTable::partition_generation`]，
+/// 到结算/卸载时原样带回；固定步 `Collect` 只经 `accept_result` 接纳，旧代次与
+/// [`RequestGeneration::NONE`] 一律拒绝（仅不装驻留插件的手工测试可显式使用 NONE 构造消息）。
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkReached {
-    /// 体。
-    pub body: BodyKey,
-    /// 体局部块坐标。
-    pub key: ChunkKey,
-    /// 实际到达的档位。
-    pub level: Residency,
-}
-
-/// 带请求代次的到达汇报；旧代次在固定步 `Collect` 阶段被拒绝。
-///
-/// 生产端在派发任务时记录 [`ResidencyTable::partition_generation`]，完成时
-/// 原样带回；[`ChunkReached`] 保留给未携带代次的旧路径，仍按当前状态兼容接纳。
-#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChunkReachedAt {
     /// 体。
     pub body: BodyKey,
     /// 体局部块坐标。

@@ -6,7 +6,7 @@ use bevy::time::TimeUpdateStrategy;
 use game_engine::{
     identity::{StableIdPlugin, StableIdWorldExt},
     math::FixedPoint,
-    residency::{ChunkReached, ResidencyPlugin},
+    residency::{ChunkReached, ResidencyPlugin, ResidencyTable},
     voxel::{LinearVelocity, MaxDepth, VoxTree, VoxelCollisionPlugin, VoxelPlugin, CHUNK_DEPTH},
 };
 
@@ -74,10 +74,18 @@ impl Arena {
         world
             .resource_mut::<PinRequests>()
             .pin(0, 0, self.body, key, Residency::Data);
-        world.write_message(ChunkReached {
+        // 先让 Collect 为本测试的 pin 建立请求代次，再按该票号手工汇报到达。
+        self.app.world_mut().run_schedule(FixedUpdate);
+        let generation = self
+            .app
+            .world()
+            .resource::<ResidencyTable>()
+            .partition_generation(self.body, key);
+        self.app.world_mut().write_message(ChunkReached {
             body: self.body,
             key,
             level: Residency::Data,
+            generation,
         });
     }
 
