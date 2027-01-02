@@ -18,6 +18,20 @@ const HUNGER_ALIASES := ["hunger_current", "hunger_max"]
 const DEFAULT_WORLD_SEED := 0x00C0FFEE
 const SPECIFIED_WORLD_SEED := 0x2A
 const BRIDGE := preload("res://bevy_client/bridge/bevy_bridge.gd")
+const BEVY_INPUT := preload("res://bevy_client/input/bevy_input.gd")
+
+
+class InputProxy extends RefCounted:
+	var manager = null
+	var packets: Array[PackedByteArray] = []
+
+	func get_action_table() -> Array:
+		return manager.get_action_table()
+
+	func submit_input_frame(packet: PackedByteArray) -> void:
+		packets.append(packet)
+		manager.submit_input_frame(packet)
+
 
 var _manager: Node
 var _checks := 0
@@ -46,12 +60,14 @@ func run() -> void:
 		_finish()
 		return
 	root.add_child(_manager)
+	_validate_native_contract()
 
 	for method in [
 		"start_bevy_compiled_survival_with_options", "restore_bevy_compiled_survival",
 		"request_save_bytes", "take_save_bytes", "take_field_frame",
-		"take_packed_streams", "submit_input_frame", "presentation_diagnostics",
-		"get_action_table", "get_mod_payload_table",
+		"take_packed_streams", "drain_presentation_events", "render_alpha",
+		"submit_input_frame", "presentation_diagnostics", "streaming_diagnostics",
+		"get_action_table", "get_mod_payload_table", "get_input_channels",
 		"request_stop", "stop_bevy", "is_bevy_running",
 	]:
 		_check(_manager.has_method(method), "native node exposes %s()" % method)
@@ -68,7 +84,10 @@ func run() -> void:
 	]:
 		_check(not _manager.has_method(removed_method),
 			"native node no longer exposes legacy %s()" % removed_method)
-	for signal_name in ["bev_started", "bev_stopped", "bev_error"]:
+	for signal_name in [
+		"bev_started", "bev_paused", "bev_resumed",
+		"bev_stopped", "bev_error", "bev_custom",
+	]:
 		_check(_manager.has_signal(signal_name),
 			"native node exposes %s signal" % signal_name)
 	if not _failures.is_empty():
@@ -94,14 +113,16 @@ func run() -> void:
 		"presentation diagnostics reports the started session ticket")
 	_manager.submit_input_frame(_input_packet(0))
 	_manager.submit_input_frame(_input_packet(first_session + 1))
-	var rejected: Dictionary = _manager.presentation_diagnostics()
+	var rejected: Dictionary = _input_state()
 	_check(int(rejected.get("input_seq", -1)) == 0
-		and int(rejected.get("submitted_frames", -1)) == 0,
+		and int(rejected.get("submitted_frames", -1)) == 0
+		and int(rejected.get("unknown_actions", -1)) == 0,
 		"invalid or mismatched input session ticket is rejected before intake")
 	_manager.submit_input_frame(_input_packet(first_session))
-	var accepted: Dictionary = _manager.presentation_diagnostics()
+	var accepted: Dictionary = _input_state()
 	_check(int(accepted.get("input_seq", -1)) == 1
-		and int(accepted.get("submitted_frames", -1)) == 1,
+		and int(accepted.get("submitted_frames", -1)) == 1
+		and int(accepted.get("unknown_actions", -1)) == 0,
 		"current session ticket submits exactly one input frame")
 
 	var actions: Array = _manager.get_action_table()
@@ -109,6 +130,27 @@ func run() -> void:
 		"session action table exposes core jump action with a nonzero id and bit")
 	_check(_manager.get_mod_payload_table() is Array,
 		"session mod payload table is an array")
+	var action_rows := _valid_action_rows(actions)
+	if not _check(action_rows.size() >= 2,
+			"session action table exposes at least two actions with stable IDs"):
+		_finish()
+		return
+	var first_row := action_rows[action_rows.size() - 2] as Dictionary
+	var second_row := action_rows[action_rows.size() - 1] as Dictionary
+	var first_id := int(first_row.get("id", 0))
+	var second_id := int(second_row.get("id", 0))
+	var first_name := String(first_row.get("name", ""))
+	var second_name := String(second_row.get("name", ""))
+	var valid_batch := _input_packet(first_session, 1, 1234,
+		[first_id], [second_id], [first_id])
+	_manager.submit_input_frame(valid_batch)
+	var batch_state := _input_state()
+	_check(int(batch_state.get("input_seq", -1)) == 2
+		and int(batch_state.get("submitted_frames", -1)) == 2
+		and int(batch_state.get("unknown_actions", -1)) == 0,
+		"valid non-empty action batch passes the native input contract")
+	_validate_malformed_packets(first_session, action_rows, valid_batch)
+	_validate_bevy_input_path(first_session, first_name, second_name)
 
 	await _validate_real_stream_frame(first_session)
 
@@ -156,19 +198,38 @@ func run() -> void:
 	_check(second_session > first_session,
 		"restarted session receives a fresh ticket (%d -> %d)" % [
 			first_session, second_session])
-	var restarted: Dictionary = _manager.presentation_diagnostics()
+	var restarted: Dictionary = _input_state()
 	_check(int(restarted.get("session", -1)) == second_session
+		and int(restarted.get("input_seq", -1)) == 0
 		and int(restarted.get("submitted_frames", -1)) == 0,
 		"restarted session diagnostics start with an empty input count")
-	_manager.submit_input_frame(_input_packet(first_session))
-	var old_ticket: Dictionary = _manager.presentation_diagnostics()
-	_check(int(old_ticket.get("input_seq", -1)) == 0
-		and int(old_ticket.get("submitted_frames", -1)) == 0,
-		"old session ticket cannot write into the new session")
-	_manager.submit_input_frame(_input_packet(second_session))
-	var new_ticket: Dictionary = _manager.presentation_diagnostics()
-	_check(int(new_ticket.get("input_seq", -1)) == 1
-		and int(new_ticket.get("submitted_frames", -1)) == 1,
+	var second_rows := _valid_action_rows(_manager.get_action_table())
+	if not _check(second_rows.size() >= 2,
+			"restarted session exposes at least two actions with stable IDs"):
+		_finish()
+		return
+	var second_first_id := int((second_rows[second_rows.size() - 2] as Dictionary).get("id", 0))
+	var second_second_id := int((second_rows[second_rows.size() - 1] as Dictionary).get("id", 0))
+	_manager.submit_input_frame(_input_packet(first_session, 1, 0,
+		[second_first_id], [], []))
+	var old_ticket: Dictionary = _input_state()
+	_check(int(old_ticket.get("session", -1)) == second_session
+		and int(old_ticket.get("input_seq", -1)) == 0
+		and int(old_ticket.get("submitted_frames", -1)) == 0
+		and int(old_ticket.get("unknown_actions", -1)) == 0,
+		"old session ticket with actions cannot write into the new session")
+	var malformed_new := _input_packet(second_session, 1, 0,
+		[second_first_id], [], [])
+	malformed_new.encode_u16(_input_constant(&"INPUT_FRAME_OFFSET_VERSION"),
+		_input_constant(&"INPUT_FRAME_VERSION") + 1)
+	_submit_rejected("malformed packet in restarted session", malformed_new)
+	_manager.submit_input_frame(_input_packet(second_session, 1, 0,
+		[second_first_id], [second_second_id], [second_first_id]))
+	var new_ticket: Dictionary = _input_state()
+	_check(int(new_ticket.get("session", -1)) == second_session
+		and int(new_ticket.get("input_seq", -1)) == 1
+		and int(new_ticket.get("submitted_frames", -1)) == 1
+		and int(new_ticket.get("unknown_actions", -1)) == 0,
 		"new session ticket submits to the new session")
 	_manager.request_stop()
 	if not await _wait_stopped():
@@ -350,14 +411,352 @@ func _input_constant(name: StringName) -> int:
 	return ClassDB.class_get_integer_constant(&"BevyAppManager", name)
 
 
-func _input_packet(session: int, source: int = 1, clock: int = 0) -> PackedByteArray:
+func _validate_native_contract() -> void:
+	_validate_native_methods()
+	_validate_native_signals()
+	_validate_input_contract()
+
+
+func _validate_native_methods() -> void:
+	_check_method_signature("submit_input_frame",
+		[["packet", TYPE_PACKED_BYTE_ARRAY]], TYPE_NIL)
+	for entry: Array in [
+		["take_packed_streams", TYPE_DICTIONARY],
+		["take_field_frame", TYPE_DICTIONARY],
+		["drain_presentation_events", TYPE_ARRAY],
+		["render_alpha", TYPE_FLOAT],
+		["presentation_diagnostics", TYPE_DICTIONARY],
+		["streaming_diagnostics", TYPE_DICTIONARY],
+		["get_action_table", TYPE_ARRAY],
+		["get_mod_payload_table", TYPE_ARRAY],
+		["get_input_channels", TYPE_ARRAY],
+	]:
+		_check_method_signature(String(entry[0]), [], int(entry[1]))
+
+
+func _validate_native_signals() -> void:
+	_check_signal_signature("bev_started", [["session", TYPE_INT]])
+	_check_signal_signature("bev_paused", [["session", TYPE_INT]])
+	_check_signal_signature("bev_resumed", [["session", TYPE_INT]])
+	_check_signal_signature("bev_stopped",
+		[["exit_code", TYPE_INT], ["session", TYPE_INT]])
+	_check_signal_signature("bev_error",
+		[["code", TYPE_STRING], ["message", TYPE_STRING], ["session", TYPE_INT]])
+	_check_signal_signature("bev_custom",
+		[["message", TYPE_STRING], ["session", TYPE_INT]])
+
+
+func _validate_input_contract() -> void:
+	var constants := [
+		&"INPUT_FRAME_MAGIC", &"INPUT_FRAME_VERSION", &"INPUT_FRAME_HEADER_LEN",
+		&"INPUT_FRAME_PAYLOAD_OFFSET", &"INPUT_FRAME_COUNT_LEN",
+		&"INPUT_FRAME_ACTION_ID_LEN", &"INPUT_FRAME_MAX_ACTIONS_PER_LIST",
+		&"INPUT_FRAME_MAX_ACTION_IDS", &"INPUT_FRAME_MAX_BYTES",
+		&"INPUT_FRAME_OFFSET_VERSION", &"INPUT_FRAME_OFFSET_LENGTH",
+		&"INPUT_FRAME_OFFSET_SESSION", &"INPUT_FRAME_OFFSET_SOURCE",
+		&"INPUT_FRAME_OFFSET_RENDER_CLOCK_MS",
+		&"INPUT_FRAME_OFFSET_MOVE_X", &"INPUT_FRAME_OFFSET_MOVE_Y",
+		&"INPUT_FRAME_OFFSET_LOOK_X", &"INPUT_FRAME_OFFSET_LOOK_Y",
+		&"INPUT_FRAME_OFFSET_HELD_COUNT", &"INPUT_FRAME_OFFSET_PRESSED_COUNT",
+		&"INPUT_FRAME_OFFSET_RELEASED_COUNT",
+	]
+	var missing: Array[String] = []
+	for name in constants:
+		if not ClassDB.class_has_integer_constant(&"BevyAppManager", name):
+			missing.append(String(name))
+	_check(missing.is_empty(),
+		"BevyAppManager registers every input native constant (missing %s)" % [missing])
+	var script_missing: Array[String] = []
+	for name in BEVY_INPUT.INPUT_CONTRACT_CONSTANTS:
+		if not ClassDB.class_has_integer_constant(&"BevyAppManager", name):
+			script_missing.append(String(name))
+	_check(script_missing.is_empty(),
+		"BevyInput contract constants are backed by native constants (missing %s)"
+		% [script_missing])
+	if not missing.is_empty():
+		return
+	var offset_version := _input_constant(&"INPUT_FRAME_OFFSET_VERSION")
+	var offset_length := _input_constant(&"INPUT_FRAME_OFFSET_LENGTH")
+	var offset_session := _input_constant(&"INPUT_FRAME_OFFSET_SESSION")
+	var offset_source := _input_constant(&"INPUT_FRAME_OFFSET_SOURCE")
+	var offset_clock := _input_constant(&"INPUT_FRAME_OFFSET_RENDER_CLOCK_MS")
+	var offset_move_x := _input_constant(&"INPUT_FRAME_OFFSET_MOVE_X")
+	var offset_move_y := _input_constant(&"INPUT_FRAME_OFFSET_MOVE_Y")
+	var offset_look_x := _input_constant(&"INPUT_FRAME_OFFSET_LOOK_X")
+	var offset_look_y := _input_constant(&"INPUT_FRAME_OFFSET_LOOK_Y")
+	var offset_held := _input_constant(&"INPUT_FRAME_OFFSET_HELD_COUNT")
+	var offset_pressed := _input_constant(&"INPUT_FRAME_OFFSET_PRESSED_COUNT")
+	var offset_released := _input_constant(&"INPUT_FRAME_OFFSET_RELEASED_COUNT")
 	var header_len := _input_constant(&"INPUT_FRAME_HEADER_LEN")
+	var payload_offset := _input_constant(&"INPUT_FRAME_PAYLOAD_OFFSET")
+	var count_len := _input_constant(&"INPUT_FRAME_COUNT_LEN")
+	var action_id_len := _input_constant(&"INPUT_FRAME_ACTION_ID_LEN")
+	var max_actions := _input_constant(&"INPUT_FRAME_MAX_ACTIONS_PER_LIST")
+	var max_ids := _input_constant(&"INPUT_FRAME_MAX_ACTION_IDS")
+	var max_bytes := _input_constant(&"INPUT_FRAME_MAX_BYTES")
+	var contiguous := offset_version == 8 \
+		and offset_length == offset_version + 2 \
+		and offset_session == offset_length + 4 \
+		and offset_source == offset_session + 8 \
+		and offset_clock == offset_source + 8 \
+		and offset_move_x == offset_clock + 8 \
+		and offset_move_y == offset_move_x + 4 \
+		and offset_look_x == offset_move_y + 4 \
+		and offset_look_y == offset_look_x + 4 \
+		and offset_held == offset_look_y + 4 \
+		and offset_pressed == offset_held + count_len \
+		and offset_released == offset_pressed + count_len \
+		and header_len == offset_released + count_len
+	_check(contiguous, "input native offsets form a contiguous header layout")
+	_check(payload_offset == header_len,
+		"input payload offset equals the native header length")
+	_check(max_actions > 0 and action_id_len > 0 and count_len > 0
+		and max_ids == 3 * max_actions
+		and max_bytes == header_len + action_id_len * max_ids,
+		"input native limits derive from header and action ID layout")
+	_check(_input_constant(&"INPUT_FRAME_VERSION") > 0 and max_bytes > header_len,
+		"input native version and total byte limit are usable")
+
+
+func _check_method_signature(method_name: String, expected_args: Array,
+		expected_return: int) -> void:
+	var info := _method_info(method_name)
+	if not _check(not info.is_empty(),
+			"BevyAppManager declares method %s()" % method_name):
+		return
+	_check_arg_signature(info, expected_args, "method %s()" % method_name)
+	var raw_return: Variant = info.get("return", {})
+	var return_info: Dictionary = raw_return if raw_return is Dictionary else {}
+	var return_type := int(return_info.get("type", TYPE_NIL))
+	_check(return_type == expected_return,
+		"method %s() returns variant type %d (expected %d)"
+		% [method_name, return_type, expected_return])
+	var raw_defaults: Variant = info.get("default_args", [])
+	var default_args: Array = raw_defaults if raw_defaults is Array else []
+	_check(default_args.is_empty(),
+		"method %s() exposes no optional arguments" % method_name)
+
+
+func _check_signal_signature(signal_name: String, expected_args: Array) -> void:
+	var info := _signal_info(signal_name)
+	if not _check(not info.is_empty(),
+			"BevyAppManager declares signal %s" % signal_name):
+		return
+	_check_arg_signature(info, expected_args, "signal %s" % signal_name)
+
+
+func _check_arg_signature(info: Dictionary, expected: Array, label: String) -> void:
+	var raw_args: Variant = info.get("args", [])
+	var actual_args: Array = raw_args if raw_args is Array else []
+	var okay := actual_args.size() == expected.size()
+	if okay:
+		for index in expected.size():
+			var raw_arg: Variant = actual_args[index]
+			if not (raw_arg is Dictionary):
+				okay = false
+				break
+			var arg := raw_arg as Dictionary
+			var pair: Array = expected[index]
+			if String(arg.get("name", "")) != String(pair[0]) \
+					or int(arg.get("type", -1)) != int(pair[1]):
+				okay = false
+				break
+	_check(okay, "%s carries expected argument names and types %s"
+		% [label, str(expected)])
+
+
+func _method_info(method_name: String) -> Dictionary:
+	for raw in ClassDB.class_get_method_list(&"BevyAppManager"):
+		if raw is Dictionary \
+				and String((raw as Dictionary).get("name", "")) == method_name:
+			return raw as Dictionary
+	return {}
+
+
+func _signal_info(signal_name: String) -> Dictionary:
+	for raw in ClassDB.class_get_signal_list(&"BevyAppManager"):
+		if raw is Dictionary \
+				and String((raw as Dictionary).get("name", "")) == signal_name:
+			return raw as Dictionary
+	return {}
+
+
+func _valid_action_rows(actions: Array) -> Array:
+	var rows: Array = []
+	for raw in actions:
+		if not (raw is Dictionary):
+			continue
+		var row := raw as Dictionary
+		if int(row.get("id", 0)) > 0 and int(row.get("bit", 0)) > 0:
+			rows.append(row)
+	return rows
+
+
+func _input_state() -> Dictionary:
+	var diag: Dictionary = _manager.presentation_diagnostics()
+	return {
+		"session": int(diag.get("session", -1)),
+		"input_seq": int(diag.get("input_seq", -1)),
+		"submitted_frames": int(diag.get("submitted_frames", -1)),
+		"unknown_actions": int(diag.get("unknown_actions", -1)),
+		"input_suspended": bool(diag.get("input_suspended", false)),
+	}
+
+
+func _same_input_state(before: Dictionary, after: Dictionary) -> bool:
+	return int(before.get("session", -1)) == int(after.get("session", -1)) \
+		and int(before.get("input_seq", -1)) == int(after.get("input_seq", -1)) \
+		and int(before.get("submitted_frames", -1))
+			== int(after.get("submitted_frames", -1)) \
+		and int(before.get("unknown_actions", -1))
+			== int(after.get("unknown_actions", -1)) \
+		and bool(before.get("input_suspended", false))
+			== bool(after.get("input_suspended", false))
+
+
+func _submit_rejected(label: String, packet: PackedByteArray) -> void:
+	var before := _input_state()
+	_manager.submit_input_frame(packet)
+	var after := _input_state()
+	_check(_same_input_state(before, after),
+		"%s is rejected without side effects (before=%s after=%s)"
+		% [label, before, after])
+
+
+func _validate_malformed_packets(session: int, action_rows: Array,
+		valid_packet: PackedByteArray) -> void:
+	var header_len := _input_constant(&"INPUT_FRAME_HEADER_LEN")
+	var max_actions := _input_constant(&"INPUT_FRAME_MAX_ACTIONS_PER_LIST")
+	var max_bytes := _input_constant(&"INPUT_FRAME_MAX_BYTES")
+	var action_id_len := _input_constant(&"INPUT_FRAME_ACTION_ID_LEN")
+	var offset_version := _input_constant(&"INPUT_FRAME_OFFSET_VERSION")
+	var offset_length := _input_constant(&"INPUT_FRAME_OFFSET_LENGTH")
+	var offset_held := _input_constant(&"INPUT_FRAME_OFFSET_HELD_COUNT")
+	var first_id := int((action_rows[0] as Dictionary).get("id", 0))
+
+	_submit_rejected("truncated header",
+		valid_packet.slice(0, header_len - 1))
+	var payload_truncated := valid_packet.slice(0,
+		valid_packet.size() - action_id_len)
+	payload_truncated.encode_u32(offset_length, payload_truncated.size())
+	_submit_rejected("truncated action payload", payload_truncated)
+	var trailing := valid_packet.duplicate()
+	trailing.append(0)
+	trailing.encode_u32(offset_length, trailing.size())
+	_submit_rejected("trailing byte with declared length", trailing)
+	var stale_length := valid_packet.duplicate()
+	stale_length.append(0)
+	_submit_rejected("trailing byte with stale declared length", stale_length)
+	var bad_version := valid_packet.duplicate()
+	bad_version.encode_u16(offset_version,
+		_input_constant(&"INPUT_FRAME_VERSION") + 1)
+	_submit_rejected("unsupported input frame version", bad_version)
+	var bad_magic := valid_packet.duplicate()
+	bad_magic[0] = (int(bad_magic[0]) ^ 0xFF) & 0xFF
+	_submit_rejected("bad input frame magic", bad_magic)
+	var oversized := valid_packet.duplicate()
+	oversized.resize(max_bytes + 1)
+	_submit_rejected("oversized input frame", oversized)
+	var too_many := valid_packet.duplicate()
+	too_many.encode_u32(offset_held, max_actions + 1)
+	_submit_rejected("held action count above limit", too_many)
+	var duplicate := _input_packet(session, 1, 0,
+		[first_id, first_id], [], [])
+	_submit_rejected("duplicate action id within a list", duplicate)
+	var max_id := 0
+	for raw in action_rows:
+		max_id = maxi(max_id, int((raw as Dictionary).get("id", 0)))
+	var invalid_id := max_id + 1
+	if invalid_id <= 0 or invalid_id > BEVY_INPUT.MAX_ACTION_ID:
+		invalid_id = 0
+	var invalid := _input_packet(session, 1, 0, [invalid_id], [], [])
+	_submit_rejected("action id outside the session action table", invalid)
+	var float_offsets := {
+		"move_x": _input_constant(&"INPUT_FRAME_OFFSET_MOVE_X"),
+		"move_y": _input_constant(&"INPUT_FRAME_OFFSET_MOVE_Y"),
+		"look_x": _input_constant(&"INPUT_FRAME_OFFSET_LOOK_X"),
+		"look_y": _input_constant(&"INPUT_FRAME_OFFSET_LOOK_Y"),
+	}
+	for field in float_offsets:
+		for value: float in [NAN, INF, -INF]:
+			var bad_float := valid_packet.duplicate()
+			bad_float.encode_float(int(float_offsets[field]), value)
+			_submit_rejected("%s non-finite (%s)" % [String(field), str(value)],
+				bad_float)
+	var wrong_session := _input_packet(session + 1, 1, 0,
+		[first_id], [], [])
+	_submit_rejected("mismatched session ticket with actions", wrong_session)
+	var zero_source := valid_packet.duplicate()
+	zero_source.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_SOURCE"), 0)
+	_submit_rejected("zero input source", zero_source)
+
+
+func _validate_bevy_input_path(session: int, first_name: String,
+		second_name: String) -> void:
+	var proxy := InputProxy.new()
+	proxy.manager = _manager
+	var input = BEVY_INPUT.new()
+	input.setup(proxy, 7)
+	input.set_session_ticket(session)
+	input.set_virtual_action(11, first_name, 1.0)
+	input.pulse_virtual_action(12, second_name)
+	input.on_look_delta(Vector2(4.0, -2.0))
+	var before := _input_state()
+	input.collect_and_submit()
+	var after := _input_state()
+	_check(proxy.packets.size() == 1,
+		"BevyInput encodes and forwards exactly one input frame")
 	var packet := PackedByteArray()
-	packet.resize(header_len)
+	if not proxy.packets.is_empty():
+		packet = proxy.packets[0]
+	var header_len := _input_constant(&"INPUT_FRAME_HEADER_LEN")
+	if _check(packet.size() >= header_len,
+			"BevyInput frame contains the full native header"):
+		var held := int(packet.decode_u32(
+			_input_constant(&"INPUT_FRAME_OFFSET_HELD_COUNT")))
+		var pressed := int(packet.decode_u32(
+			_input_constant(&"INPUT_FRAME_OFFSET_PRESSED_COUNT")))
+		var released := int(packet.decode_u32(
+			_input_constant(&"INPUT_FRAME_OFFSET_RELEASED_COUNT")))
+		_check(held > 0 and pressed > 0 and released > 0,
+			"BevyInput encodes a real non-empty held/pressed/released batch")
+		_check(packet.decode_s64(
+				_input_constant(&"INPUT_FRAME_OFFSET_SESSION")) == session,
+			"BevyInput frame carries the bound session ticket")
+		_check(packet.decode_s64(0) == _input_constant(&"INPUT_FRAME_MAGIC")
+			and packet.decode_u16(_input_constant(&"INPUT_FRAME_OFFSET_VERSION"))
+				== _input_constant(&"INPUT_FRAME_VERSION")
+			and int(packet.decode_u32(_input_constant(&"INPUT_FRAME_OFFSET_LENGTH")))
+				== packet.size(),
+			"BevyInput frame header matches native protocol constants")
+	_check(int(after.get("input_seq", -1)) == int(before.get("input_seq", -1)) + 1
+		and int(after.get("submitted_frames", -1))
+			== int(before.get("submitted_frames", -1)) + 1
+		and int(after.get("unknown_actions", -1))
+			== int(before.get("unknown_actions", -1)),
+		"native backend accepts the BevyInput non-empty action batch")
+	input.on_look_delta(Vector2(NAN, 0.0))
+	var rejected_before := _input_state()
+	input.collect_and_submit()
+	var rejected_after := _input_state()
+	_check(_same_input_state(rejected_before, rejected_after),
+		"BevyInput non-finite look frame is rejected without side effects")
+	input.discard_gameplay_input()
+
+
+func _input_packet(session: int, source: int = 1, clock: int = 0,
+		held: Array = [], pressed: Array = [], released: Array = []) -> PackedByteArray:
+	var header_len := _input_constant(&"INPUT_FRAME_HEADER_LEN")
+	var action_id_len := _input_constant(&"INPUT_FRAME_ACTION_ID_LEN")
+	var payload_offset := _input_constant(&"INPUT_FRAME_PAYLOAD_OFFSET")
+	var total_len := header_len + action_id_len * (
+		held.size() + pressed.size() + released.size())
+	var packet := PackedByteArray()
+	packet.resize(total_len)
 	packet.encode_s64(0, _input_constant(&"INPUT_FRAME_MAGIC"))
 	packet.encode_u16(_input_constant(&"INPUT_FRAME_OFFSET_VERSION"),
 		_input_constant(&"INPUT_FRAME_VERSION"))
-	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_LENGTH"), header_len)
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_LENGTH"), total_len)
 	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_SESSION"), session)
 	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_SOURCE"), source)
 	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_RENDER_CLOCK_MS"), clock)
@@ -365,9 +764,14 @@ func _input_packet(session: int, source: int = 1, clock: int = 0) -> PackedByteA
 	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_MOVE_Y"), 0.0)
 	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_LOOK_X"), 0.0)
 	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_LOOK_Y"), 0.0)
-	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_HELD_COUNT"), 0)
-	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_PRESSED_COUNT"), 0)
-	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_RELEASED_COUNT"), 0)
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_HELD_COUNT"), held.size())
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_PRESSED_COUNT"), pressed.size())
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_RELEASED_COUNT"), released.size())
+	var offset := payload_offset
+	for ids in [held, pressed, released]:
+		for action_id in ids:
+			packet.encode_u32(offset, int(action_id))
+			offset += action_id_len
 	return packet
 
 
