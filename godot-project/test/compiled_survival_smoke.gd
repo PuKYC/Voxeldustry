@@ -17,6 +17,7 @@ const LOCAL_OBSERVER := 1
 const HUNGER_ALIASES := ["hunger_current", "hunger_max"]
 const DEFAULT_WORLD_SEED := 0x00C0FFEE
 const SPECIFIED_WORLD_SEED := 0x2A
+const BRIDGE := preload("res://bevy_client/bridge/bevy_bridge.gd")
 
 var _manager: Node
 var _checks := 0
@@ -111,6 +112,8 @@ func run() -> void:
 		"session action table exposes core jump action with a nonzero bit")
 	_check(_manager.get_mod_payload_table() is Array,
 		"session mod payload table is an array")
+
+	await _validate_real_stream_frame(first_session)
 
 	var field_frame := await _wait_field_frame()
 	if field_frame.is_empty():
@@ -218,6 +221,30 @@ func _wait_stopped() -> bool:
 	while _stop_codes.is_empty() and Time.get_ticks_msec() < deadline:
 		await process_frame
 	return not _stop_codes.is_empty()
+
+
+func _validate_real_stream_frame(session: int) -> void:
+	var bridge = BRIDGE.new(_manager)
+	var deadline := Time.get_ticks_msec() + FIELD_TIMEOUT_MS
+	var frame: Dictionary = {}
+	while Time.get_ticks_msec() < deadline:
+		await process_frame
+		if not _error_code.is_empty():
+			_fail("presentation stream backend error %s: %s" % [
+				_error_code, _error_message])
+			return
+		frame = bridge.take_frame(session)
+		if not frame.is_empty():
+			break
+	if frame.is_empty():
+		_fail("no valid presentation stream frame within %d ms" % FIELD_TIMEOUT_MS)
+		return
+	_check(int(frame.get("session", -1)) == session,
+		"real extension presentation stream frame carries the active session ticket")
+	_check(int(frame.get("seq", 0)) > 0,
+		"real extension presentation stream frame carries a positive sequence")
+	_check(int(frame.get("command_count", 0)) > 0,
+		"real extension presentation stream frame carries presentation commands")
 
 
 func _wait_field_frame() -> Dictionary:

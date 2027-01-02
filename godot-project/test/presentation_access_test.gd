@@ -30,6 +30,7 @@ func _run() -> void:
 	_client.enable_input = false
 	root.add_child(_client)
 	_client.set_process(false) # 由夹具逐帧驱动生产 _process，不让场景树抢先消费。
+	_client._on_bevy_started(1)
 
 	var host := HudHost.new()
 	host.client = _client
@@ -49,6 +50,7 @@ func _run() -> void:
 
 	_test_voxel_target(host)
 	_test_client_field_channel()
+	_test_stream_validation()
 	await _test_compiled_survival_mode()
 	_hud.detach()
 	host.free()
@@ -226,7 +228,7 @@ func _consume(commands: Array[Dictionary], ticks_elapsed: int = 1) -> void:
 	_client._process(0.0)
 
 
-func _packed_frame(commands: Array[Dictionary]) -> Dictionary:
+func _packed_frame(commands: Array[Dictionary], session: int = 1, seq: int = -1) -> Dictionary:
 	var kinds := PackedInt32Array()
 	var entity_ids := PackedInt64Array()
 	var payload_kinds := PackedInt32Array()
@@ -248,8 +250,11 @@ func _packed_frame(commands: Array[Dictionary]) -> Dictionary:
 		i32_offsets.append(i32_pool.size())
 		i32_counts.append(ints.size())
 		i32_pool.append_array(ints)
+	var frame_seq := _tick if seq < 0 else seq
+	var frame_tick := _tick if seq < 0 else seq
 	return {
-		"session": 1, "seq": _tick, "tick": _tick, "render_clock_ms": _tick * 16,
+		"session": session, "seq": frame_seq, "tick": frame_tick,
+		"render_clock_ms": frame_tick * 16,
 		"timestep_ms": 16.0, "command_count": kinds.size(), "kinds": kinds,
 		"entity_ids": entity_ids, "payload_kinds": payload_kinds,
 		"f32_pool": f32_pool, "f32_offsets": f32_offsets, "f32_counts": f32_counts,
@@ -387,6 +392,164 @@ func _test_client_field_channel() -> void:
 		"field client: stop clears authorized values")
 	_check(_client.session_ticket() == 0 and _client.input.session_ticket() == 0,
 		"field client: stop clears the active session ticket")
+
+
+func _test_stream_validation() -> void:
+	var manager := StreamFixture.new()
+	manager.name = "ValidationFixture"
+	root.add_child(manager)
+	var client := CLIENT.new()
+	client.manager_path = manager.get_path()
+	client.autostart = false
+	client.enable_input = false
+	root.add_child(client)
+	client.set_process(false)
+	client._on_bevy_started(1)
+
+	manager.next_frame = _packed_frame(_snapshot(7, null, [53.0, 105.0]), 1, 1)
+	client._process(0.0)
+	var record := client.get_entity(ENTITY_ID)
+	if not _check(record != null, "validation: valid frame applies"):
+		client.free()
+		manager.free()
+		return
+	_check(record.get_component(BevyEnums.Payload.HEALTH) == {"current": 53.0, "max": 105.0}
+		and client.codec.ext_field(record, PUBLIC_FIELD) == 7,
+		"validation: valid frame decodes health and presentation fields")
+
+	var changes: Array[Dictionary] = [
+		_command(BevyEnums.Cmd.REMOVE, BevyEnums.Payload.HEALTH),
+		_command(BevyEnums.Cmd.ADD, BevyEnums.Payload.VISIBILITY, [0]),
+	]
+	var bad_length := _packed_frame(changes, 1, 2)
+	bad_length["kinds"] = PackedInt32Array([BevyEnums.Cmd.REMOVE])
+	_expect_stream_rejected(manager, client, record, bad_length, 7, "column length mismatch")
+
+	var bad_f32_offset := _packed_frame(changes, 1, 2)
+	var f32_offsets: PackedInt64Array = bad_f32_offset["f32_offsets"]
+	f32_offsets[1] = 1
+	bad_f32_offset["f32_offsets"] = f32_offsets
+	_expect_stream_rejected(manager, client, record, bad_f32_offset, 7,
+		"f32 offset out of range")
+
+	var bad_i32_count := _packed_frame(changes, 1, 2)
+	var i32_counts: PackedInt64Array = bad_i32_count["i32_counts"]
+	i32_counts[1] = -1
+	bad_i32_count["i32_counts"] = i32_counts
+	_expect_stream_rejected(manager, client, record, bad_i32_count, 7,
+		"negative i32 count")
+
+	var bad_i32_span := _packed_frame(changes, 1, 2)
+	var i32_offsets: PackedInt64Array = bad_i32_span["i32_offsets"]
+	i32_offsets[1] = 0
+	bad_i32_span["i32_offsets"] = i32_offsets
+	var i32_spans: PackedInt64Array = bad_i32_span["i32_counts"]
+	i32_spans[1] = 2
+	bad_i32_span["i32_counts"] = i32_spans
+	_expect_stream_rejected(manager, client, record, bad_i32_span, 7,
+		"i32 offset + count exceeds pool")
+
+	var bad_missing := _packed_frame(changes, 1, 2)
+	bad_missing.erase("i32_pool")
+	_expect_stream_rejected(manager, client, record, bad_missing, 7,
+		"missing required stream")
+
+	var bad_type := _packed_frame(changes, 1, 2)
+	bad_type["f32_pool"] = PackedInt64Array()
+	_expect_stream_rejected(manager, client, record, bad_type, 7,
+		"wrong stream array type")
+
+	var bad_kind := _packed_frame(changes, 1, 2)
+	var kinds: PackedInt32Array = bad_kind["kinds"]
+	kinds[1] = 99
+	bad_kind["kinds"] = kinds
+	_expect_stream_rejected(manager, client, record, bad_kind, 7,
+		"unknown command kind")
+
+	var bad_payload := _packed_frame(changes, 1, 2)
+	var payloads: PackedInt32Array = bad_payload["payload_kinds"]
+	payloads[1] = 7
+	bad_payload["payload_kinds"] = payloads
+	_expect_stream_rejected(manager, client, record, bad_payload, 7,
+		"unknown payload kind")
+
+	var bad_sentinel := _packed_frame(
+		[_command(BevyEnums.Cmd.ATTACH, BevyEnums.Payload.TRANSFORM)], 1, 2)
+	_expect_stream_rejected(manager, client, record, bad_sentinel, 7,
+		"non-payload command carries payload kind")
+
+	var bad_session := _packed_frame(changes, 0, 2)
+	_expect_stream_rejected(manager, client, record, bad_session, 7,
+		"zero session rejected")
+
+	manager.next_frame = _packed_frame(
+		[_command(BevyEnums.Cmd.UPDATE, BevyEnums.Payload.EXT, _ext_fields(8))], 1, 2)
+	client._process(0.0)
+	_check(client.codec.ext_field(record, PUBLIC_FIELD) == 8,
+		"validation: rejected batches do not advance last seq")
+
+	_expect_stream_rejected(manager, client, record,
+		_packed_frame([_command(BevyEnums.Cmd.UPDATE, BevyEnums.Payload.EXT, _ext_fields(9))], 1, 2),
+		8, "duplicate seq rejected")
+	_expect_stream_rejected(manager, client, record,
+		_packed_frame([_command(BevyEnums.Cmd.UPDATE, BevyEnums.Payload.EXT, _ext_fields(10))], 1, 1),
+		8, "decreasing seq rejected")
+
+	manager.next_field_frame = _field_frame(
+		[_field_entry(1, "hunger_current")], 1, 7, 9,
+		[_field_sample(ENTITY_ID, 1, 8.0)])
+	client._process(0.0)
+	_check(client.field_values([ENTITY_ID], ["hunger_current"]).has(ENTITY_ID),
+		"validation: field channel active before deferred new session")
+
+	var takes_before := manager.stream_takes
+	manager.next_frame = _packed_frame(_snapshot(11), 2, 1)
+	client._process(0.0)
+	_check(manager.stream_takes == takes_before + 1
+		and client.get_entity(ENTITY_ID) == record
+		and client.codec.ext_field(record, PUBLIC_FIELD) == 8,
+		"validation: new session first frame held before deferred started")
+
+	manager.next_frame = _packed_frame(_snapshot(99), 2, 2)
+	manager.next_field_frame = _field_frame([], -1, 0, -1, [])
+	client._process(0.0)
+	_check(manager.stream_takes == takes_before + 1 and not manager.next_frame.is_empty(),
+		"validation: pending new session frame does not consume newer frames early")
+	_check(client.field_values([ENTITY_ID], ["hunger_current"]).is_empty(),
+		"validation: field clear frame still consumed while stream pending")
+
+	client._on_bevy_started(2)
+	client._process(0.0)
+	var pending_record := client.get_entity(ENTITY_ID)
+	_check(manager.stream_takes == takes_before + 1 and not manager.next_frame.is_empty()
+		and pending_record != null
+		and client.codec.ext_field(pending_record, PUBLIC_FIELD) == 11,
+		"validation: deferred started applies pending first frame without taking newer frame")
+
+	client._process(0.0)
+	var next_record := client.get_entity(ENTITY_ID)
+	_check(next_record != null and client.codec.ext_field(next_record, PUBLIC_FIELD) == 99,
+		"validation: next new session frame applies in order")
+
+	manager.next_frame = _packed_frame(_snapshot(50), 1, 3)
+	client._process(0.0)
+	_check(client.get_entity(ENTITY_ID) == next_record
+		and client.codec.ext_field(next_record, PUBLIC_FIELD) == 99,
+		"validation: stale old session frame rejected")
+
+	client.free()
+	manager.free()
+
+
+func _expect_stream_rejected(manager, client, record: EntityData,
+		frame: Dictionary, expected_public: int, label: String) -> void:
+	manager.next_frame = frame
+	client._process(0.0)
+	_check(client.get_entity(ENTITY_ID) == record
+		and record.get_component(BevyEnums.Payload.HEALTH) == {"current": 53.0, "max": 105.0}
+		and record.get_component(BevyEnums.Payload.VISIBILITY) == {"visible": true}
+		and client.codec.ext_field(record, PUBLIC_FIELD) == expected_public,
+		"validation: %s rejected whole batch" % label)
 
 
 func _test_compiled_survival_mode() -> void:
@@ -564,8 +727,10 @@ class StreamFixture extends Node:
 	var compiled_options: Array = []
 	var restore_calls := 0
 	var entity_starts := 0
+	var stream_takes := 0
 
 	func take_packed_streams() -> Dictionary:
+		stream_takes += 1
 		var frame := next_frame
 		next_frame = {}
 		return frame

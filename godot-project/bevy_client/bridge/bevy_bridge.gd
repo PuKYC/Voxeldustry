@@ -9,13 +9,147 @@ var _field_values: Dictionary = {}
 var _field_session: int = -1
 var _field_catalog_version: int = -1
 var _field_public_catalog_version: int = -1
+## 最近一次已接受表现帧的会话与序号；同会话 seq 必须单调递增。
+var _stream_session: int = 0
+var _stream_seq: int = -1
+## 新会话第一帧可能先于延迟的 bev_started 到达：暂存到绑定会话后再交付。
+var _stream_pending: Dictionary = {}
 
 func _init(mgr: Object) -> void:
 	_mgr = mgr
 
 ## 空字典 = 本 tick 无新帧；扩展直接返回 SoA 平行数组 + 帧头。
-func take_frame() -> Dictionary:
-	return _mgr.take_packed_streams()
+## 消费前集中校验字段类型、批形状、偏移范围、会话绑定与同会话 seq 单调；
+## 无效整批直接拒绝，不交给 dispatcher 做部分应用。
+## 延迟的 bev_started 到达前收到的更高会话首帧先保留，绑定后才返回。
+func take_frame(session_ticket: int) -> Dictionary:
+	if _mgr == null:
+		return {}
+	if not _stream_pending.is_empty():
+		var pending_session := int(_stream_pending.get("session", 0))
+		if session_ticket > 0 and pending_session == session_ticket:
+			var pending := _stream_pending
+			_stream_pending = {}
+			return _accept_stream_frame(pending)
+		if session_ticket > pending_session:
+			_stream_pending = {}
+		else:
+			return {}
+	var raw: Variant = _mgr.take_packed_streams()
+	if typeof(raw) != TYPE_DICTIONARY:
+		push_warning("[BevyBridge] take_packed_streams 返回非字典，已拒绝")
+		return {}
+	var frame := raw as Dictionary
+	if frame.is_empty():
+		return {}
+	if not _validate_stream_frame(frame):
+		push_warning("[BevyBridge] 拒绝无效表现帧批次（字段/长度/偏移范围非法）")
+		return {}
+	var session := int(frame["session"])
+	if session != session_ticket:
+		if session_ticket > 0 and session < session_ticket:
+			push_warning("[BevyBridge] 拒绝旧会话表现帧 session=%d current=%d" % [
+				session, session_ticket])
+			return {}
+		_stream_pending = frame
+		return {}
+	return _accept_stream_frame(frame)
+
+## 停止 / 换会话时丢弃暂存帧与序号历史。
+func clear_stream_state() -> void:
+	_stream_session = 0
+	_stream_seq = -1
+	_stream_pending = {}
+
+func _accept_stream_frame(frame: Dictionary) -> Dictionary:
+	var session := int(frame["session"])
+	var seq := int(frame["seq"])
+	if session == _stream_session and seq <= _stream_seq:
+		push_warning("[BevyBridge] 拒绝非递增表现帧 seq=%d（session=%d last=%d）" % [
+			seq, session, _stream_seq])
+		return {}
+	_stream_session = session
+	_stream_seq = seq
+	return frame
+
+func _validate_stream_frame(frame: Dictionary) -> bool:
+	var raw_session: Variant = frame.get("session")
+	var raw_seq: Variant = frame.get("seq")
+	var raw_tick: Variant = frame.get("tick")
+	var raw_clock: Variant = frame.get("render_clock_ms")
+	var raw_timestep: Variant = frame.get("timestep_ms")
+	var raw_count: Variant = frame.get("command_count")
+	if typeof(raw_session) != TYPE_INT or int(raw_session) <= 0 \
+			or typeof(raw_seq) != TYPE_INT or int(raw_seq) < 0 \
+			or typeof(raw_tick) != TYPE_INT or int(raw_tick) < 0 \
+			or typeof(raw_clock) != TYPE_INT or int(raw_clock) < 0 \
+			or typeof(raw_timestep) != TYPE_FLOAT or not is_finite(float(raw_timestep)) \
+			or float(raw_timestep) < 0.0 \
+			or typeof(raw_count) != TYPE_INT or int(raw_count) < 0:
+		return false
+	var raw_kinds: Variant = frame.get("kinds")
+	var raw_ids: Variant = frame.get("entity_ids")
+	var raw_payload_kinds: Variant = frame.get("payload_kinds")
+	var raw_f32_offsets: Variant = frame.get("f32_offsets")
+	var raw_f32_counts: Variant = frame.get("f32_counts")
+	var raw_i32_offsets: Variant = frame.get("i32_offsets")
+	var raw_i32_counts: Variant = frame.get("i32_counts")
+	var raw_f32_pool: Variant = frame.get("f32_pool")
+	var raw_i32_pool: Variant = frame.get("i32_pool")
+	if typeof(raw_kinds) != TYPE_PACKED_INT32_ARRAY \
+			or typeof(raw_ids) != TYPE_PACKED_INT64_ARRAY \
+			or typeof(raw_payload_kinds) != TYPE_PACKED_INT32_ARRAY \
+			or typeof(raw_f32_offsets) != TYPE_PACKED_INT64_ARRAY \
+			or typeof(raw_f32_counts) != TYPE_PACKED_INT64_ARRAY \
+			or typeof(raw_i32_offsets) != TYPE_PACKED_INT64_ARRAY \
+			or typeof(raw_i32_counts) != TYPE_PACKED_INT64_ARRAY \
+			or typeof(raw_f32_pool) != TYPE_PACKED_FLOAT32_ARRAY \
+			or typeof(raw_i32_pool) != TYPE_PACKED_INT64_ARRAY:
+		return false
+	var count := int(raw_count)
+	var kinds: PackedInt32Array = raw_kinds
+	var entity_ids: PackedInt64Array = raw_ids
+	var payload_kinds: PackedInt32Array = raw_payload_kinds
+	var f32_offsets: PackedInt64Array = raw_f32_offsets
+	var f32_counts: PackedInt64Array = raw_f32_counts
+	var i32_offsets: PackedInt64Array = raw_i32_offsets
+	var i32_counts: PackedInt64Array = raw_i32_counts
+	var f32_pool: PackedFloat32Array = raw_f32_pool
+	var i32_pool: PackedInt64Array = raw_i32_pool
+	if kinds.size() != count or entity_ids.size() != count \
+			or payload_kinds.size() != count or f32_offsets.size() != count \
+			or f32_counts.size() != count or i32_offsets.size() != count \
+			or i32_counts.size() != count:
+		return false
+	var f32_pool_size := f32_pool.size()
+	var i32_pool_size := i32_pool.size()
+	for index in count:
+		var kind := int(kinds[index])
+		var payload_kind := int(payload_kinds[index])
+		var f32_off := int(f32_offsets[index])
+		var f32_cnt := int(f32_counts[index])
+		var i32_off := int(i32_offsets[index])
+		var i32_cnt := int(i32_counts[index])
+		if f32_off < 0 or f32_cnt < 0 or f32_off > f32_pool_size \
+				or f32_cnt > f32_pool_size - f32_off:
+			return false
+		if i32_off < 0 or i32_cnt < 0 or i32_off > i32_pool_size \
+				or i32_cnt > i32_pool_size - i32_off:
+			return false
+		match kind:
+			BevyEnums.Cmd.ATTACH, BevyEnums.Cmd.DETACH, BevyEnums.Cmd.DESPAWN:
+				if payload_kind != BevyEnums.PAYLOAD_NONE or f32_cnt != 0 or i32_cnt != 0:
+					return false
+			BevyEnums.Cmd.ADD, BevyEnums.Cmd.UPDATE:
+				if not BevyEnums.PAYLOAD_SCHEMA.has(payload_kind):
+					return false
+			BevyEnums.Cmd.REMOVE:
+				if not BevyEnums.PAYLOAD_SCHEMA.has(payload_kind) \
+						or f32_cnt != 0 or i32_cnt != 0:
+					return false
+			_:
+				return false
+	return true
 
 ## 独立字段帧通道：消费最新 { catalog, batch } 并原子替换授权目录与样本。
 ## 返回空字典 = 本 tick 无新帧且保留当前值；显式清空帧仍是非空字典并清空当前值。

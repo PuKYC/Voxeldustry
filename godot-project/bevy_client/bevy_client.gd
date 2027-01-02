@@ -560,7 +560,7 @@ func _process(_dt: float) -> void:
 	# 字段通道独立于表现帧：每帧都要消费，空字典保留当前授权值；清空帧清空。
 	_bridge.take_field_frame()
 
-	var frame := _bridge.take_frame()
+	var frame := _bridge.take_frame(_session_ticket)
 	if not frame.is_empty() and int(frame["command_count"]) > 0:
 		_tick = int(frame["tick"])
 		dispatcher.apply(frame)
@@ -668,6 +668,8 @@ func _on_bevy_stopped(exit_code: int, session: int) -> void:
 	input.set_session_ticket(0)
 	# 后端停止后不会再有 INPUTCAPS / 字段帧：先清空，再通知外部。
 	_reset_field_state()
+	if _bridge != null:
+		_bridge.clear_stream_state()
 	input_context.reset()
 	bevy_stopped.emit(exit_code, session)
 
