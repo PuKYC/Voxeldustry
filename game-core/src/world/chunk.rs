@@ -343,7 +343,8 @@ pub fn apply_residency_changes(
     for message in reached.read() {
         if message.level < Residency::Data
             || table.as_ref().is_some_and(|table| {
-                message.generation != table.partition_generation(message.body, message.key)
+                message.generation.is_none()
+                    || message.generation != table.partition_generation(message.body, message.key)
             })
         {
             continue;

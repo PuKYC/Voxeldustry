@@ -493,7 +493,10 @@ fn refresh_and_count(table: &mut ResidencyTable, stats: &mut ResidencyStats) {
             && slot.target() == Residency::None
             && slot.reached() == Residency::None
         {
-            prune.push(*key);
+            // 本步刚降到 None 时，流式层还要用该代次验证取消消息。
+            if slot.last_requested_tick() != tick {
+                prune.push(*key);
+            }
             continue;
         }
         if slot.target() == Residency::None

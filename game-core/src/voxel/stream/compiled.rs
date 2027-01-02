@@ -732,32 +732,23 @@ mod tests {
     }
 
     fn demote(app: &mut App, body: BodyKey, key: ChunkKey) {
-        let generation = app
+        if !app
             .world()
             .resource::<ResidencyTable>()
-            .partition_generation(body, key);
-        app.world_mut().write_message(ResidencyChanged {
-            body,
-            key,
-            from: Residency::Data,
-            to: Residency::None,
-            generation,
-        });
+            .is_requested(body, key)
+        {
+            upgrade(app, body, key);
+        }
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .pin(0, 0, body, key, Residency::None);
         fixed(app);
     }
 
     fn upgrade(app: &mut App, body: BodyKey, key: ChunkKey) {
-        let generation = app
-            .world()
-            .resource::<ResidencyTable>()
-            .partition_generation(body, key);
-        app.world_mut().write_message(ResidencyChanged {
-            body,
-            key,
-            from: Residency::None,
-            to: Residency::Data,
-            generation,
-        });
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .pin(0, 0, body, key, Residency::Data);
         fixed(app);
     }
 
@@ -1004,6 +995,38 @@ mod tests {
         assert_eq!(app.world().resource::<StreamStats>().generated, 0);
         assert_eq!(voxel_at(&app, entity, key), Some(4));
         assert!(will_unloads(&mut app).is_empty());
+    }
+
+    #[test]
+    fn cancellation_before_settlement_discards_staging_and_rejects_empty_ticket() {
+        let mut app = stream_app();
+        let (entity, body) = spawn_body(&mut app);
+        let key = ChunkKey::new(4, 0, 0);
+        app.world_mut().write_message(ResidencyChanged {
+            body,
+            key,
+            from: Residency::None,
+            to: Residency::Data,
+            generation: RequestGeneration::NONE,
+        });
+        fixed(&mut app);
+        assert_eq!(app.world().resource::<StreamStats>().staged, 0);
+        upgrade(&mut app, body, key);
+        assert_eq!(app.world().resource::<StreamStats>().staged, 1);
+        demote(&mut app, body, key);
+        assert_eq!(app.world().resource::<StreamStats>().staged, 0);
+        fixed(&mut app);
+        assert!(app
+            .world()
+            .resource::<ResidencyTable>()
+            .partition_generation(body, key)
+            .is_none());
+        assert!(!app
+            .world()
+            .get::<VoxVolume>(entity)
+            .unwrap()
+            .contains_chunk(&key));
+        assert!(drain_reached(&mut app).is_empty());
     }
 
     #[test]

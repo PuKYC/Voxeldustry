@@ -394,7 +394,7 @@ mod tests {
     use game_engine::body_key::BodyKey;
     use game_engine::identity::StableIdWorldExt;
     use game_engine::residency::{
-        BodyRef, ChunkAnchor, RequestGeneration, Residency, ResidencyChanged, ResidencyTable,
+        BodyRef, ChunkAnchor, PinRequests, RequestGeneration, Residency, ResidencyConfig,
     };
     use game_engine::save::{PersistPlugin, SavePlugin, SaveStore};
     use game_engine::snapshot::SnapshotSlotStore;
@@ -550,19 +550,9 @@ mod tests {
     }
 
     fn request_generated_chunk(app: &mut App, body: BodyKey, key: ChunkKey) {
-        let generation = app
-            .world()
-            .get_resource::<ResidencyTable>()
-            .map_or(RequestGeneration::NONE, |table| {
-                table.partition_generation(body, key)
-            });
-        app.world_mut().write_message(ResidencyChanged {
-            body,
-            key,
-            from: Residency::None,
-            to: Residency::Data,
-            generation,
-        });
+        app.world_mut()
+            .resource_mut::<PinRequests>()
+            .pin(0, 0, body, key, Residency::Data);
         for _ in 0..200 {
             app.world_mut().run_schedule(FixedUpdate);
             let (terrain, _) = only_terrain(app.world_mut());
@@ -634,17 +624,19 @@ mod tests {
     }
 
     fn save_pending_chunks(app: &mut App, body: BodyKey, keys: &[ChunkKey]) {
+        app.world_mut()
+            .resource_mut::<ResidencyConfig>()
+            .demote_grace_ticks = 0;
         for &key in keys {
             app.world_mut()
-                .resource_mut::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>()
-                .register(
-                    (body, key),
-                    PendingUnload {
-                        from: Residency::Data,
-                        generation: RequestGeneration::NONE,
-                    },
-                );
+                .resource_mut::<PinRequests>()
+                .pin(0, 0, body, key, Residency::None);
         }
+        app.world_mut().run_schedule(FixedUpdate);
+        let pending = app
+            .world()
+            .resource::<PendingUnloads<(BodyKey, ChunkKey), PendingUnload>>();
+        assert!(keys.iter().all(|&key| pending.contains_key(&(body, key))));
         app.world_mut().run_schedule(Last);
         assert!(
             app.world()

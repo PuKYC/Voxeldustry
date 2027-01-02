@@ -652,7 +652,7 @@ pub fn intake_residency_changes(
         let pair = (body, key);
         if let Some(table) = table.as_deref() {
             let current = table.partition_generation(body, key);
-            if generation != current {
+            if generation.is_none() || generation != current {
                 debug!(
                     "stream: 忽略过期的 ResidencyChanged({body:?}, {key:?})：消息代次 {generation:?} != 当前 {current:?}"
                 );
@@ -1076,6 +1076,11 @@ const NEIGHBOUR_OFFSETS: [IVec3; 26] = [
 /// 只要 `error!("{error}")` 一次，日志内容与原来一致。
 #[derive(Debug)]
 pub enum SettleError {
+    /// 暂存失去了对应的请求，禁止发布无票号的结果。
+    RequestMissing {
+        /// 被放弃的区块。
+        key: ChunkKey,
+    },
     /// 找不到 body 实体，没有容器可装。
     BodyMissing {
         /// 找不到实体的 body。
@@ -1118,6 +1123,7 @@ pub enum SettleError {
 impl std::fmt::Display for SettleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::RequestMissing { key } => write!(f, "stream: 暂存区块 {key:?} 缺少请求"),
             Self::BodyMissing { body, key } => {
                 write!(f, "stream: body {body:?} 找不到实体，放弃区块 {key:?}")
             }
@@ -1343,13 +1349,14 @@ fn settle_one(
         return Err(SettleError::VolumeMissing { entity, key });
     };
 
+    let wanted = ctx
+        .wanted
+        .get(&pair)
+        .copied()
+        .ok_or(SettleError::RequestMissing { key })?;
     let union = gather_neighbour_proposals(pair, proposals, staging, world, ctx)?;
     arbitrate_and_realize(key, &union, tree, world, ctx.interner)?;
 
-    let wanted = ctx.wanted.get(&pair).copied().unwrap_or(WantedChunk {
-        level: Residency::Data,
-        generation: RequestGeneration::NONE,
-    });
     let level = wanted.level;
     let owned = tree.take().expect("装容器之前树必须还在槽里");
     let raw = install_chunk(&mut volume, key, owned, ctx.interner, level);
