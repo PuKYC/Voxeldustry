@@ -343,6 +343,7 @@ func _test_bridge_field_channel() -> void:
 
 
 func _test_client_field_channel() -> void:
+	_client._on_bevy_started(1)
 	_manager.next_frame = {}
 	_manager.next_field_frame = _field_frame(
 		[_field_entry(1, "hunger_current"), _field_entry(2, "hunger_max")], 1, 7, 9,
@@ -381,9 +382,11 @@ func _test_client_field_channel() -> void:
 	_client._process(0.0)
 	_check(_client.field_values([ENTITY_ID], ["hunger_max"]).has(ENTITY_ID),
 		"field client: values present before stop")
-	_client._on_bevy_stopped(0)
+	_client._on_bevy_stopped(0, 1)
 	_check(_client.field_values([ENTITY_ID], ["hunger_max"]).is_empty(),
 		"field client: stop clears authorized values")
+	_check(_client.session_ticket() == 0 and _client.input.session_ticket() == 0,
+		"field client: stop clears the active session ticket")
 
 
 func _test_compiled_survival_mode() -> void:

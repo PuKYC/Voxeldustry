@@ -4,6 +4,7 @@ extends SceneTree
 
 const TOUCH_CONTROLS := preload("res://ui/touch/touch_controls.tscn")
 const SOURCE_ID := 23
+const SESSION_TICKET := 77
 const JOYSTICK_FINGER := 1
 
 class InputRecorder extends RefCounted:
@@ -18,9 +19,10 @@ class InputRecorder extends RefCounted:
 		return table
 
 	func submit_input_frame(held: PackedStringArray, pressed: PackedStringArray,
-			released: PackedStringArray, axis: Vector2, look: Vector2, clock: int, source: int) -> void:
+			released: PackedStringArray, axis: Vector2, look: Vector2, clock: int,
+			source: int, session: int) -> void:
 		last = {"held": held, "pressed": pressed, "released": released,
-			"move": axis, "look": look, "clock": clock, "source": source}
+			"move": axis, "look": look, "clock": clock, "source": source, "session": session}
 		count += 1
 
 
@@ -56,6 +58,7 @@ func _initialize() -> void:
 func _run() -> void:
 	UiState.reset()
 	_input.setup(_recorder, SOURCE_ID)
+	_input.set_session_ticket(SESSION_TICKET)
 	_bind_action("move_forward", KEY_UP)
 	var client := StubClient.new()
 	client.input = _input
@@ -64,6 +67,7 @@ func _run() -> void:
 	await _test_floating_joystick()
 	_test_virtual_owners()
 	_test_pulse()
+	_test_session_ticket()
 	_test_physical_context()
 	_test_physical_rearm_multiple_bindings()
 	_test_physical_taps_after_gate()
@@ -174,6 +178,32 @@ func _test_pulse() -> void:
 	_action("jump", false, false, false, "short virtual hold does not repeat")
 
 
+func _test_session_ticket() -> void:
+	var before := _recorder.count
+	_input.set_session_ticket(0)
+	_input.pulse_virtual_action(11, "jump")
+	_input.collect_and_submit()
+	_check(_recorder.count == before, "missing session ticket suppresses submission")
+	_input.set_session_ticket(-3)
+	_input.collect_and_submit()
+	_check(_recorder.count == before and _input.session_ticket() == 0,
+		"invalid session ticket is rejected without binding")
+	_input.set_session_ticket(SESSION_TICKET + 1)
+	_check(_input.session_ticket() == SESSION_TICKET + 1,
+		"valid session ticket binds BevyInput")
+	_input.pulse_virtual_action(11, "jump")
+	_sample()
+	_check(_recorder.last.session == SESSION_TICKET + 1,
+		"non-neutral frame carries the bound session ticket")
+	_action("jump", false, true, true, "frame before switch still carries its input")
+	_input.pulse_virtual_action(11, "interact")
+	_input.set_session_ticket(SESSION_TICKET)
+	_sample()
+	_check(_recorder.last.session == SESSION_TICKET,
+		"frame after switch carries the new session ticket")
+	_action("interact", false, false, false, "session switch discards queued input")
+
+
 func _test_physical_context() -> void:
 	var context := RemapContext.new()
 	_input.set_input_context(context)
@@ -270,6 +300,8 @@ func _test_focus_and_stop() -> void:
 	_input.pulse_virtual_action(11, "interact")
 	_input.set_gameplay_input_focused(false)
 	_sample()
+	_check(_recorder.last.session == SESSION_TICKET,
+		"focus-loss neutral frame carries the active session ticket")
 	_action("interact", false, false, false, "focus loss sends a neutral frame")
 	_input.pulse_virtual_action(12, "interact")
 	_input.set_gameplay_input_focused(true)
@@ -277,11 +309,15 @@ func _test_focus_and_stop() -> void:
 	_action("interact", false, false, false, "no tap while unfocused or replay on focus gain")
 	_input.pulse_virtual_action(11, "interact")
 	_input.set_gameplay_input_enabled(false)
+	_input.set_session_ticket(0)
 	var before := _recorder.count
 	_input.collect_and_submit()
 	_check(_recorder.count == before, "backend stopped: no input submitted")
+	_input.set_session_ticket(SESSION_TICKET)
 	_input.set_gameplay_input_enabled(true)
 	_sample()
+	_check(_recorder.last.session == SESSION_TICKET,
+		"restart binds the current session ticket")
 	_action("interact", false, false, false, "backend restart does not replay queued tap")
 
 

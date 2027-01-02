@@ -92,10 +92,10 @@ func _setup_ui() -> void:
 	add_child(_ui)
 
 
-func _on_bevy_error(code: String, message: String) -> void:
+func _on_bevy_error(code: String, message: String, _session: int) -> void:
 	push_error("[gameplay_test] Bevy 后端错误 [%s]：%s" % [code, message])
 
 
-func _on_bevy_stopped(exit_code: int) -> void:
+func _on_bevy_stopped(exit_code: int, _session: int) -> void:
 	if exit_code != 0:
 		push_warning("[gameplay_test] Bevy 后端已停止，exit_code=%d" % exit_code)

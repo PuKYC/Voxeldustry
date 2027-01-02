@@ -85,22 +85,22 @@ impl INode for BevyAppManager {
         // 信号回调若启动了新会话，新通道留到下一帧再读。
         let current = self.session.id();
         while self.session.id() == current {
-            let Some(payload) = self.session.poll() else {
+            let Some((session, payload)) = self.session.poll() else {
                 break;
             };
             match payload {
                 BevyLifecycleMsg::Started => {
                     self.input_seq = 0;
-                    self.emit_started();
+                    self.emit_started(session);
                 }
-                BevyLifecycleMsg::Paused => self.emit_paused(),
-                BevyLifecycleMsg::Resumed => self.emit_resumed(),
+                BevyLifecycleMsg::Paused => self.emit_paused(session),
+                BevyLifecycleMsg::Resumed => self.emit_resumed(session),
                 BevyLifecycleMsg::Error { code, message } => {
-                    self.emit_error(code, message);
+                    self.emit_error(code, message, session);
                 }
-                BevyLifecycleMsg::Custom(message) => self.emit_custom(message),
+                BevyLifecycleMsg::Custom(message) => self.emit_custom(message, session),
                 BevyLifecycleMsg::Stopped(exit_code) => {
-                    self.emit_stopped(exit_code);
+                    self.emit_stopped(exit_code, session);
                 }
             }
         }
@@ -160,23 +160,24 @@ game_core::world_save_constants!(register_save_constants);
 #[godot_api]
 impl BevyAppManager {
     #[signal]
-    fn bev_started();
+    fn bev_started(session: i64);
 
     #[signal]
-    fn bev_paused();
+    fn bev_paused(session: i64);
 
     #[signal]
-    fn bev_resumed();
+    fn bev_resumed(session: i64);
 
     #[signal]
-    fn bev_stopped(exit_code: i64);
+    fn bev_stopped(exit_code: i64, session: i64);
 
     /// 装配失败 / 后台 panic：`code` 是稳定错误码，`message` 是中文说明。
+    /// `session` 是产生该事件的具体会话票号（候选失败时不等于当前活动票号）。
     #[signal]
-    fn bev_error(code: GString, message: GString);
+    fn bev_error(code: GString, message: GString, session: i64);
 
     #[signal]
-    fn bev_custom(message: GString);
+    fn bev_custom(message: GString, session: i64);
 
     // ───────────────────────── 生命周期 ─────────────────────────
 
@@ -205,9 +206,12 @@ impl BevyAppManager {
         world_seed: i64,
     ) {
         let Ok(seed) = u64::try_from(world_seed) else {
+            // 同步拒绝也属于独立启动尝试，不能把错误归给正在运行的世界。
+            let session = self.session.issue_session_id();
             self.emit_error(
                 "compiled_survival.world_params".into(),
                 "世界种子必须是非负整数".to_string(),
+                session,
             );
             return;
         };
@@ -414,11 +418,13 @@ impl BevyAppManager {
     ///
     /// - `held` / `pressed` / `released`：语义动作**名**列表（不是物理键）；
     /// - `move_axis` / `look_delta`：原始 `f32`，量化在 `game-core`；
-    /// - `render_clock_ms`：Godot 渲染时钟，供 `game-core` 算插值 alpha。
+    /// - `render_clock_ms`：Godot 渲染时钟，供 `game-core` 算插值 alpha；
+    /// - `session`：调用方绑定的会话票号，必须等于当前活动会话且非零。
     ///
     /// 注意：`u64` 不能跨 gdext FFI，所以这里一律用 `i64`。
+    /// 无效/旧会话票号直接拒绝，不递增采集序号，也不写入输入暂存区。
     #[func]
-    // 参数个数是 GDScript 侧契约（`BevyClient.submit_input_frame` 一次批量提交
+    // 参数个数是 GDScript 侧契约（`BevyInput.collect_and_submit` 一次批量提交
     // 全部输入）；收成结构体会改变 Godot 绑定签名，故保留为单函数入口。
     #[allow(
         clippy::too_many_arguments,
@@ -433,8 +439,12 @@ impl BevyAppManager {
         look_delta: Vector2,
         render_clock_ms: i64,
         source_id: i64,
+        session: i64,
     ) {
-        let Some((bridge, tables)) = self.session.input() else {
+        let Ok(session) = u64::try_from(session) else {
+            return;
+        };
+        let Some((bridge, tables)) = self.session.input(session) else {
             return;
         };
 
@@ -910,36 +920,49 @@ impl BevyAppManager {
             .sanitized()
     }
 
-    fn emit_started(&mut self) {
-        let _ = self.base_mut().emit_signal("bev_started", &[]);
-    }
-
-    fn emit_paused(&mut self) {
-        let _ = self.base_mut().emit_signal("bev_paused", &[]);
-    }
-
-    fn emit_resumed(&mut self) {
-        let _ = self.base_mut().emit_signal("bev_resumed", &[]);
-    }
-
-    fn emit_stopped(&mut self, exit_code: i64) {
+    fn emit_started(&mut self, session: u64) {
         let _ = self
             .base_mut()
-            .emit_signal("bev_stopped", &[Variant::from(exit_code)]);
+            .emit_signal("bev_started", &[Variant::from(session as i64)]);
     }
 
-    fn emit_error(&mut self, code: String, message: String) {
+    fn emit_paused(&mut self, session: u64) {
+        let _ = self
+            .base_mut()
+            .emit_signal("bev_paused", &[Variant::from(session as i64)]);
+    }
+
+    fn emit_resumed(&mut self, session: u64) {
+        let _ = self
+            .base_mut()
+            .emit_signal("bev_resumed", &[Variant::from(session as i64)]);
+    }
+
+    fn emit_stopped(&mut self, exit_code: i64, session: u64) {
+        let _ = self.base_mut().emit_signal(
+            "bev_stopped",
+            &[Variant::from(exit_code), Variant::from(session as i64)],
+        );
+    }
+
+    fn emit_error(&mut self, code: String, message: String, session: u64) {
         let code = GString::from(code.as_str());
         let msg = GString::from(message.as_str());
-        let _ = self
-            .base_mut()
-            .emit_signal("bev_error", &[Variant::from(code), Variant::from(msg)]);
+        let _ = self.base_mut().emit_signal(
+            "bev_error",
+            &[
+                Variant::from(code),
+                Variant::from(msg),
+                Variant::from(session as i64),
+            ],
+        );
     }
 
-    fn emit_custom(&mut self, message: String) {
+    fn emit_custom(&mut self, message: String, session: u64) {
         let msg = GString::from(message.as_str());
-        let _ = self
-            .base_mut()
-            .emit_signal("bev_custom", &[Variant::from(msg)]);
+        let _ = self.base_mut().emit_signal(
+            "bev_custom",
+            &[Variant::from(msg), Variant::from(session as i64)],
+        );
     }
 }

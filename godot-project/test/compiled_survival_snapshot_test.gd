@@ -33,6 +33,7 @@ var _paused_count := 0
 var _stopped_codes: Array[int] = []
 var _error_code := ""
 var _error_message := ""
+var _error_session := 0
 
 
 func _initialize() -> void:
@@ -319,6 +320,8 @@ func _exercise_debug_rebuild_isolation() -> void:
 		_fail("BevyClient did not observe debug world startup")
 		_cleanup_debug_isolation()
 		return
+	var active_session: int = _client.session_ticket()
+	_check(active_session > 0, "BevyClient binds the debug world session ticket")
 	var initial_frame := await _wait_field_frame()
 	_validate_hunger_frame(initial_frame, "debug world")
 	_check(await _client.save_world(FORMAL_ISOLATION_SAVE_PATH) == ERR_INVALID_PARAMETER,
@@ -362,6 +365,11 @@ func _exercise_debug_rebuild_isolation() -> void:
 		"compile failure identifies source position: %s" % _error_message)
 	_check(_manager.is_bevy_running(),
 		"failed debug rebuild keeps current backend session alive")
+	_check(_client.session_ticket() == active_session,
+		"failed candidate keeps the active session ticket on the client")
+	_check(_error_session > active_session,
+		"failed candidate reports its own higher session ticket (%d > %d)" % [
+			_error_session, active_session])
 	_check(_read_file(FORMAL_ISOLATION_SAVE_PATH) == formal_marker,
 		"compile failure does not touch formal save")
 	var after_failure := await _capture_running_until_tick(debug_tick)
@@ -383,6 +391,15 @@ func _exercise_debug_rebuild_isolation() -> void:
 			_error_code, _error_message])
 		_cleanup_debug_isolation()
 		return
+	if not await _wait_client_ticket_above(_error_session):
+		_fail("BevyClient did not bind the replacement debug session ticket")
+		_cleanup_debug_isolation()
+		return
+	_check(_client.session_ticket() > _error_session,
+		"replacement session uses a new ticket instead of reusing the failed candidate")
+	var rebuilt_session: int = _client.session_ticket()
+	_check(rebuilt_session > active_session,
+		"replacement session advances beyond the previous active ticket")
 	var rebuilt_frame := await _wait_field_frame()
 	_validate_hunger_frame(rebuilt_frame, "rebuilt debug world")
 	_check(_manager.is_bevy_running(), "rebuilt debug world backend is running")
@@ -591,6 +608,14 @@ func _wait_client_started() -> bool:
 	return bool(_client.get("_backend_started"))
 
 
+func _wait_client_ticket_above(previous: int) -> bool:
+	var deadline := Time.get_ticks_msec() + FIELD_TIMEOUT_MS
+	while _client.session_ticket() <= previous and _error_code.is_empty() \
+			and Time.get_ticks_msec() < deadline:
+		await process_frame
+	return _client.session_ticket() > previous
+
+
 func _wait_field_frame() -> Dictionary:
 	var deadline := Time.get_ticks_msec() + FIELD_TIMEOUT_MS
 	while Time.get_ticks_msec() < deadline:
@@ -662,21 +687,22 @@ func _remove_save_at(path: String) -> void:
 		DirAccess.remove_absolute(chunks_absolute)
 
 
-func _on_started() -> void:
+func _on_started(_session: int) -> void:
 	_started_count += 1
 
 
-func _on_paused() -> void:
+func _on_paused(_session: int) -> void:
 	_paused_count += 1
 
 
-func _on_stopped(exit_code: int) -> void:
+func _on_stopped(exit_code: int, _session: int) -> void:
 	_stopped_codes.append(exit_code)
 
 
-func _on_error(code: String, message: String) -> void:
+func _on_error(code: String, message: String, session: int) -> void:
 	_error_code = code
 	_error_message = message
+	_error_session = session
 
 
 func _finish() -> void:

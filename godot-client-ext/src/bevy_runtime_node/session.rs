@@ -20,9 +20,11 @@ pub(super) struct BackendSession {
     accepting_input: bool,
     pub(super) objects: ObjectTablesHandle,
     candidate_objects: Option<ObjectTablesHandle>,
-    /// 每次启动 Bevy 后台时递增。
-    /// 用于过滤旧线程残留消息。
+    /// 当前活动会话票号（也用于过滤旧线程残留消息）。
     id: u64,
+    /// 最近一次发出的会话票号。候选失败或被替换时也不回退，
+    /// 防止新会话复用旧票号而接纳旧输入。
+    last_issued_id: u64,
 
     /// Godot -> Bevy 控制通道。
     to_bevy: Option<Sender<BevyControlMsg>>,
@@ -42,8 +44,10 @@ impl BackendSession {
         &self.tables
     }
 
-    pub(super) fn input(&self) -> Option<(&ClientBridge, &SessionTables)> {
-        self.accepting_input
+    /// 仅当票号对应当前活动会话且已可接收输入时返回通道；
+    /// 无效票号、旧会话票号和候选启动阶段一律拒绝。
+    pub(super) fn input(&self, session: u64) -> Option<(&ClientBridge, &SessionTables)> {
+        (session != 0 && session == self.id && self.accepting_input)
             .then_some((self.bridge.as_ref()?, &self.tables))
     }
 
@@ -59,6 +63,14 @@ impl BackendSession {
         self.worker.is_some()
     }
 
+    pub(super) fn issue_session_id(&mut self) -> u64 {
+        let last = self.last_issued_id.max(self.id);
+        assert!(last < i64::MAX as u64, "Godot 会话票号已耗尽");
+        let next = last + 1;
+        self.last_issued_id = next;
+        next
+    }
+
     /// 候选会话只有启动成功后才能替换当前会话。
     fn launch_candidate(
         &mut self,
@@ -72,14 +84,17 @@ impl BackendSession {
         ) -> JoinHandle<()>,
     ) {
         self.candidate.take();
+        let session = self.issue_session_id();
         let next = if self.is_running() {
             let mut candidate = Box::<Self>::default();
-            candidate.id = self.id;
+            candidate.id = session;
+            candidate.last_issued_id = session;
             self.candidate.insert(candidate).as_mut()
         } else {
+            self.id = session;
+            self.last_issued_id = session;
             self
         };
-        next.id = next.id.wrapping_add(1);
         let (ctrl_tx, ctrl_rx) = unbounded();
         let (life_tx, life_rx) = unbounded();
         let (tables_tx, tables_rx) = bounded(1);
@@ -124,12 +139,14 @@ impl BackendSession {
     }
 
     /// 仅取一条，先更新资源状态，再由节点发信号。
-    pub(super) fn poll(&mut self) -> Option<BevyLifecycleMsg> {
+    /// 返回 `(会话票号, 消息)`；候选失败时仍携带候选票号，当前活动会话不变。
+    pub(super) fn poll(&mut self) -> Option<(u64, BevyLifecycleMsg)> {
         if let Some(candidate) = &mut self.candidate {
-            if let Some(event) = candidate.poll_one() {
+            if let Some((session, event)) = candidate.poll_one() {
                 match &event {
                     BevyLifecycleMsg::Started => {
-                        let ready = self.candidate.take().unwrap();
+                        let mut ready = self.candidate.take().unwrap();
+                        ready.last_issued_id = self.last_issued_id.max(ready.last_issued_id);
                         *self = *ready;
                     }
                     BevyLifecycleMsg::Error { .. } | BevyLifecycleMsg::Stopped(_) => {
@@ -137,13 +154,13 @@ impl BackendSession {
                     }
                     _ => {}
                 }
-                return Some(event);
+                return Some((session, event));
             }
         }
         self.poll_one()
     }
 
-    fn poll_one(&mut self) -> Option<BevyLifecycleMsg> {
+    fn poll_one(&mut self) -> Option<(u64, BevyLifecycleMsg)> {
         let msg = self
             .from_bevy
             .as_ref()?
@@ -166,10 +183,13 @@ impl BackendSession {
                     if let Some(tx) = self.to_bevy.take() {
                         let _ = tx.send(BevyControlMsg::Shutdown);
                     }
-                    return Some(BevyLifecycleMsg::Error {
-                        code: "compiled_survival.session_tables".into(),
-                        message: format!("编译生存启动未发布{missing}，已停止后台"),
-                    });
+                    return Some((
+                        self.id,
+                        BevyLifecycleMsg::Error {
+                            code: "compiled_survival.session_tables".into(),
+                            message: format!("编译生存启动未发布{missing}，已停止后台"),
+                        },
+                    ));
                 }
                 self.tables = tables.expect("checked above");
                 self.objects = objects.expect("checked above");
@@ -179,7 +199,7 @@ impl BackendSession {
             BevyLifecycleMsg::Stopped(_) => self.finish(),
             _ => {}
         }
-        Some(msg.payload)
+        Some((self.id, msg.payload))
     }
 
     pub(super) fn request_save(&mut self) -> bool {
@@ -263,6 +283,7 @@ mod tests {
     fn candidate_failure_keeps_the_current_input_and_session() {
         let mut current = BackendSession::default();
         current.id = 7;
+        current.last_issued_id = 8;
         current.accepting_input = true;
         current.bridge = Some(ClientBridge::with_semantics(7, SemanticRegistry::new()));
         let (events, incoming) = unbounded();
@@ -281,14 +302,103 @@ mod tests {
             .unwrap();
         assert!(matches!(
             current.poll(),
-            Some(BevyLifecycleMsg::Error { .. })
+            Some((8, BevyLifecycleMsg::Error { .. }))
         ));
         assert!(current.candidate.is_none());
-        assert!(current.input().is_some());
+        assert!(current.input(7).is_some());
+        assert!(current.input(8).is_none());
         assert_eq!(current.id(), 7);
         current.request_shutdown();
-        assert!(current.input().is_none());
+        assert!(current.input(7).is_none());
         assert_eq!(current.id(), 7);
+    }
+
+    #[test]
+    fn failed_or_replaced_candidates_never_reuse_tickets() {
+        let mut current = BackendSession::default();
+        current.id = 7;
+        current.last_issued_id = 7;
+        current.accepting_input = true;
+        current.bridge = Some(ClientBridge::with_semantics(7, SemanticRegistry::new()));
+        current.worker = Some(thread::spawn(|| {}));
+
+        let mut failed_id = 0;
+        current.launch_candidate(
+            SemanticRegistry::new(),
+            |next, _control, life, _bridge, _tables| {
+                failed_id = next.id;
+                life.send(FromBevy {
+                    session: next.id,
+                    payload: BevyLifecycleMsg::Error {
+                        code: "compiled_survival.packages".into(),
+                        message: "bad package".into(),
+                    },
+                })
+                .unwrap();
+                thread::spawn(|| {})
+            },
+        );
+        assert!(matches!(
+            current.poll(),
+            Some((8, BevyLifecycleMsg::Error { .. }))
+        ));
+        assert_eq!(failed_id, 8);
+        assert_eq!(current.id(), 7);
+        assert!(current.input(7).is_some());
+
+        let mut started_id = 0;
+        current.launch_candidate(
+            SemanticRegistry::new(),
+            |next, _control, life, _bridge, tables| {
+                started_id = next.id;
+                next.candidate_objects = Some(ObjectTablesHandle::default());
+                tables.send(SessionTables::default()).unwrap();
+                life.send(FromBevy {
+                    session: next.id,
+                    payload: BevyLifecycleMsg::Started,
+                })
+                .unwrap();
+                thread::spawn(|| {})
+            },
+        );
+        assert!(matches!(
+            current.poll(),
+            Some((9, BevyLifecycleMsg::Started))
+        ));
+        assert_eq!(started_id, 9);
+        assert_ne!(started_id, failed_id);
+        assert_eq!(current.id(), 9);
+        assert!(current.input(9).is_some());
+        assert!(current.input(8).is_none());
+        assert!(current.input(7).is_none());
+
+        let mut next_id = 0;
+        current.launch_candidate(
+            SemanticRegistry::new(),
+            |next, _control, _life, _bridge, _tables| {
+                next_id = next.id;
+                thread::spawn(|| {})
+            },
+        );
+        assert_eq!(next_id, 10);
+        current.request_shutdown();
+    }
+
+    #[test]
+    fn input_requires_the_current_nonzero_ticket() {
+        let mut session = BackendSession::default();
+        session.id = 7;
+        session.accepting_input = true;
+        session.bridge = Some(ClientBridge::with_semantics(7, SemanticRegistry::new()));
+        assert!(session.input(7).is_some());
+        assert!(session.input(0).is_none());
+        assert!(session.input(6).is_none());
+        assert!(session.input(8).is_none());
+        session.accepting_input = false;
+        assert!(session.input(7).is_none());
+        session.accepting_input = true;
+        session.id = 0;
+        assert!(session.input(0).is_none());
     }
 
     #[test]
@@ -340,6 +450,7 @@ mod tests {
         });
         let mut session = BackendSession {
             id: 7,
+            last_issued_id: 7,
             candidate: None,
             save_reply: None,
             worker: Some(worker),
@@ -358,7 +469,10 @@ mod tests {
         assert!(session.is_running());
         session.shutdown_blocking();
         assert!(!session.is_running());
-        assert!(matches!(session.poll(), Some(BevyLifecycleMsg::Stopped(0))));
+        assert!(matches!(
+            session.poll(),
+            Some((7, BevyLifecycleMsg::Stopped(0)))
+        ));
         assert!(session.poll().is_none());
     }
 
@@ -367,6 +481,7 @@ mod tests {
         let (events, incoming) = unbounded();
         let mut session = BackendSession {
             id: 1,
+            last_issued_id: 1,
             candidate: None,
             save_reply: None,
             worker: Some(thread::spawn(|| {})),
@@ -394,7 +509,10 @@ mod tests {
                 payload: BevyLifecycleMsg::Stopped(1),
             })
             .unwrap();
-        assert!(matches!(session.poll(), Some(BevyLifecycleMsg::Stopped(1))));
+        assert!(matches!(
+            session.poll(),
+            Some((1, BevyLifecycleMsg::Stopped(1)))
+        ));
         assert!(!session.is_running());
         assert!(session.bridge().is_some());
         session.shutdown_blocking();
@@ -418,6 +536,7 @@ mod tests {
             .unwrap();
         let mut session = BackendSession {
             id: 3,
+            last_issued_id: 3,
             candidate: None,
             save_reply: None,
             worker: Some(thread::spawn(|| {})),
@@ -431,8 +550,11 @@ mod tests {
             objects: Default::default(),
             candidate_objects: None,
         };
-        assert!(matches!(session.poll(), Some(BevyLifecycleMsg::Started)));
-        assert!(session.input().is_some());
+        assert!(matches!(
+            session.poll(),
+            Some((3, BevyLifecycleMsg::Started))
+        ));
+        assert!(session.input(3).is_some());
         assert!(
             !session.objects.reload_enabled(),
             "必须复用后台回传的真实对象表句柄，不能伪造默认句柄"
@@ -468,6 +590,7 @@ mod tests {
             .unwrap();
         let mut session = BackendSession {
             id: 9,
+            last_issued_id: 9,
             candidate: None,
             save_reply: None,
             worker: Some(worker),
@@ -485,7 +608,7 @@ mod tests {
         assert!(
             matches!(
                 &event,
-                Some(BevyLifecycleMsg::Error { code, message })
+                Some((9, BevyLifecycleMsg::Error { code, message }))
                     if code == "compiled_survival.session_tables" && message.contains("动作表")
             ),
             "缺表必须显式报错：{event:?}"
@@ -496,7 +619,10 @@ mod tests {
                 .is_ok(),
             "缺表后必须请求后台停止"
         );
-        assert!(matches!(session.poll(), Some(BevyLifecycleMsg::Stopped(0))));
+        assert!(matches!(
+            session.poll(),
+            Some((9, BevyLifecycleMsg::Stopped(0)))
+        ));
         assert!(!session.is_running());
         drop((tables_tx, objects_tx));
     }

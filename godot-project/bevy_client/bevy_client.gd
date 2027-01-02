@@ -84,9 +84,11 @@ const DEBUG_SAVE_ROOT := "user://debug_worlds"
 signal entity_added(entity: EntityData)
 signal entity_state_changed(entity: EntityData)
 signal entity_removed(entity: EntityData, reason: int)
-signal bevy_started
-signal bevy_error(code: String, message: String)
-signal bevy_stopped(exit_code: int)
+## 活动会话启动成功；`session` 是本次会话票号，输入提交必须绑定同一票号。
+signal bevy_started(session: int)
+## 候选失败时 `session` 是候选票号，不等于当前活动会话票号。
+signal bevy_error(code: String, message: String, session: int)
+signal bevy_stopped(exit_code: int, session: int)
 ## 本地控制对象切换（来源：INPUTCAPS 载荷的 local / 实体变化）。
 signal controlled_entity_changed(entity: EntityData)
 ## 输入能力位变化（present = 能力组件并集，available = 当前可用位）。
@@ -119,6 +121,7 @@ var render_alpha: float = 1.0
 ## 最近一次后端错误（{code, message}）；后端停掉后仍保留。
 var last_error: Dictionary = {}
 var _backend_started := false
+var _session_ticket: int = 0
 var _input_configured := false
 ## 最近一次新建世界的参数，用于同种子/同内容包快速重建调试世界。
 var _last_new_world_options: Dictionary = {}
@@ -181,9 +184,6 @@ func _ready() -> void:
 	if _mgr.has_signal("bev_started"):
 		# 处理器会回调 manager；延后到 Rust process() 释放借用。
 		_mgr.bev_started.connect(_on_bevy_started, CONNECT_DEFERRED)
-	else:
-		_backend_started = true
-		_sync_gameplay_input_enabled()
 	if _mgr.has_signal("bev_error"):
 		_mgr.bev_error.connect(_on_bevy_error)
 	if _mgr.has_signal("bev_stopped"):
@@ -606,29 +606,42 @@ func _on_entity_released(e: EntityData, reason: int) -> void:
 	entity_removed.emit(e, reason)
 
 
+## 当前活动会话票号；0 表示没有活动会话。
+func session_ticket() -> int:
+	return _session_ticket
+
+
 ## 后端启动 = App 装配完成：此时 Rust 侧已发布全局动作表（含 mod 动作），
 ## 补注册一次，mod 动作才会进 Godot 的 InputMap。
-func _on_bevy_started() -> void:
+func _on_bevy_started(session: int) -> void:
+	if session <= 0 or session < _session_ticket:
+		return
 	# Started 延后执行：如果同一次 Rust 更新已经停止，不要重新收集输入。
 	if _mgr.has_method("is_bevy_running") and not _mgr.is_bevy_running():
 		return
 	# 新会话可能复用同一节点：先清掉上一会话的授权表现值。
 	_debug_rebuild_pending = false
 	_reset_field_state()
+	_session_ticket = session
+	input.set_session_ticket(session)
 	_backend_started = true
 	if enable_input:
 		input.refresh_actions()
 	_sync_gameplay_input_enabled()
-	bevy_started.emit()
+	bevy_started.emit(session)
 
 
-func _on_bevy_error(code: String, message: String) -> void:
-	# 候选装配失败时当前会话仍有效，保留其授权字段。
-	if not (_debug_rebuild_pending and _backend_started):
+func _on_bevy_error(code: String, message: String, session: int) -> void:
+	if session <= 0 or session < _session_ticket:
+		return
+	# 候选装配失败时当前会话仍有效，保留其授权字段；票号不同即可识别候选失败。
+	var candidate_failure := _backend_started and _session_ticket > 0 \
+		and session != _session_ticket
+	if not candidate_failure and not (_debug_rebuild_pending and _backend_started):
 		_reset_field_state()
 	_debug_rebuild_pending = false
 	last_error = {"code": code, "message": message}
-	bevy_error.emit(code, message)
+	bevy_error.emit(code, message, session)
 
 
 func _on_input_controlled_changed(e: EntityData) -> void:
@@ -643,14 +656,20 @@ func _on_input_look_changed(available: bool) -> void:
 	input_look_changed.emit(available)
 
 
-func _on_bevy_stopped(exit_code: int) -> void:
+func _on_bevy_stopped(exit_code: int, session: int) -> void:
+	if session <= 0:
+		return
+	if _session_ticket > 0 and session != _session_ticket:
+		return
 	_debug_rebuild_pending = false
 	_backend_started = false
+	_session_ticket = 0
 	input.set_gameplay_input_enabled(false)
+	input.set_session_ticket(0)
 	# 后端停止后不会再有 INPUTCAPS / 字段帧：先清空，再通知外部。
 	_reset_field_state()
 	input_context.reset()
-	bevy_stopped.emit(exit_code)
+	bevy_stopped.emit(exit_code, session)
 
 
 func _reset_field_state() -> void:

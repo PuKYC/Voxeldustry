@@ -89,12 +89,27 @@ var _focused := true
 var _physical_wait_release := {}
 var _mouse_look_accum := Vector2.ZERO
 var _virtual_look_accum := Vector2.ZERO
+## 当前绑定会话票号；0 表示尚未绑定或已停止，不能提交输入。
+var _session_ticket: int = 0
 
 
 func setup(manager, p_source_id: int = 1) -> void:
 	_manager = manager
 	source_id = p_source_id
 	_register_actions()
+
+
+## 绑定当前活动会话票号；切换/停止时清理旧输入，避免旧会话残留写入新世界。
+func set_session_ticket(ticket: int) -> void:
+	var next_ticket := ticket if ticket > 0 else 0
+	if next_ticket == _session_ticket:
+		return
+	_session_ticket = next_ticket
+	discard_gameplay_input()
+
+
+func session_ticket() -> int:
+	return _session_ticket
 
 
 ## 仅将物理键鼠 / 手柄输入按当前交互目标重映射；虚拟动作已经是语义动作。
@@ -156,7 +171,7 @@ func discard_gameplay_input() -> void:
 
 
 func _accepts_input() -> bool:
-	return _manager != null and _gameplay_enabled and _focused and UiState.accepts_gameplay_input()
+	return _manager != null and _session_ticket > 0 and _gameplay_enabled and _focused and UiState.accepts_gameplay_input()
 
 
 func _wait_for_physical_release() -> void:
@@ -223,6 +238,9 @@ func action_names() -> PackedStringArray:
 func collect_and_submit() -> void:
 	if _manager == null or not _gameplay_enabled:
 		return
+	if _session_ticket <= 0:
+		discard_gameplay_input()
+		return
 	if not UiState.accepts_gameplay_input():
 		discard_gameplay_input()
 		return
@@ -243,7 +261,8 @@ func collect_and_submit() -> void:
 		move,
 		look_delta,
 		Time.get_ticks_msec(),
-		source_id
+		source_id,
+		_session_ticket
 	)
 	for action in _pressed:
 		action_pressed.emit(action)

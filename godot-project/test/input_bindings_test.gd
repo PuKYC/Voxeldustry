@@ -773,6 +773,7 @@ func _test_bevy_input() -> void:
 	var manager := _StubInputManager.new()
 	var bevy_input := BevyInput.new()
 	bevy_input.setup(manager, 1)
+	bevy_input.set_session_ticket(9)
 	var stub := _StubClient.new()
 	stub.channels_override = CHANNELS
 	root.add_child(stub)
@@ -790,6 +791,7 @@ func _test_bevy_input() -> void:
 	bevy_input.collect_and_submit()
 	var frame: Dictionary = manager.frames.back() if not manager.frames.is_empty() else {}
 	_check(_array_has(frame.get("pressed", []), "attack"), "bevy_input：target=NONE 时提交 attack")
+	_check(int(frame.get("session", 0)) == 9, "bevy_input：提交携带绑定的会话票号")
 
 	# target=BLOCK：提交前把 attack 改报 break_block（held / pressed / released 一致）。
 	entity.set_component(BevyEnums.Payload.INTERACTION, { "action": 1, "enabled": true, "target": 2 })
@@ -960,7 +962,7 @@ class _StubInputManager:
 			{ "name": "place_block", "bit": 14 },
 		]
 
-	func submit_input_frame(held, pressed, released, move, look_delta, timestamp, source_id) -> void:
+	func submit_input_frame(held, pressed, released, move, look_delta, timestamp, source_id, session) -> void:
 		frames.append({
 			"held": held,
 			"pressed": pressed,
@@ -969,4 +971,5 @@ class _StubInputManager:
 			"look_delta": look_delta,
 			"timestamp": timestamp,
 			"source_id": source_id,
+			"session": session,
 		})

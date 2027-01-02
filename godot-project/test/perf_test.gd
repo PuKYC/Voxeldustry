@@ -38,12 +38,12 @@ func _ready() -> void:
 	_manager.start_bevy_perf_test(fixed_hz, runner_hz, entity_count)
 
 
-func _on_bev_started() -> void:
-	print("[perf_test] Bevy 已启动")
+func _on_bev_started(session: int) -> void:
+	print("[perf_test] Bevy 已启动：session=%d" % session)
 
 
-func _on_bev_stopped(exit_code: int) -> void:
-	print("[perf_test] Bevy 已停止：exit_code=%d" % exit_code)
+func _on_bev_stopped(exit_code: int, session: int) -> void:
+	print("[perf_test] Bevy 已停止：exit_code=%d session=%d" % [exit_code, session])
 
 
 func _process(_delta: float) -> void:

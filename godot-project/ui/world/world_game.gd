@@ -69,7 +69,7 @@ func _on_debug_launch_accepted(save_path: String) -> void:
 	_client.process_mode = Node.PROCESS_MODE_INHERIT
 
 
-func _on_bev_started() -> void:
+func _on_bev_started(_session: int) -> void:
 	if _starting:
 		_starting = false
 		if _starting_debug:
@@ -277,7 +277,7 @@ func _reset_pause_menu_actions() -> void:
 		_pause_menu.call(&"reset_world_list_button")
 
 
-func _on_error(code: String, message: String) -> void:
+func _on_error(code: String, message: String, _session: int) -> void:
 	var text := "[%s] %s" % [code, message]
 	if _starting:
 		_starting = false
@@ -296,7 +296,7 @@ func _on_error(code: String, message: String) -> void:
 		_launcher.start_failed(text)
 
 
-func _on_stopped(exit_code: int) -> void:
+func _on_stopped(exit_code: int, _session: int) -> void:
 	if _quitting:
 		get_tree().auto_accept_quit = true
 		get_tree().quit()

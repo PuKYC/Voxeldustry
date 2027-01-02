@@ -38,12 +38,12 @@ func _run() -> void:
 
 
 func _connect_lifecycle(manager: Node) -> void:
-	manager.connect("bev_started", func() -> void: _lifecycle.append("started"))
-	manager.connect("bev_paused", func() -> void: _lifecycle.append("paused"))
-	manager.connect("bev_resumed", func() -> void: _lifecycle.append("resumed"))
-	manager.connect("bev_error", func(code: String, message: String) -> void:
+	manager.connect("bev_started", func(_session: int) -> void: _lifecycle.append("started"))
+	manager.connect("bev_paused", func(_session: int) -> void: _lifecycle.append("paused"))
+	manager.connect("bev_resumed", func(_session: int) -> void: _lifecycle.append("resumed"))
+	manager.connect("bev_error", func(code: String, message: String, _session: int) -> void:
 		_backend_failure = "%s: %s" % [code, message])
-	manager.connect("bev_stopped", func(code: int) -> void:
+	manager.connect("bev_stopped", func(code: int, _session: int) -> void:
 		_backend_failure = "backend stopped (exit code %d)" % code if _backend_failure.is_empty() else _backend_failure)
 
 

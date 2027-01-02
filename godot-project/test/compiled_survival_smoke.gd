@@ -24,7 +24,9 @@ var _failures: Array[String] = []
 var _started := false
 var _error_code := ""
 var _error_message := ""
+var _started_sessions: Array[int] = []
 var _stop_codes: Array[int] = []
+var _stopped_sessions: Array[int] = []
 var _field_frame_note := "no field frame yet"
 
 
@@ -47,7 +49,7 @@ func run() -> void:
 	for method in [
 		"start_bevy_compiled_survival_with_options", "restore_bevy_compiled_survival",
 		"request_save_bytes", "take_save_bytes", "take_field_frame",
-		"take_packed_streams",
+		"take_packed_streams", "submit_input_frame", "presentation_diagnostics",
 		"get_action_table", "get_mod_payload_table",
 		"request_stop", "stop_bevy", "is_bevy_running",
 	]:
@@ -84,6 +86,25 @@ func run() -> void:
 		return
 	_check(true, "compiled survival emitted bev_started")
 	_check(_manager.is_bevy_running(), "backend is running after bev_started")
+	var first_session: int = _started_sessions.back()
+	_check(first_session > 0, "bev_started carries a nonzero session ticket")
+	var diagnostics: Dictionary = _manager.presentation_diagnostics()
+	_check(int(diagnostics.get("session", -1)) == first_session,
+		"presentation diagnostics reports the started session ticket")
+	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
+		Vector2.ZERO, Vector2.ZERO, 0, 1, 0)
+	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
+		Vector2.ZERO, Vector2.ZERO, 0, 1, first_session + 1)
+	var rejected: Dictionary = _manager.presentation_diagnostics()
+	_check(int(rejected.get("input_seq", -1)) == 0
+		and int(rejected.get("submitted_frames", -1)) == 0,
+		"invalid or mismatched input session ticket is rejected before intake")
+	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
+		Vector2.ZERO, Vector2.ZERO, 0, 1, first_session)
+	var accepted: Dictionary = _manager.presentation_diagnostics()
+	_check(int(accepted.get("input_seq", -1)) == 1
+		and int(accepted.get("submitted_frames", -1)) == 1,
+		"current session ticket submits exactly one input frame")
 
 	var actions: Array = _manager.get_action_table()
 	_check(_has_action(actions, "jump"),
@@ -107,6 +128,8 @@ func run() -> void:
 		_finish()
 		return
 	_check(_stop_codes == [0], "normal shutdown reports exit code 0: %s" % [_stop_codes])
+	_check(_stopped_sessions.back() == first_session,
+		"bev_stopped carries the active session ticket")
 	_check(not _manager.is_bevy_running(),
 		"backend thread is reclaimed after bev_stopped")
 
@@ -120,6 +143,7 @@ func run() -> void:
 	_error_code = ""
 	_error_message = ""
 	_stop_codes.clear()
+	_stopped_sessions.clear()
 	_manager.start_bevy_compiled_survival_with_options(
 		PackedStringArray(), SPECIFIED_WORLD_SEED)
 	if not await _wait_started():
@@ -128,6 +152,26 @@ func run() -> void:
 		_finish()
 		return
 	_check(true, "specified-seed compiled survival emitted bev_started")
+	var second_session: int = _started_sessions.back()
+	_check(second_session > first_session,
+		"restarted session receives a fresh ticket (%d -> %d)" % [
+			first_session, second_session])
+	var restarted: Dictionary = _manager.presentation_diagnostics()
+	_check(int(restarted.get("session", -1)) == second_session
+		and int(restarted.get("submitted_frames", -1)) == 0,
+		"restarted session diagnostics start with an empty input count")
+	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
+		Vector2.ZERO, Vector2.ZERO, 0, 1, first_session)
+	var old_ticket: Dictionary = _manager.presentation_diagnostics()
+	_check(int(old_ticket.get("input_seq", -1)) == 0
+		and int(old_ticket.get("submitted_frames", -1)) == 0,
+		"old session ticket cannot write into the new session")
+	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
+		Vector2.ZERO, Vector2.ZERO, 0, 1, second_session)
+	var new_ticket: Dictionary = _manager.presentation_diagnostics()
+	_check(int(new_ticket.get("input_seq", -1)) == 1
+		and int(new_ticket.get("submitted_frames", -1)) == 1,
+		"new session ticket submits to the new session")
 	_manager.request_stop()
 	if not await _wait_stopped():
 		_fail("specified-seed compiled survival did not emit bev_stopped within %d ms" %
@@ -136,6 +180,8 @@ func run() -> void:
 		return
 	_check(_stop_codes == [0],
 		"specified-seed shutdown reports exit code 0: %s" % [_stop_codes])
+	_check(_stopped_sessions.back() == second_session,
+		"specified-seed bev_stopped carries its session ticket")
 	_manager.stop_bevy()
 	_check(not _manager.is_bevy_running(),
 		"specified-seed blocking stop releases backend handles")
@@ -143,15 +189,17 @@ func run() -> void:
 	_finish()
 
 
-func _on_started() -> void:
+func _on_started(session: int) -> void:
 	_started = true
+	_started_sessions.append(session)
 
 
-func _on_stopped(exit_code: int) -> void:
+func _on_stopped(exit_code: int, session: int) -> void:
 	_stop_codes.append(exit_code)
+	_stopped_sessions.append(session)
 
 
-func _on_error(code: String, message: String) -> void:
+func _on_error(code: String, message: String, _session: int) -> void:
 	_error_code = code
 	_error_message = message
 	_fail("bev_error %s: %s" % [code, message])

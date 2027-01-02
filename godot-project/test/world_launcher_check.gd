@@ -73,7 +73,7 @@ class FakeClient extends Node:
 
 
 class FakeManager extends Node:
-	signal bev_started
+	signal bev_started(session: int)
 	var stops := 0
 	var stop_blocks := 0
 
@@ -690,7 +690,7 @@ func _check_world_game(base: String) -> void:
 	game.add_child(fake_launcher)
 	game._launcher = fake_launcher
 	game._on_launch_accepted("user://worlds/Error.save")
-	game._on_error("save.invalid", "bad snapshot")
+	game._on_error("save.invalid", "bad snapshot", 1)
 	check(not game._starting and not game._playing
 		and fake_launcher.failed_message.contains("save.invalid") and manager.stop_blocks == 0,
 		"start error returns to launcher without re-entering the manager during its signal")
@@ -753,7 +753,7 @@ func _check_world_game(base: String) -> void:
 	check(client.rebuild_calls == 1 and game._rebuilding,
 		"quick rebuild requests candidate world without saving current progress")
 	game._on_error("compiled_survival.packages",
-		"编译生存装配失败：lab/data/components.jsonc:$: line 4 column 5: 解析失败")
+		"编译生存装配失败：lab/data/components.jsonc:$: line 4 column 5: 解析失败", 1)
 	check(game._playing and not game._rebuilding and manager.stops == 0
 		and client.saves.is_empty() and game._save_path == debug_path,
 		"rebuild compile failure keeps current debug session and save path")
@@ -765,7 +765,7 @@ func _check_world_game(base: String) -> void:
 		"rebuild failure does not use destructive runtime failure dialog")
 	game._dismiss_rebuild_dialog()
 	game._on_rebuild_debug_requested()
-	game._on_bev_started()
+	game._on_bev_started(1)
 	check(game._playing and not game._rebuilding and game._debug_world
 		and game._save_path == debug_path and manager.stops == 0 and client.saves.is_empty(),
 		"rebuild success keeps debug slot without writing formal save")
