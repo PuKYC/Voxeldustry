@@ -111,13 +111,13 @@ impl INode for BevyAppManager {
     }
 }
 
-const fn save_limit(value: usize) -> i64 {
+const fn protocol_limit(value: usize) -> i64 {
     assert!(value > 0 && value <= i64::MAX as usize);
     value as i64
 }
 
 // Godot 类常量仅支持整数。新增类型必须显式定义无损转换。
-macro_rules! save_constant {
+macro_rules! protocol_constant {
     ([u8; 8], $value:expr) => {
         i64::from_le_bytes($value)
     };
@@ -125,26 +125,29 @@ macro_rules! save_constant {
         $value as i64
     };
     (usize, $value:expr) => {
-        save_limit($value)
+        protocol_limit($value)
     };
 }
 
-macro_rules! register_save_constants {
-    ($($name:ident: $ty:tt = $value:expr;)*) => {
+use game_core::bevy_backend::compiled_survival::packet as save_protocol;
+use game_core::input::protocol as input_protocol;
+
+macro_rules! register_protocol_constants {
+    ($module:ident, $test:ident, $($name:ident: $ty:tt = $value:expr;)*) => {
         #[godot_api(secondary)]
         impl BevyAppManager {
             $(
                 #[constant]
-                const $name: i64 = save_constant!($ty, game_core::bevy_backend::compiled_survival::packet::$name);
+                const $name: i64 = protocol_constant!($ty, $module::$name);
             )*
         }
 
         #[test]
-        fn save_constants_round_trip() {
+        fn $test() {
             $(
-                let original = game_core::bevy_backend::compiled_survival::packet::$name;
+                let original = $module::$name;
                 let exported = BevyAppManager::$name;
-                register_save_constants!(@check $ty, exported, original);
+                register_protocol_constants!(@check $ty, exported, original);
             )*
         }
     };
@@ -155,7 +158,19 @@ macro_rules! register_save_constants {
         assert_eq!(<$ty>::try_from($exported), Ok($original));
     };
 }
+macro_rules! register_save_constants {
+    ($($items:tt)*) => {
+        register_protocol_constants!(save_protocol, save_constants_round_trip, $($items)*);
+    };
+}
 game_core::world_save_constants!(register_save_constants);
+
+macro_rules! register_input_constants {
+    ($($items:tt)*) => {
+        register_protocol_constants!(input_protocol, input_constants_round_trip, $($items)*);
+    };
+}
+game_core::godot_input_constants!(register_input_constants);
 
 #[godot_api]
 impl BevyAppManager {
@@ -385,11 +400,11 @@ impl BevyAppManager {
 
     // ───────────────────── 输入通道（Godot → game-core） ─────────────────────
 
-    /// 拉取动作表：`Array[{ name, bit, channel? }]`（按键由 Godot 侧配置）。
+    /// 拉取动作表：`Array[{ name, id, bit, channel? }]`（按键由 Godot 侧配置）。
     ///
-    /// 名字与通道位的唯一真相源是本次装配解析出的会话动作表
-    /// （本会话的核心动作 + mod 动作）；
-    /// 世界加载完成后要重新拉一次，mod 动作才会进 Godot 的 `InputMap`。
+    /// 名字、稳定 `ActionId` 与通道位的唯一真相源是本次装配解析出的会话动作表
+    /// （本会话的核心动作 + mod 动作）；Godot 编码输入帧时按 `id` 提交动作。
+    /// 世界加载完成后要重新拉一次，mod 动作才会进 Godot 的 `InputMap` 与动作 ID 表。
     #[func]
     fn get_action_table(&self) -> Array<VarDictionary> {
         presentation_bridge::action_table_to_variant(self.session.tables())
@@ -414,63 +429,28 @@ impl BevyAppManager {
         presentation_bridge::input_channels_to_variant()
     }
 
-    /// 每帧一次批量提交（避免 N 次跨 FFI）。
+    /// 每帧一次提交单帧 `PackedByteArray`（格式与布局唯一来源：`game_core::input::protocol`）。
     ///
-    /// - `held` / `pressed` / `released`：语义动作**名**列表（不是物理键）；
-    /// - `move_axis` / `look_delta`：原始 `f32`，量化在 `game-core`；
-    /// - `render_clock_ms`：Godot 渲染时钟，供 `game-core` 算插值 alpha；
-    /// - `session`：调用方绑定的会话票号，必须等于当前活动会话且非零。
-    ///
-    /// 注意：`u64` 不能跨 gdext FFI，所以这里一律用 `i64`。
-    /// 无效/旧会话票号直接拒绝，不递增采集序号，也不写入输入暂存区。
+    /// 帧内包含会话票号、source、渲染时钟、原始轴值和会话动作 ID 列表；
+    /// 这里只在严格解码成功后递增采集序号、提交到输入暂存区并更新时钟。
+    /// 畸形报文、未知/重复动作 ID、非当前会话票号等整批拒绝，不产生任何副作用。
     #[func]
-    // 参数个数是 GDScript 侧契约（`BevyInput.collect_and_submit` 一次批量提交
-    // 全部输入）；收成结构体会改变 Godot 绑定签名，故保留为单函数入口。
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Godot #[func] 绑定签名，参数个数是对 GDScript 的公开契约"
-    )]
-    fn submit_input_frame(
-        &mut self,
-        held: PackedStringArray,
-        pressed: PackedStringArray,
-        released: PackedStringArray,
-        move_axis: Vector2,
-        look_delta: Vector2,
-        render_clock_ms: i64,
-        source_id: i64,
-        session: i64,
-    ) {
-        let Ok(session) = u64::try_from(session) else {
+    fn submit_input_frame(&mut self, packet: PackedByteArray) {
+        let expected_session = self.session.id();
+        let Some((bridge, tables)) = self.session.input(expected_session) else {
             return;
         };
-        let Some((bridge, tables)) = self.session.input(session) else {
+        let next_seq = self.input_seq.wrapping_add(1);
+        let Ok(decoded) = game_core::input::decode_input_frame(
+            packet.as_slice(),
+            expected_session,
+            tables.actions(),
+            next_seq,
+        ) else {
             return;
         };
-
-        self.input_seq = self.input_seq.wrapping_add(1);
-
-        let (frame, unknown) = presentation_bridge::build_raw_input_frame(
-            tables,
-            &held,
-            &pressed,
-            &released,
-            move_axis,
-            look_delta,
-            u64::try_from(render_clock_ms).unwrap_or(0),
-            self.input_seq,
-        );
-
-        if !unknown.is_empty() {
-            // 前向兼容：老客户端遇到新动作名只警告，不崩。
-            godot_warn!("[BevyAppManager] 未知动作名（已忽略）：{unknown:?}");
-        }
-
-        bridge.submit_input_frame(
-            presentation_bridge::source_id_from_i64(source_id),
-            frame,
-            unknown.len(),
-        );
+        self.input_seq = next_seq;
+        bridge.submit_input_frame(decoded.source, decoded.frame, 0);
     }
 
     // ───────────────────── 表现通道（game-core → Godot） ─────────────────────

@@ -39,7 +39,7 @@ const MOUSE_BY_BINDING := {
 ## 输入绑定层（槽位 / 提示 / 上下文重映射）。用 preload 避免依赖全局类名缓存。
 const INPUT_BINDINGS := preload("res://ui/input/input_bindings.gd")
 
-## 动作名 -> 首次注册时的默认绑定令牌（game-core 的动作表只有 name / bit）。
+## 动作名 -> 首次注册时的默认绑定令牌。
 ## 表里没有的动作（例如 mod 新增）只注册动作名，请在编辑器里手动绑定。
 const DEFAULT_BINDING_BY_ACTION := {
 	"move_forward": "W",
@@ -62,6 +62,23 @@ const DEFAULT_BINDING_BY_ACTION := {
 const EDGE_PRESS := 1
 const EDGE_RELEASE := 2
 
+## 输入帧布局的唯一来源是扩展注册的 BevyAppManager 原生整数常量。
+const INPUT_CONTRACT_CLASS := &"BevyAppManager"
+const INPUT_CONTRACT_CONSTANTS := [
+	&"INPUT_FRAME_MAGIC", &"INPUT_FRAME_VERSION", &"INPUT_FRAME_HEADER_LEN",
+	&"INPUT_FRAME_PAYLOAD_OFFSET", &"INPUT_FRAME_COUNT_LEN",
+	&"INPUT_FRAME_ACTION_ID_LEN", &"INPUT_FRAME_MAX_ACTIONS_PER_LIST",
+	&"INPUT_FRAME_MAX_ACTION_IDS", &"INPUT_FRAME_MAX_BYTES",
+	&"INPUT_FRAME_OFFSET_VERSION", &"INPUT_FRAME_OFFSET_LENGTH",
+	&"INPUT_FRAME_OFFSET_SESSION", &"INPUT_FRAME_OFFSET_SOURCE",
+	&"INPUT_FRAME_OFFSET_RENDER_CLOCK_MS",
+	&"INPUT_FRAME_OFFSET_MOVE_X", &"INPUT_FRAME_OFFSET_MOVE_Y",
+	&"INPUT_FRAME_OFFSET_LOOK_X", &"INPUT_FRAME_OFFSET_LOOK_Y",
+	&"INPUT_FRAME_OFFSET_HELD_COUNT", &"INPUT_FRAME_OFFSET_PRESSED_COUNT",
+	&"INPUT_FRAME_OFFSET_RELEASED_COUNT",
+]
+const MAX_ACTION_ID := 0xFFFFFFFF
+
 ## 本帧原始轴值（死区/曲线在 game-core，Godot 传原始值）。
 var move: Vector2 = Vector2.ZERO
 ## 本帧累计的视角像素位移。
@@ -74,6 +91,8 @@ var _manager = null
 ## 输入能力上下文（BevyClient 在 input_context 就绪后注入）。
 var _input_context = null
 var _action_names := PackedStringArray()
+var _action_ids: Dictionary[String, int] = {}
+var _contract_ready := false
 var _held := {}
 var _pressed := {}
 var _released := {}
@@ -105,6 +124,8 @@ func set_session_ticket(ticket: int) -> void:
 	if next_ticket == _session_ticket:
 		return
 	_session_ticket = next_ticket
+	if _session_ticket > 0 and _manager != null:
+		_register_actions()
 	discard_gameplay_input()
 
 
@@ -254,20 +275,78 @@ func collect_and_submit() -> void:
 		_virtual_pulses.clear()
 		_physical_edges.clear()
 	# 失焦时提交中性状态，避免后端继续使用最后一次移动/持有采样。
-	_manager.submit_input_frame(
-		PackedStringArray(_held.keys()),
-		PackedStringArray(_pressed.keys()),
-		PackedStringArray(_released.keys()),
-		move,
-		look_delta,
-		Time.get_ticks_msec(),
-		source_id,
-		_session_ticket
-	)
+	var packet := _encode_input_frame()
+	if packet.is_empty():
+		return
+	_manager.submit_input_frame(packet)
 	for action in _pressed:
 		action_pressed.emit(action)
 	for action in _released:
 		action_released.emit(action)
+
+
+func _encode_input_frame() -> PackedByteArray:
+	if not _contract_ready:
+		return PackedByteArray()
+	var max_actions := _input_constant(&"INPUT_FRAME_MAX_ACTIONS_PER_LIST")
+	var held_ids := _encode_action_ids(_held)
+	var pressed_ids := _encode_action_ids(_pressed)
+	var released_ids := _encode_action_ids(_released)
+	if held_ids.size() > max_actions or pressed_ids.size() > max_actions \
+			or released_ids.size() > max_actions:
+		return PackedByteArray()
+	var action_id_len := _input_constant(&"INPUT_FRAME_ACTION_ID_LEN")
+	var header_len := _input_constant(&"INPUT_FRAME_HEADER_LEN")
+	var payload_offset := _input_constant(&"INPUT_FRAME_PAYLOAD_OFFSET")
+	var total_len := header_len + action_id_len * (
+		held_ids.size() + pressed_ids.size() + released_ids.size())
+	if total_len > _input_constant(&"INPUT_FRAME_MAX_BYTES"):
+		return PackedByteArray()
+	var packet := PackedByteArray()
+	packet.resize(total_len)
+	packet.encode_s64(0, _input_constant(&"INPUT_FRAME_MAGIC"))
+	packet.encode_u16(_input_constant(&"INPUT_FRAME_OFFSET_VERSION"),
+		_input_constant(&"INPUT_FRAME_VERSION"))
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_LENGTH"), total_len)
+	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_SESSION"), _session_ticket)
+	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_SOURCE"), source_id)
+	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_RENDER_CLOCK_MS"),
+		Time.get_ticks_msec())
+	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_MOVE_X"), move.x)
+	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_MOVE_Y"), move.y)
+	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_LOOK_X"), look_delta.x)
+	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_LOOK_Y"), look_delta.y)
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_HELD_COUNT"), held_ids.size())
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_PRESSED_COUNT"), pressed_ids.size())
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_RELEASED_COUNT"), released_ids.size())
+	var offset := payload_offset
+	for ids in [held_ids, pressed_ids, released_ids]:
+		for action_id in ids:
+			packet.encode_u32(offset, action_id)
+			offset += action_id_len
+	return packet
+
+
+func _encode_action_ids(actions: Dictionary) -> Array[int]:
+	var out: Array[int] = []
+	for action in _action_names:
+		if not actions.has(action) or not _action_ids.has(action):
+			continue
+		out.append(int(_action_ids[action]))
+	return out
+
+
+func _input_contract_available() -> bool:
+	if not ClassDB.class_exists(INPUT_CONTRACT_CLASS):
+		return false
+	for name in INPUT_CONTRACT_CONSTANTS:
+		if not ClassDB.class_has_integer_constant(INPUT_CONTRACT_CLASS, name):
+			return false
+	return true
+
+
+func _input_constant(name: StringName) -> int:
+	return ClassDB.class_get_integer_constant(INPUT_CONTRACT_CLASS, name)
 
 
 func _collect_actions() -> void:
@@ -369,13 +448,21 @@ func _remap(actions: Array) -> Array:
 	return INPUT_BINDINGS.remap_actions(actions, layout, channels, states, target_kind)
 
 
-## 用 game-core 的动作表注册 / 校验 InputMap（已存在的动作不覆盖，尊重改键）。
+## 用 game-core 的动作表注册 / 校验 InputMap，并刷新会话 ActionId 映射
+## （已存在的动作不覆盖，尊重改键）。
 func _register_actions() -> void:
+	_contract_ready = _input_contract_available()
 	var table: Array = _manager.get_action_table()
 	_action_names.clear()
+	_action_ids.clear()
 	for row in table:
 		var action_name: String = row["name"]
+		var action_id := int(row.get("id", 0))
+		if action_id <= 0 or action_id > MAX_ACTION_ID:
+			push_warning("[BevyInput] 动作「%s」缺少有效会话 action ID" % action_name)
+			continue
 		_action_names.append(action_name)
+		_action_ids[action_name] = action_id
 		if InputMap.has_action(action_name):
 			continue
 		InputMap.add_action(action_name)
@@ -394,7 +481,8 @@ func _register_actions() -> void:
 
 
 ## 后端启动后补拉一次动作表：`setup()` 跑在 Bevy 启动之前，那时只有核心表；
-## mod 动作要等 App 装配完成、全局表发布后才可见。幂等：已存在的动作不覆盖。
+## mod 动作要等 App 装配完成、全局表发布后才可见。同步刷新动作名与稳定 ActionId；
+## 幂等：已存在的动作不覆盖绑定。
 func refresh_actions() -> void:
 	if _manager == null:
 		return

@@ -944,32 +944,78 @@ class _StubClient:
 			callback.call(entity)
 
 
-## 输入提交替身：记录 submit_input_frame 的参数。
+## 输入提交替身：解码单帧 PackedByteArray 并记录语义字段。
 class _StubInputManager:
 	extends RefCounted
+
+	const ACTIONS: Array = [
+		{ "name": "move_forward", "id": 1, "bit": 0 },
+		{ "name": "move_back", "id": 2, "bit": 1 },
+		{ "name": "move_left", "id": 3, "bit": 2 },
+		{ "name": "move_right", "id": 4, "bit": 3 },
+		{ "name": "jump", "id": 5, "bit": 4 },
+		{ "name": "attack", "id": 9, "bit": 8 },
+		{ "name": "break_block", "id": 10, "bit": 9 },
+		{ "name": "place_block", "id": 15, "bit": 14 },
+	]
 
 	var frames: Array = []
 
 	func get_action_table() -> Array:
-		return [
-			{ "name": "move_forward", "bit": 0 },
-			{ "name": "move_back", "bit": 1 },
-			{ "name": "move_left", "bit": 2 },
-			{ "name": "move_right", "bit": 3 },
-			{ "name": "jump", "bit": 4 },
-			{ "name": "attack", "bit": 8 },
-			{ "name": "break_block", "bit": 9 },
-			{ "name": "place_block", "bit": 14 },
-		]
+		return ACTIONS
 
-	func submit_input_frame(held, pressed, released, move, look_delta, timestamp, source_id, session) -> void:
+	func submit_input_frame(packet: PackedByteArray) -> void:
+		if not _valid_packet(packet):
+			frames.append({})
+			return
+		var id_len := _const(&"INPUT_FRAME_ACTION_ID_LEN")
+		var offset := _const(&"INPUT_FRAME_PAYLOAD_OFFSET")
+		var names := _action_names_by_id()
+		var held := _decode_actions(packet, offset, packet.decode_u32(
+			_const(&"INPUT_FRAME_OFFSET_HELD_COUNT")), id_len, names)
+		offset += held.size() * id_len
+		var pressed := _decode_actions(packet, offset, packet.decode_u32(
+			_const(&"INPUT_FRAME_OFFSET_PRESSED_COUNT")), id_len, names)
+		offset += pressed.size() * id_len
+		var released := _decode_actions(packet, offset, packet.decode_u32(
+			_const(&"INPUT_FRAME_OFFSET_RELEASED_COUNT")), id_len, names)
 		frames.append({
 			"held": held,
 			"pressed": pressed,
 			"released": released,
-			"move": move,
-			"look_delta": look_delta,
-			"timestamp": timestamp,
-			"source_id": source_id,
-			"session": session,
+			"move": Vector2(
+				packet.decode_float(_const(&"INPUT_FRAME_OFFSET_MOVE_X")),
+				packet.decode_float(_const(&"INPUT_FRAME_OFFSET_MOVE_Y"))),
+			"look_delta": Vector2(
+				packet.decode_float(_const(&"INPUT_FRAME_OFFSET_LOOK_X")),
+				packet.decode_float(_const(&"INPUT_FRAME_OFFSET_LOOK_Y"))),
+			"timestamp": packet.decode_s64(_const(&"INPUT_FRAME_OFFSET_RENDER_CLOCK_MS")),
+			"source_id": packet.decode_s64(_const(&"INPUT_FRAME_OFFSET_SOURCE")),
+			"session": packet.decode_s64(_const(&"INPUT_FRAME_OFFSET_SESSION")),
 		})
+
+	func _valid_packet(packet: PackedByteArray) -> bool:
+		var header_len := _const(&"INPUT_FRAME_HEADER_LEN")
+		return packet.size() >= header_len \
+			and packet.size() <= _const(&"INPUT_FRAME_MAX_BYTES") \
+			and packet.decode_s64(0) == _const(&"INPUT_FRAME_MAGIC") \
+			and packet.decode_u16(_const(&"INPUT_FRAME_OFFSET_VERSION")) \
+				== _const(&"INPUT_FRAME_VERSION") \
+			and packet.decode_u32(_const(&"INPUT_FRAME_OFFSET_LENGTH")) == packet.size()
+
+	func _const(name: StringName) -> int:
+		return ClassDB.class_get_integer_constant(&"BevyAppManager", name)
+
+	func _action_names_by_id() -> Dictionary:
+		var out := {}
+		for row in ACTIONS:
+			out[int(row["id"])] = String(row["name"])
+		return out
+
+	func _decode_actions(packet: PackedByteArray, offset: int, count: int,
+			id_len: int, names: Dictionary) -> PackedStringArray:
+		var out := PackedStringArray()
+		for index in count:
+			var action_id := int(packet.decode_u32(offset + index * id_len))
+			out.append(String(names.get(action_id, "")))
+		return out

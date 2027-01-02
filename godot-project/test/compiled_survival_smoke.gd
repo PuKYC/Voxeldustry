@@ -92,16 +92,13 @@ func run() -> void:
 	var diagnostics: Dictionary = _manager.presentation_diagnostics()
 	_check(int(diagnostics.get("session", -1)) == first_session,
 		"presentation diagnostics reports the started session ticket")
-	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
-		Vector2.ZERO, Vector2.ZERO, 0, 1, 0)
-	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
-		Vector2.ZERO, Vector2.ZERO, 0, 1, first_session + 1)
+	_manager.submit_input_frame(_input_packet(0))
+	_manager.submit_input_frame(_input_packet(first_session + 1))
 	var rejected: Dictionary = _manager.presentation_diagnostics()
 	_check(int(rejected.get("input_seq", -1)) == 0
 		and int(rejected.get("submitted_frames", -1)) == 0,
 		"invalid or mismatched input session ticket is rejected before intake")
-	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
-		Vector2.ZERO, Vector2.ZERO, 0, 1, first_session)
+	_manager.submit_input_frame(_input_packet(first_session))
 	var accepted: Dictionary = _manager.presentation_diagnostics()
 	_check(int(accepted.get("input_seq", -1)) == 1
 		and int(accepted.get("submitted_frames", -1)) == 1,
@@ -109,7 +106,7 @@ func run() -> void:
 
 	var actions: Array = _manager.get_action_table()
 	_check(_has_action(actions, "jump"),
-		"session action table exposes core jump action with a nonzero bit")
+		"session action table exposes core jump action with a nonzero id and bit")
 	_check(_manager.get_mod_payload_table() is Array,
 		"session mod payload table is an array")
 
@@ -163,14 +160,12 @@ func run() -> void:
 	_check(int(restarted.get("session", -1)) == second_session
 		and int(restarted.get("submitted_frames", -1)) == 0,
 		"restarted session diagnostics start with an empty input count")
-	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
-		Vector2.ZERO, Vector2.ZERO, 0, 1, first_session)
+	_manager.submit_input_frame(_input_packet(first_session))
 	var old_ticket: Dictionary = _manager.presentation_diagnostics()
 	_check(int(old_ticket.get("input_seq", -1)) == 0
 		and int(old_ticket.get("submitted_frames", -1)) == 0,
 		"old session ticket cannot write into the new session")
-	_manager.submit_input_frame(PackedStringArray(), PackedStringArray(), PackedStringArray(),
-		Vector2.ZERO, Vector2.ZERO, 0, 1, second_session)
+	_manager.submit_input_frame(_input_packet(second_session))
 	var new_ticket: Dictionary = _manager.presentation_diagnostics()
 	_check(int(new_ticket.get("input_seq", -1)) == 1
 		and int(new_ticket.get("submitted_frames", -1)) == 1,
@@ -346,9 +341,34 @@ func _has_action(actions: Array, action_name: String) -> bool:
 			continue
 		var row := raw as Dictionary
 		if String(row.get("name", "")) == action_name \
-				and int(row.get("bit", 0)) > 0:
+				and int(row.get("id", 0)) > 0 and int(row.get("bit", 0)) > 0:
 			return true
 	return false
+
+
+func _input_constant(name: StringName) -> int:
+	return ClassDB.class_get_integer_constant(&"BevyAppManager", name)
+
+
+func _input_packet(session: int, source: int = 1, clock: int = 0) -> PackedByteArray:
+	var header_len := _input_constant(&"INPUT_FRAME_HEADER_LEN")
+	var packet := PackedByteArray()
+	packet.resize(header_len)
+	packet.encode_s64(0, _input_constant(&"INPUT_FRAME_MAGIC"))
+	packet.encode_u16(_input_constant(&"INPUT_FRAME_OFFSET_VERSION"),
+		_input_constant(&"INPUT_FRAME_VERSION"))
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_LENGTH"), header_len)
+	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_SESSION"), session)
+	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_SOURCE"), source)
+	packet.encode_s64(_input_constant(&"INPUT_FRAME_OFFSET_RENDER_CLOCK_MS"), clock)
+	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_MOVE_X"), 0.0)
+	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_MOVE_Y"), 0.0)
+	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_LOOK_X"), 0.0)
+	packet.encode_float(_input_constant(&"INPUT_FRAME_OFFSET_LOOK_Y"), 0.0)
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_HELD_COUNT"), 0)
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_PRESSED_COUNT"), 0)
+	packet.encode_u32(_input_constant(&"INPUT_FRAME_OFFSET_RELEASED_COUNT"), 0)
+	return packet
 
 
 func _finish() -> void:

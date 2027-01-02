@@ -2,8 +2,8 @@
 //!
 //! 本文件里不允许出现任何业务判断：
 //!
-//! - 「动作名 → 通道位」的查表在 `game_core::input::raw::RawInputFrame::from_names`
-//!   （装配了 mod 时走 `from_names_with_table` + 会话动作表）；
+//! - 输入帧的严格编解码与会话动作 ID 映射在 `game_core::input::protocol`；
+//!   这里只导出会话动作表（含稳定 `ActionId`）；
 //! - 「组件 → 载荷」的翻译在 `game_core::presentation::payload::ToPresentation`；
 //! - 「该不该显示」的过滤在 `game_core::presentation::sync`。
 //!
@@ -22,8 +22,6 @@ use godot::builtin::{
 use godot::prelude::*;
 
 use game_core::diagnostics::{MemoryPressure, ResidencyStats, StreamingDiagnostics};
-use game_core::input::control::InputSourceId;
-use game_core::input::raw::RawInputFrame;
 use game_core::presentation::event::{PresentationEvent, TimedPresentationEvent};
 use game_core::presentation::packed::{FrameStreams, PackedHeader};
 use game_core::presentation::payload::ModFieldVis;
@@ -37,17 +35,20 @@ use game_core::static_data::item;
 use game_core::static_data::ObjectTables;
 use game_core::voxel::StreamStats;
 
-/// 动作表 → `Array[Dictionary]`，每项 `{ name, bit, channel? }`。
+/// 动作表 → `Array[Dictionary]`，每项 `{ name, id, bit, channel? }`。
 ///
 /// 按键（默认绑定 / 改键）由 Godot 侧配置，game-core 不持有物理键。
+/// `id` 是会话动作表里的稳定 `ActionId`，Godot 编码输入帧时按它提交动作；
+/// `bit` 保留为旧的通道位视图（输入能力过滤仍只在 game-core 做）。
 /// `channel` 是可选键（只有归属某个输入通道的动作才有）：老脚本会忽略它。
 pub fn action_table_to_variant(tables: &SessionTables) -> Array<VarDictionary> {
     let mut out: Array<VarDictionary> = Array::new();
-    for (name, bit) in tables.actions().snapshot() {
+    for def in tables.actions().table() {
         let mut row = VarDictionary::new();
-        row.set("name", name);
-        row.set("bit", i64::from(bit));
-        if let Some(channel) = game_core::input::channel_of_action(name) {
+        row.set("name", def.name);
+        row.set("id", i64::from(def.action.0));
+        row.set("bit", i64::from(def.channel_bit));
+        if let Some(channel) = game_core::input::channel_of_action(def.name) {
             row.set("channel", channel.key);
         }
         out.push(&row);
@@ -344,47 +345,6 @@ fn voxel_table_data(tables: Option<&ObjectTables>) -> VoxelTableData {
 /// `PackedArray` 没有 `iter_shared()`，只能 `to_vec()` / `as_slice()`。
 pub fn packed_strings_to_vec(value: &PackedStringArray) -> Vec<String> {
     value.to_vec().iter().map(String::from).collect()
-}
-
-/// 借用视图（写成自由函数而不是闭包，生命周期才能被正确推导）。
-fn as_strs(items: &[String]) -> Vec<&str> {
-    items.iter().map(String::as_str).collect()
-}
-
-/// 组装一帧原始输入。
-///
-/// 名字查表、未知名字收集、轴值量化全部由
-/// [`RawInputFrame::from_names`]（`game_core`）完成。
-#[allow(clippy::too_many_arguments)]
-pub fn build_raw_input_frame(
-    tables: &SessionTables,
-    held: &PackedStringArray,
-    pressed: &PackedStringArray,
-    released: &PackedStringArray,
-    move_axis: Vector2,
-    look_delta: Vector2,
-    render_clock_ms: u64,
-    seq: u64,
-) -> (RawInputFrame, Vec<String>) {
-    let held = packed_strings_to_vec(held);
-    let pressed = packed_strings_to_vec(pressed);
-    let released = packed_strings_to_vec(released);
-
-    RawInputFrame::from_names_with_table(
-        tables.actions().table(),
-        as_strs(&held),
-        as_strs(&pressed),
-        as_strs(&released),
-        (move_axis.x, move_axis.y),
-        (look_delta.x, look_delta.y),
-        seq,
-        render_clock_ms,
-    )
-}
-
-/// 输入源 ID 包装（Godot 侧只传一个整数）。
-pub fn source_id_from_i64(value: i64) -> InputSourceId {
-    InputSourceId(u64::try_from(value).unwrap_or(1))
 }
 
 // ─────────────── 通用批量表现字段桥（目录 / 批量采样结果的机械转换） ───────────────

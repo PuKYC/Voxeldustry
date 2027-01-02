@@ -9,21 +9,81 @@ const JOYSTICK_FINGER := 1
 
 class InputRecorder extends RefCounted:
 	var last: Dictionary
+	var last_valid := false
 	var count := 0
+	var actions: Array = [
+		{ "name": "move_forward", "id": 1 },
+		{ "name": "move_back", "id": 2 },
+		{ "name": "move_left", "id": 3 },
+		{ "name": "move_right", "id": 4 },
+		{ "name": "jump", "id": 5 },
+		{ "name": "interact", "id": 8 },
+		{ "name": "attack", "id": 9 },
+		{ "name": "break_block", "id": 10 },
+		{ "name": "sprint", "id": 11 },
+	]
 
 	func get_action_table() -> Array:
-		var table := []
-		for action: String in ["move_forward", "move_back", "move_left", "move_right", "sprint",
-				"attack", "break_block", "jump", "interact"]:
-			table.append({"name": action})
-		return table
+		return actions.duplicate(true)
 
-	func submit_input_frame(held: PackedStringArray, pressed: PackedStringArray,
-			released: PackedStringArray, axis: Vector2, look: Vector2, clock: int,
-			source: int, session: int) -> void:
-		last = {"held": held, "pressed": pressed, "released": released,
-			"move": axis, "look": look, "clock": clock, "source": source, "session": session}
+	func add_action(action: String, action_id: int) -> void:
+		actions.append({ "name": action, "id": action_id })
+
+	func submit_input_frame(packet: PackedByteArray) -> void:
+		last_valid = _valid_packet(packet)
+		if not last_valid:
+			last = {}
+			count += 1
+			return
+		var names := {}
+		for row in actions:
+			names[int(row["id"])] = String(row["name"])
+		var id_len := _const(&"INPUT_FRAME_ACTION_ID_LEN")
+		var offset := _const(&"INPUT_FRAME_PAYLOAD_OFFSET")
+		var held := _decode_actions(packet, offset, packet.decode_u32(
+			_const(&"INPUT_FRAME_OFFSET_HELD_COUNT")), id_len, names)
+		offset += held.size() * id_len
+		var pressed := _decode_actions(packet, offset, packet.decode_u32(
+			_const(&"INPUT_FRAME_OFFSET_PRESSED_COUNT")), id_len, names)
+		offset += pressed.size() * id_len
+		var released := _decode_actions(packet, offset, packet.decode_u32(
+			_const(&"INPUT_FRAME_OFFSET_RELEASED_COUNT")), id_len, names)
+		last = {
+			"held": held,
+			"pressed": pressed,
+			"released": released,
+			"move": Vector2(
+				packet.decode_float(_const(&"INPUT_FRAME_OFFSET_MOVE_X")),
+				packet.decode_float(_const(&"INPUT_FRAME_OFFSET_MOVE_Y"))),
+			"look": Vector2(
+				packet.decode_float(_const(&"INPUT_FRAME_OFFSET_LOOK_X")),
+				packet.decode_float(_const(&"INPUT_FRAME_OFFSET_LOOK_Y"))),
+			"clock": packet.decode_s64(
+				_const(&"INPUT_FRAME_OFFSET_RENDER_CLOCK_MS")),
+			"source": packet.decode_s64(_const(&"INPUT_FRAME_OFFSET_SOURCE")),
+			"session": packet.decode_s64(_const(&"INPUT_FRAME_OFFSET_SESSION")),
+		}
 		count += 1
+
+	func _decode_actions(packet: PackedByteArray, offset: int, count: int,
+			id_len: int, names: Dictionary) -> PackedStringArray:
+		var out := PackedStringArray()
+		for index in count:
+			var action_id := int(packet.decode_u32(offset + index * id_len))
+			out.append(String(names.get(action_id, "")))
+		return out
+
+	func _valid_packet(packet: PackedByteArray) -> bool:
+		var header_len := _const(&"INPUT_FRAME_HEADER_LEN")
+		return packet.size() >= header_len \
+			and packet.size() <= _const(&"INPUT_FRAME_MAX_BYTES") \
+			and packet.decode_s64(0) == _const(&"INPUT_FRAME_MAGIC") \
+			and packet.decode_u16(_const(&"INPUT_FRAME_OFFSET_VERSION")) \
+				== _const(&"INPUT_FRAME_VERSION") \
+			and packet.decode_u32(_const(&"INPUT_FRAME_OFFSET_LENGTH")) == packet.size()
+
+	func _const(name: StringName) -> int:
+		return ClassDB.class_get_integer_constant(&"BevyAppManager", name)
 
 
 class StubClient extends "res://bevy_client/bevy_client.gd":
@@ -68,6 +128,7 @@ func _run() -> void:
 	_test_virtual_owners()
 	_test_pulse()
 	_test_session_ticket()
+	_test_dynamic_action()
 	_test_physical_context()
 	_test_physical_rearm_multiple_bindings()
 	_test_physical_taps_after_gate()
@@ -202,6 +263,26 @@ func _test_session_ticket() -> void:
 	_check(_recorder.last.session == SESSION_TICKET,
 		"frame after switch carries the new session ticket")
 	_action("interact", false, false, false, "session switch discards queued input")
+
+
+func _test_dynamic_action() -> void:
+	_recorder.add_action("mod.build", 1000)
+	_input.refresh_actions()
+	_check(_input.action_names().has("mod.build"),
+		"refresh_actions picks up a dynamic session action")
+	_input.set_session_ticket(SESSION_TICKET + 2)
+	_check(_input.action_names().has("mod.build"),
+		"binding a session refreshes the dynamic action table")
+	_input.pulse_virtual_action(11, "mod.build")
+	_sample()
+	_check(_recorder.last.session == SESSION_TICKET + 2,
+		"dynamic action frame carries the new bound session ticket")
+	_action("mod.build", false, true, true,
+		"dynamic session action is encoded by its session action ID")
+	_input.set_session_ticket(SESSION_TICKET)
+	_sample()
+	_check(_recorder.last.session == SESSION_TICKET,
+		"dynamic action test restores the active session ticket")
 
 
 func _test_physical_context() -> void:
@@ -356,7 +437,8 @@ func _push_touch(position: Vector2, pressed: bool) -> void:
 func _sample() -> void:
 	var before := _recorder.count
 	_input.collect_and_submit()
-	_check(_recorder.count == before + 1, "collect submits exactly one frame")
+	_check(_recorder.count == before + 1 and _recorder.last_valid,
+		"collect submits exactly one valid frame")
 
 
 func _move() -> Vector2:
